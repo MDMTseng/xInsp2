@@ -208,6 +208,11 @@ run. It is a small template for a panel that combines a **static scan** with a
   decoration.
 - The Pipeline Graph panel (`xinsp2.openPipelineGraph`) is separate and
   unchanged.
+- E2E: `vscode-extension/test/runStepMap.mjs` (suite `e2e/step_map.cjs`).
+
+![Step Map after an NG run: measure red, untaken markers grey](../screenshots/step_map_p1_ng.png)
+
+![Crashed run reported with the next run; a node click put the cursor on the marker](../screenshots/step_map_p1_crash_click.png)
 
 ## Sending diagnostics (squiggles)
 

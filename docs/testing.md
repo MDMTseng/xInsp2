@@ -231,6 +231,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
+| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 12 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG / crashed-run banner), click → `inspect_steps.hpp:9` (5 screenshots) |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |

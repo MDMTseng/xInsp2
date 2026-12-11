@@ -2894,6 +2894,16 @@ export function activate(context: vscode.ExtensionContext) {
         captureGraphEdges: (framePath?: string) => captureGraphEdges(framePath),
         captureAndRenderGraph: () => captureAndRenderGraph(),
         firstProjectFrame: () => firstProjectFrame(),
+        // Step Map (phase 1): scanned markers + per-node state from the latest
+        // xi.steps trace, and the same click → code path the webview posts.
+        stepMapState: () => ({
+            open: !!stepMapPanel,
+            markers: stepMarkers.map(m => ({ name: m.name, file: m.file, line: m.line })),
+            run: stepLastTrace?.run,
+            crashRun: stepLastCrash?.run,
+            states: applyTrace(stepMarkers, stepLastTrace).states,
+        }),
+        stepMapReveal: (i: number) => revealStep(i),
         renderPipelineGraphHtml: (items: PipelineNode[], edges?: GraphEdge[]) =>
             renderPipelineGraphHtml(items, edges),
         waitConnected: async (timeoutMs = 10000) => {
