@@ -51,6 +51,11 @@ load-bearing contract that lives only in a comment/convention.
   `vcomp140.dll` under its live pool threads (access violation); the loader now
   pins the OpenMP runtime once loaded. Tests: ctest `omp_script_load`,
   `ws_openmp.test.mjs`. Rule: never spawn threads from a script DLL's static init.
+  **Residual — re-export old AOT bundles:** the deadlock lives in the compiled
+  `script.dll`, not the loader. An AOT bundle (`xinsp-runner`) exported before
+  this fix ships a `script.dll` whose static init still runs the parallel
+  warmup, so it hangs on load under any runner/backend when its project set
+  `"openmp_max_threads"` >= 2 or -1. Re-export such bundles from a fixed build.
 - ~~**F4 — lane group config is a copy, not a live view**~~ **(FIXED 2026-06-27 —
   made self-consistent.)** `lane_for_` used to mix the lane's *copied* `cfg.name`
   with a *live* read of `project_.default_group`. It now reads

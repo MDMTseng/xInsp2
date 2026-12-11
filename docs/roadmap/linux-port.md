@@ -215,6 +215,8 @@ the port itself; it's a record so we know what to expect.
 | `MAX_PATH`, `WCHAR`, `wstring` paths | Win32 | `std::filesystem` already portable; drop wide-char conversions |
 | `service_main.cpp` `set_os_thread_priority_` / `set_os_thread_affinity_` (dispatch-group worker tuning) | `SetThreadPriority` / `SetThreadAffinityMask` + `GetProcessAffinityMask` / `GetCurrentProcessorNumber` | `pthread_setschedprio`/`nice`; `pthread_setaffinity_np` + `cpu_set_t` / `sched_getcpu`. Both already `#ifdef _WIN32` + `TODO(linux)`. |
 | `service_main.cpp` `main()` perf knobs (timer res + `--priority`) | `winmm timeBeginPeriod(1)` (runtime-loaded); `SetPriorityClass` | Linux `nanosleep`/`clock_nanosleep` already high-res (no-op); `setpriority(PRIO_PROCESS)` / `sched_setscheduler`. Already `#ifdef _WIN32` + `TODO(linux)`. |
+| `backend/include/xi/xi_script_loader.hpp` `load_script` OpenMP runtime pin | `GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN, "vcomp140(d).dll")` so freeing the last `/openmp` script never unloads vcomp under its live pool threads | libgomp: check whether `dlclose` of the last `-fopenmp` script has the same hazard; if so pin with `dlopen("libgomp.so.1", RTLD_NOW \| RTLD_NODELETE \| RTLD_NOLOAD)`. Already `#ifdef _WIN32` + `TODO(linux)`. |
+| `backend/CMakeLists.txt` `omp_load_probe` / `test_omp_script_load` (OpenMP loader-lock regression) | Gated `if(MSVC)` (`/openmp /FIxi/xi_script_support.hpp`) | `-fopenmp -include xi/xi_script_support.hpp` variant. `dlopen` has no loader lock, but the `xi_script_omp_warmup` export path should still be exercised. `TODO(linux)` at the gate. |
 
 ### Medium — rewrite a module (1-3 days each)
 
