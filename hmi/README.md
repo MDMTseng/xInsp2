@@ -42,7 +42,7 @@ index.html?ws=ws://<host>:<port>/&dashboard=./dashboard.json
 | `app.mjs` | WS host — connect, consume the generic event stream, lay out the grid, `feed()` cards |
 | `lib/xi-components.esm.js` | vendored ui-components bundle: the `xi-*` elements, cards, and layout engine |
 | `dashboard.json` | the layout: a **split-pane tree** of `{dir:"row"\|"col",weights,children}` nodes with `{card:{type,bind,config}}` leaves |
-| `demo/` | a source-less project whose script emits a synthetic live stream |
+| `demo/` | a source-less project whose script emits a synthetic live stream: the OK/NG verdict (`xi::ok`/`xi::ng`, what the cards read) plus the metric + image pushed on the `expose` instance's `hmi_demo` channel |
 
 The cards, layout engine, and `XiClient` now live in the shared
 [`ui-components`](../ui-components/) library; the HMI vendors the built bundle.
