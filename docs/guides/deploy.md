@@ -73,7 +73,8 @@ leaves it to FE). Rule everywhere: **whoever spawns BE passes it the project pat
 ## Export bundle — copy to another PC, run with minimal requirements
 
 `python tools/export_bundle.py <project> <out> [--fps N] [--port P]` produces a self-contained
-folder (✅ implemented). The **target machine needs no toolchain** — the script +
+folder (✅ implemented; `--fps` = the bundle's `--autostart-fps`, default 10;
+`--port` = the throwaway dev backend used to compile, default 7920). The **target machine needs no toolchain** — the script +
 project plugins are **pre-compiled on the dev box** (via a throwaway dev backend)
 and shipped as DLLs; the target backend loads them with **`--aot`** (a `.dll`
 `script` path is loaded directly; project plugins load the newest `build/*.dll`
@@ -85,11 +86,11 @@ reachable — and still inspects).
 <out>/
   bin/        xinsp-fe.exe, xinsp-backend.exe + all runtime DLLs
               (OpenCV, accelerators, the VC++ redist DLLs)
-  project/    project.json, instances/, plugins/<p>/{plugin.json, *.dll prebuilt},
-              inspect.cpp + the PREBUILT script DLL, dashboard.json
+  project/    project.json (script → script.dll), instances/,
+              plugins/<p>/{plugin.json, build/*.dll prebuilt}, script.dll, dashboard*.json
   hmi/        the static HMI artifact (index.html, *.mjs)
-  fe.json     launch config (project=./project, respawn)
-  run.bat     starts FE pointed at fe.json
+  fe.json     launch config (project=./project, be_args ["--aot"])
+  run.bat     starts xinsp-fe.exe --project=… --autostart-fps=N --be-arg=--aot
   README.txt
 ```
 
@@ -139,9 +140,12 @@ aren't lost.
 `"working_dir"` so a client (the VS Code extension) can target the scratch for
 editing and show a "save" affordance.
 
-**What's excluded** from seed/commit: the `.xinsp_work` dir itself, `.git`, and
-any `build/` directory (plugin DLLs are recompiled in the scratch on open;
-committing them back would clobber the canonical build).
+**What's excluded** from seed/commit (`xi_working_copy.hpp` `is_excluded`): at the
+project **root only**, the `.xinsp_work` dir itself, `.git`, the
+`.xinsp_commit_pending` marker and the `.xinsp_owner` file; and a `build/`
+directory **only under `plugins/`** (plugin DLLs are recompiled in the scratch on
+open; committing them back would clobber the canonical build). A user folder
+named `build` elsewhere (e.g. under `instances/<x>/`) is copied normally.
 
 ### Headless / FE-supervised
 

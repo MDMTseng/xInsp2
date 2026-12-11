@@ -10,33 +10,52 @@ push.
   and `cl.exe`-driven script compile are Windows-first).
 - **Visual Studio 2022 Build Tools** (or full VS 2022) for `cl.exe`,
   `vcvars64.bat`, and the C++20 standard library.
-- **CMake ≥ 3.16**.
+- **CMake ≥ 3.16** and **Ninja** (the gate configures with the
+  `Ninja Multi-Config` generator; see the build gotchas in
+  [`docs/guides/build-and-run.md`](docs/guides/build-and-run.md#3-build-from-source)).
+- **Optional build accelerators:** `ccache` (compile cache) and LLVM's
+  `lld-link` (faster linker) — both auto-detected by `backend/CMakeLists.txt`,
+  no-ops if absent. `tools/setup-windows.ps1` offers ccache.
 - **Node.js ≥ 18** for the VS Code extension build, SDK CLI, and
   integration tests.
 - **VS Code** if you're going to touch the extension (you can build the
   backend without it).
 
-- **OpenCV 4.x** — **required** (`find_package(OpenCV REQUIRED)`; every
-  script/plugin force-includes `<opencv2/opencv.hpp>`). Auto-detected at common
-  Windows install paths.
+- **OpenCV 4.x** — **required** (`find_package(OpenCV REQUIRED)` in the backend
+  build; the runtime script compiler force-includes `<opencv2/opencv.hpp>`, and
+  plugins get it through `xi_plugin_support.hpp` → `xi_cv.hpp`). Auto-detected at
+  common Windows install paths.
 
 Optional accelerators (auto-detected at configure time):
-- **Intel IPP** — fastest image ops + JPEG. Set `XINSP2_HAS_IPP=ON` and
-  `IPP_ROOT`.
-- **libjpeg-turbo** — fastest JPEG encoder. Set
-  `XINSP2_HAS_TURBOJPEG=ON` and `TURBOJPEG_ROOT`.
+- **Intel IPP** — backend configure option `XINSP2_HAS_IPP=ON` + `IPP_ROOT`
+  (off by default).
+- **libjpeg-turbo** — used only by the `imgcodec` plugin since v12 (the backend
+  no longer links it). Auto-detected by the *toolbox* configure under
+  `TURBOJPEG_ROOT` (default `C:/libjpeg-turbo64`); force with
+  `-DXINSP2_HAS_TURBOJPEG=ON/OFF` on `toolbox/`.
 
 ## First build
 
-```bat
-cd xInsp2\backend
-cmake -S . -B build -A x64
-cmake --build build --config Release
+From a shell with the MSVC **vcvars64** environment loaded (Developer
+PowerShell / "x64 Native Tools" prompt — Ninja does not find MSVC on its own):
 
-cd ..\vscode-extension
+```bat
+cd xInsp2
+cmake -S backend -B backend\build -G "Ninja Multi-Config"
+cmake --build backend\build --config Release
+cmake -S toolbox -B toolbox\build -G "Ninja Multi-Config"
+cmake --build toolbox\build --config Release
+
+cd vscode-extension
 npm install
 npm run build
 ```
+
+(`python tools/gate.py --only build` does the same two configures + builds.
+Don't reuse a build dir that was configured with the Visual Studio generator
+(`-A x64`): the gate wipes it on the generator switch. To stay on VS, set
+`XINSP2_CMAKE_GENERATOR="Visual Studio 17 2022"`. Full list of gotchas:
+[`docs/guides/build-and-run.md`](docs/guides/build-and-run.md#3-build-from-source).)
 
 `backend/build/Release/xinsp-backend.exe` is the WebSocket service.
 `vscode-extension/out/extension.js` is the bundled extension.
@@ -58,10 +77,13 @@ order, and fails loudly on the first failure:
 python tools/gate.py
 ```
 
-It runs, in order: the derive-from-source **doc** guards → **build**
-(backend Release + shipped plugins) → the full **ctest** suite → the
-protocol **fixture** round-trip (`pytest`) → the `qa/qa_*` **regression
-sweep** → the black-box **fuzz smoke**. This is exactly what CI runs on
+It runs, in order (`STAGE_ORDER`, `tools/gate.py:103`): the derive-from-source
+**docs** guards + static contract checks → **build** (backend Release + the
+`toolbox/` plugins) → **sdk** (host_mock CLI + scaffold-and-compile of every
+plugin template; needs `node` on PATH) → the full **ctest** suite (backend +
+toolbox trees) → the protocol **fixtures** round-trip (`pytest`) → **live**
+contract conformance (spawns its own backend) → the `qa/qa_*` **qa**
+regression sweep → the black-box **fuzz** smoke. This is exactly what CI runs on
 `windows-latest` (`.github/workflows/ci.yml` just provisions the toolchain and
 calls this script), so a local green and a CI green mean the same thing.
 

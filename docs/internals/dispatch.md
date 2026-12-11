@@ -54,9 +54,9 @@ need was deleted with Record — see the retired section in
 Multi-camera synchronisation is **not** a bus policy (the old
 `Any`/`AllRequired`/`LeaderFollowers` correlation was removed). Instead, ONE
 gathering plugin grabs all cameras and emits a single pack carrying every frame:
-one `PackOut` with `add_image("cam_left", L)` + `add_image("cam_right", R)`, then
-`emit()`. The frames are correlated because they ride the same pack. See the
-`synced_stereo` plugin and the `stereo_sync` example.
+one `PackOut` (`new_pack()`) with `image("cam_left", …)` + `image("cam_right", …)`
+(or `adopt_blob` for zero-copy), then `emit(std::move(pack))`. The frames are correlated because they ride the same pack. See the
+`toolbox/synced_stereo` plugin (its `example/` project) and `qa/qa_pack_stereo`.
 
 ### Replay / hot-param re-run = a buffer-replay plugin
 
@@ -70,7 +70,7 @@ plugin (instance `buffer`) as the replay ring, with `cam` as the live source.
 ### Headless injection
 
 A test/tool drives dispatch without a live source two ways: `cmd:run` injects a
-record host-side, and `cmd:exchange_instance` drives a plugin directly (e.g. a
+one-shot sealed pack host-side (`frame_path` / `meta`), and `cmd:exchange_instance` drives a plugin directly (e.g. a
 source's `fire` command). See `reference/ws-protocol.md`.
 
 ---
@@ -105,9 +105,12 @@ group's FIFO queue. Consequences:
   the cores (Windows + Linux are priority-preemptive).
 - **`max_parallel`** bounds a group's footprint (a bursty group can't thrash all
   cores); **`thread_priority`** (`high`/`normal`/`low`) decides who wins a scarce
-  core. Default `high(4, normal)` / `low(1, below-normal)` — priority without a
-  rank integer.
-- **Deterministic capacity.** `high` always has its 4 workers even when `low` is
+  core. Per-group defaults are `max_parallel: 1`, `thread_priority: "normal"`
+  (`xi_project_model.hpp`); on Windows `high` → `THREAD_PRIORITY_ABOVE_NORMAL`,
+  `low` → `THREAD_PRIORITY_BELOW_NORMAL` (`service_dispatch.cpp`
+  `set_os_thread_priority_`). A typical split is e.g. `high` (4 workers) /
+  `low` (1 worker) — priority without a rank integer.
+- **Deterministic capacity.** `high` always has its workers even when `low` is
   idle; strict partitioning gives the critical path predictable latency (no
   borrowing — that would reintroduce a shared pool).
 

@@ -3,6 +3,21 @@
 > **Status:** experimental — deferred decisions with recorded working defaults, not
 > ratified design. Each item's default is subject to change on review.
 > **Last verified against:** 2026-07-01 (`core_fix_plan.md` Parts I–IV in progress).
+> The body below is the **2026-07-01 log, kept as written**; several items have
+> since moved. Current state at HEAD (re-checked 2026-12, ABI v12):
+>
+> | Item | State at HEAD | Evidence |
+> |---|---|---|
+> | OQ-1 TSan | **Open** (no TSan on Windows). The clang-cl leg landed: in-process libFuzzer + UBSan via `-DXINSP2_FUZZ=ON` (requires clang-cl). `XINSP2_SANITIZE=undefined/thread` still hard-error under MSVC. | `backend/CMakeLists.txt:1572`, `:124-128` |
+> | OQ-2 push policy | Resolved (see "Decisions made"). | — |
+> | OQ-3 A1 integration test | Open as written; note the A1 thread-id check is no longer a `g_inspect_tid` in `service_main.cpp` — `CurrentTriggerScope` now lives in `service_dispatch.cpp` / `service_cmd_dispatch.cpp`. | `service_dispatch.cpp:473` |
+> | OQ-4 certify host | Closed — `--certify-plugin DIR` mode exists. | `service_main.cpp`, `test_certify` |
+> | OQ-5 state migration | **Landed** as an opt-in hook (G4, `62d8b9a`); today it is the `xi::kv()` schema/migrate path (`XI_KV_SCHEMA` / `set_kv_migrate`). | `xi_kv.hpp`, `test_kv_migrate` |
+> | OQ-6 plugin trust | Unchanged — plugins are trusted (`xi_pm_load.hpp:1073`; the `xi_plugin_manager.hpp:1150` citation below predates the `xi_pm_*` split). | — |
+> | OQ-7 | 7a (`cmd:metrics`) and 7b (Record-era static contract) landed; WS protocol *negotiation* still open. | `core_fix_plan.md` |
+> | OQ-8 `perf_jpeg` | **Moot** — the backend has no JPEG encoder since v12; `bench_jpeg` moved to `toolbox/` as a manual bench with no ctest, and perf baselines carry an environment fingerprint (skip-with-reason on mismatch). | `toolbox/CMakeLists.txt:648-660`, `backend/tests/perf_gate.cmake` |
+> | OQ-9 OpenCV / JPEG | OpenCV decouple done as written. The "turbojpeg kept in core / stb fallback in `encode_jpeg`" part is **superseded**: v12 evicted the in-core encoder; JPEG is the `xi.jpeg.encode` capability of the `imgcodec` lib plugin, which owns turbojpeg. | `backend/CMakeLists.txt:1171-1173` |
+> | G3.2 asserts | Landed (`49f63f1`). | `test_lifecycle_asserts` |
 
 **Context:** User stepped away 2026-07-01 mid-roadmap (Parts I–IV of `core_fix_plan.md`).
 Standing instruction: log deferrable decisions here, proceed on the recorded default, only

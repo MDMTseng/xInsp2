@@ -50,7 +50,7 @@ WS port, `service_main` synthesizes the same wire commands a client would send.
 |---|---|
 | `--project=DIR` | `open_project` at boot |
 | `--script=PATH` | script to `compile_and_load` (default: `project.json` `script`) |
-| `--autostart-fps=N` | if N>0, `start` continuous mode |
+| `--autostart-fps=N` | N>0: `start` continuous mode at N fps; N<0: `start` trigger-only (no timer); 0 (default): open + compile only |
 
 The WS port stays open so a UI can attach later; reply frames are no-ops while no
 client is connected.
@@ -150,5 +150,5 @@ the per-frame log.
 
 - [`../guides/debug.md`](../guides/debug.md) — crash reports + minidumps + attach.
 - [`../guides/deploy.md`](../guides/deploy.md) — production boot order + bundle.
-- `fe_main.cpp` / `xi_crash_history.hpp` / `xi_fe_status.hpp` / `xi_be_health.hpp` — sources.
+- `backend/src/fe_main.cpp` / `fe/include/xi/xi_crash_history.hpp` / `xi_fe_status.hpp` / `xi_be_health.hpp` — sources.
 - `../new_gen/04-health-contract.md` — the health/state contract the mirror projects.

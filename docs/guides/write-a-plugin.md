@@ -312,11 +312,11 @@ context), it is reported failed and the change-gate is **left unstamped** — so
 deciding "unchanged" and running stale code forever.
 
 > A `build: cmake` plugin needs its DLL built before it can load. On first
-> `open_project` it shows a "no built DLL — run Rebuild Plugins" warning; run the
+> `open_project` it shows a "build:cmake plugin not built yet — run 'Rebuild Plugins'" warning; run the
 > command once and it loads.
 
 > **Manifest flags are re-read on every reload.** `reentrant` (alias `thread_safe`),
-> `sink` / `role`, `json_fallback`, `on_fault`, and `factory` are re-parsed from
+> `sink` / `role`, `on_fault`, and `factory` (plus the now-inert `json_fallback`) are re-parsed from
 > `plugin.json` on **all** load paths — full `open_project`, the `Ctrl+S` cl.exe hot-recompile,
 > *and* the cmake **Rebuild** — not just the first open. Toggle `"reentrant": true`
 > → `false` and Save/Rebuild, and the host immediately starts serializing that
@@ -334,21 +334,41 @@ deciding "unchanged" and running stale code forever.
 
 ---
 
-## What a plugin looks like (Easy template, abbreviated)
+## What a plugin looks like (Medium template, abbreviated)
+
+The **Easy** template is an empty pass-through (`process()` with no body). The
+**Medium** template is the first one with real pixel work — read an `xi/image`
+blob, threshold it into a freshly minted output blob (`sdk/templates/medium/src/plugin.cpp`):
 
 ```cpp
+#include <xi/xi_mp.hpp>         // xi::mp::Writer — the blob descriptor
+#include <xi/xi_contract.hpp>   // xi::contract reason codes for out.fault()
+
 class MyPlugin : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
 
     void process(xi::PackIn& in, xi::PackOut& out) override {
-        auto src = in.image("frame");                     // zero-copy pixel span
-        if (!src) { out.fault("no_frame", "frame"); return; }
-        auto dst = pool_image(src->width, src->height, 1);   // writable OUTPUT slot
-        xi::Image in_view = xi::Image::view(src->width, src->height, src->channels,
-                          static_cast<const uint8_t*>(src->pixels));   // zero-copy adapter
-        cv::cvtColor(xi::as_cv_read(in_view), xi::as_cv_write(dst), cv::COLOR_RGB2GRAY);
-        out.image("gray", dst.width, dst.height, dst.channels, dst.data());  // pack entry
+        auto src = in.image_blob("gray");                 // zero-copy xi/image blob view
+        if (!src) { out.fault(xi::contract::kMissingInput, "gray"); return; }
+        const int w = src->width, h = src->height;
+
+        xi::mp::Writer dw;                                // {"t":"xi/image","w","h","c","dt"}
+        dw.map(5);
+        dw.key("t");  dw.str("xi/image");
+        dw.key("w");  dw.int_(w);
+        dw.key("h");  dw.int_(h);
+        dw.key("c");  dw.int_(1);
+        dw.key("dt"); dw.str("u8");
+        void* pp = nullptr;                               // mint the OUTPUT buffer
+        xi_image_handle bh = out.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
+                                           (int64_t)w * h, &pp);
+        if (!bh || !pp) { out.fault("no_blob_plane", "binary"); return; }
+
+        cv::Mat dst = xi::as_cv_write_blob(pp, w, h, 1, "u8");   // write view over the payload
+        cv::threshold(xi::as_cv_read(*src), dst, 128.0, 255.0, cv::THRESH_BINARY);
+        out.adopt_blob("binary", bh);                     // pack addrefs the buffer
+        host_->image_release(bh);                         // drop our mint ref
     }
 };
 
@@ -451,9 +471,10 @@ action an operator takes to push a corrected config. See
 
 ### Image ops
 
-xInsp2 doesn't ship its own operator library — `xi.hpp` /
-`xi_plugin_support.hpp` pull in `<opencv2/opencv.hpp>` and plugins call
-`cv::*` directly. A small set of helpers make it zero-copy across the ABI while
+xInsp2 doesn't ship its own operator library — the plugin-dev force-include
+`xi_plugin_support.hpp` pulls in `<xi/xi_cv.hpp>` and with it
+`<opencv2/opencv.hpp>` (the `xi.hpp` umbrella itself is CV-free), and plugins
+call `cv::*` directly. A small set of helpers make it zero-copy across the ABI while
 encoding the **read-only-input / writable-output invariant** in the types:
 
 | Helper | Purpose |
@@ -461,10 +482,11 @@ encoding the **read-only-input / writable-output invariant** in the types:
 | `xi::as_cv_read(img)` | Non-owning `cv::Mat` view for **READING** an image — pass it as a cv:: **source**. Reads through `Image::read()` (the const, blessed input accessor). Use for every INPUT. |
 | `xi::as_cv_write(img)` | Non-owning `cv::Mat` view for **WRITING** a writable OUTPUT — pass it as a cv:: **destination**. Empty Mat (a loud cv:: error, not silent corruption) if `img` is an input view rather than a writable output. |
 | `xi::as_cv_mat(img)` | Legacy always-mutable view (kept for existing code). Prefer `as_cv_read` / `as_cv_write` so read-vs-write intent is visible. |
-| `Plugin::pool_image(w, h, c)` | Allocate a fresh **writable OUTPUT** slot in the host's ImagePool and return a refcounted Image whose `write()` (and `as_cv_write()`) point straight at pool memory. cv:: writes land in the pool, so returning the Image from `process()` short-circuits to an `addref` — no heap-to-pool memcpy on the way out. |
+| `Plugin::pool_image(w, h, c)` | Allocate a fresh **writable OUTPUT** slot in the host's ImagePool and return a refcounted `xi::Image` whose `write()` (and `as_cv_write()`) point straight at pool memory. Use it for scratch/intermediate images; note that a raw pool slot has **no blob head**, so putting it into the output pack via `out.adopt_image(...)` *copies* it into a headed `xi/image` blob. |
+| `xi::as_cv_read(ImageBlobView)` / `xi::as_cv_write_blob(payload, w, h, c, dt)` | The blob-plane counterparts: a read view over an input `in.image_blob(key)`, and a write view over a `PackOut::blob_mint` payload. This is the **zero-copy output path** (mint → write in place → `adopt_blob`), typed by the descriptor's `dt`. |
 
 > **Input is read-only — enforced, not just documented.** A trigger/input image
-> (`in.get_image("frame")`) is a zero-copy view over pool memory **aliased across
+> (`in.image_blob("frame")`, or the soft-retired `in.image("frame")`) is a zero-copy view over pool memory **aliased across
 > consumers**. Writing into it corrupts every other consumer's input. The type
 > system now backs the rule: an input Image's blessed accessor is the const
 > `read()` (and `as_cv_read`), while `write()` / `as_cv_write` yield a mutable
@@ -472,7 +494,8 @@ encoding the **read-only-input / writable-output invariant** in the types:
 > on an input they return null / an empty Mat. At the ABI this is the
 > `xi.imaging_rw@1` interface (`image_read` / `image_write`, where `image_write`
 > returns null for a shared handle). **Never** do an in-place cv:: op on an input;
-> always `as_cv_read(src)` → `as_cv_write(dst)` into a separate `pool_image`.
+> always `as_cv_read(src)` → a separate output (a `blob_mint` payload via
+> `as_cv_write_blob`, or a `pool_image` via `as_cv_write`).
 
 > **A `pool_image` slot is UNINITIALISED memory.** The pool no longer zero-fills
 > a fresh buffer (a recycled slot carries a previous image's bytes). **Fully
@@ -487,19 +510,38 @@ encoding the **read-only-input / writable-output invariant** in the types:
 
 Don't hand-roll Image⇄Mat copies or the RGB↔BGR flip — `<xi/xi_cv.hpp>` ships the
 canonical helpers: `xi::to_cv(img)` (owning copy), `xi::from_cv_mat(mat)` /
-`xi::to_image(mat)` (Mat→owning Image), and `xi::encode_preview(img, ".jpg")`
-(RGB→BGR + encode to a JPEG/PNG buffer, so preview colours come out right).
+`xi::to_image(mat)` (Mat→owning Image), plus `xi::as_cv_read(ImageBlobView)` /
+`xi::as_cv_write_blob(...)` for blobs. (There is no encode helper in the SDK
+headers: to JPEG-encode a preview yourself, convert RGB→BGR first — see below — or
+call the `xi.jpeg.encode` capability.)
 
 Pattern:
 
 ```cpp
-auto s = in.image("src");                                // zero-copy pixel span
-auto dst = pool_image(s->width, s->height, 1);           // writable OUTPUT sink
-xi::Image src(s->width, s->height, s->channels,
-              static_cast<const uint8_t*>(s->pixels));   // cv adapter over the span
-cv::GaussianBlur(xi::as_cv_read(src), xi::as_cv_write(dst), {0, 0}, 2.0);
-out.image("blurred", dst.width, dst.height, dst.channels, dst.data());  // pack entry
+auto s = in.image_blob("src");                           // zero-copy xi/image view
+if (!s) { out.fault(xi::contract::kMissingInput, "src"); return; }
+xi::mp::Writer dw;                                       // same descriptor shape as the input
+dw.map(5);
+dw.key("t");  dw.str("xi/image");
+dw.key("w");  dw.int_(s->width);
+dw.key("h");  dw.int_(s->height);
+dw.key("c");  dw.int_(s->channels);
+dw.key("dt"); dw.str("u8");
+void* pp = nullptr;
+xi_image_handle bh = out.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
+                                   (int64_t)s->width * s->height * s->channels, &pp);
+if (!bh || !pp) { out.fault("no_blob_plane", "blurred"); return; }
+cv::Mat dst = xi::as_cv_write_blob(pp, s->width, s->height, s->channels, "u8");
+cv::GaussianBlur(xi::as_cv_read(*s), dst, {0, 0}, 2.0);  // writes every pixel
+out.adopt_blob("blurred", bh);                           // pack addrefs
+host_->image_release(bh);                                // drop the mint ref
 ```
+
+(`in.image(key)` / `out.image(key, w, h, c, px)` / `out.adopt_image(...)` still
+compile: they are the **soft-retired** `xi.pack@1` image adapter — the host
+stores/reads an `xi/image` blob behind them and warns once. `out.image` and
+`out.adopt_image` both **copy** the pixels into a fresh headed blob, so they are
+not the zero-copy path.)
 
 **Pixel order is RGB**, not OpenCV's default BGR. The `xi.image.decode`
 capability (provided by the `imgcodec` plugin) decodes with stb_image, which
@@ -512,16 +554,13 @@ plugin still "works", just on the wrong colour. Corollary:
 overlay to a JPEG preview, `cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR)`
 first — otherwise the preview's colours are R/B-swapped.
 
-**You don't manage refcounts yourself.** `pool_image()` returns an
-`xi::Image` that holds the pool handle's ref via its internal
-`shared_ptr`. Storing it in a local, adopting it into the output pack
-with `out.adopt_image("key", w, h, c, img.pool_handle())`,
-copy-constructing — all the obvious C++ patterns do the right thing.
-`adopt_image` picks the handle up with one `addref` and the local
-`xi::Image` releases its ref when it goes out of scope. Net refcount: 1,
-owned by the receiver. You never call `image_addref` / `image_release`
-from plugin code. (`out.image(...)` instead *copies* the pixels into a
-fresh pool slot — use it when the source isn't already a pool image.)
+**Refcounts.** `pool_image()` returns an `xi::Image` that holds the pool
+handle's ref via its internal `shared_ptr` — storing it in a local or
+copy-constructing it does the right thing, and the ref drops when the last copy
+goes out of scope. The one manual step is on the blob path: `blob_mint()` hands
+you a handle carrying **your** ref; `adopt_blob()` makes the pack take its own
+`addref`, so you `host_->image_release(bh)` right after (exactly what
+`toolbox/blob_analysis` and `toolbox/mock_camera` do).
 
 For the API contracts in detail, see
 [`docs/reference/c-abi.md`](../reference/c-abi.md).
@@ -573,16 +612,16 @@ public:
 
     // The pack door: sealed pack in (borrowed), entries out.
     void process(xi::PackIn& in, xi::PackOut& out) override {
-        auto gray = in.image("gray");                    // zero-copy view
-        if (!gray || !gray->pixels) {
+        auto gray = in.image_blob("gray");               // zero-copy xi/image view
+        if (!gray) {
             out.fault(xi::contract::kMissingInput, "gray",
-                      "blob_analysis(pack): required image 'gray' is missing");
+                      "blob_analysis(pack): required xi/image 'gray' is missing");
             return;                                      // fault = a NORMAL pack
         }
         const int  thresh = (int)in.i64_or("threshold", 128);
         const bool invert = in.bool_or("invert", false); // reads BOOL, or legacy i64 0/1
-        // ... compute ...
-        out.image("binary", w, h, 1, bin.data());
+        // ... blob_mint the "binary" output, threshold into its payload,
+        //     out.adopt_blob("binary", bh); host_->image_release(bh); ...
         out.i64("blob_count", (int64_t)count);
         out.boolean("pass", count > 0);                  // a real BOOL entry
     }
@@ -624,7 +663,11 @@ entry set is the producer's contract (`record_replay` must re-emit disk dumps
 byte-identical; a gatherer's published shape must not grow surprise entries).
 Want attribution on an emitted pack? Call `p.src(name())` yourself. Same for
 ordering: the host can't stamp `"$seq"` into a sealed pack, so a producer that
-wants seq-correlation adds `p.i64("$seq", xi::run_id())` before seal.
+wants seq-correlation adds its own `p.i64("$seq", …)` before seal — a source
+plugin stamps its own frame counter. (`xi::run_id()` is a *script*-side helper,
+`<xi/xi_io.hpp>`, wired by the script runtime; it is what a script producer
+stamps via `ScriptPackBuilder::add_i64("$seq", xi::run_id())`, and it is not
+available to a plugin's capture thread, which runs outside any inspection.)
 
 **Bool entries.** `out.boolean()` writes a real BOOL-tagged entry (the additive
 v1 tail; on a host without the tail it degrades to i64 0/1). Reads are
@@ -655,13 +698,25 @@ work. `toolbox/imgcodec` (`"lib": true`, `reentrant: true`,
 
 ### Test `process()` headlessly — `xi_run_plugin`
 
-> **Status at THE CUT:** the host-mock CLI (`sdk/host_mock/xi_run_plugin.cpp`)
-> still drives the **retired Record door** and is awaiting its v12 port to the
-> pack door — it does not exercise a pack-only plugin yet. Until that port
-> lands, test headlessly through a live backend instead: the `qa/qa_*`
-> drivers (e.g. `qa/qa_use_pack_door`) run a real project against your
-> plugin's pack door end-to-end, and `xi_test.hpp` covers the pure-C++ core of
-> a `build:cmake` plugin without any host at all.
+The host-mock CLI `sdk/host_mock/xi_run_plugin.cpp` (built by
+`sdk/host_mock/CMakeLists.txt`) has been ported to the v12 pack door: it loads
+your DLL with the real ImagePool host API + host-side pack ABI, creates one
+instance, optionally applies `--def <json>`, builds an input pack from
+`--image [key=]<file>` (stored as `xi/image` blobs; key defaults to `frame`) and
+`--meta <json>` scalars, drives `xi_plugin_get_interface("xi.pack", 1)`, and
+dumps the output pack (scalars listed, image entries written as PNG to
+`--out-dir`). `--runs <n>` repeats the door for stateful plugins; `--dump-def`
+prints `get_def()` and exits. A `XI_PACK_NULL` result exits 1, a `$fault` pack
+exits nonzero. A plugin with no pack door is refused.
+
+```bat
+xi_run_plugin my_op.dll --image gray=part.png --meta "{\"threshold\":90}" --out-dir out
+```
+
+For end-to-end coverage through a live backend, the `qa/qa_*` drivers (e.g.
+`qa/qa_use_pack_door`) run a real project against your plugin's pack door, and
+`xi_test.hpp` covers the pure-C++ core of a `build:cmake` plugin without any
+host at all.
 
 ---
 
@@ -671,9 +726,9 @@ Every plugin C-ABI export runs in a specific **lifecycle state**, on a specific
 **thread**, under a specific **serialization guarantee**, and with a specific
 **ambient-context** rule. None of this was written down before — and an unwritten
 contract is exactly what produced the parallel-region context bugs (a worker thread
-the plugin spawns does *not* inherit the host's ambient `current_trigger` /
-image-pool owner). This section **is** that contract, source-verified against
-`xi_abi.h` and `xi_cabi_adapter.hpp`.
+the plugin spawns does *not* inherit the host's thread-local image-pool owner).
+This section **is** that contract, source-verified against `xi_abi.h` and
+`xi_cabi_adapter.hpp` (line numbers below are as of ABI v12).
 
 **The states an instance moves through:**
 
@@ -683,37 +738,39 @@ image-pool owner). This section **is** that contract, source-verified against
 - **destroyed** — `destroy` has run; no further call is legal.
 
 **The serialization gate (`CallScope`).** The adapter wraps most entry points in a
-per-instance admission gate (`xi_cabi_adapter.hpp:293-311`). For a **non-reentrant**
+per-instance admission gate (`struct CallScope`, `xi_cabi_adapter.hpp:664`; cap from
+`effective_cap_()`: 1 when non-reentrant, `max_concurrency` — 0 = unlimited — when
+reentrant). For a **non-reentrant**
 plugin (the default) the gate admits **one** call at a time *across*
 `process` / `exchange` / `get_def` / `set_def` / `commit` — so a live config change
 can't tear an in-flight `process`. A **reentrant** plugin (`"reentrant": true`)
 lifts the gate (up to `max_concurrency`, or unlimited) and owns its own locking.
 `prepare` is the one entry that runs **outside** the gate on purpose.
 
-**The ambient-context rule.** While a gated call runs, the adapter holds an
-`ImagePool::OwnerGuard` (`xi_cabi_adapter.hpp:212,222,229,244,258,268`) so any image
-the plugin allocates via `host->image_create` is tagged to this instance and swept
-on destroy. The dispatch worker that runs `process` *also* set the script's
-`current_trigger` ambient. **Both are `thread_local`** — they live only on the
-thread the host called you on. A worker thread you spawn inside `process`
-(`std::thread`, an `xi::async` / OpenMP body) inherits **neither**: images it creates
-are tagged `owner=0` (anonymous — outside the per-owner leak sweep) and
-`current_trigger()` reads empty there. Read ambient state on the host's thread; hand
-captured values into your own threads.
+**The ambient-context rule.** While a call runs, the adapter holds an
+`ImagePool::OwnerGuard` (`xi_cabi_adapter.hpp:382,396,411,446,478,495`, and `:320`
+around destroy) so any image the plugin allocates via `host->image_create` is
+tagged to this instance and swept on destroy. That owner tag is **`thread_local`**
+— it lives only on the thread the host called you on. A worker thread you spawn
+inside `process` (`std::thread`, OpenMP body) does **not** inherit it: images it
+creates are tagged `owner=0` (anonymous — outside the per-owner leak sweep). A
+plugin has no ambient trigger/run state to read (the run identity — the host
+`RunContext` — is a script-runtime concept); everything a `process` call needs
+arrives in its input pack, so capture values from it by value into your threads.
 
 ### The contract table
 
 | Export | Legal state | Thread | Serialization | Ambient context |
 |---|---|---|---|---|
 | `xi_plugin_abi_version` | pre-create (load gate) | control thread, before any instance exists | n/a (pure constant) | none |
-| `xi_plugin_create` | pre-create → live | control thread (`create_instance` / `open_project` / rename / rebuild) — never a dispatch worker | implicit: the instance isn't visible to dispatch until `create` returns | `ImagePoolOwnerScope` active — ctor images are owner-tagged & swept (`xi_plugin_manager.hpp:345,1803`). No trigger. |
-| `process` (xi.pack@1 door) | live | a **dispatch worker** thread (`service_main.cpp:159-163`); for a `sink`, staged & flushed in the ordered-emit gate | **gated** by `CallScope` — serialized per instance **unless** `reentrant=true` (`xi_cabi_adapter.hpp:242-248,286`) | `OwnerGuard(owner_id_)` set by the adapter (`:244`); the worker also holds the script's `current_trigger`. Both `thread_local` — do **not** cross into threads you spawn. |
-| `xi_plugin_exchange` | live | the caller's thread — control thread for a UI command (`service_main.cpp:262,2876`), or the inspect thread for a script `xi::use().exchange()` | **gated** by `CallScope` (`xi_cabi_adapter.hpp:227-234`) | `OwnerGuard(owner_id_)` (`:229`). No trigger guarantee. |
-| `xi_plugin_get_def` | live | control thread (project save) | **gated** by `CallScope` (`xi_cabi_adapter.hpp:210-217`) | `OwnerGuard(owner_id_)` (`:212`). |
-| `xi_plugin_set_def` | live | control thread (load / `set_instance_def` — `service_main.cpp:2804,3214`) | **gated** by `CallScope` (`xi_cabi_adapter.hpp:220-224`) — serialized vs `process` | `OwnerGuard(owner_id_)` (`:222`). |
-| `xi_plugin_prepare` (v7, opt) | live (background) | control thread (`prepare_instance` — `service_main.cpp:2953`) | **UNGATED — no `CallScope`** — runs **concurrent with `process`** so the load never stalls the pipeline (`xi_cabi_adapter.hpp:250-260`; `xi_abi.h:107-119`) | `OwnerGuard(owner_id_)` only (`:258`). **Contract: touch the staging slot ONLY, never live state.** |
-| `xi_plugin_commit` (v7, opt) | live | control thread (`commit` / `commit_group` — `service_main.cpp:3046`) | **gated** by `CallScope` (`xi_cabi_adapter.hpp:262-270`); under `commit_group`, dispatch is drained first, so uncontended | `OwnerGuard(owner_id_)` (`:268`). |
-| `xi_plugin_destroy` | live → destroyed | control thread (`remove_instance` / close / rebuild / shutdown), in `~CAbiInstanceAdapter` (`xi_cabi_adapter.hpp:177-194`) | **not** gated, but the host removes the instance from dispatch first, so no `process` can be in flight | none around `destroy_fn`; the dtor then runs `release_all_for(owner_id_)` to sweep leaked images (`:188`). |
+| `xi_plugin_create` | pre-create → live | control thread (`create_instance` / `open_project` / rename / rebuild) — never a dispatch worker | implicit: the instance isn't visible to dispatch until `create` returns | `ImagePoolOwnerScope` / `OwnerGuard` active — ctor images are owner-tagged & swept (`xi_pm_instances.hpp:97,245`, `xi_pm_load.hpp` `make_adapter_guarded_`). |
+| `process` (xi.pack@1 door) | live | the thread running the inspection that called `xi::use(...).process()` — a **dispatch worker** (`service_sinks.cpp:287`, `run_pack_door`); for a `sink`, staged & flushed in the ordered-emit gate (`service_sinks.cpp:130`) | **gated** by `CallScope` — serialized per instance **unless** `reentrant=true` (`run_pack_door`, `xi_cabi_adapter.hpp:441-462`) | `OwnerGuard(owner_id_)` set by the adapter (`:446`). `thread_local` — does **not** cross into threads you spawn. |
+| `xi_plugin_exchange` | live | the caller's thread — control thread for a UI `exchange_instance` (`service_cmd_dispatch.cpp`, `cmd_exchange_instance_`), or the inspect thread for a script `xi::use().exchange()` | **gated** by `CallScope` (`xi_cabi_adapter.hpp:406-429`) | `OwnerGuard(owner_id_)` (`:411`). |
+| `xi_plugin_get_def` | live | control thread (project save) | **gated** by `CallScope` (`xi_cabi_adapter.hpp:377-389`) | `OwnerGuard(owner_id_)` (`:382`). |
+| `xi_plugin_set_def` | live | control thread (load / `set_instance_def` — `service_cmd_project.cpp:147`, `cmd_set_instance_def_`) | **gated** by `CallScope` (`xi_cabi_adapter.hpp:391-404`) — serialized vs `process` | `OwnerGuard(owner_id_)` (`:396`). |
+| `xi_plugin_prepare` (v7, opt) | live (background) | control thread (`prepare_instance` — `service_cmd_dispatch.cpp:364`) | **UNGATED — no `CallScope`** — runs **concurrent with `process`** so the load never stalls the pipeline (`xi_cabi_adapter.hpp:476-484`; `xi_abi.h` version-history entry 7 and the `xi_plugin_prepare` block at `:946`) | `OwnerGuard(owner_id_)` only (`:478`). **Contract: touch the staging slot ONLY, never live state.** |
+| `xi_plugin_commit` (v7, opt) | live | control thread (`commit_group` — `service_cmd_dispatch.cpp:460`) | **gated** by `CallScope` (`xi_cabi_adapter.hpp:490-498`); under `commit_group`, dispatch is drained first, so uncontended | `OwnerGuard(owner_id_)` (`:495`). |
+| `xi_plugin_destroy` | live → destroyed | control thread (`remove_instance` / close / rebuild / shutdown), in `~CAbiInstanceAdapter` (`xi_cabi_adapter.hpp:313-350`) | **not** gated, but the host removes the instance from dispatch first, so no `process` can be in flight | `OwnerGuard(owner_id_)` around `destroy_fn_` (`:320`) so the dtor's own releases are attributed; the dtor then runs `release_all_for(owner_id_)` to sweep leaked images (`:345`). |
 
 > "Control thread" = whichever backend thread is servicing the WS command (or
 > `open_project` / shutdown). The point that matters is the **gate**, not the exact
@@ -746,14 +803,16 @@ These hold regardless of plugin type (T0–T3) and mirror the script-side rules 
 [`write-a-script.md`](./write-a-script.md):
 
 1. **Ambient context is `thread_local` and lives on the host's call thread.** A
-   thread you spawn inside `process` (or any export) does **not** inherit
-   `current_trigger` or the image-pool owner. Read what you need on the host thread
-   and capture it by value into the worker.
+   thread you spawn inside `process` (or any export) does **not** inherit the
+   image-pool owner tag. Read what you need from the input pack on the host
+   thread and capture it by value into the worker.
 2. **A pool image created on a worker thread you spawn is tagged `owner=0`**
    (anonymous) — thread-safe and fine on the happy path (balanced refcounts), but
    **outside** the per-owner leak sweep that runs on `destroy`. To keep it
-   attributed, allocate on the host's call thread, or set an `ImagePool::OwnerGuard`
-   in the worker (`xi_image_pool.hpp:137,226`).
+   attributed, allocate on the host's call thread (where the adapter's
+   `OwnerGuard` is active) and hand the handle to the worker. (`ImagePool::OwnerGuard`,
+   `xi_image_pool.hpp:519`, is host-internal — there is no plugin-side ABI to set
+   the owner tag from your own thread.)
 3. **A C++ exception must not cross a `#pragma omp` region boundary** — OpenMP
    requires it caught inside the same structured block. Catch inside, set a flag,
    rethrow on the call thread.
@@ -767,9 +826,9 @@ These hold regardless of plugin type (T0–T3) and mirror the script-side rules 
    non-reentrant instance; opting into `reentrant=true` is what makes N `process`
    calls overlap, and then shared mutable state is your responsibility.
 
-(These restate, plugin-author-side, the host invariants in
-[`../internals/core_fix_plan.md`](../internals/core_fix_plan.md) Part I §6 and
-Part III §20.)
+(These restate, plugin-author-side, the host invariants in the archived core fix
+plan, [`../archive/core_fix_plan-2026-07.md`](../archive/core_fix_plan-2026-07.md)
+§6 and §20.)
 
 ---
 
@@ -778,8 +837,9 @@ Part III §20.)
 **Where does instance state persist?**
 Each instance gets `<project>/instances/<name>/`. The host calls
 `get_def()` on save, hands the JSON to `set_def()` on load. For larger
-data (calibration images, ML weights), write to that folder using
-`host->instance_folder()` to get the path.
+data (calibration images, ML weights), write to that folder — `folder_path()`
+(a `xi::Plugin` member wrapping `host->instance_folder(name, buf, len)`) returns
+the path.
 
 **What's the on-disk instance shape, and how are instances loaded?**
 `<project>/instances/<name>/instance.json` is `{ "plugin": "<plugin-name>",
@@ -807,34 +867,49 @@ synthetic source.
 Spawn that worker with **`xi::spawn_worker`** (`<xi/xi_thread.hpp>`), not a raw
 `std::thread`: it installs the per-thread SEH translator + a top-level catch, so a
 stray fault in your grab loop is contained to the worker instead of taking the
-whole backend down. Paint frames into a `pool_image()` slot and emit them with
-`new_pack()` + the `emit()` member — the same blessed produce-and-hand-over path
-`process()` uses, no manual `host_->image_create` / refcount juggling. (The
-shipped `mock_camera` / `synced_stereo` / `json_source` sources all follow this
-pattern.)
+whole backend down. Mint each frame as an `xi/image` blob, paint it **in place**,
+and emit it with `new_pack()` + the `emit()` member — the same blessed
+produce-and-hand-over path `process()` uses. (The shipped `mock_camera` and
+`synced_stereo` sources follow exactly this pattern — see
+`mock_camera.cpp` `add_image_blob_`.)
 
 ```cpp
-xi::Image img = pool_image(w, h, 3);
-// ... paint pixels into img.data() ...
-
 xi::PackOut f = new_pack();                        // host-side pack builder
 f.i64("seq", seq);                                 // rides along as an entry
-f.adopt_image("frame", w, h, 3, img.pool_handle());   // zero-copy pool-handle addref
+
+xi::mp::Writer dw;                                 // {"t":"xi/image","w","h","c","dt"}
+dw.map(5);
+dw.key("t");  dw.str("xi/image");
+dw.key("w");  dw.int_(w);
+dw.key("h");  dw.int_(h);
+dw.key("c");  dw.int_(3);
+dw.key("dt"); dw.str("u8");
+void* pp = nullptr;
+xi_image_handle bh = f.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
+                                 (int64_t)w * h * 3, &pp);
+if (bh && pp) {
+    uint8_t* px = static_cast<uint8_t*>(pp);
+    // ... paint every pixel of px (the payload is uninitialised) ...
+    f.adopt_blob("frame", bh);                     // pack addrefs the buffer
+    host_->image_release(bh);                      // drop our mint ref
+}
 emit(std::move(f));                                // seals + hands to host dispatch
 ```
 
 `new_pack()` opens a builder on the host's `xi.pack@1` plane; `emit(PackOut&&)`
 seals it and forwards to `xi_pack_v1::emit_pack` with the plugin's own `name()`
 as the emitter (so a source can't pass the wrong emitter name). `id` defaults to
-a fresh trigger id, `ts` to host-now. `adopt_image` addrefs the pool handle (no
-heap-to-pool copy); `out.image(...)` is the copying alternative when the pixels
-aren't already a pool image. `emit()` deliberately stamps **nothing** — an
-emitted pack's entry set is the producer's contract (`record_replay` re-emits disk
-dumps byte-identical), so stamp `seq` / `$src` yourself if you want them.
+`XI_TRIGGER_NULL`, which makes the host mint a fresh trigger id; `ts` 0 means
+host-now. The blob path is zero-copy (camera DMA / paint straight into the
+payload); `f.image(...)` / `f.adopt_image(...)` are the soft-retired `@1` adapter
+and **copy** the pixels into a headed blob. `emit()` deliberately stamps
+**nothing** — an emitted pack's entry set is the producer's contract
+(`record_replay` re-emits disk dumps byte-identical), so stamp `seq` / `$src`
+yourself if you want them.
 
 The metadata rides as ordinary pack entries and the script reads it back off the
-trigger's pack — `current_trigger().pack().get_i64("seq")`,
-`.get_image("frame")` — no side-channel queue (see
+trigger's pack — inside `XI_INSPECT_ENTRY(t, frame)`,
+`t.pack().get_i64("seq")` / `t.pack().image_blob("frame")` — no side-channel queue (see
 [`write-a-script.md`](./write-a-script.md)). Multi-camera capture is a "gathering"
 plugin that emits one pack carrying N named images. See
 [`docs/internals/dispatch.md`](../internals/dispatch.md).
@@ -879,9 +954,10 @@ isolation, which xInsp2 doesn't provide.
 **My plugin won't load.** Check:
 1. Backend stderr — usually says exactly which symbol failed to
    resolve.
-2. Plugin tree origin badge — `[project]` means in-project,
-   `[global]` means scanned from a plugins dir; mismatched expectations
-   often surface here.
+2. The plugin's `origin` in `list_plugins` (shown in the Plugin Browser) —
+   `project` means built from `<project>/plugins/` (or a `compile: true`
+   declaration), `global` means loaded from a plugins dir; mismatched
+   expectations often surface here.
 
 
 ---

@@ -4,6 +4,8 @@
 > safe-state (the `set_safe_state` ABI verb + the `--safe-state` FE sink, both
 > removed 2026-06). It is the recommended shape for any plugin that has to drive
 > a PLC / production line to a safe state when the inspection backend dies.
+> No reference sidecar plugin ships in-tree yet (no `toolbox/`/`plugins/` source
+> implements it as of this revision) — this page is the contract to build one.
 
 ## The problem
 

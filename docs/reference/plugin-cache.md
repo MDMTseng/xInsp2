@@ -19,23 +19,29 @@ script via `xi::use(...)`:
 
 ```cpp
 // inspect.cpp
-auto t = xi::current_trigger();
-const std::string src = t.primary_source();          // live source, or "buffer" on replay
-if (src != "buffer")                                 // don't re-buffer a replayed frame
-    xi::use("buffer").process(t.pack());             // capture the current sealed pack
+XI_INSPECT_ENTRY(t, frame) {
+    const std::string src = t.primary_source();      // live source, or "buffer" on replay
+    if (src != "buffer")                             // don't re-buffer a replayed frame
+        xi::use("buffer").process(t.pack());         // capture the current sealed pack
+    // ... inspect t.pack() ...
+}
 ```
 
-The `src != "buffer"` guard is required: a replayed pack is emitted with the
-cache instance's own name as its source, so without the guard every replay would
-re-buffer itself and the ring would fill with duplicates.
+The `src != "buffer"` guard is recommended: a replayed pack is emitted with the
+cache instance's own name as its emitter (`emit_pack(name(), …)`,
+`cache.cpp` `emit_entry_`), so without it every replay re-buffers itself and the
+ring fills with duplicates. (The shipped `toolbox/cache/example/inspect.cpp`
+omits the guard — fine for its one-shot driver, not for an interactive loop.)
 
 Instance config (`instances/<name>/instance.json` or `project.json`):
 
 ```json
-{ "plugin": "cache", "isolation": "in_process", "config": { "capacity": 16 } }
+{ "plugin": "cache", "config": { "capacity": 16 } }
 ```
 
-`capacity` (int, default 16, 1..1024) bounds the ring; the oldest entry is
+`capacity` (int, default 16; the manifest declares 1..1024 — an out-of-range
+value is an `open_project` warning, and the plugin itself only clamps `< 1` to 1)
+bounds the ring; the oldest entry is
 evicted once it is exceeded.
 
 ## Contract
@@ -51,10 +57,10 @@ Every command returns the post-mutation `get_def()`:
 
 | Command | Effect |
 |---|---|
-| `{"command":"replay_last","n":k}` | re-emit the last `k` buffered records (default 1, clamped to ring size), oldest-first, **back-to-back** |
-| `{"command":"replay_all"}` | re-emit every buffered record, oldest-first, back-to-back |
-| `{"command":"replay","index":i}` | re-emit the record at ring index `i` |
-| `{"command":"replay_timed","speed":s,"n":k}` | **TIMED replay** — re-emit the buffered records (all, or the last `k`) on a background thread, paced by the ORIGINAL inter-capture gaps, scaled by `speed` (>1 faster, default 1.0). Returns immediately; `get_def().replaying` is `true` until it finishes |
+| `{"command":"replay_last","n":k}` | re-emit the last `k` buffered packs (default 1, clamped to ring size), oldest-first, **back-to-back** |
+| `{"command":"replay_all"}` | re-emit every buffered pack, oldest-first, back-to-back |
+| `{"command":"replay","index":i}` | re-emit the pack at ring index `i` |
+| `{"command":"replay_timed","speed":s,"n":k}` | **TIMED replay** — re-emit the buffered packs (all, or the last `k`) on a background thread, paced by the ORIGINAL inter-capture gaps, scaled by `speed` (>1 faster, default 1.0). Returns immediately; `get_def().replaying` is `true` until it finishes |
 | `{"command":"stop_replay"}` | cancel an in-flight timed replay |
 | `{"command":"clear"}` | cancel any timed replay and empty the ring |
 | `{"command":"set_capacity","value":v}` | resize the ring (evicts oldest if it shrinks) |
@@ -81,7 +87,7 @@ id/timestamp fidelity, which is a separate feature).
 `toolbox/cache/example/` is the runnable reference project:
 - `inspect.cpp` — retains each live frame into instance `buffer`
   (`xi::use("buffer").process(p)`), computes a `mean` verdict that depends on
-  the tunable `bright_limit` Param, and publishes to the `expose` sink on
+  the tunable `bright_limit` Param, and `push()`es a pack to the `expose` sink on
   channel `"cache"`.
 - `driver.py` — end-to-end check: streams the `cam` instance, **stops** it,
   sends `buffer` a `replay_last`, and asserts a further `run_result` arrives —

@@ -34,8 +34,9 @@ typed read is a directory binary search plus a fixed-width header skip at a know
 offset ([`pack-plane.md`](./pack-plane.md) § container memory model). Because the
 inline payload IS the wire value, the walk API (`for_each_entry` +
 `canonical_value(i, mp::Writer&)`) **splices each inline entry's stored bytes
-verbatim** — a copy, not a re-encode (only EXTERN Image/Tensor/large-bin entries
-build their wire shape at the edge). Immutability plus that structural identity
+verbatim** — a copy, not a re-encode (only EXTERN entries — pooled large bins,
+re-wrapped as bin32, and blobs, whose wire arm is the self-describing buffer
+verbatim — take their wire shape at the edge). Immutability plus that structural identity
 is what keeps the *two external* representations one format: the XEX1-v3 frame on
 the wire and the `.xex1` file on disk are the same canonical bytes, so record →
 replay is byte-lossless with nothing to re-serialize.
@@ -68,13 +69,14 @@ one process-stable C vtable, resolved once via
 address and every fn-pointer are stable for the host's life (a Meyers singleton,
 `pack_v1_iface()` in `xi_pack_abi.hpp`). Two halves:
 
-- **builder side (produce):** `builder_new` → `builder_add_i64/f64/str/bool/bin/
-  image/adopt_image/mp` → `builder_seal` (mints a handle, refcount 1) or
+- **builder side (produce):** `builder_new` → `builder_add_i64/f64/str/bin/
+  image/mp`, `builder_adopt_image` (+ `builder_add_bool` on the additive tail) →
+  `builder_seal` (mints a handle, refcount 1) or
   `builder_abandon`. The SDK sugar is `xi::PackOut` (`xi_abi.hpp`), which owns the
   builder and calls these; a source seals + dispatches with `Plugin::emit()`.
 - **accessor side (consume):** `count`, `key_at`/`tag_at` (generic index walk —
   the self-description a producer-agnostic sink enumerates), `tag_of`, and the
-  typed reads `get_i64/f64/str/bool/bin/image/mp`. The SDK sugar is `xi::PackIn`
+  typed reads `get_i64/f64/str/bin/image/mp` (+ `get_bool` on the tail). The SDK sugar is `xi::PackIn`
   (plugin door) and `xi::ScriptPack` (`t.pack()`, script side); both return
   `std::optional` so absence is explicit. `retain`/`release` are the refcount, and
   `emit_pack` is the source dispatch verb.
@@ -117,19 +119,18 @@ pointer-stable, so a `Pack*` handed to an accessor stays valid across concurrent
 insert/erase of *other* handles; the caller holds a ref on its own handle, so that
 entry cannot vanish under it.
 
-**Owner-tagged refs (the owner sweep).** This is the pack analogue of
-`ImagePool::release_all_for`. The `ImagePool` sweeps leaked image handles per
-owner on instance destroy; the registry does the same for sealed packs. Every ref
-acquired under an `ImagePool` owner context (a `seal` or `retain` inside the
-adapter's `OwnerGuard` around every plugin entry point) is tagged in a small
-per-slot ledger; `release_all_for(owner)` drops exactly that owner's outstanding
-refs — precisely as if the plugin had called `release()` itself — and returns the
-count so teardown can print "swept N leaked pack ref(s)". Framework-internal
-transient refs (the dispatch event's ref taken in `f_emit_pack` via
-`retain_untagged`, released from another thread with no owner context) are
-**untagged** and never swept. The ledger reconciles a release against the caller's
-own bucket first, then untagged headroom, then any bucket, so `sum(ledger) ≤ rc`
-always holds and a sweep can never free a pack out from under a live co-owner.
+**Owner-tagged refs (the owner sweep) — single creator tag.** This is the pack
+analogue of `ImagePool::release_all_for`. The only ref the registry tracks by
+owner is the **creator's one seal ref**: `seal()` stamps the slot with the
+sealing thread's `ImagePool` owner. Every other ref (`retain` /
+`retain_untagged` / `retain_as` — e.g. the dispatch event's ref taken in
+`f_emit_pack` via `retain_untagged`) is an untracked `++rc`, the holder's own
+responsibility. `release_all_for(owner)` drops **at most** that one seal ref per
+slot, and only iff still outstanding, and returns the count so teardown can print
+"swept N leaked pack ref(s)" — so a sweep can never free a pack out from under a
+live co-owner. A consumer-retain leak is diagnosed (`live_frames()`), never swept:
+the registry fails toward leak, never toward UAF (`xi_pack_abi.hpp:57-70`; this
+replaced an earlier counted per-owner ledger).
 `PackRegistry::live_frames()` + `live_builders()` (with `ImagePool::cumulative()`)
 are the leak oracle the pack-door tests assert against.
 

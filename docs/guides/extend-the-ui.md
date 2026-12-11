@@ -13,15 +13,14 @@ the entry point is `src/extension.ts`. All code is TypeScript.
 ```
                      vscode-extension/
                      ┌──────────────────────────────────────────┐
-                     │ src/extension.ts (~2 kLOC)               │
+                     │ src/extension.ts (~3 kLOC)               │
                      │   activate() — wires everything          │
                      │     ├─ WsClient ────────► backend (WS)   │
                      │     ├─ TreeView provider                  │
                      │     │    instanceTree                      │
-                     │     ├─ WebviewViewProvider                │
-                     │     │    viewerProvider                   │
                      │     ├─ WebviewPanel(s)                    │
                      │     │    pluginBrowser, pluginUI,          │
+                     │     │    projectSettings, pipelineGraph,   │
                      │     │    imageViewerPanel                  │
                      │     ├─ Data cache                          │
                      │     │    pluginRegistry (no view)          │
@@ -68,8 +67,8 @@ backend; the UI is downstream of WS state.
      `extension.ts`.
 
 Existing examples to mimic:
-- Recording status bar in `extension.ts` (`xinsp2.startRecording` /
-  `xinsp2.stopRecording` toggle).
+- The status-bar items created in `activate()` (`projectStatus`,
+  `verdictStatus`, `compileStatus`, `healthChip`, `skewStatus`).
 - The Instances title overflow groups `1_plugins` / `2_project` —
   non-`navigation` groups collapse into the view's `⋯` menu, keeping only
   the high-frequency icons (add instance, run/stop, pipeline graph) inline.
@@ -101,10 +100,12 @@ can match it.
 ## Adding a webview panel
 
 Two flavours:
-- **`WebviewView`** — embedded in the activity bar's container (e.g.
-  the Viewer panel). Implement `WebviewViewProvider`. See
-  `viewerProvider.ts`.
-- **`WebviewPanel`** — opens as a tab. See `imageViewerPanel.ts`.
+- **`WebviewView`** — embedded in the activity bar's container. Implement
+  `WebviewViewProvider` + `registerWebviewViewProvider`. The extension currently
+  ships **none** (the old `viewerProvider.ts` Viewer view is gone).
+- **`WebviewPanel`** — opens as a tab (`createWebviewPanel`). See
+  `imageViewerPanel.ts`, the Plugin Browser (`pluginBrowser.ts`), and the
+  project-settings / pipeline-graph panels in `extension.ts`.
 
 Inside the webview HTML, talk back to the extension with
 `acquireVsCodeApi().postMessage({ type, ... })`. The extension hooks
@@ -153,7 +154,8 @@ extension answers with `toolchain_health` over WS, drives
 ## Adding a webview "thing the script will use" — the inline image viewer
 
 The `imageViewerPanel.ts` standalone viewer + the inline preview widget
-(currently inlined in the project plugin templates) both implement the
+(inlined in the Medium/Expert plugin templates,
+`sdk/templates/{medium,expert}/ui/index.html.tpl`) both implement the
 same pan + cursor-anchored zoom math. The widget still takes a JPEG/base64
 frame and draws it — but note the **core image-preview transport that used to
 feed it (`vars`/binary preview frames) has been removed**; the shipped `expose`
@@ -163,9 +165,11 @@ the ABI v8 `emit_binary` path). If you need a new image preview location:
 1. For a **separate tab**: call `ImageViewerPanel.show(extensionUri,
    { name, width, height, jpegBase64 })`.
 2. For an **inline preview inside another webview**: copy the widget
-   block (CSS + div + script) from
-   `vscode-extension/src/imageViewerPanel.ts`. Element id = `preview`
-   by convention; rename if you need >1 in the same webview.
+   block (CSS + canvas + script) from
+   `vscode-extension/src/imageViewerPanel.ts` (canvas `id="canvas"`) or the
+   Medium template's `ui/index.html.tpl`; rename ids if you need >1 in the same
+   webview. (For a component instead of copied code, use `<xi-image-viewer>` —
+   [`plugin-ui.md`](./plugin-ui.md).)
 
 Pan / zoom / coordinate math is identical. Pick tools (Point / Area)
 are available only on the standalone panel.
@@ -177,7 +181,7 @@ without real mouse events:
 - `xinsp2.imageViewer.applyOp` — performs a single op
   (`{ kind: 'fit'|'oneToOne'|'zoom'|'pan'|'tool', sx?, sy?, factor?, dx?, dy?, tool? }`)
   and resolves with the post-op transform `{ scale, panX, panY, tool }`.
-  Used by `image_viewer_journey.cjs` to screenshot each step.
+  Used by `vscode-extension/test/e2e/image_viewer_journey.cjs` to screenshot each step.
 
 ---
 
@@ -242,9 +246,9 @@ const cfg = vscode.workspace.getConfiguration('xinsp2');
 const port = cfg.get<number>('backendPort', 7823);
 ```
 
-Existing settings: `backendPort`, `autoStartBackend`, `backendMode`,
-`feStatusFile`, `extraPluginDirs`, `remoteUrl`, `authSecret`, `autoRespawn`,
-`sdkPath`. Look at how each is read in `extension.ts` for the right
+Existing settings: `backendPort`, `backendExe`, `autoStartBackend`,
+`backendMode`, `feStatusFile`, `extraPluginDirs`, `remoteUrl`, `authSecret`,
+`autoRespawn`, `sdkPath`, `toolboxPath`. Look at how each is read in `extension.ts` for the right
 pattern.
 
 ---
@@ -362,13 +366,12 @@ For each task type, the closest existing example to mimic:
 | Add a command | `xinsp2.compile` in `extension.ts` |
 | Add a setting | `xinsp2.backendPort` declaration + read |
 | Add a tree provider | `instanceTree.ts` |
-| Add a webview view | `viewerProvider.ts` |
+| Add a webview view | none ships today — follow the VS Code `WebviewViewProvider` API |
 | Add a webview panel | `pluginBrowser.ts` / `imageViewerPanel.ts` |
 | Plugin UI panel | The medium-template `ui/index.html` + the
   `xinsp2.openInstanceUI` handler in `extension.ts` |
 | File watcher → compile | The auto-recompile-on-save block (search
   for `onDidSaveTextDocument`) |
-| Status bar item | The recording status bar (search for
-  `recordingStatus`) |
+| Status bar item | `verdictStatus` / `compileStatus` in `extension.ts` |
 | Crash recovery hook | `intendedRunning` / respawn block in
   `extension.ts` |

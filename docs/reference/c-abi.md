@@ -116,7 +116,7 @@ below; see also `docs/new_gen/07-uniform-keyed-buffer-plane.md`,
 ### Lifecycle
 
 ```
-scan plugin.json → LoadLibrary → resolve 6 exports → ABI/yyjson load gate (§4)
+scan plugin.json → LoadLibrary → resolve exports → ABI-version load gate (§4)
   → xi_plugin_create(host, name)              once per instance
   → xi_plugin_set_def(saved_config)           if persisted
   ── per cycle: process (xi.pack@1 door) / xi_plugin_exchange ──
@@ -146,7 +146,7 @@ the project still opens).
 > This matters most for a **prebuilt** plugin built against a different MSVC runtime
 > than the host: unwinding a C++ exception across the DLL boundary is UB, and this
 > in-plugin catch is what makes the boundary effectively `noexcept`. On a caught
-> throw: `process` leaves `output` empty, `exchange`/`get_def` return an empty
+> throw: the pack door returns `XI_PACK_NULL` (hard failure), `exchange`/`get_def` return an empty
 > result, `set_def`/`prepare` return the "rejected" sentinel, and the throw is
 > logged to stderr. It is still a **bug** to throw out of an export — this is
 > defense-in-depth, not a supported error channel; return a clean error/`false`
@@ -158,27 +158,33 @@ It is published by `XI_PLUGIN_PACK_DOOR` and invoked through
 `xi_plugin_get_interface("xi.pack", 1)` → `xi_pack_proc_v1::process` (a borrowed,
 sealed input pack in; a new sealed output pack out), **not** a fixed `xi_plugin_*`
 export.
-- **Read** entries by key through `PackIn`. `in.image("gray")` returns a
-  zero-copy `xi_pack_image` view (dims + a borrowed pool-buffer pixel span, valid
-  for the call); `in.i64_or` / `in.f64` / `in.str` / `in.bin` / `in.mp` read the
-  typed scalars and nested trees. Getters are **fail-closed** — absent or
-  wrong-tag ⇒ `nullopt`, never coerced.
-- **Build** the output through `PackOut`. `out.image(...)` copies pixels into a
-  fresh pool slot; `out.adopt_image(k, w, h, c, handle)` addrefs a pool handle you
-  already own (zero-copy); `out.i64` / `out.str` / `out.boolean` / `out.mp` add
-  typed entries. The door seals it into a **new** `xi_pack_handle` the host takes
-  ownership of (and releases).
+- **Read** entries by key through `PackIn`. `in.image_blob("gray")` returns a
+  zero-copy `xi::ImageBlobView` over an `xi/image` blob (dims + `dt` + a borrowed
+  payload span, valid for the call); `in.blob(k)` is the raw descriptor+payload
+  view; `in.i64_or` / `in.f64` / `in.str` / `in.bin` / `in.mp` read the typed
+  scalars and nested trees. Getters are **fail-closed** — absent or wrong-tag ⇒
+  `nullopt`, never coerced. (`in.image(k)` → `xi_pack_image` is the soft-retired
+  `@1` image adapter: u8-only.)
+- **Build** the output through `PackOut`. The zero-copy image path is
+  `out.blob_mint(desc, desc_len, payload_len, &payload)` → fill the payload in
+  place → `out.adopt_blob(k, h)` → `image_release(h)` your mint ref;
+  `out.blob(k, desc, desc_len, payload, n)` is the copying convenience. The `@1`
+  adapters `out.image(...)` / `out.adopt_image(...)` both **copy** into a fresh
+  headed blob. `out.i64` / `out.f64` / `out.str` / `out.boolean` / `out.bin` /
+  `out.mp` add typed entries. The door seals it into a **new** `xi_pack_handle`
+  the host takes ownership of (and releases).
 - **Don't release the input handle** (host owns it for the call) **or the output
   handle** (host owns it after return). A contract failure (missing input, wrong
   type) is a normal sealed pack carrying a `$fault` entry (`out.fault(code, key,
   detail)`); `XI_PACK_NULL` is reserved for a hard internal failure.
 
-Zero-copy: forwarding an unchanged image (plugin A's input mask → plugin B) is
-genuinely zero-copy — an input image entry is a borrowed pool view, and
-`out.adopt_image(key, w, h, c, handle)` re-forwards a pool-backed handle with an
-`addref` instead of a memcpy. A plugin that **produces new pixels** pays exactly
-one memcpy when `out.image(...)` lands its fresh buffer in the pool on the way out
-(structurally unavoidable until operators write straight into pool slots).
+Zero-copy: a plugin that **produces new pixels** writes them straight into a
+minted blob payload (`blob_mint` → `adopt_blob`), so nothing is memcpy'd on the
+way out. **Re-forwarding an unchanged input image** is *not* zero-copy from plugin
+code: the `PackIn` readers expose the input blob's descriptor + payload span but
+not its pool handle, so a plugin that wants to pass an input image through copies
+it (`out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)`). Scripts route
+images between plugins by key without the plugin re-emitting them.
 
 **`xi_plugin_exchange(inst, cmd, rsp, len)`** — generic JSON-in/JSON-out RPC, for
 UI button clicks and `xi::use("name").exchange(...)`. Return `> 0` = bytes
@@ -212,13 +218,14 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
 | Compress cache (v9) | `compress_image(px, w, h, c, quality, out, cap)` | JPEG-encode an image **through a host-side N-rotate cache** keyed by a content hash: the same frame compressed by several plugins (or repeatedly) is encoded ONCE globally. Lets the `expose` plugin avoid linking opencv/turbojpeg and gives free global dedup. Returns bytes written / `-needed` / 0. Pair with `emit_binary` to push the result. |
-| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, plus the `xi.pack`@4 self-describing blob supplement — §6.1b; the retired `@3` answers NULL) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
+| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), plus the `xi.pack`@4 self-describing blob supplement — §6.1b; the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1; see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
 `xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
 `xi.pack@1` plane resolved through `get_interface("xi.pack", 1)`, not a raw
 `xi_host_api` slot. It seals a frame pack and hands it over; the host dispatches
-one inspection, and the script reads it via `current_trigger().pack()`. SDK
+one inspection, and the script reads it via `t.pack()` inside
+`XI_INSPECT_ENTRY(t, frame)`. SDK
 helper: `xi::Plugin::emit(std::move(pack))` (fills `name()` for you). →
 `internals/dispatch.md`, §6.1.
 
@@ -240,12 +247,14 @@ exposes, and a partial-paint producer must clear the regions it does not
 write); `image_addref` increments, `image_release`
 decrements (freed at 0; invalid handles are no-ops). `image_stride(h)` is
 `width*channels` (no padding — SIMD-safe). Ownership rules:
-- **Input handles** belong to the host for the `process()` call. To keep one
-  across calls, `image_addref` it and `image_release` it in `destroy`.
-- **Output handles** transfer to the host on `process()` return — don't release.
-- Cross-plugin handoff rides the pack: an image entry is a borrowed pool view in,
-  and `out.adopt_image(...)` re-forwards it with an `addref` (host-owned refcounts,
-  no copy). Sealed packs are immutable and refcounted like image handles
+- **Input pack entries** are borrowed views for the `process()` call; the input
+  pack is owned by the host. A handle you hold yourself (e.g. one you created
+  with `image_create`) is yours: `image_addref` to share, `image_release` when
+  done (at the latest in `destroy`; leaked owner-tagged images are swept then).
+- **Minted output blobs**: `blob_mint` returns a handle carrying *your* ref;
+  `adopt_blob` makes the pack take its own ref, so release yours right after.
+  The sealed output pack itself transfers to the host on return — don't release it.
+- Sealed packs are immutable and refcounted like image handles
   (`xi_pack_v1::retain`/`release`).
 
 (The full image table + wiring is generated by `make_host_api()` in
@@ -327,7 +336,7 @@ retain-release / emit — is **§6.1** below.
 ## 6. The `get_interface` planes — pack + capabilities (polaris2)
 
 Everything in this section rides `get_interface` in one direction or the other
-— **zero new `xi_host_api` slots**, so the frozen v11 struct and the freeze
+— **zero new `xi_host_api` slots**, so the frozen v12 struct and the freeze
 guard are untouched. Canonical source: `xi_abi.h` (the vtables) +
 `xi_pack_abi.hpp` / `xi_cap_abi.hpp` (the host implementations).
 
@@ -416,8 +425,9 @@ Contract points:
   its **own** ref for the async event, so the caller may `release` immediately
   after. `id == XI_TRIGGER_NULL` mints a fresh id; `ts == 0` stamps host-now.
   No-op until a dispatch hook is installed. It stamps **nothing** — no
-  `$src`/`$prov` (an emitted pack's entry set is the producer's contract; see
-  §6.2 for the door-hop stamp).
+  `$src`/`$prov` (an emitted pack's entry set is the producer's contract; the
+  door-hop stamp is described in
+  [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "The pack door").
 - **The additive tail + growth doctrine.** `builder_add_bool`/`get_bool` are
   appended **after** every original field, so no existing offset moves — a
   consumer built against the shorter v1 sees an identical prefix. This was
@@ -649,11 +659,15 @@ script lacks them and the host degrades as noted (canonical list:
 | `json_fallback` | **Vestigial since v12 (THE CUT).** Still parsed, but no longer consulted: the yyjson-layout load gate it opted out of was deleted with the Record path (`xi_cabi_adapter.hpp`). A plugin loads iff its ABI version passes min-compat. |
 | `sink` (alias `"role": "sink"`) | **Ordered output sink.** A script feeds it with `xi::use("<this instance>").push(pack)`; the push is NOT run inline during the inspect — the host **stages** it and flushes it AFTER the inspect, inside the ordered-emit gate, so the side effect (comm → PLC, `expose` push) lands in **frame (arrival) order** even under parallel dispatch (`dispatch_threads > 1`), instead of completion order. Fire-and-forget: there is no reply. `process()` on a declared sink is rejected fail-loud (returns an empty pack + a warn-once; `docs/new_gen/17`). Each delivered pack is host-stamped with `"$seq"` (the frame's arrival id, == the run's wire `run_id`) for correlation; a dropped frame simply never arrives (no head-of-line gap). The shipped `expose` plugin uses this; see `sdk/examples/comm` for a comm/PLC example. |
 | `build` (alias `prebuilt`) | `"source"` (default) = backend compiles the plugin's `.cpp` with `cl.exe`. `"cmake"` (or `"prebuilt": true`) = the plugin owns its build (own `CMakeLists.txt`, for external libs / CUDA); the backend loads the prebuilt `<name>.dll` and `cmd:rebuild_plugins` runs its CMake. See `guides/write-a-plugin.md` (External libraries & CUDA). |
-| `abi_version` | The `XI_ABI_VERSION` compiled against (written by `cmd:export_project_plugin`); gated per §4. |
+| `abi_version` | The `XI_ABI_VERSION` compiled against — written only into a plugin.json that `cmd:export_project_plugin` **synthesizes** (`xi_plugin_export.hpp:137`; a source `plugin.json` is copied as-is). Informational: the load gate (§4) reads the DLL's `xi_plugin_abi_version()` export, not this field. |
+| `lib` | `true` marks a **capability provider** with no data plane (§6.2) — nothing routes to it; consumers reach it by capability name. |
+| `autoload` | Lib-provider *eligibility* for one machine-level instance at service boot; takes effect only when the deployment opts in (`--autoload-lib` / `XINSP2_AUTOLOAD_LIB`). A project-declared instance displaces it. See `toolbox/imgcodec/plugin.json`. |
+| `on_fault` | Per-plugin post-fault default: `reuse` (default) / `reinit` / `refuse`; an `instance.json` `on_fault` overrides it per instance. See `guides/write-a-plugin.md` → "After a caught crash". |
+| `requires` / `optional` | Capability handshake: arrays of `{"iface": "<id>", "min": N}`. A `requires` entry the host's `get_interface` can't satisfy refuses the load with a reason; `optional` never gates (null-check at runtime). (`xi_cabi_adapter.hpp`, `plugin_caps_compatible`.) |
 | `manifest` (object) | Machine-readable tunables + IO surface (`params`/`inputs`/`outputs`/`exchange`), passed through verbatim for tooling/agents. |
 
 > **Flags are top-level only, and re-read on every reload.** `reentrant`/
-> `thread_safe`, `sink`/`role`, `json_fallback`, `factory` are parsed as **top-level
+> `thread_safe`, `sink`/`role`, `on_fault`, `factory` (and the inert `json_fallback`) are parsed as **top-level
 > JSON keys** — a `"reentrant":true` buried inside the nested `manifest` example or a
 > description string is **not** honoured. They are re-parsed on **all** load paths
 > (full open, cl.exe hot-recompile, cmake Rebuild), so toggling one + Save/Rebuild
@@ -671,16 +685,18 @@ script lacks them and the host degrades as noted (canonical list:
 
 ---
 
-## Legacy C++ ABI
+## Legacy C++ ABI — removed
 
-A few old plugins use `xi::InstanceBase* xi_plugin_create(const char*)` (no
-`xi_plugin_destroy` export). The loader detects the C ABI by the **presence** of
-`xi_plugin_destroy`; absence → the legacy C++ path. New plugins must use the C
-ABI / `XI_PLUGIN_IMPL`; the C++ path is back-compat only.
+There is no longer a C++-ABI fallback. The loader resolves the manifest's
+`factory` symbol (default `xi_plugin_create`) and always calls it as the C ABI
+`void* (const xi_host_api*, const char*)`, wrapping the result in a
+`CAbiInstanceAdapter` (`xi_pm_load.hpp`, `make_adapter_guarded_`); the old
+`xi::InstanceBase* xi_plugin_create(const char*)` shape would also fail the
+`xi_plugin_abi_version` ≥ 12 gate. Use `XI_PLUGIN_IMPL`.
 
 ## See also
 
 - [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) — the task tour.
-- [`data-types.md`](./data-types.md) — Record / Image / typed I/O at the boundary.
+- [`data-types.md`](./data-types.md) — Pack / Image / typed I/O at the boundary.
 - [`instances.md`](./instances.md) — instance load / persist / teardown.
 - `backend/include/xi/xi_abi.h` + `xi_abi.hpp` — canonical headers.

@@ -58,8 +58,10 @@ moved from typed Record views to the sealed pack:
   and serialization is a verbatim splice; see [`pack-plane.md`](./pack-plane.md).)
 - **By declared keyset (compile-checked slots).** `xi::ScriptTypedPack<Schema>`
   (`xi_use.hpp`) wraps a `ScriptPack` with a schema of key **slots**:
-  `get_i64<Schema::kSeq>()` resolves the slot to its key constant at compile time,
-  so a mistyped slot is a build error, not a runtime miss (`qa/qa_pack_walk`
+  `get_i64<Schema::kSeq>()` names the slot by a compile-time constant that
+  indexes `Schema::keys`, so a mistyped slot *name* is a build error, not a
+  runtime miss (the key string itself is still resolved through the door at
+  read time — `xi_use.hpp:405`) (`qa/qa_pack_walk`
   is the reference). This is the pack analogue of the retired declared-keyset
   Record views. (Note: `ScriptTypedPack` is key-based over the opaque
   `xi_pack_v1` ABI and needs only `Schema::keys`; it is unrelated to the
