@@ -166,6 +166,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 | `ws_trigger.test.mjs` | compile + start continuous mode → multiple runs fire |
 | `ws_state.test.mjs` | `xi::state` persists across reload |
 | `ws_compile_reload.test.mjs` | compile_and_load + version increment |
+| `ws_openmp.test.mjs` | `"openmp_max_threads": 4` script: `compile_and_load` must reply (regression for the OpenMP warmup deadlocking `LoadLibraryExA` under the loader lock), then `_OPENMP` / cap / `xi::parallel_for` reduction reported via `xi::status` |
 | `ws_crash.test.mjs` | null deref / div0 / array overrun → backend survives |
 | `ws_plugins.test.mjs` | plugin scan + create_instance |
 | `ws_fallback_gate.test.mjs` | γ-4 load gate: yyjson-layout-incompatible plugin (no `xi_yyjson_abi`) refused at load; `json_fallback:true` opt-in loads it |
