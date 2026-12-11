@@ -33,7 +33,10 @@ tracks only what is **still open**.
   - **G4 / OQ-5** — opt-in `code_change`-style state-migration hook (`62d8b9a`).
   - **OQ-7a** — minimal observability export: `cmd:metrics` + latency histogram
     (`cc7ff1a`, documented in `docs/reference/ws-protocol.md` at `9df4fe2`).
-  - **OQ-7b** — opt-in static cross-plugin Record field contract (`c5fe591`).
+  - **OQ-7b** — opt-in static cross-plugin Record field contract (`c5fe591`;
+    Record-era — the Record plane was deleted at THE CUT, v12; the pack-plane
+    successor is the `contract/` decl + codegen system, see
+    [`typed-io.md`](typed-io.md)).
   - **A4** — explicit-trigger entry `xi_inspect_entry_tv` + `XI_INSPECT_ENTRY(t, frame)`
     (`7e4c48d`; legacy `xi_inspect_entry(int)` still supported).
 - **2026-07-11 contraction (this branch):**
@@ -64,20 +67,21 @@ tracks only what is **still open**.
 |---|---|---|---|
 | **§28 action 2 — Linux CI lane → real TSan** (also unlocks UBSan/libFuzzer at scale). | archive §28 | **Blocked on `OQ-1`.** Windows has no reliable TSan; the race nets currently lean on ASan + `XINSP2_STRESS_SCALE`. | User stands up a Linux CI lane. |
 | **OQ-7 residual — WS protocol *negotiation*.** (The other two OQ-7 gaps — metrics/latency histograms and the Record static schema contract — landed as **OQ-7a**/**OQ-7b** above.) | archive §21, §27.5 | Backlogged; "don't gold-plate" (archive Invariant §27.5). | A concrete need appears (e.g. a client-compat break). |
-| **On-disk deterministic record-replay** — journal tap in `TriggerBus::emit` + a `replay_source` plugin, preserving original trigger ids / arrival timestamps (logical + gate/credit modes). Spec drafted; **not implemented**. | replay design notes (2026-07) | Deferred. The `cache` plugin covers the practical *in-memory* "buffer last N + re-inspect" (incl. `replay_timed` cadence); byte-identical on-disk replay is the separate, larger feature. | Determinism/audit becomes a stated requirement. |
+| **Bus-level deterministic replay** — journal tap in `TriggerBus::emit`, preserving original trigger ids / arrival timestamps (logical + gate/credit modes). Spec drafted; **not implemented**. | replay design notes (2026-07) | Deferred. Pack-level on-disk record/replay now exists as plugins: `record_save` (sink → `.xex1`) + `record_replay` (source; byte-lossless round-trip incl. `$channel`/`$seq`, `toolbox/record_replay/README.md`), and the `cache` plugin covers in-memory "buffer last N + re-inspect". What is still missing is arrival-timing / trigger-id fidelity at the bus. | Determinism/audit becomes a stated requirement. |
 
 ### Deliberate non-gaps (recorded so they aren't re-chased)
 - **A4 in-repo example migration** — the SDK entry, host wiring, loader, and compat
   fallback all landed and are proven (`test_parallel_safety` A4 cases + a real
-  force-include compile of a migrated script exporting `xi_inspect_entry_tv`). The
-  ~90 `qa/*/inspect.cpp` scripts were **intentionally left on the legacy
-  `xi_inspect_entry(int)` path** (one, `parallel_inspect_demo`, migrated as the
-  reference) — legacy is supported forever, so bulk migration is churn, not a fix.
-  New scripts should use `XI_INSPECT_ENTRY(t, frame)`.
+  force-include compile of a migrated script exporting `xi_inspect_entry_tv`). Older
+  scripts were **intentionally left on the legacy `xi_inspect_entry(int)` path**
+  — the loader still falls back to it (`xi_script_loader.hpp:143-166`), so bulk
+  migration is churn, not a fix. (At this writing, 29 `.cpp` files under `qa/`
+  still use the legacy entry — e.g. `qa/crash_tests/*` — and 24 use
+  `XI_INSPECT_ENTRY`.) New scripts should use `XI_INSPECT_ENTRY(t, frame)`.
 - **GroupLane deque / drop-policy** race — covered black-box by the r8 surge tests; the
   EmitGate primitive it feeds now has a dedicated probe (archive §28 Tier-1).
-- **status coalesce map** — a `static` mutex-guarded `std::map` in `service_main.cpp`
-  (`set_status_internal`); already the solved lock pattern, not header-isolatable, covered
+- **status coalesce map** — a mutex-guarded map (`g_eng.status` under
+  `g_eng.status_mu`) in `backend/src/service_result.cpp` (`set_status_internal`); already the solved lock pattern, not header-isolatable, covered
   black-box by the `qa_*` WS tests (archive §28 Tier-3). Not gold-plated with an exe-linked harness.
 
 ---

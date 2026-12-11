@@ -5,9 +5,10 @@ plane, spec 30).** The Pack is the data currency: one uniform container —
 `key(string) → (type tag, const bytes)` — with **no image/tensor special case**.
 Every non-scalar payload is a **self-describing blob**: a pool buffer whose head
 describes its own payload, with `xi/image` reduced to a *convention type* carried
-in the blob's descriptor. The core owns buffers and dispatch, not images. It runs
-**alongside** the Record plane (`data-layer.md`) as a transitional dual carry
-until THE CUT; a plugin or script can speak either or both. Decision records:
+in the blob's descriptor. The core owns buffers and dispatch, not images. Since
+THE CUT (ABI v12) it is the **only** data plane — the Record plane it once ran
+beside (as a transitional dual carry) was deleted; [`data-layer.md`](./data-layer.md)
+covers the Pack refcount/storage mechanics plus that labeled history. Decision records:
 [`../new_gen/07-uniform-keyed-buffer-plane.md`](../new_gen/07-uniform-keyed-buffer-plane.md)
 (the plane) + [`../new_gen/30-self-describing-blob-plane.md`](../new_gen/30-self-describing-blob-plane.md)
 (the blob cut, supersedes the @3 image/tensor/type_id surface); canonical
@@ -290,9 +291,8 @@ which stays reserved for hard internal failure — so the caller always gets a
 pack to route to a verdict. The host funnel **short-circuits** a fault input:
 `propagate_fault(fi, in, hop)` mints a new sealed pack (original reason +
 `$seq`/`$channel`/`$stream`/`$part`/`$eof` when present, `$src` = this hop, hop
-appended to `$prov`) *without running the plugin* — the pack mirror of the
-Record path's
-`if (in.is_na()) return Record::na(reason).set_src(name)`. By design it carries
+appended to `$prov`) *without running the plugin* (the pack successor of the
+retired Record plane's NA short-circuit). By design it carries
 no image/bin payload: a poisoned frame's payload is exactly what downstream must
 not consume.
 
@@ -303,41 +303,39 @@ producer's contract (`record_replay` re-emits disk dumps byte-identical).
 Details for plugin authors:
 [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) § "The pack door".
 
-## Dual-carry dispatch
+## Pack dispatch
 
-`TriggerEvent` (`xi_trigger_bus.hpp`) carries **both currencies** during the
-transition: the Record payload (image map + refcounted meta doc) *and* an
-optional `xi_pack_handle pack` (XI_PACK_NULL for every Record-era event). Two
-ingress verbs: `emit(...)` funnels a Record; `emit_pack(source, id, ts, pack)`
-stores the sealed handle on the event (consuming the caller-provided event ref)
-and extracts no images — the pack *is* the payload. A no-sink drop releases the
-pack through the installed releaser (`set_pack_releaser`, wired by
-`install_pack_abi()`); ordering keys on `id + arrival_id` identically for both
-currencies.
+`TriggerEvent` (`xi_trigger_bus.hpp:36`) carries **one** payload: a sealed,
+refcounted `xi_pack_handle pack` (frames *and* metadata are entries of that
+pack; `XI_PACK_NULL` marks a non-payload event such as a drop marker —
+`is_real()`). The dual-carry Record members (image map + meta doc) and the
+Record `emit(...)` funnel were deleted at THE CUT; the one ingress verb is
+`TriggerBus::emit_pack(source, id, ts, pack)`, which stores the sealed handle on
+the event (consuming the caller-provided event ref) — the pack *is* the payload.
+A no-sink drop releases the pack through the installed releaser
+(`set_pack_releaser`, wired by `install_pack_abi()`); ordering keys on
+`id + arrival_id`.
 
 The dispatch worker carries the event's pack into the script through the
 `xi_trigger_view` (`view.pack`); the SDK `Trigger` takes its **own** retain, so
-`t.pack()` (a `ScriptPack`) stays valid however long the script holds it, while
-`t.image()`/`t.meta()` keep serving the Record side — one event, both currencies
-delivered.
+`t.pack()` (a `ScriptPack`) stays valid however long the script holds it.
 
 ### Staged pack push / flush (sinks)
 
-The pack plane obeys the same ordered-sink discipline as records
+Sinks obey the ordered-sink discipline
 ([`dispatch.md`](./dispatch.md) §4):
 
 - `xi::use(sink).push(pack)` on a `"sink": true` target is **staged**, not run
-  inline: the host retains the pack onto a staged emit (reusing the dual-carry
-  event's pack slot) and flushes it after the inspect inside the arrival-order
+  inline: the host retains the pack onto a staged emit and flushes it after the inspect inside the arrival-order
   gate, so sink deliveries land in frame order under parallel dispatch. A
   non-sink target is pushed inline (door driven now, ack dropped).
 - `xi::use(name).process(pack)` is the request-reply path: a `$fault` input
   short-circuits via `propagate_fault` *before* instance lookup; a sink target
-  is refused (rc −5 — request-reply and ordered staging don't mix; feed sinks
-  via `push()`).
+  is refused (rc −5, `backend/src/service_sinks.cpp:268` — request-reply and
+  ordered staging don't mix; feed sinks via `push()`).
 
 A sealed pack is immutable, so the host cannot inject `$seq` at flush time (the
-Record path stamps it on delivery); a producer stamps it itself before seal:
+retired Record path stamped it on delivery); a producer stamps it itself before seal:
 `b.add_i64("$seq", (int64_t)xi::run_id())` (doc 17 ordering — `xi::run_id()` is
 the arrival id of the inspection this thread is computing).
 
@@ -388,18 +386,16 @@ reject), `test_pack_door` (door + registry leak oracle), `test_mp` /
 `test_canonical_xcheck`, `test_cap_plane` (the capability plane rides the same
 pack shapes), `record_replay_pack_test` (byte-lossless loop), `bench_pack`.
 
-> The blob cut (spec 30) lands in packages: **A (core)** — `xi_pack.hpp` re-cut +
-> blob head/validate seam + SDK/cv descriptor helpers + `test_xi_pack` + the
-> `sort_idx`/uint32-seal-guard/`$channel`/zeroinit ride-alongs (done). **B
-> (doors)**, **C (wire/XEX1)**, **D (fleet migration)** follow; until B/C/D land,
-> the door / script SDK / plugin / `xinsp_backend` build is expected to break
-> against the new core (core + `test_xi_pack` + `test_mp` build standalone).
+> History: the blob cut (spec 30) landed in packages **A (core)**, **B (doors —
+> `xi.pack@4` + the `@1` image-slot adapters)**, **C (wire/XEX1-v3 blob arm)** and
+> **D (fleet migration)**; the whole tree builds against it.
 
 ## See also
 
-- [`data-layer.md`](./data-layer.md) — the Record-era doc plane this runs beside.
-- [`dispatch.md`](./dispatch.md) — how an emit (either currency) becomes a run.
+- [`data-layer.md`](./data-layer.md) — Pack refcount/storage mechanics + the
+  labeled history of the deleted Record/doc plane.
+- [`dispatch.md`](./dispatch.md) — how an `emit_pack` becomes a run.
 - [`../reference/c-abi.md`](../reference/c-abi.md) — the exact `xi_pack_v1` /
   capability-plane vtables.
 - [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) — authoring a
-  bilingual plugin.
+  pack-door plugin.

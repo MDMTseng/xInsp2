@@ -27,19 +27,25 @@ Start at [`write-a-plugin.md`](./write-a-plugin.md) for the task tour and
 
 ## Memory & data across the ABI
 
-- **Image handles are refcounted, not owned.** Input handles belong to the host
-  for the `process()` call (addref to cache across calls, release in `destroy`);
-  output handles transfer to the host on return — don't release them. Details:
-  [`c-abi.md` → "Image pool"](../reference/c-abi.md).
-- **yyjson layout must match, or opt into the slow path.** A prebuilt plugin whose
-  yyjson layout differs from the host is refused at load unless `plugin.json` sets
-  `"json_fallback": true` (then it runs the slow JSON path). Rebuild against the
-  host's vendored yyjson to stay on the zero-copy doc path.
+- **Image handles are refcounted, not owned.** An input image/blob you read off
+  `PackIn` (`in.image_blob(key)`, `in.blob(key)`) is **borrowed** for the
+  `process()` call — `image_addref` it to keep it past the call, release it in your
+  destructor. On the output side the pack takes its own ref: after
+  `out.blob_mint(...)` + `out.adopt_blob(key, h)` you `host_->image_release(h)`
+  your mint ref. Details: [`c-abi.md` → "Image pool"](../reference/c-abi.md).
+- **Input pixels are read-only and pool memory is uninitialised.** Never write into
+  an input view (it is aliased across consumers); a freshly minted / `pool_image`
+  buffer carries stale bytes, so overwrite every pixel. See
+  [`write-a-plugin.md` → "Image ops"](./write-a-plugin.md#image-ops).
 - **Keep `get_def` small.** Hundreds of bytes of JSON; persist big assets (model
-  weights, templates, calibration) under `host->instance_folder()`, not in the def.
-- **Cross-CRT free.** If you hand-roll the C record-out helpers, the plugin and
-  backend must share a CRT (`/MD`, the CMake default). The C++ `XI_PLUGIN_IMPL`
-  path routes output strings through plugin-owned TLS and avoids this.
+  weights, templates, calibration) under the instance folder (`folder_path()` /
+  `host->instance_folder()`), not in the def.
+- **No yyjson layout coupling any more.** Since ABI v12 the data plane is the
+  `xi.pack@1` door (opaque pack handles), so there is no yyjson-layout load gate;
+  the old `"json_fallback"` manifest key is still parsed but ignored
+  (`plugin_abi_compatible`, `xi_cabi_adapter.hpp:49`). Strings crossing the ABI
+  (`exchange` / `get_def`) are copied into host-provided buffers by the
+  `XI_PLUGIN_IMPL` glue, so no cross-CRT free is involved.
 
 ## Trust model — what you DON'T have to do
 

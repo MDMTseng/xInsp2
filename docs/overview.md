@@ -17,8 +17,8 @@ script** that orchestrates them per frame. The bets:
 - **Super-lightweight core, power via plugin composition.** The core does
   dispatch, lifecycle, crash-safety, and I/O plumbing; everything domain-specific
   is a plugin.
-- **C++ for raw speed.** Scripts + plugins compile to DLLs; images *and* JSON move
-  by pointer (zero-copy) through refcounted pools.
+- **C++ for raw speed.** Scripts + plugins compile to DLLs; sealed packs and image
+  blobs move by refcounted handle (zero-copy) through host pools.
 - **HDevelop-like iteration despite C++.** Fast edit→run via hot-reload + cached
   replay + hot params — not just fast compile.
 - **Production-grade resilience.** A supervisor (FE) keeps the compute core (BE)
@@ -42,8 +42,8 @@ script** that orchestrates them per frame. The bets:
 | **Instance** | A *configured* plugin (`instances/<name>/instance.json`): which plugin + its config + its dispatch group. |
 | **Pack** | The data passed between script and plugin: a sealed, keyed, typed container (canonical msgpack) carrying images zero-copy across the ABI — the same bytes in memory, on the WS wire (XEX1-v3), and on disk (`.xex1`). See [`internals/pack-plane.md`](./internals/pack-plane.md). |
 | **Trigger bus** | Turns each emitted pack into one inspection run; a pack carrying several named images (a gathering source) is inspected together. |
-| **Dispatch group** | Worker threads (own `max_parallel` + OS priority + queue) that run inspections; groups are isolated. |
-| **Run-result** | The one verdict per run: a signed status code + message (`>0` ok, `0` NA, `-1…` ng, `≤-990000` framework system-fail). Feeds HMI + PLC. |
+| **Dispatch group** | Worker threads (own `max_parallel` + OS priority + queue) that run inspections; groups isolate worker *capacity* (they still share cores, memory, pools and the process). |
+| **Run-result** | The one verdict per run: a signed status code + message (`>0` ok, `0` NA, `-1…-989999` ng, `≤-990000` framework system-fail; `xi_result.hpp`). Feeds HMI + PLC. |
 | **HMI** | A standalone browser SPA that connects over WebSocket and *only* visualizes. |
 
 ## The architecture in one picture
@@ -88,8 +88,10 @@ script** that orchestrates them per frame. The bets:
    viewing is the shipped `expose` plugin's job — build a pack, tag `"$channel"`,
    and call `xi::use("expose").push(pack)`, see
    [`guides/write-a-script.md`](guides/write-a-script.md).)
-5. Emission is ordered per group (so the stream stays in frame order under parallel
-   compute).
+5. Per-run output (ordered-sink flushes, `run_result`, `run_finished`) is emitted
+   as each worker finishes by default; set `parallelism.result_order: "arrival"`
+   to have each lane's emit gate keep it in frame-arrival order under parallel
+   compute.
 6. The **HMI** renders the verdict; the **PLC** gets the verdict. Same
    run-result, multiple consumers.
 
@@ -99,10 +101,13 @@ How a pack crosses zero-copy: [`internals/pack-plane.md`](./internals/pack-plane
 ## Codebase layout
 
 ```
-backend/src/      service_main.cpp (BE — the big one), fe_main.cpp (supervisor),
-                  runner_main.cpp (headless runner)
-backend/include/xi/  the SDK headers (50+): xi_plugin_manager, xi_trigger_bus,
+backend/src/      service_main.cpp (BE entry + g_cmd_table) + service_cmd_*.cpp
+                  (WS command handlers), service_dispatch/inspect/sinks.cpp,
+                  fe_main.cpp (supervisor), runner_main.cpp (headless runner);
+                  MAP.md = "find X" index
+backend/include/xi/  the SDK + host headers (~85): xi_plugin_manager, xi_trigger_bus,
                   xi_image_pool, xi_pack_*, xi_use, xi_result, xi_kv, …
+fe/include/xi/    FE-only headers (supervisor, crash history, fe_status)
 backend/tests/    C++ unit tests (ctest) + benchmarks
 hmi/              the operator SPA       vscode-extension/  the dev front-end
 qa/         runnable projects + qa_*/driver.py regression suite
@@ -110,8 +115,10 @@ toolbox/          globally-discoverable plugins
 tools/            export_bundle.py, run_qa.py, xinsp2_py/ (Python SDK)
 ```
 
-The single most important file is **`backend/src/service_main.cpp`** — command
-handling, dispatch pools, script lifecycle, crash filter.
+The backend's entry point is **`backend/src/service_main.cpp`** (startup, flags,
+the `g_cmd_table` WS dispatch table, crash filter); the command handlers, dispatch
+lanes, inspect call and sink flushing live in the split `service_*.cpp` files —
+[`backend/src/MAP.md`](../backend/src/MAP.md) maps them.
 
 ## Conventions worth knowing on day one
 
@@ -138,8 +145,8 @@ handling, dispatch pools, script lifecycle, crash filter.
 - **AOT bundle** — a self-contained export the target runs with no toolchain.
 - **working copy** — a transactional `.xinsp_work` scratch so edits survive a
   crash-respawn.
-- **ImagePool / PackRegistry** — host-side refcounted pools; images and sealed
-  packs move by handle, zero-copy.
+- **ImagePool / PackRegistry** — host-side refcounted pools (`xi_image_pool.hpp` /
+  `xi_pack_abi.hpp`); image blobs and sealed packs move by handle, zero-copy.
 
 ---
 

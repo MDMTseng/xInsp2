@@ -1,6 +1,6 @@
-# ADR-001 — Freeze `xi_host_api` (v9 baseline → **v11 baseline** after Phase 4)
+# ADR-001 — Freeze `xi_host_api` (v9 baseline → v11 after Phase 4 → **v12 baseline** after THE CUT)
 
-**Status:** Accepted (Phase 0); **superseded baseline as of Phase 4 — now `xi_host_api@11`**
+**Status:** Accepted (Phase 0); baseline moved twice — Phase 4 (`@11`) and THE CUT (**now `xi_host_api@12`**, see the second addendum)
 **Date:** 2026-07-01
 **Context:** [`core_fix_plan.md`](core_fix_plan.md) §10–12 (host-API evolution: monolith → segregated, frozen capability interfaces). This ADR originally recorded **Phase 0** only — the freeze discipline and its safety nets, with **no ABI/layout change**. Phase 4 (see the addendum at the end) executed the authorized "retire the monolith" break and **moved the frozen baseline from v9 to v11**; the discipline below is unchanged and now applies to the v11 layout.
 
@@ -10,7 +10,7 @@
 
 2. **A published `(interface, vN)` is frozen forever.** Any add, change, or remove of a host capability ships as a **new version** (the next monolith append → `v10`, and later as a per-capability interface `@N+1`), never as an in-place edit of the `v9` fields. This is the rule that lets a plugin compiled against `v9` keep running unchanged across every later phase (`core_fix_plan.md` §14, invariant 4).
 
-3. **Two build-failing guards enforce the freeze.** This repo has **no GitHub Actions / CI runner**, so the "CI freeze guard" of the plan is realized as tests in the existing suite (`backend/CMakeLists.txt` / `ctest`), backed by compile-time `static_assert`s:
+3. **Two build-failing guards enforce the freeze.** At the time (Phase 0) the repo had **no CI runner**, so the "CI freeze guard" of the plan is realized as tests in the existing suite (`backend/CMakeLists.txt` / `ctest`), backed by compile-time `static_assert`s. (CI now exists — `.github/workflows/ci.yml` runs `tools/gate.py`, whose `ctest` stage runs both guards.)
 
    - **Golden-plugin compatibility test** — `backend/tests/golden_plugin.cpp` + `backend/tests/test_golden_plugin.cpp`. A minimal but real C-ABI plugin pinned to ABI v9 / min-compat 6 is loaded through the genuine plugin-load path (`plugin_abi_compatible` → `CAbiInstanceAdapter`) and its `process()` is run once, asserting byte-for-byte stable behaviour (a 4×4×1 image with a deterministic pixel ramp). It is built **from source** against the live headers (not a committed binary blob), so it always tracks the current ABI while its asserted behaviour stays frozen. **This is the single most important safety net — do not touch the ABI without it.**
 
@@ -46,3 +46,28 @@ Phase 4 (`core_fix_plan.md` §12) deliberately took the **one breaking cut** the
 - `golden_plugin.cpp` is re-pinned to v11 (pinned to `XI_ABI_MIN_COMPAT`, the oldest still-loadable version); `test_golden_plugin.cpp` proves a current plugin loads **and** adds `stale_plugin` fixtures (reporting v9 and v10) asserting a pre-v11 plugin is now **REFUSED** — proving the break bites.
 
 From v11 onward the original rule stands unchanged: a published layout is frozen; any add/change/remove ships as the next version, and new capabilities arrive as frozen per-interface structs behind `get_interface`, never as new `xi_host_api` fields.
+
+## Addendum — THE CUT: rebaseline to v12 (2026-07)
+
+THE CUT took the second authorized break (the Record data plane deletion):
+
+1. **Removed eight fields** from `xi_host_api`: `read_image_file` (decode is now the
+   `xi.image.decode` capability) and the Record yyjson-doc dispatch path —
+   `emit_record`, `doc_chunk_alloc` / `doc_chunk_realloc` / `doc_chunk_free`,
+   `doc_retain` / `doc_release` / `doc_refcount`. Sources now emit via
+   `xi_pack_v1::emit_pack`; plugins use the `xi.pack@1` door.
+2. **`XI_ABI_VERSION` 11 → 12**, **`XI_ABI_MIN_COMPAT` 11 → 12**
+   (`backend/include/xi/xi_abi.h:164,171`): every pre-v12 plugin is refused at load.
+
+**New layout:** `XI_ABI_EXPECTED_SIZE` = **112** (14 function pointers,
+`xi_abi.h:176`). `compress_image` @ 96, `get_interface` @ 104 (still the last field).
+
+The guards were re-snapshot to v12: `test_abi_freeze.cpp` pins version 12,
+min-compat 12, size 112 and the per-field offsets (`test_abi_freeze.cpp:48-100`);
+`golden_plugin.cpp` tracks `XI_ABI_MIN_COMPAT`, and `test_golden_plugin.cpp`
+still asserts the `stale_plugin_v9` / `stale_plugin_v10` fixtures are refused
+(`backend/CMakeLists.txt:341-351`). (There is no `stale_plugin_v11` fixture, so
+the specific v11→v12 refusal is covered only by the min-compat arithmetic, not by
+a dedicated stale DLL; `golden_plugin.cpp`'s header comment still says "v11".)
+
+The freeze rule is unchanged from v12 onward.

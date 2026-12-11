@@ -100,8 +100,8 @@ An owning, refcounted 8-bit image buffer (`xi_image.hpp`).
 Construct: `Image(w,h,c)` (zero-filled) · `Image(w,h,c,data)` (copies) ·
 `Image::create_in_pool(host,w,h,c)` (plugins: zero-copy pool-backed buffer to
 *produce* a result) · `Image::adopt_pool_handle(host,h)` (zero-copy view over a
-host handle). (The former SHM/worker branch was removed 2026-06; the `shm_*` ABI
-fields stay null-wired for binary compat.)
+host handle). (The former SHM/worker branch was removed 2026-05; the dead
+`shm_*` host-API fields were then deleted outright at ABI v11 — `xi_abi.h:149-153`.)
 
 **Decode:** file decoding is the `xi.image.decode` **capability** (the in-core
 `xi::imread` and the `read_image_file` host slot were deleted at THE CUT). A

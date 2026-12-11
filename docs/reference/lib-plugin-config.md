@@ -14,6 +14,10 @@ xinsp-backend --autoload-lib --lib-config C:\deploy\lib-config.json
 # or: set XINSP2_LIB_CONFIG=C:\deploy\lib-config.json   (CLI flag wins over env)
 ```
 
+The flag takes its path as the **next argument** (`--lib-config <path>`; there is
+no `--lib-config=<path>` form — `service_main.cpp`). `--autoload-lib` can equally
+come from env `XINSP2_AUTOLOAD_LIB` (any non-empty value other than `0`).
+
 The file is a JSON **object** mapping plugin name → its def object (the same shape
 the plugin's `set_def` accepts / `get_def` returns):
 

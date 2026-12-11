@@ -29,7 +29,7 @@ config, and identity.
 ```
 
 `<project>/instances/<name>/` is per-instance scratch space — the plugin's
-`host->instance_folder("cam0")` returns this path for calibration files, weights,
+`host->instance_folder("cam0", buf, len)` (SDK: `xi::Plugin::folder_path()`) returns this path for calibration files, weights,
 captured frames, anything bigger than the small `config` blob. Never auto-deleted.
 
 ## Lifecycle
@@ -37,27 +37,33 @@ captured frames, anything bigger than the small `config` blob. Never auto-delete
 | Command | What happens |
 |---|---|
 | `open_project` | Read `project.json` (respawn/watchdog/parallelism), scan `instances/`, for each: read `instance.json`, look up the plugin, build a `CAbiInstanceAdapter` via `xi_plugin_create(host, name)`, apply `config` via `set_def`, register. **Skip-bad-instance**: any failure records an `OpenWarning` and continues — the project opens with the survivors (read them via `cmd:open_project_warnings`). |
-| `create_instance` | Validate name (unique, non-empty), create the folder, `xi_plugin_create(host, name)`, write initial `instance.json` from `get_def()`, register. |
+| `create_instance` | Validate name (unique, non-empty), create the folder, `xi_plugin_create(host, name)`, register, then write the initial `instance.json` from `get_def()` (a write failure unregisters it again and fails the command — `xi_pm_instances.hpp`). |
 | `save_project` | For each instance: `get_def()` → atomic write `instance.json` (`xi_atomic_io.hpp`, crash-safe). |
-| `remove_instance` | Unregister (proxies start erroring), `xi_plugin_destroy`. **Folder kept by default** (recreate with the same name to resume); `--purge` to wipe. |
-| `close_project` | `xi_plugin_destroy` all, clear registry, tear down the dispatch lanes. Plugin DLLs stay loaded. |
+| `remove_instance` | Unregister (proxies start erroring), `xi_plugin_destroy`. **Folder kept by default** (recreate with the same name to resume); arg `delete_folder: true` wipes it. |
+| `close_project` | `xi_plugin_destroy` all, clear registry, tear down the dispatch lanes, and unload (`FreeLibrary`) **every plugin this project loaded** (`project_loaded_plugins_`, `PluginManager::close_project` in `xi_pm_project.hpp`) so the next project loads its own DLLs. |
 | Backend shutdown | `~PluginManager` `FreeLibrary`s every DLL explicitly (surfaces leaks under tools). |
 
 ## Registry
 
 `xi::InstanceRegistry` (`xi_instance.hpp`) stores instances as
-`shared_ptr<InstanceBase>`; the script proxy (`xi::use("...")`) holds a copy, so
-it survives a hot-reload or close-project mid-call.
+`shared_ptr<InstanceBase>`; the host-side lookup behind the script proxy
+(`xi::use("...")`) holds a copy for the duration of a call, so the instance
+survives a hot-reload or close-project mid-call.
 
 ```cpp
-class InstanceBase {
+class InstanceBase {                                   // xi_instance.hpp (abridged)
     virtual const std::string& name() const = 0;
     virtual const std::string& plugin_name() const = 0;
     virtual std::string        get_def() const;
     virtual bool               set_def(const std::string&);
     virtual std::string        exchange(const std::string& cmd);
+    virtual bool               prepare(const std::string& def, const std::string& folder);
+    virtual void               commit();
 };
 ```
+
+The data plane is not on `InstanceBase`: the pack door is
+`CAbiInstanceAdapter::run_pack_door(xi_pack_handle)`.
 
 `CAbiInstanceAdapter` (`xi_cabi_adapter.hpp`) is the one adapter — it holds the
 `void*` instance + the resolved DLL function pointers. All instances run
@@ -73,6 +79,7 @@ Recognised top-level keys (anything else ignored, no error):
 | `config` | object | no | Passed verbatim to `set_def(json)` after construction. |
 | `max_concurrency` | number | no | Per-instance concurrency cap under a parallel dispatch pool. Honoured only for a **reentrant** plugin (`plugin.json reentrant: true`); `0`/absent = unlimited; a non-reentrant plugin is always 1. |
 | `group` | string | no | Dispatch group this source instance's triggers route to (a `project.json` `parallelism.groups[].name`). `""`/absent = `default_group`. Round-tripped by save. |
+| `on_fault` | string | no | Per-instance override of the plugin's `on_fault` default (`reuse` / `reinit` / `refuse`). See [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "After a caught crash". |
 | `isolation` | string | no | **Deprecated, ignored** (any value) with a one-time warning — all instances run in-process (process isolation + SHM removed 2026-05; see [`../internals/fe-be.md`](../internals/fe-be.md)). |
 
 `config` need **not** match `get_def()`'s shape — `set_def` ignores unrecognised
@@ -84,7 +91,7 @@ as "everything the UI panel renders".
 against the plugin's declared `manifest.params`; typos / type / range errors
 surface in `cmd:open_project_warnings` (warnings-only, never blocks load — bad
 keys default in `set_def`). Four kinds + details in
-[`c-abi.md`](./c-abi.md) §6.
+[`c-abi.md`](./c-abi.md) §7.
 
 ## Triggers
 
@@ -100,4 +107,4 @@ mechanics in [`../internals/dispatch.md`](../internals/dispatch.md).
 
 - [`c-abi.md`](./c-abi.md) — what plugins export + consume.
 - [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) — the task tour.
-- `xi_plugin_manager.hpp` / `xi_cabi_adapter.hpp` / `xi_instance.hpp` — sources.
+- `xi_plugin_manager.hpp` (+ the `xi_pm_*.hpp` split: `xi_pm_project.hpp`, `xi_pm_instances.hpp`, `xi_pm_load.hpp`) / `xi_cabi_adapter.hpp` / `xi_instance.hpp` — sources.
