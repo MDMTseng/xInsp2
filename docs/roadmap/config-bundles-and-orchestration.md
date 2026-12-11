@@ -1,6 +1,15 @@
 # Config bundles, object/version switching, and cross-instance orchestration
 
-> **Status: sketch (not scheduled).** Captures the design direction converged in
+> **Status: partially shipped** (verified at `cad2572`, 2026-12). Shipped: the
+> frame-perfect swap verbs `xi_plugin_prepare` / `xi_plugin_commit` (ABI v7, `605b0f2`;
+> see `backend/include/xi/xi_abi.h` + [`../reference/c-abi.md`](../reference/c-abi.md)),
+> the `commit_group` WS drain barrier, and the `toolbox/config_swap_probe` reference
+> plugin. **Not scheduled:** the controller plugin, the plugin→other-instance host_api
+> (FR-4 — no such interface in `xi_abi.h`), the config-set store and the branch-graph
+> view. Where this page says "`cmd:run` record injection", read: `cmd:run` now builds a
+> one-shot sealed pack from `frame_path`/`meta` (THE CUT, v12).
+>
+> Originally a sketch capturing the design direction converged in
 > the 2026-06 discussions around RFC
 > [#65](https://github.com/MDMTseng/xInsp2/issues/65) (FR-2 / FR-4) — incl. the
 > 2026-06-24 orchestrator-API + frame-perfect-swap session (verb set, plugin
