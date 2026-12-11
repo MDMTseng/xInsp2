@@ -56,6 +56,8 @@ AUTHORING_MACROS = [
     "XI_PLUGIN_IMPL",     # the plugin factory boilerplate
     "XI_PLUGIN_STAGED",   # opt into the v7 prepare/commit frame-perfect swap
     "XI_PLUGIN_PACK_DOOR",# publish the xi.pack@1 data-plane door (v12 sole plane)
+    "XI_STEP_RUN",        # arm a run's step trace (xi_step.hpp, Step Map phase 1)
+    "XI_STEP",            # mark a named step (xi_step.hpp, Step Map phase 1)
 ]
 
 def extract_exports() -> set[str]:

@@ -157,6 +157,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
+| `step_map.test.mjs` | Step Map model (`--experimental-strip-types`, `npm run test:stepmap`): `XI_STEP` static scan across `#include`d headers (comments/strings ignored), the XEX1 decoder copy == the expose webUI's + v3 goldens, a real `xi.steps` frame from `qa_steps` mapped onto the scan |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
 | `ws_ordered_sink.test.mjs` | ordered output sink: `"sink": true` plugin (builds `sdk/examples/comm`) receives `use(sink).process()` in frame-arrival order under `dispatch_threads=4`, host-stamped `$seq` strictly increasing |
@@ -418,6 +419,11 @@ Precise wording so the baselines aren't over-read:
   `project.json` `runtime` block applied on open).
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
+- **Step markers (Step Map phase 1)** — `qa/qa_steps/` proves the `xi.steps`
+  trace from `XI_STEP`: ok/NG/not-run statuses, first-NG attribution, an
+  exception's trace carried to the next run (+ `XI_SYS_CRASHED`), per-run isolation
+  on 4 dispatch threads, in-script ns/marker. Unit level: ctest `xi_step`
+  (`backend/tests/test_xi_step.cpp`, incl. zero-allocation check).
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`

@@ -181,6 +181,34 @@ without real mouse events:
 
 ---
 
+## Worked example: the Step Map panel (`xinsp2.openStepMap`)
+
+> **Experimental — branch `exp/step-map-p1` only.** Script side:
+> [`write-a-script.md` → Step markers](./write-a-script.md#step-markers-xi_step).
+
+`xInsp2: Open Step Map` opens a `WebviewPanel` that shows the script's
+`XI_STEP("…")` markers as nodes (code order, plain grid) coloured from the last
+run. It is a small template for a panel that combines a **static scan** with a
+**live `expose` channel**:
+
+- **Pure model** — `src/stepMap.ts` (no `vscode` import, unit-tested by
+  `test/step_map.test.mjs`): `collectStepSources()` follows quoted `#include`s from
+  the script (+ `inspect_*` siblings) under the project folder;
+  `scanStepMarkers()` lexes out comments / strings / raw strings first;
+  `applyTrace()` maps a trace step to a node by (file basename, line), falling
+  back to (basename, name) when the scan is stale; `renderStepMapHtml()`.
+- **Live data** — on panel open, on every project (re)open and from the panel's
+  Rescan button the extension sends `exchange_instance` →
+  `{command:"subscribe", channels:["xi.steps"]}` to the `expose` instance (expose
+  forgets subscriptions on reconnect). Frames arrive on the WS client's `binary`
+  event; `src/xex1Decoder.js` is a **verbatim copy** of the decoder in
+  `toolbox/expose/ui/index.html` (the test fails if the two drift). Status posts
+  to the webview are throttled to 10 Hz.
+- **Click → code** — `showTextDocument` + `revealRange` + a 2.5 s whole-line
+  decoration.
+- The Pipeline Graph panel (`xinsp2.openPipelineGraph`) is separate and
+  unchanged.
+
 ## Sending diagnostics (squiggles)
 
 The extension owns one `DiagnosticCollection` named `'xinsp2'`. To add

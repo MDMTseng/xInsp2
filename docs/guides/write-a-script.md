@@ -358,6 +358,65 @@ a `run_result` event per run (and one
 per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 [`../roadmap/run-result.md`](../roadmap/run-result.md).
 
+## Step markers (`XI_STEP`)
+
+> **Experimental — branch `exp/step-map-p1` only (Step Map phase 1).** Design and
+> the not-built remainder: [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md).
+
+Mark regions of the script as named **steps**; the VS Code **Step Map** panel
+(`xInsp2: Open Step Map`) shows one node per marker and colours it from the last
+run: green = ran, red = NG, grey = did not run / no data. Click a node to jump to
+its line.
+
+```cpp
+#include <xi/xi_step.hpp>
+
+XI_INSPECT_ENTRY(t, frame) {
+    XI_STEP_RUN();                    // FIRST line: arms this run's step trace
+    XI_STEP("acquire");
+    auto f = t.pack();
+    if (!f) {
+        XI_STEP("no frame");          // only runs on a missing frame (else grey)
+        return;
+    }
+    XI_STEP("measure");
+    if (w > maxW) xi::ng(2, "too wide");   // the verdict first went NG here → red
+    XI_STEP("judge");
+    xi::ok(1);
+}
+```
+
+- **Boundaries.** A step starts at its `XI_STEP("name")` and ends at the next
+  marker that *executes* (C++ blocks do not matter; steps are flat) or at run end.
+  Markers may sit in `#include`d project headers (they show with that file's name).
+- **Status.** Every executed step is `ok`, except: the step that was current when
+  the run's verdict **first** became NG (`xi::ng` / `xi::result(<0)`), and the step
+  an exception escaped from — both `ng`. A marker that did not execute is absent
+  from the trace.
+- **The name** must be a plain string literal `"…"` (UTF-8 is fine — scripts
+  compile with `/utf-8`). `u8"…"` and non-literals do not compile: the panel's
+  static scan reads the literal.
+- **Output.** At run end `XI_STEP_RUN()` pushes one pack to the `expose`
+  instance (`#define XI_STEP_SINK "name"` before the include to pick another):
+  `$channel` = `xi.steps`, `$seq` = `xi::run_id()`, and a str entry `trace`:
+  `{"v":1,"run":N,"steps":[{"p":"measure","f":"inspect.cpp","l":17,"s":"ng"}]}`
+  (each executed site once, first-execution order; `"x":1` marks the step an
+  exception escaped from; `"trunc":1` if more than 256 distinct sites ran). The
+  project needs an `expose` instance; without one the push is skipped with one
+  warning and the run is unaffected.
+- **Exceptions.** The host drops a crashed run's staged pushes, so a crashed run's
+  trace is delivered at the start of the **next successful run** (with its own
+  `$seq`). Its verdict is the framework's `XI_SYS_CRASHED` as usual.
+- **Threads.** Per-run state is thread-local to the inspect call, so parallel
+  dispatch (`dispatch_threads > 1`) is safe. Markers on `xi::async` /
+  `xi::parallel_for` workers are **not** supported in this phase (ignored, warned
+  once), and an `xi::ng` on a worker does not colour a step.
+- **Cost.** About 3–5 ns per marker, no heap allocation (fixed thread-local
+  table); one small pack per run.
+- **Misuse fails loud.** `XI_STEP` without `XI_STEP_RUN()` in the run → ignored and
+  warned once per marker; a second `XI_STEP_RUN()` in a helper → ignored with a
+  warning.
+
 ## Reading a frame from disk
 
 The host still hands the script a `frame_path` per `cmd:run` (the Python

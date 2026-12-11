@@ -13,6 +13,10 @@ import { renderProjectSettingsHtml } from './projectSettingsHtml';
 import { renderPluginBrowserHtml, PBModel, PBRoot, PBTreeNode, PBPlugin } from './pluginBrowser';
 import { locateExampleRoot, listExampleProjects, copyExample, ExampleProject } from './exampleProjects';
 import { ImageViewerPanel } from './imageViewerPanel';
+import { StepMarker, StepTrace, STEPS_CHANNEL, collectStepSources, scanStepSources,
+         parseStepTrace, applyTrace, renderStepMapHtml } from './stepMap';
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { decodeXEX1 } = require('./xex1Decoder.js') as { decodeXEX1: (b: Uint8Array) => any };
 import { resolveBackendMode } from './backendMode.mjs';
 import { VerdictTally, parseRunOutcome, parseRunFinished,
          CLASS_OK, CLASS_NG, CLASS_CRASHED, CLASS_DROPPED } from './runOutcome';
@@ -462,6 +466,8 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(projectStatus);
     let currentProjectName: string | undefined;
     let currentProjectPath: string | undefined;
+    // Set by the Step Map block (declared later in activate); called on project (re)open.
+    let stepMapProjectHook: (() => void) | undefined;
     // Absolute path of the open project's inspection script (from project.json's
     // `script` field — NOT a hardcoded filename, since projects pick their own).
     // Drives the editor-toolbar Compile/Run buttons via the xinsp2.isActiveScript
@@ -509,6 +515,7 @@ export function activate(context: vscode.ExtensionContext) {
         currentProjectName = name;
         currentScriptPath = folder ? resolveScriptPath(folder) : undefined;
         refreshActiveScriptCtx();
+        if (folder) stepMapProjectHook?.();   // Step Map: rescan + resubscribe (expose forgets on reopen)
     };
     const updateProjectStatus = () => {
         if (currentProjectName) {
@@ -1050,6 +1057,143 @@ export function activate(context: vscode.ExtensionContext) {
             pipelineGraphPanel.reveal(vscode.ViewColumn.Beside);
         }),
     );
+
+    // ---- Step Map (phase 1) -------------------------------------------------
+    // XI_STEP("…") markers (backend/include/xi/xi_step.hpp) found by a static
+    // scan of the script + its #included project headers, laid out in code
+    // order; each node is coloured from the latest `xi.steps` trace the
+    // script's XI_STEP_RUN() guard pushes to the `expose` instance. Separate
+    // from the Pipeline Graph above (left untouched). Pure model: stepMap.ts.
+    let stepMapPanel: vscode.WebviewPanel | undefined;
+    let stepMarkers: StepMarker[] = [];
+    let stepLastTrace: StepTrace | undefined;
+    let stepLastCrash: StepTrace | undefined;
+    let stepPostTimer: ReturnType<typeof setTimeout> | undefined;
+    const STEP_SINK = 'expose';
+    const stepLineDeco = vscode.window.createTextEditorDecorationType({
+        isWholeLine: true,
+        backgroundColor: new vscode.ThemeColor('editor.rangeHighlightBackground'),
+        borderColor: new vscode.ThemeColor('focusBorder'), borderStyle: 'solid', borderWidth: '1px 0',
+    });
+    let stepDecoTimer: ReturnType<typeof setTimeout> | undefined;
+    context.subscriptions.push(stepLineDeco);
+
+    function scanStepMap(): StepMarker[] {
+        const fsmod = require('fs') as typeof import('fs');
+        let entries = gatherScriptFiles();
+        if (!entries.length) {
+            const ed = vscode.window.activeTextEditor;
+            if (ed?.document.languageId === 'cpp' && ed.document.uri.scheme === 'file') entries = [ed.document.uri.fsPath];
+        }
+        const root = currentProjectPath || (entries[0] ? path.dirname(entries[0]) : undefined);
+        const open = new Map(vscode.workspace.textDocuments.map(d => [path.resolve(d.uri.fsPath).toLowerCase(), d]));
+        const read = (f: string) => {
+            const d = open.get(path.resolve(f).toLowerCase());     // unsaved edits win
+            if (d) return d.getText();
+            try { return fsmod.readFileSync(f, 'utf8'); } catch { return undefined; }
+        };
+        return scanStepSources(collectStepSources(entries, { read }, root));
+    }
+    function postStepStatus() {
+        if (!stepMapPanel) return;
+        const t = stepLastTrace;
+        const { states, unmatched } = applyTrace(stepMarkers, t);
+        let threwAt = -1, crash = '';
+        if (stepLastCrash) {
+            const cs = applyTrace(stepMarkers, stepLastCrash).states;
+            threwAt = cs.findIndex(s => s.threw);
+            const xs = stepLastCrash.steps.find(s => s.x === 1);
+            crash = `Run ${stepLastCrash.run} threw` + (xs ? ` in step “${xs.p}” (${xs.f}:${xs.l})` : ' before any step') +
+                    ' — its trace is delivered with the next successful run.';
+        }
+        const ng = t ? t.steps.filter(s => s.s === 'ng').length : 0;
+        const summary = t ? `${t.steps.length} step(s) ran` + (ng ? ` · ${ng} NG` : ' · all ok') : '';
+        stepMapPanel.webview.postMessage({ type: 'status', run: t?.run, summary, states, unmatched, threwAt, crash });
+    }
+    function scheduleStepStatus() {               // ≤10 Hz: a fast line must not flood the webview
+        if (stepPostTimer) return;
+        stepPostTimer = setTimeout(() => { stepPostTimer = undefined; postStepStatus(); }, 100);
+    }
+    function renderStepMap() {
+        if (!stepMapPanel) return;
+        stepMarkers = scanStepMap();
+        stepMapPanel.webview.html = renderStepMapHtml(stepMarkers, currentProjectPath);
+    }
+    // expose clears its subscriptions on reconnect / reload, so this runs on panel
+    // open, on every project (re)open and from the panel's Rescan button.
+    async function subscribeStepChannel() {
+        if (!stepMapPanel || !client?.connected || !currentProjectPath) return;
+        try {
+            const r = await sendCmd('exchange_instance', { name: STEP_SINK,
+                cmd: { command: 'subscribe', channels: [STEPS_CHANNEL] } });
+            const note = r?.ok ? `Live: subscribed to ${STEPS_CHANNEL} on “${STEP_SINK}”.`
+                : `No “${STEP_SINK}” instance answered (${r?.error || 'error'}) — add an expose instance named “${STEP_SINK}” to see run status.`;
+            stepMapPanel?.webview.postMessage({ type: 'note', text: note });
+        } catch (e: any) {
+            stepMapPanel?.webview.postMessage({ type: 'note', text: `subscribe failed: ${e?.message || e}` });
+        }
+    }
+    function onStepFrame(buf: Buffer) {
+        if (!stepMapPanel || buf.length < 8 || buf.readUInt32BE(0) !== 0x58455831) return;   // 'XEX1'
+        // Cheap pre-filter before a full decode: the channel name sits in the head.
+        if (buf.subarray(0, 96).indexOf(STEPS_CHANNEL) < 0) return;
+        const body = decodeXEX1(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+        if (!body || body.channel !== STEPS_CHANNEL) return;
+        const trace = parseStepTrace(body.values);
+        if (!trace) return;
+        if (trace.x === 1) stepLastCrash = trace;          // carried crashed-run trace
+        if (!stepLastTrace || trace.run >= stepLastTrace.run) stepLastTrace = trace;
+        scheduleStepStatus();
+    }
+    async function revealStep(i: number) {
+        const m = stepMarkers[i];
+        if (!m) return;
+        const doc = await vscode.workspace.openTextDocument(m.file);
+        const ed = await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
+        const line = Math.max(0, Math.min(m.line - 1, doc.lineCount - 1));
+        const range = new vscode.Range(line, 0, line, doc.lineAt(line).text.length);
+        ed.selection = new vscode.Selection(range.start, range.start);
+        ed.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+        ed.setDecorations(stepLineDeco, [range]);
+        clearTimeout(stepDecoTimer);
+        stepDecoTimer = setTimeout(() => ed.setDecorations(stepLineDeco, []), 2500);
+    }
+
+    stepMapProjectHook = () => { if (stepMapPanel) { renderStepMap(); subscribeStepChannel(); } };
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('xinsp2.openStepMap', () => {
+            if (!stepMapPanel) {
+                stepMapPanel = vscode.window.createWebviewPanel(
+                    'xinsp2.stepMap', 'Step Map', vscode.ViewColumn.Beside, { enableScripts: true });
+                stepMapPanel.onDidDispose(() => {
+                    stepMapPanel = undefined;
+                    if (client?.connected && currentProjectPath)
+                        sendCmd('exchange_instance', { name: STEP_SINK,
+                            cmd: { command: 'unsubscribe', channels: [STEPS_CHANNEL] } }).catch(() => {});
+                });
+                stepMapPanel.webview.onDidReceiveMessage(async (msg: any) => {
+                    if (msg?.type === 'reveal') await revealStep(Number(msg.i));
+                    else if (msg?.type === 'ready') postStepStatus();
+                    else if (msg?.type === 'rescan') { renderStepMap(); subscribeStepChannel(); }
+                });
+            }
+            renderStepMap();
+            subscribeStepChannel();
+            stepMapPanel.reveal(vscode.ViewColumn.Beside);
+        }),
+        vscode.workspace.onDidSaveTextDocument((doc) => {
+            if (stepMapPanel && isProjectScriptFileOrHeader(doc.uri.fsPath)) renderStepMap();
+        }),
+    );
+    // A saved file re-renders the map when it is one of the scanned sources (incl.
+    // #included headers) or a script sibling.
+    function isProjectScriptFileOrHeader(fsPath: string): boolean {
+        const k = path.resolve(fsPath).toLowerCase();
+        return isProjectScriptFile(fsPath) || stepMarkers.some(m => path.resolve(m.file).toLowerCase() === k) ||
+            (!!currentProjectPath && k.startsWith(path.resolve(currentProjectPath).toLowerCase() + path.sep) &&
+             SCRIPT_SRC_EXTS.includes(path.extname(k)));
+    }
 
     const knownDeco = vscode.window.createTextEditorDecorationType({
         color: new vscode.ThemeColor('charts.green'), fontWeight: 'bold',
@@ -2955,6 +3099,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
         if (msg.type === 'rsp' && msg.data?.stopped)  g_continuous = false;
     });
+    client.on('binary', (buf: Buffer) => onStepFrame(buf));   // Step Map: xi.steps frames
 
     // --- Start backend ---
 

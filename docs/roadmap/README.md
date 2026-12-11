@@ -160,6 +160,11 @@ sealed pack; FR-7 mostly via the instance docs).
 
 **Not scheduled (design settled, need-driven)**
 
+- [`step-map-and-hmi.md`](./step-map-and-hmi.md) — `XI_STEP("name")` markers in
+  the script → a VS Code code map (status per step, click → code) and HMI cards
+  bound to step paths. Proposal 2026-12-11; a **phase-1 slice** (`xi_step.hpp`
+  markers + `xi.steps` trace + the Step Map panel) is built on branch
+  `exp/step-map-p1` only — not on master.
 - [`memory-domains.md`](./memory-domains.md) — GPU/device memory domains as a
   lib-plugin (`xi.gpu.pool`) over the reserved `loc` descriptor key; the core owes
   ONE pool-handle finalizer primitive. Design settled 2026-07-15.

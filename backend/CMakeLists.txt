@@ -545,6 +545,17 @@ if(NOT MSVC)
 endif()
 add_test(NAME script_pack COMMAND test_script_pack)
 
+# Step Map phase 1 — script-side step markers (xi_step.hpp): flat steps, first-NG
+# attribution through the xi_result.hpp observer hook, crashed-run carry-over,
+# misuse warnings, per-run isolation across 8 threads, and the per-marker cost
+# (ns/marker + zero heap allocations). Host-role TU like test_script_pack.
+add_executable(test_xi_step tests/test_xi_step.cpp)
+target_link_libraries(test_xi_step PRIVATE xi_core)
+if(NOT MSVC)
+    target_link_libraries(test_xi_step PRIVATE pthread)
+endif()
+add_test(NAME xi_step COMMAND test_xi_step)
+
 add_executable(test_yyjson tests/test_yyjson.cpp)
 target_link_libraries(test_yyjson PRIVATE yyjson)
 target_include_directories(test_yyjson PRIVATE

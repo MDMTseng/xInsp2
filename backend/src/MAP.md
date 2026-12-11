@@ -116,6 +116,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_sha256.hpp` | minimal SHA-256 (FIPS 180-4) for tamper-detection. |
 | `xi_status.hpp` | let an inspection script publish a short "what am I doing right now" string. |
 | `xi_status_sink.hpp` | indirection so a plugin's host_api->set_status() can reach the backend's status registry without xi_core depending on the backend. |
+| `xi_step.hpp` | step markers for the Step Map (phase 1 of docs/roadmap/step-map-and-hmi.md). |
 | `xi_test.hpp` | a tiny test framework (~100 lines, zero dependencies). |
 | `xi_thread.hpp` | std::thread wrapper that installs SEH translation and catches stray exceptions at thread entry. |
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |

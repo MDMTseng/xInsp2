@@ -1,0 +1,257 @@
+"""
+qa_steps — e2e for the Step Map phase-1 step markers (backend/include/xi/xi_step.hpp).
+
+The script marks steps with XI_STEP("name") under an XI_STEP_RUN() guard; at run
+end the guard pushes one pack to the `expose` sink on channel "xi.steps" with
+$seq = run id and a compact JSON "trace" string. This driver subscribes that
+channel, drives the script's case cycle (see inspect.cpp) and decodes the XEX1
+frames with qa/lib/xex1.py.
+
+Asserts:
+  1. OK run: acquire/measure/helper/judge all "ok", in execution order; the
+     untaken-branch marker "fallback" is ABSENT; "helper" is attributed to the
+     #included header (f=inspect_steps.hpp, l=9); $seq == trace.run == run_id.
+  2. NG run: the step current at xi::ng ("measure") is "ng", the rest "ok";
+     run_result code -2.
+  3. THROW run: run_result is the framework crash code (XI_SYS_CRASHED); no
+     trace is delivered for it in that run (the host drops a crashed run's
+     staged pushes); the NEXT run delivers it first: $seq = the crashed run id,
+     "x":1, "explode" = ng + x, earlier steps ok.
+  4. BENCH run: the in-script marker cost (ns/marker, reported in the verdict
+     message) is printed and must stay under a generous 200 ns ceiling.
+  5. PARALLEL (dispatch_threads=4, `start` at a high fps, overlapping runs):
+     every trace's NG step matches run_id % 3 of ITS OWN $seq — per-run state
+     never leaks across concurrently running inspects.
+
+Writes the first OK-run frame's raw bytes to qa/qa_steps/last_xi_steps_frame.bin
+(.gitignored scratch) when XI_STEPS_DUMP_FRAME is set — that is how the
+extension's committed decoder fixture was captured.
+
+Run:  python qa/qa_steps/driver.py   (Windows; backend + expose built)
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+REPO = ROOT.parents[1]
+sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
+sys.path.insert(0, str(REPO / "qa" / "lib"))
+from xinsp2 import Client  # noqa: E402
+from ports import free_port, backend_exe  # noqa: E402
+from xex1 import decode_xex1, is_xex1, subscribe  # noqa: E402
+
+BACKEND = backend_exe()
+PORT = int(os.environ.get("PORT", "0")) or free_port()
+XI_SYS_CRASHED = -999002
+CHANNEL = "xi.steps"
+
+
+def spawn(port):
+    iso = Path(tempfile.gettempdir()) / "xi_qa_steps_iso"
+    iso.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ); env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(iso)
+    log = open(ROOT / f"backend_{port}.log", "w", encoding="utf-8")
+    return subprocess.Popen([str(BACKEND), f"--port={port}"], stdout=log,
+                            stderr=subprocess.STDOUT, cwd=str(REPO), env=env)
+
+
+def connect(port):
+    for _ in range(80):
+        try:
+            c = Client(url=f"ws://127.0.0.1:{port}/", timeout=60); c.connect(); c.ping(); return c
+        except Exception:
+            time.sleep(0.5)
+    return None
+
+
+class Collector:
+    """Accumulates xi.steps traces (by $seq) and run_result events (by run_id)."""
+
+    def __init__(self, c):
+        self.c = c
+        self.traces: dict[int, dict] = {}
+        self.order: list[int] = []          # $seq in arrival order
+        self.raw: dict[int, bytes] = {}
+        self.results: dict[int, dict] = {}
+
+    def pump(self):
+        for raw in self.c.drain_binary():
+            if not is_xex1(raw):
+                continue
+            fr = decode_xex1(raw)
+            if fr.get("channel") != CHANNEL:
+                continue
+            seq = int(fr.get("seq") or 0)
+            tr = json.loads((fr.get("values") or {}).get("trace") or "{}")
+            self.traces[seq] = tr
+            self.order.append(seq)
+            self.raw.setdefault(seq, raw)
+        while True:
+            try:
+                ev = self.c._inbox_events.get_nowait()
+            except queue.Empty:
+                break
+            if ev.get("name") == "run_result":
+                d = ev.get("data") or {}
+                self.results[int(d.get("run_id") or 0)] = d
+
+    def wait(self, pred, timeout=15.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            self.pump()
+            if pred():
+                return True
+            time.sleep(0.05)
+        self.pump()
+        return pred()
+
+
+def steps_of(tr: dict) -> dict[str, dict]:
+    return {s["p"]: s for s in tr.get("steps", [])}
+
+
+def main() -> int:
+    if not BACKEND.exists():
+        print(f"SKIP: backend not built ({BACKEND})"); return 0
+    fails: list[str] = []
+    proc = spawn(PORT)
+    try:
+        c = connect(PORT)
+        assert c, "no connect"
+        c.call("open_project", {"path": str(ROOT)})
+        c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
+        subscribe(c, [CHANNEL])
+        c.drain_binary()
+        col = Collector(c)
+
+        # ---- sequential cases k = 0..4 --------------------------------------
+        rids = []
+        for k in range(5):
+            rid = c.call("run", {})["run_id"]
+            rids.append(rid)
+            col.wait(lambda: rid in col.results)
+            if k != 2:   # a crashed run delivers no trace of its own
+                col.wait(lambda: rid in col.traces)
+        ok_rid, ng_rid, x_rid, after_rid, bench_rid = rids
+        print("run ids:", rids)
+        for rid in rids:
+            print(f"  run {rid}: code={col.results.get(rid, {}).get('code')} "
+                  f"trace={json.dumps(col.traces.get(rid), ensure_ascii=False)}")
+
+        # 1. OK run
+        tr = col.traces.get(ok_rid)
+        if not tr:
+            fails.append("1: no xi.steps trace for the OK run")
+        else:
+            st = steps_of(tr)
+            names = [s["p"] for s in tr["steps"]]
+            if names != ["acquire", "measure", "helper", "judge"]:
+                fails.append(f"1: executed steps/order {names} != acquire,measure,helper,judge")
+            if any(s["s"] != "ok" for s in tr["steps"]):
+                fails.append(f"1: non-ok status in OK run: {tr['steps']}")
+            if "fallback" in st:
+                fails.append("1: untaken-branch marker 'fallback' present (must be absent)")
+            h = st.get("helper") or {}
+            if h.get("f") != "inspect_steps.hpp" or h.get("l") != 9:
+                fails.append(f"1: helper marker attribution {h} (want inspect_steps.hpp:9)")
+            if st.get("acquire", {}).get("f") != "inspect.cpp":
+                fails.append(f"1: acquire file {st.get('acquire')}")
+            if tr.get("run") != ok_rid:
+                fails.append(f"1: trace.run {tr.get('run')} != run_id {ok_rid}")
+            if os.environ.get("XI_STEPS_DUMP_FRAME") and ok_rid in col.raw:
+                (ROOT / "last_xi_steps_frame.bin").write_bytes(col.raw[ok_rid])
+
+        # 2. NG run
+        tr = col.traces.get(ng_rid)
+        if not tr:
+            fails.append("2: no trace for the NG run")
+        else:
+            st = steps_of(tr)
+            want = {"acquire": "ok", "measure": "ng", "helper": "ok", "judge": "ok"}
+            got = {k: v["s"] for k, v in st.items()}
+            if got != want:
+                fails.append(f"2: statuses {got} != {want}")
+        if col.results.get(ng_rid, {}).get("code") != -2:
+            fails.append(f"2: NG run_result code {col.results.get(ng_rid, {}).get('code')} != -2")
+
+        # 3. THROW run (carried to the next run)
+        if col.results.get(x_rid, {}).get("code") != XI_SYS_CRASHED:
+            fails.append(f"3: crashed run code {col.results.get(x_rid, {}).get('code')} != {XI_SYS_CRASHED}")
+        tr = col.traces.get(x_rid)
+        if not tr:
+            fails.append("3: crashed run's trace never delivered (expected on the next run)")
+        else:
+            st = steps_of(tr)
+            got = {k: (v["s"], v.get("x", 0)) for k, v in st.items()}
+            want = {"acquire": ("ok", 0), "measure": ("ok", 0), "explode": ("ng", 1)}
+            if got != want or tr.get("x") != 1:
+                fails.append(f"3: crashed trace {got} x={tr.get('x')} != {want} x=1")
+            o = col.order
+            if x_rid in o and after_rid in o and o.index(x_rid) > o.index(after_rid):
+                fails.append(f"3: carried trace arrived AFTER the next run's own ({o})")
+            if x_rid in o and o.index(x_rid) < o.index(ng_rid):
+                fails.append("3: crashed trace arrived before its own run could have flushed")
+
+        # 4. BENCH
+        msg = col.results.get(bench_rid, {}).get("message") or col.results.get(bench_rid, {}).get("msg") or ""
+        ns = None
+        if "ns_per_marker=" in msg:
+            ns = float(msg.split("ns_per_marker=")[1].split()[0])
+        print(f"in-script marker cost: {ns} ns/marker (script DLL /O2, 1,000,000 markers)")
+        if ns is None:
+            fails.append(f"4: no ns_per_marker in bench verdict ({col.results.get(bench_rid)})")
+        elif ns > 200:
+            fails.append(f"4: marker cost {ns:.1f} ns > 200 ns ceiling")
+
+        # 5. PARALLEL
+        before = set(col.traces)
+        c.call("start", {"fps": 400})
+        time.sleep(3.0)
+        try: c.call("stop")
+        except Exception: pass
+        col.wait(lambda: False, timeout=1.5)
+        par = {s: t for s, t in col.traces.items() if s not in before}
+        bad = []
+        for seq, tr in par.items():
+            st = steps_of(tr)
+            want_ng = ["p_first", "p_second", "p_third"][seq % 3]
+            got = {k: v["s"] for k, v in st.items()}
+            want = {n: ("ng" if n == want_ng else "ok") for n in ("p_first", "p_second", "p_third")}
+            if got != want or tr.get("run") != seq:
+                bad.append((seq, got))
+        print(f"parallel: {len(par)} traces, {len(bad)} mismatched")
+        if len(par) < 40:
+            fails.append(f"5: too few parallel-phase traces ({len(par)})")
+        if bad:
+            fails.append(f"5: {len(bad)} traces with wrong attribution, e.g. {bad[:3]}")
+
+        c.call("close_project")
+        c.close()
+    except Exception as e:
+        fails.append(f"exception: {e!r}")
+    finally:
+        try:
+            proc.terminate(); proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+
+    if fails:
+        for f in fails:
+            print("  -", f)
+        print("VERDICT: FAIL: xi.steps step-map trace e2e")
+        return 1
+    print("VERDICT: PASS: xi.steps traces: statuses, not-run absence, NG + exception attribution, "
+          "parallel isolation")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

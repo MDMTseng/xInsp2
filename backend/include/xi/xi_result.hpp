@@ -41,7 +41,16 @@ constexpr int kResultSystemBand = -990000;
 
 using ResultFn = void (*)(int code, const char* msg);
 
+// Optional SCRIPT-side observer of every xi::result call, set by a script SDK
+// header at DLL load (xi_step.hpp uses it to attribute the run's first NG to the
+// open step). Null unless such a header is included: one load + one untaken
+// branch per xi::result, no behavior change. Observes only — the host callback
+// below stays the single sink of the verdict.
+using ResultHookFn = void (*)(int code);
+inline ResultHookFn g_result_hook_ = nullptr;
+
 inline void result(int code, const char* msg) {
+    if (auto hook = g_result_hook_) hook(code);
     auto fn = reinterpret_cast<ResultFn>(g_result_fn_);
     if (!fn) return;
     // Pass the raw code through — the host is the trust boundary. It rejects the
