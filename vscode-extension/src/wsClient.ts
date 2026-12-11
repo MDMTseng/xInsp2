@@ -53,12 +53,15 @@ export class WsClient extends EventEmitter {
         // the newest (possibly still-failing) one while the other one opened, so
         // `connected` read false and sendCmd() silently dropped commands until
         // they timed out. The newest call now supersedes: the previous client is
-        // closed and every event / retry of a superseded client is ignored.
+        // hard-closed (terminate, not a graceful close — a half-dead peer would
+        // hold its in-flight cmds for the `ws` lib's 30 s close timeout; this way
+        // they reject at once, exactly once) and every event / retry of a
+        // superseded client is ignored.
         const prev = this.xi;
         const xi = new XiClient(this.url, { WebSocketImpl: this.WsImpl });
         this.xi = xi;
         const live = () => this.xi === xi;
-        if (prev) { try { prev.close(); } catch { /* already down */ } }
+        if (prev) { try { prev.terminate('connection superseded'); } catch { /* already down */ } }
 
         xi.onOpen(() => { if (live()) this.emit('open'); });
         xi.onClose(() => {

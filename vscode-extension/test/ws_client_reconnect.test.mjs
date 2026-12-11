@@ -11,7 +11,10 @@
 // ignores its events / retry timer.
 //
 // A tiny in-process WS server stands in for the backend: single-client 503
-// policy, `rsp` replies to every cmd except `hang` (never answered).
+// policy, `rsp` replies to every cmd except `hang` (never answered) and `freeze`
+// (never answered; the session then goes half-dead — its socket stops being
+// read, so a close frame is never answered — and its slot is released, as if
+// the backend behind it had been replaced).
 //
 // Run: node --experimental-strip-types --test test/ws_client_reconnect.test.mjs
 
@@ -26,7 +29,7 @@ function randomPort() { return 30000 + Math.floor(Math.random() * 20000); }
 
 // Backend stand-in. `upgrades` counts every handshake attempt (accepted or 503).
 function startServer(port) {
-    const state = { upgrades: 0, live: 0, http: null, wss: null };
+    const state = { upgrades: 0, live: 0, http: null, wss: null, frozen: [] };
     const wss = new WebSocketServer({ noServer: true });
     const http = createServer((_req, res) => { res.writeHead(404); res.end(); });
     http.on('upgrade', (req, socket, head) => {
@@ -43,6 +46,13 @@ function startServer(port) {
             ws.on('message', (data) => {
                 let m; try { m = JSON.parse(data.toString()); } catch { return; }
                 if (m.type !== 'cmd' || m.name === 'hang') return;
+                if (m.name === 'freeze') {
+                    ws._socket.pause();          // half-dead: close frames go unread
+                    ws.removeAllListeners('close');
+                    state.live--;                // ...and the slot is free again
+                    state.frozen.push(ws);
+                    return;
+                }
                 ws.send(JSON.stringify({ type: 'rsp', id: m.id, ok: true, data: { pong: m.name } }));
             });
         });
@@ -53,6 +63,7 @@ function startServer(port) {
 
 async function stopServer(s) {
     for (const c of s.wss.clients) c.terminate();
+    for (const c of s.frozen) { try { c._socket.destroy(); } catch {} }
     s.wss.close();
     await new Promise((res) => s.http.close(() => res()));
 }
@@ -158,6 +169,49 @@ test('a superseding connect() rejects the old connection\'s in-flight commands',
         client.sendCmd(2, 'ping');
         assert.equal((await ok).ok, true, 'commands flow on the new connection');
         assert.equal(server.live, 1, 'the old socket was closed — one live connection');
+    } finally {
+        client.dispose();
+        await stopServer(server);
+    }
+});
+
+test('supersede hard-closes a half-dead peer: in-flight cmds reject at once, exactly once', { timeout: 20000 }, async () => {
+    // A graceful close() waits for the peer's close frame (the `ws` lib's close
+    // timeout is 30 s); a half-dead peer never sends it, so the old connection's
+    // in-flight cmds used to hang that long. Supersede now terminate()s.
+    const port = randomPort();
+    const server = await startServer(port);
+    const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 50 });
+    client.on('error', () => {});
+    const rsps = new Map();          // caller id -> number of rsp events seen
+    client.on('json', (m) => { if (m && m.type === 'rsp') rsps.set(m.id, (rsps.get(m.id) ?? 0) + 1); });
+    let closes = 0;
+    client.on('close', () => { ++closes; });
+    try {
+        client.connect();
+        assert.ok(await waitConnected(client, 3000), 'initial connect');
+
+        const a = waitRsp(client, 11, 1500);
+        const b = waitRsp(client, 12, 1500);
+        client.sendCmd(11, 'hang');
+        client.sendCmd(12, 'freeze');   // the peer goes half-dead after this one
+        await sleep(100);
+        const t0 = Date.now();
+        client.connect();                // e.g. attach-mode "Restart Backend"
+        const [ra, rb] = await Promise.all([a, b]);
+        const ms = Date.now() - t0;
+        console.log(`in-flight cmds rejected ${ms} ms after supersede`);
+        assert.equal(ra.ok, false); assert.equal(rb.ok, false);
+        assert.ok(ms < 500, `rejected at once, not after the close handshake times out (${ms} ms)`);
+
+        assert.ok(await waitConnected(client, 3000), 'the superseding connection opens');
+        const ok = waitRsp(client, 13, 2000);
+        client.sendCmd(13, 'ping');
+        assert.equal((await ok).ok, true, 'commands flow on the new connection');
+        await sleep(300);                // let the old socket's own error/close land
+        assert.equal(rsps.get(11), 1, 'hang cmd rejected exactly once');
+        assert.equal(rsps.get(12), 1, 'freeze cmd rejected exactly once');
+        assert.equal(closes, 0, 'no `close` surfaced for the superseded socket (no disconnected flash)');
     } finally {
         client.dispose();
         await stopServer(server);

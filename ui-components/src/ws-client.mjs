@@ -268,4 +268,22 @@ export class XiClient {
   _emit(type, payload) { for (const cb of this._listeners[type]) { try { cb(payload); } catch { /* listener threw */ } } }
 
   close() { try { this.ws && this.ws.close(); } catch { /* already closed */ } }
+
+  // Hard close: destroy the socket now (node `ws`: terminate(), no close
+  // handshake; a browser WebSocket has no terminate and falls back to close())
+  // and reject every in-flight cmd immediately. A graceful close() leaves them
+  // pending until the peer answers the close frame — up to the `ws` lib's 30 s
+  // close timeout against a half-dead peer. Each pending cmd is rejected exactly
+  // once: the map is emptied here, so the socket's later error/close handlers
+  // find nothing left to reject. The `close` lifecycle event still fires from
+  // the socket's own close handler.
+  terminate(reason = "socket terminated") {
+    const pending = [...this._pending.values()];
+    this._pending.clear();
+    const ws = this.ws;
+    try {
+      if (ws) { if (typeof ws.terminate === "function") ws.terminate(); else ws.close(); }
+    } catch { /* already closed */ }
+    for (const { reject } of pending) reject(new Error(reason));
+  }
 }

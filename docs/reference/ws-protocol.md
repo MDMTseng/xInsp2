@@ -1290,7 +1290,11 @@ Node clients on the `ws` package: listening to `unexpected-response` (the
 only way to read the 503 + `X-Xi-Reason`) disables the library's own
 handshake abort, so the listener must abort it (`ws.terminate()`) or the
 socket stays CONNECTING forever with no `close`. The shared `XiClient`
-(`ui-components/src/ws-client.mjs`) does this.
+(`ui-components/src/ws-client.mjs`) does this. To drop a connection it is
+replacing (e.g. a reconnect superseding a half-dead one), use
+`XiClient.terminate()` rather than `close()`: it destroys the socket without
+the close handshake and rejects every in-flight `cmd` immediately (once),
+instead of waiting up to the `ws` lib's 30 s close timeout for the peer.
 
 Prior to FL r7 this case was not handled — a 2nd connection's SYN
 would sit in the kernel queue until Windows timed it out (~21 s),
