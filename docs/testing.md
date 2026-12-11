@@ -237,11 +237,14 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `viewer_run.cjs` | opens the viewer panel and asserts the rendered layout |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
 
-`hover_contract.cjs` opens `examples/blob_tracker`, lets the managed
+`hover_contract.cjs` opens `qa/blob_tracker`, lets the managed
 backend connect, and asserts that hovering `xi::use("det")` resolves to the
 plugin's copyable Inputs/Outputs/Params contract (read-only — it never
 recompiles the plugin, so it can run alongside a backend that already has
-`blob_centroid_detector.dll` loaded).
+`blob_centroid_detector.dll` loaded). **Known gap:** its fixture
+`blob_tracker` (and the `blob_centroid_detector` plugin) was deleted in THE CUT
+(ABI v12) and `qa/blob_tracker` does not exist, so this test and
+`webui_screenshot.cjs` currently have no fixture to open.
 
 `webui_screenshot.cjs` opens the same project, runs `xinsp2.openInstanceUI`
 for the `det` instance, asserts the webview panel tab actually opened (via
@@ -343,32 +346,24 @@ Precise wording so the baselines aren't over-read:
   per-thread breadcrumbs + PDB symbolication, see
   `docs/guides/debug.md`). `docs/archive/ipc-shm.md` documents
   the removed mesh for historical reference only.
-  `examples/plugin_crash_forensics/` is the regression that proves the
-  net: it arms a plugin to crash the backend from a raw (unmanaged)
-  thread, then asserts the minidump + crash report survive with the
-  dispatch thread's `last_phase="inspect"` breadcrumb intact.
-  `examples/fe_supervisor/` is the next layer up: it runs the
-  `xinsp-fe.exe` supervisor against an auto-crashing project and asserts
-  the FE detects each death, records its crash forensics (from the backend
-  log), respawns rate-limited, latches `down` at the cap, and leaves no
-  orphaned backend. It also asserts the FE's
-  **crash-history** JSONL (`xi_crash_history.hpp`): one record per death,
-  `consecutive` counting up 1..N, the final death marked `cap_hit=true`,
-  forensics + minidump path on each; and the FE **status channel**
-  (`xi_fe_status.hpp` → `fe-status.json`): a latched `down` state carrying the
-  death reason + forensics, the value a UI reads instead of inferring it
-  from a WS disconnect. (Windows-only; skips on non-`nt`.)
+  The end-to-end crash-storm regressions (`plugin_crash_forensics`: raw-thread
+  crash → minidump + `last_phase` breadcrumb; `fe_supervisor`: FE respawn,
+  `down` latch at the cap, no orphan) were deleted in THE CUT (ABI v12) and have
+  no direct replacement yet. What still covers the net: `backend/tests/test_qa_edge.cpp`
+  (ctest `qa_edge` — the FE crash-report parser + **crash-history** JSONL,
+  `xi_crash_history.hpp`, incl. negative cases) and `qa/qa_recover/` (a live FE +
+  backend that crashes then heals: crash-history records + the FE **status
+  channel**, `xi_fe_status.hpp` → `fe-status.json`, returning to `healthy`).
+  (Windows-only; skips on non-`nt`.)
 - **PLC comms as a plugin** (the `xinsp-comms` gateway + `xi::comms` were removed;
   see `docs/archive/comms-gateway.md`). Line-safe-on-crash is no longer brokered by
   the core or the FE: a comms plugin spawns its **own sidecar process** that holds
   the PLC link, watches the backend process handle, and signals the PLC to go
   line-safe when the backend dies (the `set_safe_state` ABI verb + the FE
   PLC-delivery sink were removed 2026-06).
-  `examples/script_external_dll/` — a user **script** using an external DLL:
-  proves `project.json` `include_dirs` + `link_libs` feed the script compile and
-  that the dependency DLL is found at runtime from the project folder (on the DLL
-  search path). Builds a tiny `extmath.dll`, compiles+loads the script, asserts
-  `ext_add(2,3)==5`.
+- **Script external DLL** (`project.json` `include_dirs` + `link_libs`): its
+  end-to-end regression (`script_external_dll`) was deleted in THE CUT; no
+  current test covers it.
 - **Phase G stress + race** (#92; see
   `docs/archive/fe-be-split-test-plan.md` "Phase G"). Beyond the `test_qa_fault` /
   `test_qa_race` units above: `qa/qa_recover/` proves the **recover-and-clear** transition
@@ -387,11 +382,9 @@ Precise wording so the baselines aren't over-read:
   `qa/qa_reentrancy/` demonstrates the same model end-to-end (`python
   driver.py` → VERDICT: PASS) — a 4-thread pool pokes serial / parallel / capped
   probe instances and asserts max concurrency 1 / ≥2 / 1.
-- **Plugin dependency-DLL base-name clash** — `examples/dll_version_clash/`
-  (`python run_experiment.py`) builds two versions of a same-named dependency and
-  proves the Windows loader's one-module-per-base-name rule across three load
-  modes (full-path → no clash, by-name same-name → clash, by-name distinct → no
-  clash).
+- **Plugin dependency-DLL base-name clash** — the `dll_version_clash` experiment
+  (Windows loader's one-module-per-base-name rule) was deleted in THE CUT; the
+  rule itself is documented in `docs/guides/write-a-plugin.md`.
 - **Per-worker watchdog** — `qa/qa_watchdog/` proves the inspect watchdog
   now fires under `dispatch_threads > 1` (it tracks a deadline slot per worker,
   not one global slot) and that a hard trip (inspect still wedged after the
@@ -410,7 +403,7 @@ Precise wording so the baselines aren't over-read:
   `--working-copy`, and a hard-kill of the backend → FE respawn resumes the
   scratch with the uncommitted edit intact. See
   `docs/guides/deploy.md`. Windows-only; skip on non-`nt`.
-- **Result ordering** — `examples/qa_result_order/` proves
+- **Result ordering** — `qa/qa_pack_order/` proves
   `parallelism.result_order: "arrival"`. The same uneven-timing script runs
   under both modes with `dispatch_threads=4`: **completion** reorders (out-of-order
   `run_id`s on the wire), **arrival** emits in frame-arrival order (zero
@@ -435,20 +428,14 @@ Precise wording so the baselines aren't over-read:
   project via `tools/export_bundle.py`, then runs the bundle backend with `--aot`
   and a **stripped PATH** (no `cl.exe`) and still inspects — proving prebuilt
   plugin/script DLLs load with no compiler on the target.
-- **ImagePool throughput** — `backend/tests/bench_image_pool` (manual, not a
-  ctest): create/release cost; its header records why buffer reuse isn't worth it.
-- **In-process Record handoff** — `backend/tests/bench_record` (gated as
-  `perf_record`): measures the **actual** cost of a Record crossing an in-process
-  plugin boundary — the doc-**pointer** adoption + image addref/release path
-  (`Record::share_out` → `adopt_shared`, `xi::Image` pool addref), **not** a JSON
-  serialize/parse round trip. The primary gated metric is
-  `record_handoff_docptr_ns_n50`; path-aware sub-measurements cover the
-  image-addref handoff, copy-on-write mutation, and nested-record + image-bag
-  handoff. JSON serialize+parse is kept only as an **exploratory** (`exp_`-keyed,
-  non-gating) comparison because it is the layout-incompatible **fallback**, not
-  the common path. The bench needs only the vendored yyjson (builds on a clean
-  checkout); the optional `serde_vendor` sources (MPack/CWPack, see
-  `backend/tests/serde_vendor/FETCH.md`) only add an exploratory serde-floor table.
+- **ImagePool throughput** — `backend/tests/bench_image_pool.cpp` (gated as
+  `perf_image_pool`): create/release cost; its header records why buffer reuse isn't worth it.
+- **Pack-plane per-frame cost** — `backend/tests/bench_pack.cpp` (gated as
+  `perf_pack`): absolute ns/op for pack build, free, sealed typed reads and
+  move-on-hop. It replaced `bench_record` / `perf_record`, which measured the
+  Record in-process handoff and were removed with the Record data plane in THE
+  CUT (ABI v12). `backend/tests/bench_hotpath.cpp` (`perf_hotpath`) measures the
+  full emit → bus → lane → inspect → ordered-result span.
 - **Linux** build path untested (Windows-first WS server, SEH usage,
   `cl.exe` compile driver).
 - **Multi-client server** deliberately deferred to S6.

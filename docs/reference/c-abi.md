@@ -276,7 +276,7 @@ gate only refuses a plugin asking for a *newer* ABI than the host. History:
 | 3 | in-process doc allocator `doc_chunk_*` (γ) |
 | 4 | in-process doc refcount `doc_retain`/`doc_release`/`doc_refcount` (γ-4) |
 | 5 | `emit_trigger_record` — trigger metadata doc (superseded by v6) |
-| 6 | dispatch collapsed to a single record-emit host verb (deleted at v12 → `xi_pack_v1::emit_pack`); `emit_trigger`, `emit_resource`, `fetch_resource`, `fetch_image`, `emit_dispatch` REMOVED (no v4 compat — rebuild all plugins). Multi-cam = gathering plugin; replay = the `cache` plugin (`toolbox/cache`, class `BufferReplay`; demo `examples/buffer_replay_demo`). |
+| 6 | dispatch collapsed to a single record-emit host verb (deleted at v12 → `xi_pack_v1::emit_pack`); `emit_trigger`, `emit_resource`, `fetch_resource`, `fetch_image`, `emit_dispatch` REMOVED (no v4 compat — rebuild all plugins). Multi-cam = gathering plugin; replay = the `cache` plugin (`toolbox/cache`, class `BufferReplay`; demo `toolbox/cache/example`). |
 | 7 | optional plugin exports `xi_plugin_prepare(inst,def,folder)` + `xi_plugin_commit(inst)` for frame-perfect config swap (opt in via `XI_PLUGIN_STAGED`; prepare ungated, commit gated). PLUGIN exports, not host-api fields — no struct shift, older plugins still load. |
 | 8 | `emit_binary(data, len)` appended to `xi_host_api` — plugin→WS binary push (e.g. the `expose` plugin's live `XEX1` frames). Additive (last field); v6/v7 plugins still load on a v8 host. |
 | 9 | `compress_image(px,w,h,c,q,out,cap)` appended — host-side JPEG encode through an N-rotate content-hash cache (global dedup). Additive; older plugins still load on a v9 host. |

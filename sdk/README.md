@@ -343,16 +343,17 @@ To fire one inspection from several sources "at the same event" (e.g. a
 hardware-synced stereo pair), write a **gathering plugin**: it subscribes
 to the source instances, combines their latest frames into ONE pack
 (distinct keys like `"left"` / `"right"`, optionally sharing a trigger id),
-and `emit()`s that single combined pack. See `examples/stereo_sync/` for a
-paired-cameras reference.
+and `emit()`s that single combined pack. See `toolbox/synced_stereo/` (and its
+runnable `example/` project) for a paired-cameras reference.
 
 ### Recording and replay
 
-Replay is a plugin, not a core feature. The **buffer_replay** plugin
+Replay is a plugin, not a core feature. The **cache** plugin (`toolbox/cache`)
 captures emitted packs and re-emits them through the same `emit()` path,
 so the whole pipeline sees them identically to a live run — and because a
 sealed pack is immutable, the re-emit is **byte-lossless**. Good for
-regression tests and off-line tuning. See `examples/buffer_replay_demo/`.
+regression tests and off-line tuning. See `toolbox/cache/example/`; the
+on-disk variant is `toolbox/record_save` + `toolbox/record_replay`.
 
 ---
 

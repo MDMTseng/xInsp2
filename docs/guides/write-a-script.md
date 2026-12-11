@@ -920,8 +920,8 @@ quarantined instance.
 **out**, reading the reply) is `xi::use("name").process(pack)` — the request-reply
 path shown under [`xi::use`](#xiuse--calling-plugins). A fault input
 short-circuits host-side: the plugin never runs and you get back a fault pack
-with this instance appended to `$prov`. Runnable end to end in
-`examples/pack_pilot/` (and the `qa/qa_pack_pilot/` regression).
+with this instance appended to `$prov`. Runnable end to end in the
+`qa/qa_pack_pilot/` regression.
 
 ## Parallel dispatch (`parallelism.dispatch_threads`)
 
@@ -943,9 +943,9 @@ is serial. Add to `project.json`:
 
 …to fan out across **N concurrent inspect calls**. A burst of 4 frames
 arriving in the same 10 ms window now lands on 4 worker threads that
-all run `xi_inspect_entry` simultaneously. See `examples/burst_dispatch/`
-for a baseline measurement; with `sleep_ms=50` per inspect and
-`fps=100`, N=1 yields ~16 events/sec, N=4 yields ~58.
+all run `xi_inspect_entry` simultaneously. `qa/multi_source_surge/` sweeps
+`dispatch_threads` 1 vs N under bursty multi-source load, and
+`qa/qa_group_parallelism/` checks the per-group `max_parallel` cap.
 
 `queue_depth` (default 100) bounds how many trigger events buffer
 when workers are busy. `overflow` picks the policy when the queue
@@ -985,7 +985,7 @@ unlimited); capped at 10000.
   matches trigger order and `run_id` is monotonic on the wire. Compute still
   runs fully parallel; only emission is gated (a small latency cost). Use it
   when a downstream consumer assumes in-order results. See
-  `examples/qa_result_order/`.
+  `qa/qa_pack_order/` (arrival vs completion under `dispatch_threads=4`).
 
 Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
 
@@ -1094,8 +1094,7 @@ When in doubt, leave `dispatch_threads` at 1.
 When a script grows — e.g. one block of logic per lane — split it into multiple
 **headers** and `#include` them into `inspect.cpp`. Everything works in those
 headers exactly as inline: `xi::use()`, `xi::status()`, `xi::kv()`, the pack
-reads/builders. See
-[`examples/multi_file_script`](../../examples/multi_file_script).
+reads/builders.
 
 **Naming convention:** the script-side files share the script's stem — the
 primary `inspect.cpp` plus `inspect_*.hpp` siblings in the same folder. The
@@ -1164,8 +1163,7 @@ Then `#include <foo.h>` and call into it. At runtime the dependency DLL
 (`foo.dll`) must be found: the backend puts the **project folder** on the DLL
 search path, so dropping `foo.dll` in the project folder works (it's also fine
 next to `xinsp-backend.exe`). Relative `include_dirs`/`link_libs` resolve against
-the project folder. Worked end-to-end example:
-[`examples/script_external_dll`](../../examples/script_external_dll).
+the project folder.
 
 > Why the project folder and not next to the script: the compiled script DLL
 > lives in a temp build dir, loaded with `LOAD_LIBRARY_SEARCH_USER_DIRS` so only
