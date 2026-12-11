@@ -247,8 +247,21 @@ here gets erased on the next save.
 
 ### 4. Iterate
 
-Edit → rebuild DLL → backend hot-reloads. Plugins are trusted and load
-straight through — no certification step.
+Nothing watches a standalone plugin's DLL: rebuilding it by hand does **not**
+hot-reload it. While the backend has it loaded, Windows locks the DLL, so your
+`cmake --build` cannot even overwrite it. `rescan_plugins` also leaves
+already-loaded DLLs alone. Pick one of these loops instead:
+
+- **Recommended:** set `"build": "cmake"` in the plugin's `plugin.json` and run
+  **xInsp2: Rebuild Plugins** (WS `rebuild_plugins`). It unloads the plugin, runs
+  your CMake build and loads the new DLL
+  ([below](#the-build--reload-loop--xinsp2-rebuild-plugins)).
+- Set `"compile": true` on its `plugins` entry to get the in-project
+  `cl.exe` Save → recompile loop (see `plugin_dirs` above).
+- Close the project (which unloads its plugins) or restart the backend, rebuild,
+  then reopen.
+
+Plugins are trusted and load straight through — there is no certification step.
 
 ---
 
