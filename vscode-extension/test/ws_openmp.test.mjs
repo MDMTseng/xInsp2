@@ -1,4 +1,4 @@
-// ws_openmp.test.mjs ??opt-in OpenMP for the script path.
+// ws_openmp.test.mjs —opt-in OpenMP for the script path.
 //
 // A project.json with "openmp_max_threads": N makes the script compile with
 // /openmp. Regression guard for the loader-lock deadlock: the B2 pool warmup
@@ -75,15 +75,15 @@ test('OpenMP cap >= 2: compile_and_load returns (no loader-lock deadlock) and ru
         let r;
         try { r = await waitRsp(c, 2, COMPILE_REPLY_MS); }
         catch (e) {
-            assert.fail(`compile_and_load gave no reply in ${COMPILE_REPLY_MS} ms ??script DLL load ` +
+            assert.fail(`compile_and_load gave no reply in ${COMPILE_REPLY_MS} ms —script DLL load ` +
                         `deadlocked (OpenMP warmup under the loader lock?)`);
         }
         console.log(`compile_and_load replied in ${Date.now() - t0} ms`);
-        assert.equal(r.ok, true, `compile ok ??/openmp linked vcomp140.dll: ${JSON.stringify(r).slice(0, 400)}`);
+        assert.equal(r.ok, true, `compile ok —/openmp linked vcomp140.dll: ${JSON.stringify(r).slice(0, 400)}`);
 
         c.send({ type: 'cmd', id: 3, name: 'run' });
         assert.equal((await waitRsp(c, 3)).ok, true, 'run ok');
-        // cmd:run is async ??poll the retained status map for the script's report.
+        // cmd:run is async —poll the retained status map for the script's report.
         let text;
         for (let i = 0, id = 10; i < 100 && !text; ++i, ++id) {
             c.send({ type: 'cmd', id, name: 'status' });
@@ -95,7 +95,7 @@ test('OpenMP cap >= 2: compile_and_load returns (no loader-lock deadlock) and ru
         }
         console.log('script status:', text);
         assert.ok(text, 'script reported via xi::status');
-        assert.match(text, /omp=1/, '_OPENMP defined ??/openmp was passed');
+        assert.match(text, /omp=1/, '_OPENMP defined —/openmp was passed');
         assert.match(text, /sum_ok=1/, 'parallel_for reduction is correct');
         const max = Number(/max=(\d+)/.exec(text)[1]);
         assert.equal(max, CAP, 'cap applied at load — omp_get_max_threads == openmp_max_threads');
