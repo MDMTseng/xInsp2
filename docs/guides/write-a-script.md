@@ -380,42 +380,72 @@ XI_INSPECT_ENTRY(t, frame) {
         return;
     }
     XI_STEP("measure");
-    if (w > maxW) xi::ng(2, "too wide");   // the verdict first went NG here → red
+    bool too_wide = w > maxW;
     XI_STEP("judge");
-    xi::ok(1);
+    if (too_wide) xi::ng(2, "too wide");   // final verdict NG, written here → "judge" red
+    else          xi::ok(1);
 }
 ```
 
 - **Boundaries.** A step starts at its `XI_STEP("name")` and ends at the next
   marker that *executes* (C++ blocks do not matter; steps are flat) or at run end.
   Markers may sit in `#include`d project headers (they show with that file's name).
-- **Status.** Every executed step is `ok`, except: the step that was current when
-  the run's verdict **first** became NG (`xi::ng` / `xi::result(<0)`), and the step
-  an exception escaped from — both `ng`. A marker that did not execute is absent
-  from the trace.
+- **Status.** Every executed step is `ok`, except two that are `ng`:
+  - the step that was open at the run's **last** `xi::result` write, if that final
+    verdict is NG. This follows the host's last-write-wins rule, so the map always
+    agrees with `run_result`. NG then OK colours nothing; NG in A then NG in B
+    colours B. A code in the reserved band (`<= -990000`), which the host records
+    as NA, colours nothing. So does an NG set before the first marker.
+  - the step an exception escaped from (C++ or a translated SEH fault).
+
+  A marker that did not execute is absent from the trace.
 - **The name** must be a plain string literal `"…"` (UTF-8 is fine — scripts
   compile with `/utf-8`). `u8"…"` and non-literals do not compile: the panel's
   static scan reads the literal.
-- **Output.** At run end `XI_STEP_RUN()` pushes one pack to the `expose`
-  instance (`#define XI_STEP_SINK "name"` before the include to pick another):
-  `$channel` = `xi.steps`, `$seq` = `xi::run_id()`, and a str entry `trace`:
-  `{"v":1,"run":N,"steps":[{"p":"measure","f":"inspect.cpp","l":17,"s":"ng"}]}`
-  (each executed site once, first-execution order; `"x":1` marks the step an
-  exception escaped from; `"trunc":1` if more than 256 distinct sites ran). The
-  project needs an `expose` instance; without one the push is skipped with one
-  warning and the run is unaffected.
+- **Output.** At run end `XI_STEP_RUN()` pushes one pack to the `expose` instance.
+  To pick another instance, `#define XI_STEP_SINK "name"` identically in every
+  file, before the first include. The pack has `$channel` = `xi.steps`, `$seq` =
+  `xi::run_id()`, and a str entry `trace`:
+  `{"v":1,"run":N,"steps":[{"p":"measure","f":"C:/…/inspect.cpp","l":17,"s":"ng"}]}`
+  - each executed site appears once, in first-execution order;
+  - `f` is the marker's `__FILE__`, the full path for a script compiled in place;
+  - `"x":1` marks the step an exception escaped from;
+  - `"trunc":1` means a site beyond the first 1024 distinct `XI_STEP` sites of
+    the script ran. That site is not listed, unless it is the NG or exception step.
+
+  The project needs an `expose` instance. Without one, the push is skipped with
+  one warning and the run is unaffected.
 - **Exceptions.** The host drops a crashed run's staged pushes, so a crashed run's
   trace is delivered at the start of the **next successful run** (with its own
-  `$seq`). Its verdict is the framework's `XI_SYS_CRASHED` as usual.
-- **Threads.** Per-run state is thread-local to the inspect call, so parallel
-  dispatch (`dispatch_threads > 1`) is safe. Markers on `xi::async` /
-  `xi::parallel_for` workers are **not** supported in this phase (ignored, warned
-  once), and an `xi::ng` on a worker does not colour a step.
-- **Cost.** About 3–5 ns per marker, no heap allocation (fixed thread-local
-  table); one small pack per run.
+  `$seq`). Its verdict is the framework's `XI_SYS_CRASHED` as usual. Limits, until
+  the host offers a crash-safe path (a core decision; see the roadmap page):
+  - while a script crashes on **every** frame, the crashing step is never shown;
+  - only the latest crashed trace is kept;
+  - a hot reload, or an ordered-mode stop before the next run is emitted, loses it.
+- **Threads and parallel code.** Per-run state is thread-local to the inspect
+  call, so parallel dispatch (`dispatch_threads > 1`) is safe. Code inside an
+  `xi::parallel_for` body, on any OpenMP thread including the inspect thread
+  itself, or inside any OpenMP region, is **parallel code**. So is code on
+  `xi::async` / worker threads. There:
+  - a marker neither opens a step nor moves the open one (warned once per marker);
+  - an `xi::result` colours no step, and if it is the run's last write, the run
+    shows no red step;
+  - an NG written after the region lands on the step that encloses the
+    `parallel_for`.
+
+  This holds with or without `/openmp`; the query is `xi::in_parallel_region()`.
+  The worker-verdict check is keyed by run context. It is hash-slotted, so two
+  concurrently running inspects that collide can, rarely, miss it.
+- **Cost.** O(1) and allocation-free on every path. Each marker site gets a slot
+  once, and a per-run stamp dedupes. Roughly 4–8 ns per armed marker (a
+  `parallel_for`-depth load, plus `omp_in_parallel()` under `/openmp`), and about
+  2 ns for an ignored (unarmed) marker after its one warning. One small pack goes
+  out per run.
 - **Misuse fails loud.** `XI_STEP` without `XI_STEP_RUN()` in the run → ignored and
-  warned once per marker; a second `XI_STEP_RUN()` in a helper → ignored with a
-  warning.
+  warned once per marker. A second `XI_STEP_RUN()` in a helper or inside parallel
+  code → ignored with a warning. A nested `XI_STEP_RUN()` inside an `xi::async`
+  body arms on that worker, and the host rejects its push off-thread (logged):
+  don't do that.
 
 ## Reading a frame from disk
 

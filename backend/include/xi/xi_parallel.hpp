@@ -56,6 +56,31 @@
 
 namespace xi {
 
+namespace detail {
+// Nesting depth of xi::parallel_for on THIS thread (the calling thread — which is
+// also OMP thread 0 of the region, or runs the body serially without /openmp).
+// Trivially destructible thread_local: safe in a hot-reloaded script DLL.
+inline thread_local int t_parallel_for_depth = 0;
+struct ParallelForDepth {
+    ParallelForDepth() noexcept { ++t_parallel_for_depth; }
+    ~ParallelForDepth() { --t_parallel_for_depth; }
+};
+} // namespace detail
+
+// True while this thread is executing inside an xi::parallel_for body (as its
+// calling thread / OMP thread 0) or inside any active OpenMP parallel region
+// (raw `#pragma omp parallel` or a parallel_for worker). Lets per-run,
+// thread-scoped script libraries (xi_step.hpp) refuse to attribute work whose
+// thread placement is scheduling-dependent.
+inline bool in_parallel_region() noexcept {
+    if (detail::t_parallel_for_depth > 0) return true;
+#ifdef _OPENMP
+    return omp_in_parallel() != 0;
+#else
+    return false;
+#endif
+}
+
 // Run body(i) for i in [0, n) across OpenMP worker threads. body must be safe to
 // call concurrently for distinct i. Rethrows (on the calling/inspect thread) the
 // first fault any iteration raised. n <= 0 is a no-op.
@@ -88,6 +113,7 @@ void parallel_for(int n, F&& body) {
     // the OMP workers. Mirrors xi::async's Scope. (The retired watchdog
     // epoch-ticket is gone; ticket 0 no longer means "cancel me".)
     CancelToken* const parent_cancel_token = current_cancel_token_ref();
+    detail::ParallelForDepth depth_scope;   // in_parallel_region() on this thread
 #ifdef _OPENMP
     #pragma omp parallel
     {

@@ -3,7 +3,8 @@
 // xi_step.hpp — step markers for the Step Map (phase 1 of
 // docs/roadmap/step-map-and-hmi.md). A SCRIPT-side SDK header: no core
 // involvement beyond public script API (xi::use(...).push, ScriptPackBuilder,
-// xi::run_id, and the optional observer hook in xi_result.hpp).
+// xi::run_id, the run-context getter, xi::in_parallel_region, and the optional
+// observer hook in xi_result.hpp).
 //
 //   #include <xi/xi.hpp>
 //   #include <xi/xi_use.hpp>
@@ -18,7 +19,7 @@
 //           return;                    //     simply absent from the trace (grey)
 //       }
 //       XI_STEP("measure");            // ... and ends at the next executed marker
-//       if (bad) xi::ng(2, "too wide");//     (verdict first went NG here → "ng")
+//       if (bad) xi::ng(2, "too wide");//     (the run's LAST verdict write; NG → "ng")
 //   }                                  // ... or at run end (guard flushes)
 //
 // SEMANTICS (phase 1 — flat steps, one scope per run):
@@ -26,46 +27,67 @@
 //     must be a plain string literal ("..." — NOT u8"...", which is char8_t
 //     under the scripts' /std:c++20; the static scan in the VS Code extension
 //     reads the literal). A non-literal is a compile error.
-//   * Status per executed step: "ok"; "ng" for the step that was current when
-//     the run's verdict FIRST became NG (xi::result(code<0) / xi::ng), and for
-//     the step during which an exception escaped the entry. Markers that did
-//     not execute are absent (the extension greys them).
+//   * Status per executed step: "ok", except
+//       - "ng" for the step that was current at the run's LAST xi::result write,
+//         iff that final verdict is NG (code < 0 and above the reserved system
+//         band, > xi::kResultSystemBand) — the host's last-write-wins rule, so the
+//         map always agrees with run_result (NG-then-OK colours nothing; a code
+//         in the reserved band is NA host-side and colours nothing);
+//       - "ng" + "x":1 for the step during which an exception escaped the entry.
+//     Markers that did not execute are absent (the extension greys them).
 //   * At run end XI_STEP_RUN's destructor pushes ONE small pack to the expose
 //     instance (XI_STEP_SINK, default "expose"): $channel "xi.steps",
 //     $seq = xi::run_id(), and str "trace" =
-//       {"v":1,"run":N,"steps":[{"p":"name","f":"inspect.cpp","l":17,"s":"ok"}]}
+//       {"v":1,"run":N,"steps":[{"p":"name","f":"<__FILE__>","l":17,"s":"ok"}]}
 //     Each executed site appears once, in first-execution order. "f" is the
-//     source basename, "l" the marker line. Extras: "x":1 on a step an
-//     exception escaped from and at top level of that run's trace; "trunc":1
-//     when more than kMaxSites distinct sites ran.
+//     marker's __FILE__ as the compiler saw it (the full path for a script
+//     compiled in place), "l" its line. Extras: "x":1 (see above, also at top
+//     level of a crashed run's trace); "trunc":1 when a site beyond the first
+//     kMaxSites distinct sites of this script ran (it is then not listed — unless
+//     it is the NG / exception step, which is always listed).
 //   * No expose instance → push() fails; xi::use() logs the miss ONCE; the run
-//     is unaffected.
+//     is unaffected. XI_STEP_SINK must be defined identically project-wide
+//     (before the first include of this header in every file), or not at all.
 //
 // EXCEPTIONS: a run whose inspect throws has its staged sink pushes DROPPED by
 // the host (the crashed-run invariant — a crashed frame's outputs never ship).
-// So the crashed run's trace (the throwing step marked "ng","x":1) is kept and
-// pushed at the START of the NEXT successful run's flush, with its own $seq =
-// the crashed run id. It arrives one run late; only the latest crashed trace is
-// kept. The verdict of the crashed run is the framework's XI_SYS_CRASHED.
+// So the crashed run's trace is kept and pushed at the START of the NEXT
+// successful run's flush, with its own $seq = the crashed run id. Limits (a
+// core decision, see the roadmap page): it arrives one run late; while the
+// script crashes on every frame nothing is shown; only the latest crashed trace
+// is kept; a hot reload or an ordered-mode stop-wake of the carrying run loses it.
 //
 // PER-RUN STATE: a thread_local, trivially-destructible POD armed by
-// XI_STEP_RUN() on the inspect (dispatch) thread. Correct under parallel
+// XI_STEP_RUN() on the inspect (dispatch) thread — correct under parallel
 // dispatch (dispatch_threads > 1: each run owns its thread for the inspect
-// call), no lock and no heap allocation per marker. Markers / xi::ng on an
-// xi::async / xi::parallel_for WORKER thread are not attributed in phase 1:
-// a marker there is ignored with a once-per-site warning (fail loud), and an
-// NG verdict set there does not colour a step.
+// call). Hot path: O(1) and allocation-free in every case — each XI_STEP site
+// gets a script-wide slot index once (first execution), and a per-run
+// generation stamp per slot dedupes; no lock, no scan.
+//
+// PARALLEL CODE: markers and xi::result calls inside an xi::parallel_for body
+// (on ANY OpenMP thread, including thread 0 = the inspect thread) or inside any
+// OpenMP region, and on xi::async / worker threads, are NOT attributed: a marker
+// there neither opens a step nor moves the open one (warned once per site), and
+// a verdict written there colours no step (if it is the run's last write, the
+// run shows no red step). Without /openmp, parallel_for runs serially on the
+// inspect thread and is still treated as parallel code (same map either way).
 //
 // MISUSE (fail loud, never crash): XI_STEP outside an armed run → ignored +
-// warn once per site; a nested XI_STEP_RUN() (helper called from an armed run)
-// is inert + warns once; two XI_STEP_RUN() in one scope do not compile.
+// warned once per site (after that: one branch); a nested XI_STEP_RUN() (helper
+// called from an armed run, or inside parallel code) is inert + warns once; two
+// XI_STEP_RUN() in one scope do not compile. A nested XI_STEP_RUN() inside an
+// xi::async body arms on that worker and its push is rejected off-thread by the
+// host (-6, logged) — don't.
 //
+#include "xi_async.hpp"        // detail::run_ctx_get()
 #include "xi_io.hpp"           // xi::run_id()
 #include "xi_json_escape.hpp"
-#include "xi_result.hpp"       // g_result_hook_ (NG attribution observer)
+#include "xi_parallel.hpp"     // xi::in_parallel_region()
+#include "xi_result.hpp"       // g_result_hook_, kResultSystemBand
 #include "xi_script_pack.hpp"  // ScriptPackBuilder (+ xi_use.hpp: use().push, warn_once_)
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -78,29 +100,61 @@
 
 namespace xi::step_detail {
 
-struct Site {                      // one per XI_STEP expansion (static constexpr)
-    const char* name;
-    const char* file;
-    int         line;
+constexpr int kMaxSites = 1024;    // distinct XI_STEP sites tracked per script DLL
+
+// One per XI_STEP expansion: a constant-initialised (constinit) function-local
+// static, so the marker pays no static-init guard.
+struct Site {
+    const char*               name;
+    const char*               file;
+    int                       line;
+    std::atomic<int>          idx{-1};      // script-wide slot, assigned on first execution
+    std::atomic<bool>         warned{false};// unattributed-marker warning already logged
+    constexpr Site(const char* n, const char* f, int l) noexcept : name(n), file(f), line(l) {}
 };
 
-constexpr int kMaxSites = 256;     // distinct sites tracked per run
+// slot → site (written once per slot, before the slot index is published).
+inline std::atomic<int> g_next_slot{0};
+inline Site*            g_slots[kMaxSites] = {};
 
 // Per-run state. Trivially constructible + destructible on purpose: a
 // thread_local with a non-trivial destructor in a script DLL registers a TLS
 // callback that outlives a hot-reload FreeLibrary. Zero-initialised.
 struct RunState {
-    const Site* cur;               // the open step (nullptr before the first marker)
-    const Site* ng_site;           // current step when the verdict first went NG
-    const Site* exc_site;          // current step when an exception escaped
-    int         n;                 // used slots in sites[]
+    Site*       cur;               // the open step (nullptr before the first marker)
+    Site*       last_site;         // open step at the last attributable xi::result
+    Site*       exc_site;          // open step when an exception escaped
+    const void* ctx;               // the run context (worker verdict correlation)
+    const int*  depth;             // &this thread's xi::parallel_for depth (no 2nd TLS lookup)
+    uint64_t    arm_seq;           // result sequence at arm time
+    uint64_t    last_seq;          // sequence of the last attributable xi::result
+    int         last_code;
+    int         n;                 // used entries of order[]
+    uint32_t    gen;               // this run's stamp for seen[]
     bool        armed;
-    bool        ng_set;
+    bool        has_result;
     bool        trunc;
-    const Site* sites[kMaxSites];  // executed sites (consecutive repeats collapsed)
+    uint32_t    seen[kMaxSites];   // seen[slot] == gen ⇔ slot already in order[]
+    uint16_t    order[kMaxSites];  // executed slots, first-execution order
 };
 
 inline thread_local RunState t_state{};
+
+// ---- verdict correlation for xi::result calls we cannot attribute ----------
+// A global sequence orders every xi::result call; an unattributable call (worker
+// / parallel region) records its sequence under its run context so the run's
+// flush can tell whether the LAST write came from parallel code. Hash-slotted;
+// a collision between concurrently running inspects can only lose that signal.
+inline std::atomic<uint64_t> g_result_seq{0};
+struct WorkerResult {
+    std::atomic<const void*> ctx{nullptr};
+    std::atomic<uint64_t>    seq{0};
+};
+inline WorkerResult g_worker_result[64];
+inline WorkerResult& worker_slot_(const void* ctx) {
+    auto h = reinterpret_cast<uintptr_t>(ctx);
+    return g_worker_result[(h >> 4 ^ h >> 10) & 63];
+}
 
 inline const xi_host_api* host_() {
     return reinterpret_cast<const xi_host_api*>(g_use_host_api_);
@@ -113,93 +167,141 @@ inline const char* basename_(const char* f) {
     return b;
 }
 
-// Dedupe sites[0..n) in place, keeping first-occurrence order. O(n·unique).
-inline int compact_(RunState& st) {
-    int u = 0;
-    for (int i = 0; i < st.n; ++i) {
-        const Site* s = st.sites[i];
-        bool seen = false;
-        for (int j = 0; j < u; ++j) if (st.sites[j] == s) { seen = true; break; }
-        if (!seen) st.sites[u++] = s;
-    }
-    st.n = u;
-    return u;
+// Inside parallel code? Armed-path form: the parallel_for depth is read through
+// the pointer cached at arm time (same thread), so a marker costs one TLS lookup.
+inline bool in_parallel_(const RunState& st) noexcept {
+    if (*st.depth > 0) return true;
+#ifdef _OPENMP
+    return omp_in_parallel() != 0;   // raw `#pragma omp parallel` on this thread
+#else
+    return false;
+#endif
 }
 
-inline void warn_unarmed_(const Site* s) {
-    char key[64];
-    std::snprintf(key, sizeof key, "%p", (const void*)s);
-    warn_once_(host_(), "xi_step_unarmed/", key, [&]() -> std::string {
-        return std::string("XI_STEP(\"") + s->name + "\") at " + basename_(s->file) +
-               ":" + std::to_string(s->line) +
-               " ran outside an XI_STEP_RUN() run — marker ignored (add XI_STEP_RUN(); "
-               "as the entry's first line; markers on xi::async / parallel_for "
-               "workers are not supported in phase 1)";
-    });
+// Cold: once per site per DLL.
+inline void warn_unattributed_(Site* s, bool armed) noexcept {
+    if (s->warned.exchange(true, std::memory_order_relaxed)) return;
+    try {
+        char key[64];
+        std::snprintf(key, sizeof key, "%p", (const void*)s);
+        warn_once_(host_(), "xi_step_unattributed/", key, [&]() -> std::string {
+            return std::string("XI_STEP(\"") + s->name + "\") at " + basename_(s->file) +
+                   ":" + std::to_string(s->line) +
+                   (armed ? " ran inside parallel code (xi::parallel_for / OpenMP region) — "
+                            "not attributed (it neither opens a step nor moves the open one)"
+                          : " ran outside an XI_STEP_RUN() run — marker ignored (add "
+                            "XI_STEP_RUN(); as the entry's first line; markers on xi::async "
+                            "/ worker threads are not supported in phase 1)");
+        });
+    } catch (...) {}
 }
 
-// The marker. Hot path: one TLS access, two stores, one compare.
-inline void mark(const Site* s) noexcept {
+// Cold: once per site per DLL. Returns the slot (kMaxSites ⇒ beyond the table).
+inline int assign_slot_(Site* s) noexcept {
+    int cur = s->idx.load(std::memory_order_acquire);
+    if (cur >= 0) return cur;
+    int i = g_next_slot.fetch_add(1, std::memory_order_relaxed);
+    if (i >= kMaxSites) i = kMaxSites;
+    else g_slots[i] = s;
+    int expected = -1;
+    if (!s->idx.compare_exchange_strong(expected, i, std::memory_order_acq_rel))
+        return expected;            // another thread won; our slot (if any) stays unused
+    return i;
+}
+
+// The marker. Armed hot path: one TLS access, one load of the cached
+// parallel_for depth (+ omp_in_parallel() when built with /openmp), one acquire
+// load (plain on x86), one compare, ≤ 3 stores. Unarmed after the first warning:
+// one branch + one relaxed load.
+inline void mark(Site* s) noexcept {
     RunState& st = t_state;
-    if (!st.armed) { try { warn_unarmed_(s); } catch (...) {} return; }
+    if (!st.armed) [[unlikely]] {
+        if (!s->warned.load(std::memory_order_relaxed)) warn_unattributed_(s, false);
+        return;
+    }
+    if (in_parallel_(st)) [[unlikely]] {
+        if (!s->warned.load(std::memory_order_relaxed)) warn_unattributed_(s, true);
+        return;
+    }
+    int i = s->idx.load(std::memory_order_acquire);
+    if (i < 0) [[unlikely]] i = assign_slot_(s);
     st.cur = s;
-    int n = st.n;
-    if (n && st.sites[n - 1] == s) return;           // same site again (loop)
-    if (n == kMaxSites) {
-        n = compact_(st);
-        if (n == kMaxSites) { st.trunc = true; return; }  // >kMaxSites distinct sites
+    if (i >= kMaxSites) [[unlikely]] { st.trunc = true; return; }
+    if (st.seen[i] != st.gen) {
+        st.seen[i] = st.gen;
+        st.order[st.n++] = (uint16_t)i;
     }
-    st.sites[n] = s;
-    st.n = n + 1;
 }
 
-// xi::result observer (installed below): attribute the FIRST NG of the run.
+// xi::result observer (installed below). Tracks the host's last-write-wins
+// verdict: the open step at the LAST attributable write; an unattributable
+// write (parallel code / worker thread) is recorded under its run context.
 inline void on_result(int code) noexcept {
-    if (code >= 0) return;
+    uint64_t seq = g_result_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     RunState& st = t_state;
-    if (!st.armed || st.ng_set) return;
-    st.ng_set  = true;
-    st.ng_site = st.cur;
+    if (st.armed && !in_parallel_(st)) {
+        st.has_result = true;
+        st.last_code  = code;
+        st.last_site  = st.cur;
+        st.last_seq   = seq;
+        return;
+    }
+    const void* ctx = ::xi::detail::run_ctx_get();
+    if (!ctx) return;
+    WorkerResult& w = worker_slot_(ctx);
+    w.seq.store(seq, std::memory_order_relaxed);
+    w.ctx.store(ctx, std::memory_order_release);
 }
 
 // Installed at script-DLL load; odr-used by RunGuard so the install is
 // guaranteed to have happened before the first armed run.
 inline const bool hook_installed_ = (::xi::g_result_hook_ = &on_result, true);
 
-// Build the compact trace JSON for the run in `st`.
-inline std::string build_json(RunState& st, long long run, bool threw) {
-    compact_(st);
-    // ng / exception sites that were dropped by truncation still get reported.
-    auto ensure = [&](const Site* s) {
-        if (!s) return;
-        for (int i = 0; i < st.n; ++i) if (st.sites[i] == s) return;
-        if (st.n < kMaxSites) st.sites[st.n++] = s;
-        else st.sites[kMaxSites - 1] = s;
-    };
-    ensure(st.ng_site);
-    ensure(st.exc_site);
+// The step coloured NG for the run in `st` (nullptr ⇒ none).
+inline Site* ng_site_(const RunState& st) {
+    WorkerResult& w = worker_slot_(st.ctx);
+    if (st.ctx && w.ctx.load(std::memory_order_acquire) == st.ctx) {
+        uint64_t ws = w.seq.load(std::memory_order_relaxed);
+        if (ws > st.arm_seq && ws > st.last_seq) return nullptr;   // last write was parallel code
+    }
+    if (!st.has_result) return nullptr;
+    if (st.last_code >= 0 || st.last_code <= ::xi::kResultSystemBand) return nullptr;
+    return st.last_site;
+}
 
+// Build the compact trace JSON for the run in `st`.
+inline std::string build_json(const RunState& st, long long run, bool threw) {
+    Site* ng = ng_site_(st);
     std::string j;
-    j.reserve(64 + (size_t)st.n * 64);
+    j.reserve(64 + (size_t)st.n * 96);
     j += "{\"v\":1,\"run\":";
     j += std::to_string(run);
     if (threw)    j += ",\"x\":1";
     if (st.trunc) j += ",\"trunc\":1";
     j += ",\"steps\":[";
-    for (int i = 0; i < st.n; ++i) {
-        const Site* s = st.sites[i];
-        if (i) j += ',';
+    bool first = true, ng_listed = false, exc_listed = false;
+    auto emit = [&](const Site* s) {
+        if (!first) j += ',';
+        first = false;
         j += "{\"p\":";
         json_escape_into(j, s->name);
         j += ",\"f\":";
-        json_escape_into(j, basename_(s->file));
+        json_escape_into(j, s->file);
         j += ",\"l\":";
         j += std::to_string(s->line);
-        bool ng = (s == st.ng_site) || (s == st.exc_site);
-        j += ng ? ",\"s\":\"ng\"" : ",\"s\":\"ok\"";
+        j += (s == ng || s == st.exc_site) ? ",\"s\":\"ng\"" : ",\"s\":\"ok\"";
         if (s == st.exc_site) j += ",\"x\":1";
         j += '}';
+    };
+    for (int k = 0; k < st.n; ++k) {
+        const Site* s = g_slots[st.order[k]];
+        if (s == ng) ng_listed = true;
+        if (s == st.exc_site) exc_listed = true;
+        emit(s);
     }
+    // NG / exception sites beyond the slot table are always reported.
+    if (ng && !ng_listed) emit(ng);
+    if (st.exc_site && !exc_listed && st.exc_site != ng) emit(st.exc_site);
     j += "]}";
     return j;
 }
@@ -225,7 +327,7 @@ inline bool push_trace_(const std::string& json, long long run) {
     return sink.push(p);                             // miss → warned once by use()
 }
 
-inline void finish_(RunState& st, bool threw) {
+inline void finish_(const RunState& st, bool threw) {
     long long run = ::xi::run_id();
     std::string json = build_json(st, run, threw);
     Pending& pd = pending_();
@@ -255,19 +357,29 @@ public:
     RunGuard() noexcept : exc_(std::uncaught_exceptions()) {
         (void)hook_installed_;
         RunState& st = t_state;
-        if (st.armed) {                              // nested: the outer guard owns the run
+        if (st.armed || ::xi::in_parallel_region()) {   // nested / parallel: inert
             inert_ = true;
             try {
                 warn_once_(host_(), "xi_step_nested/", "", []() -> std::string {
-                    return "XI_STEP_RUN() inside an already-armed run (nested call) — "
-                           "ignored; put XI_STEP_RUN() only on the entry's first line";
+                    return "XI_STEP_RUN() inside an already-armed run (nested call) or "
+                           "inside parallel code — ignored; put XI_STEP_RUN() only on the "
+                           "entry's first line";
                 });
             } catch (...) {}
             return;
         }
-        st.cur = st.ng_site = st.exc_site = nullptr;
+        if (++st.gen == 0) {                         // stamp wrapped: clear and restart
+            std::memset(st.seen, 0, sizeof st.seen);
+            st.gen = 1;
+        }
+        st.cur = st.last_site = st.exc_site = nullptr;
+        st.ctx = ::xi::detail::run_ctx_get();
+        st.depth = &::xi::detail::t_parallel_for_depth;
+        st.arm_seq = g_result_seq.load(std::memory_order_relaxed);
+        st.last_seq = 0;
+        st.last_code = 0;
         st.n = 0;
-        st.ng_set = st.trunc = false;
+        st.has_result = st.trunc = false;
         st.armed = true;
     }
     ~RunGuard() {
@@ -296,7 +408,7 @@ private:
 // non-literal (or a u8"" literal) a compile error.
 #define XI_STEP(name)                                                          \
     do {                                                                       \
-        static constexpr ::xi::step_detail::Site xi_step_site_{"" name,       \
+        static constinit ::xi::step_detail::Site xi_step_site_{"" name,       \
                                                   __FILE__, __LINE__};         \
         ::xi::step_detail::mark(&xi_step_site_);                               \
     } while (0)

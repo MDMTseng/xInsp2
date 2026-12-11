@@ -10,18 +10,24 @@ frames with qa/lib/xex1.py.
 Asserts:
   1. OK run: acquire/measure/helper/judge all "ok", in execution order; the
      untaken-branch marker "fallback" is ABSENT; "helper" is attributed to the
-     #included header (f=inspect_steps.hpp, l=9); $seq == trace.run == run_id.
-  2. NG run: the step current at xi::ng ("measure") is "ng", the rest "ok";
-     run_result code -2.
+     #included header (f = full path of inspect_steps.hpp, l=9); $seq ==
+     trace.run == run_id.
+  2. NG run: the step current at the run's LAST verdict write (xi::ng in
+     "measure") is "ng", the rest "ok"; run_result code -2. NG-then-OK run: no
+     red step (the host's last-write-wins verdict is OK).
   3. THROW run: run_result is the framework crash code (XI_SYS_CRASHED); no
      trace is delivered for it in that run (the host drops a crashed run's
      staged pushes); the NEXT run delivers it first: $seq = the crashed run id,
      "x":1, "explode" = ng + x, earlier steps ok.
   4. BENCH run: the in-script marker cost (ns/marker, reported in the verdict
      message) is printed and must stay under a generous 200 ns ceiling.
-  5. PARALLEL (dispatch_threads=4, `start` at a high fps, overlapping runs):
-     every trace's NG step matches run_id % 3 of ITS OWN $seq — per-run state
-     never leaks across concurrently running inspects.
+  5. PARALLEL_FOR (serial here — no /openmp — so the body runs on the inspect
+     thread itself; the OpenMP multi-thread path is the ctest xi_step): markers and NG inside the body are never
+     attributed — "pf_body" absent; a body NG as the run's last write leaves no
+     red step; an NG after the region lands on the enclosing "pf_outer".
+  6. PARALLEL (dispatch_threads=4, `start` at a high fps, overlapping runs, each
+     run doing a parallel_for): every trace's NG step matches run_id % 3 of ITS
+     OWN $seq and the body marker never shows — per-run state never leaks.
 
 Writes the first OK-run frame's raw bytes to qa/qa_steps/last_xi_steps_frame.bin
 (.gitignored scratch) when XI_STEPS_DUMP_FRAME is set — that is how the
@@ -134,13 +140,13 @@ def main() -> int:
 
         # ---- sequential cases k = 0..4 --------------------------------------
         rids = []
-        for k in range(5):
+        for k in range(8):
             rid = c.call("run", {})["run_id"]
             rids.append(rid)
             col.wait(lambda: rid in col.results)
             if k != 2:   # a crashed run delivers no trace of its own
                 col.wait(lambda: rid in col.traces)
-        ok_rid, ng_rid, x_rid, after_rid, bench_rid = rids
+        ok_rid, ng_rid, x_rid, after_rid, bench_rid, pf_rid, pfng_rid, ngok_rid = rids
         print("run ids:", rids)
         for rid in rids:
             print(f"  run {rid}: code={col.results.get(rid, {}).get('code')} "
@@ -160,9 +166,10 @@ def main() -> int:
             if "fallback" in st:
                 fails.append("1: untaken-branch marker 'fallback' present (must be absent)")
             h = st.get("helper") or {}
-            if h.get("f") != "inspect_steps.hpp" or h.get("l") != 9:
-                fails.append(f"1: helper marker attribution {h} (want inspect_steps.hpp:9)")
-            if st.get("acquire", {}).get("f") != "inspect.cpp":
+            same = lambda a, b: os.path.normcase(os.path.abspath(a or "")) == os.path.normcase(str(b))
+            if not same(h.get("f"), ROOT / "inspect_steps.hpp") or h.get("l") != 9:
+                fails.append(f"1: helper marker attribution {h} (want <project>/inspect_steps.hpp:9)")
+            if not same(st.get("acquire", {}).get("f"), ROOT / "inspect.cpp"):
                 fails.append(f"1: acquire file {st.get('acquire')}")
             if tr.get("run") != ok_rid:
                 fails.append(f"1: trace.run {tr.get('run')} != run_id {ok_rid}")
@@ -181,6 +188,12 @@ def main() -> int:
                 fails.append(f"2: statuses {got} != {want}")
         if col.results.get(ng_rid, {}).get("code") != -2:
             fails.append(f"2: NG run_result code {col.results.get(ng_rid, {}).get('code')} != -2")
+
+        tr = col.traces.get(ngok_rid)
+        if not tr or any(s["s"] != "ok" for s in tr["steps"]):
+            fails.append(f"2: NG-then-OK run must have no red step: {tr}")
+        if col.results.get(ngok_rid, {}).get("code") != 1:
+            fails.append(f"2: NG-then-OK run_result code {col.results.get(ngok_rid, {}).get('code')} != 1")
 
         # 3. THROW run (carried to the next run)
         if col.results.get(x_rid, {}).get("code") != XI_SYS_CRASHED:
@@ -211,7 +224,18 @@ def main() -> int:
         elif ns > 200:
             fails.append(f"4: marker cost {ns:.1f} ns > 200 ns ceiling")
 
-        # 5. PARALLEL
+        # 5. PARALLEL_FOR
+        tr = col.traces.get(pf_rid) or {}
+        got = {k: v["s"] for k, v in steps_of(tr).items()}
+        if got != {"pf_outer": "ok"} or col.results.get(pf_rid, {}).get("code") != -4:
+            fails.append(f"5: body-NG run: steps {got} code {col.results.get(pf_rid, {}).get('code')} "
+                         "(want only pf_outer ok, code -4)")
+        tr = col.traces.get(pfng_rid) or {}
+        got = {k: v["s"] for k, v in steps_of(tr).items()}
+        if got != {"pf_outer": "ng"} or col.results.get(pfng_rid, {}).get("code") != -6:
+            fails.append(f"5: NG-after-region run: steps {got} (want pf_outer ng, code -6)")
+
+        # 6. PARALLEL
         before = set(col.traces)
         c.call("start", {"fps": 400})
         time.sleep(3.0)
@@ -227,11 +251,11 @@ def main() -> int:
             want = {n: ("ng" if n == want_ng else "ok") for n in ("p_first", "p_second", "p_third")}
             if got != want or tr.get("run") != seq:
                 bad.append((seq, got))
-        print(f"parallel: {len(par)} traces, {len(bad)} mismatched")
+        print(f"parallel (dispatch x4 + parallel_for): {len(par)} traces, {len(bad)} mismatched")
         if len(par) < 40:
-            fails.append(f"5: too few parallel-phase traces ({len(par)})")
+            fails.append(f"6: too few parallel-phase traces ({len(par)})")
         if bad:
-            fails.append(f"5: {len(bad)} traces with wrong attribution, e.g. {bad[:3]}")
+            fails.append(f"6: {len(bad)} traces with wrong attribution, e.g. {bad[:3]}")
 
         c.call("close_project")
         c.close()
@@ -249,7 +273,7 @@ def main() -> int:
         print("VERDICT: FAIL: xi.steps step-map trace e2e")
         return 1
     print("VERDICT: PASS: xi.steps traces: statuses, not-run absence, NG + exception attribution, "
-          "parallel isolation")
+          "parallel_for non-attribution, parallel isolation")
     return 0
 
 

@@ -3,13 +3,24 @@
 // Sequential cases (cmd:run, one at a time; k = call count):
 //   k=0  OK      acquire, measure, helper (header), judge -> all "ok"; the
 //                "fallback" marker sits in an untaken branch -> absent
-//   k=1  NG      xi::ng(2) inside "measure" -> measure "ng", others "ok"
+//   k=1  NG      xi::ng(2) inside "measure" is the run's last verdict write
+//                -> measure "ng", others "ok"
 //   k=2  THROW   throws inside "explode" -> run_result XI_SYS_CRASHED; the
 //                trace is carried to the next run ("x":1, explode "ng")
 //   k=3  OK      flushes the carried crash trace first, then its own
 //   k=4  BENCH   times 1,000,000 markers in-script; ns/marker in the verdict msg
-// Then (k>=5) PARALLEL: driven by `start` on 4 dispatch threads; the NG step is
-// chosen by run_id % 3 so the driver can check every trace against its own $seq.
+//   k=5  PF      xi::parallel_for whose body has a marker and sets NG on item 0
+//                as the run's LAST write -> "pf_body" absent, no red step. This
+//                project builds without /openmp, so the body runs serially ON
+//                THIS (inspect) thread — the strictest case: still not
+//                attributed. The multi-threaded OpenMP path is covered by the
+//                /openmp-built ctest xi_step.
+//   k=6  PF+NG   same body, then xi::ng after the region -> "pf_outer" red
+//   k=7  NG->OK  xi::ng in "measure", then xi::ok in "judge" -> no red (the
+//                host's last-write-wins verdict is OK)
+// Then (k>=8) PARALLEL: driven by `start` on 4 dispatch threads, each run doing a
+// parallel_for; the NG step is chosen by run_id % 3 so the driver can check every
+// trace against its own $seq.
 #include <xi/xi.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_result.hpp>
@@ -36,14 +47,27 @@ static void bench_markers() {
     xi::ok(1, "ns_per_marker=" + std::to_string(ns));
 }
 
+static void pf_case(bool ng_after) {
+    XI_STEP("pf_outer");
+    xi::parallel_for(32, [](int i) {
+        XI_STEP("pf_body");                         // parallel code: never attributed
+        if (i == 0) xi::ng(4, "pf body");
+    });
+    if (ng_after) xi::ng(6, "after the region");
+}
+
 XI_INSPECT_ENTRY(t, frame) {
     XI_STEP_RUN();
     (void)t; (void)frame;
     int k = g_calls.fetch_add(1);
 
-    if (k >= 5) {                                   // PARALLEL phase
+    if (k >= 8) {                                   // PARALLEL phase
         long long r = xi::run_id();
         XI_STEP("p_first");
+        xi::parallel_for(8, [r](int i) {
+            XI_STEP("p_body");
+            if (r % 2 == 0 && i == 3) xi::ng(9, "body");
+        });
         if (r % 3 == 0) xi::ng(1, "p_first");
         std::this_thread::sleep_for(std::chrono::microseconds(200 + (r % 7) * 300));
         XI_STEP("p_second");
@@ -52,6 +76,7 @@ XI_INSPECT_ENTRY(t, frame) {
         if (r % 3 == 2) xi::ng(1, "p_third");
         return;
     }
+    if (k == 5 || k == 6) { pf_case(k == 6); return; }
 
     XI_STEP("acquire");
     if (k == 4) { XI_STEP("bench"); bench_markers(); return; }
@@ -59,7 +84,7 @@ XI_INSPECT_ENTRY(t, frame) {
         XI_STEP("fallback");                        // never runs -> grey
     }
     XI_STEP("measure");
-    if (k == 1) xi::ng(2, "too wide");
+    if (k == 1 || k == 7) xi::ng(2, "too wide");
     if (k == 2) {
         XI_STEP("explode");
         throw std::runtime_error("deliberate step fault");
