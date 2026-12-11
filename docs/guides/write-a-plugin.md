@@ -247,13 +247,21 @@ here gets erased on the next save.
 
 ### 4. Iterate
 
-There is **no DLL file-watcher**: rebuilding a standalone DLL out-of-band does
-not hot-reload it (and while the backend holds it loaded, Windows locks the file,
-so the link step usually fails). The supported loop is to mark the plugin
-`"build": "cmake"` in its `plugin.json` and run **xInsp2: Rebuild Plugins** (WS
-`cmd:rebuild_plugins`), which unloads → builds → reloads host-side — see
-[External libraries & CUDA](#external-libraries--cuda-cmake-plugins) below. Plugins are trusted and
-load straight through — no certification step.
+Nothing watches a standalone plugin's DLL: rebuilding it by hand does **not**
+hot-reload it. While the backend has it loaded, Windows locks the DLL, so your
+`cmake --build` cannot even overwrite it. `rescan_plugins` also leaves
+already-loaded DLLs alone. Pick one of these loops instead:
+
+- **Recommended:** set `"build": "cmake"` in the plugin's `plugin.json` and run
+  **xInsp2: Rebuild Plugins** (WS `rebuild_plugins`). It unloads the plugin, runs
+  your CMake build and loads the new DLL
+  ([below](#the-build--reload-loop--xinsp2-rebuild-plugins)).
+- Set `"compile": true` on its `plugins` entry to get the in-project
+  `cl.exe` Save → recompile loop (see `plugin_dirs` above).
+- Close the project (which unloads its plugins) or restart the backend, rebuild,
+  then reopen.
+
+Plugins are trusted and load straight through — there is no certification step.
 
 ---
 
