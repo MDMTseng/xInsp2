@@ -113,14 +113,13 @@ one ref per entry** rather than force-freeing — an image a cache pack still ho
 holder; the static-teardown `g_image_pool_alive` guard means even a pack
 destroyed after the pool is gone releases safely.
 
-The PackRegistry keeps the matching owner-tagged ref ledger
-(`PackRegistry::release_all_for`): a pack-retaining plugin that forgets to
-release on destroy has its outstanding refs reclaimed by the adapter dtor /
-script unload, with a "swept N leaked pack ref(s)" diagnostic. Releasing on
-teardown is still the plugin's job (a swept ref is a reported bug); cache does it
-in `~BufferReplay`, so its sweep count is 0. The `replay_timed` worker takes its
-own owner-neutral refs and the exchange thread releases its owner-tagged bridge
-refs, so the ledger stays symmetric. The regression test lives in
+The PackRegistry does **not** sweep a consumer's retained refs:
+`PackRegistry::release_all_for` reclaims only a creator's leaked seal ref
+(`backend/include/xi/xi_pack_abi.hpp:57-70`); every `retain` is an untracked
+++rc. A pack-retaining plugin that forgets to release leaks until process exit
+(diagnosed via `live_frames()` / the teardown count), so cache releases every
+ring entry in `~BufferReplay`, and the `replay_timed` worker releases the refs it
+took. The regression test lives in
 `backend/tests/test_pack_door.cpp` (owner-sweep section).
 
 ## Tests

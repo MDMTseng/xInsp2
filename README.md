@@ -360,16 +360,18 @@ See [`docs/guides/build-and-run.md`](docs/guides/build-and-run.md) for step-by-s
 ### Build
 
 ```bash
-# Backend + runner
+# Run from a vcvars64 / "x64 Native Tools" shell (Ninja does not find MSVC on
+# its own). Don't reuse a dir configured with -A x64: tools/gate.py wipes it on
+# the generator switch (see CONTRIBUTING.md).
 # Backend + FE supervisor + runner + C++ tests (OpenCV required; add
 # -DXINSP2_HAS_IPP=ON to opt into IPP)
-cmake -S backend -B backend/build -A x64
+cmake -S backend -B backend/build -G "Ninja Multi-Config"
 cmake --build backend/build --config Release
 
 # Shipped plugins (mock_camera, blob_analysis, imgcodec, expose, …).
 # libjpeg-turbo is detected here (imgcodec owns JPEG encode); force with
 # -DXINSP2_HAS_TURBOJPEG=ON/OFF.
-cmake -S toolbox -B toolbox/build -A x64
+cmake -S toolbox -B toolbox/build -G "Ninja Multi-Config"
 cmake --build toolbox/build --config Release
 
 # VS Code extension

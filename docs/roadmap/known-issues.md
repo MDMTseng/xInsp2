@@ -289,10 +289,10 @@ line re-verified at the pickup-2026-12 integration. Correctness first.
 **Stale config**
 
 - `trigger_policy` block in 12 `qa/*/project.json` + 6 `toolbox/*/example/project.json` (host ignores it: `xi_pm_project.hpp:442-444`).
-- Legacy `void xi_inspect_entry(int)` in 31 `qa/` files (23 `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
-- Deprecated `instance.json` `"isolation"` key in 49 files across 30 qa/toolbox projects.
+- Legacy `void xi_inspect_entry(int)` in 29 `qa/` `.cpp` files (22 of them `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
+- Deprecated `instance.json` `"isolation"` key in 52 `instance.json` files across 30 qa/toolbox projects.
 - `@1` image adapter (`add_image` / `builder_add_image` / `adopt_image`) in 9 qa dirs + 7 toolbox examples, plus `toolbox/mock_camera/mock_camera.cpp:285` and `toolbox/ui_egress/ui_egress.cpp:408`.
-- 39 `qa/` test dirs have no `README.md` (list: `for d in qa/*/; do [ -f $d/README.md ] || echo $d; done`).
+- 41 `qa/` test dirs have no `README.md` (list: `for d in qa/*/; do [ -f $d/README.md ] || echo $d; done`).
 
 **Stale comments**
 

@@ -293,7 +293,7 @@ void run_loop() {
 
     // Zero-copy frame: mint a headed `xi/image` blob, paint (or DMA) straight
     // into its payload, then adopt it into the pack — no pixel memcpy.
-    xi::mp::Bytes desc = xi::make_image_desc(W, H, channels);
+    xi::mp::Bytes desc = xi::make_image_desc(W, H, channels);   // <xi/xi_image_blob_mint.hpp>
     void* px = nullptr;
     xi_image_handle bh = f.blob_mint(desc.data(), (int32_t)desc.size(),
                                      (int64_t)W * H * channels, &px);
@@ -674,9 +674,11 @@ transfer between machines, so keep the two suites separate.
   need to wait (hardware, network), do it on your own worker thread (a
   source plugin's `xi::spawn_worker` capture thread that calls `emit()`)
 - **Sharing images can be free**: images live in the host pool as `xi/image`
-  blobs and cross the pack by refcount — `blob_mint` + `adopt_blob` (or
-  re-adopting a handle from `in.blob(...)`) copies no pixel bytes. The
-  `image()` / `adopt_image()` adders copy
+  blobs and cross the pack by refcount — `blob_mint` + `adopt_blob` copies
+  no pixel bytes. (Forwarding an *input* blob is not zero-copy today:
+  `PackIn::blob()` exposes no pool handle, so a pass-through copies via
+  `out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)` — see
+  known-issues "API gap".) The `image()` / `adopt_image()` adders copy
 - **Raw host handles** (rare): if you need RAII over an
   `xi_image_handle` — e.g. passing a frame between plugins without
   decoding it — use the `HostImage` factories from `xi_abi.hpp`:

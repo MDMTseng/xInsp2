@@ -641,9 +641,10 @@ no longer reads as a clean line).
 
 `crash_leaked_docs_lifetime` was **removed at THE CUT (v12)** together with the
 Record yyjson-doc plane (DocRegistry deleted) — there is no host-owned metadata
-doc left to leak on a caught `process()` crash. Pack ownership after a crash is
-handled by the PackRegistry owner sweep (`service_cmd_observability.cpp`,
-`cmd_dispatch_stats_`). See [`internals/pack-plane.md`](../internals/pack-plane.md).
+doc left to leak on a caught `process()` crash. The pack plane's owner sweep is
+`PackRegistry::release_all_for` (`backend/include/xi/xi_pack_abi.hpp:193`); it
+reclaims only a creator's leaked seal ref, never a consumer's retained ref (that
+is a diagnosed leak). See [`internals/pack-plane.md`](../internals/pack-plane.md).
 
 ### `metrics`
 `args: {}` → `data: { ... }`. Minimal observability snapshot: monotonic
