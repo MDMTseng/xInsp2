@@ -641,7 +641,7 @@ is how that accumulation becomes visible: it ticks once per such crash. The leak
 bounded in practice by the `on_fault` quarantine (a repeatedly-faulting instance
 escalates to `refuse` and stops being entered), and the design is documented in
 `docs/internals/data-layer.md`. The class is dissolved entirely by the v3 all-msgpack
-pack plane (`docs/new_gen/07`), which removes the shared-doc handshake this leak
+pack plane (`docs/new_gen/07-uniform-keyed-buffer-plane.md`), which removes the shared-doc handshake this leak
 protects. Until then, the counter is the operator's signal to distinguish "one crash
 ever" from "leaking every N frames".
 
@@ -1100,7 +1100,7 @@ that feed the script compile: `"include_dirs"` (extra `cl /I` paths) and
 project folder. The matching dependency DLL is found at runtime because the
 backend adds the project folder to the process DLL search path. See
 [`guides/write-a-script.md`](../guides/write-a-script.md) → "Using an external
-library / DLL" and [`examples/script_external_dll`](../../examples/script_external_dll).
+library / DLL".
 
 **Working-copy mode.** `open_project` accepts `"working_copy": true`: the
 backend then operates on a `<project>/.xinsp_work` scratch copy (resume if

@@ -874,9 +874,7 @@ the wrong version. (A dependency you load yourself **by absolute path** keys on
 the full path and does *not* clash.) Fix: give static deps distinct file names
 (and link each plugin against its own name), static-link, or pin a shared
 version. Same-name side-by-side versioning of a static import would need process
-isolation, which xInsp2 doesn't provide. `examples/dll_version_clash/` is a
-runnable demo of all three cases (full-path load, by-name clash, distinct-name
-fix).
+isolation, which xInsp2 doesn't provide.
 
 **My plugin won't load.** Check:
 1. Backend stderr — usually says exactly which symbol failed to
@@ -921,7 +919,8 @@ HTML. Tag each control with the **canonical name** instead:
 
 Keep your `id`s — `data-param`/`data-action` sit alongside them and don't change
 your own JS. The new-plugin scaffolds (`sdk/templates/{medium,expert}`) already
-emit these; `examples/circle_counting/plugins/region_counter` is a worked example.
+emit these; `qa/qa_local_auto/plugins/local_image_source/ui/index.html` is a
+small worked example.
 
 #### Why
 

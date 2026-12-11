@@ -446,7 +446,8 @@ This is the same script that produced the file on the Releases page.
 - **Multi-source correlation** (e.g. a synced stereo pair) is plugin
   composition, not a bus policy: a **gathering plugin** subscribes to the
   sources, combines their frames into one pack, and emits that. See
-  `examples/stereo_sync/`.
+  `toolbox/synced_stereo/` (runnable project: `toolbox/synced_stereo/example/`)
+  and the `qa/qa_pack_stereo/` regression.
 
 ### Recording & replay
 
@@ -456,7 +457,7 @@ This is the same script that produced the file on the Releases page.
   byte-lossless record → save → replay loop for regression tests and
   off-line tuning (`qa/qa_pack_record_replay/`). The `cache` plugin
   is the in-RAM variant — capture live frames, re-inspect on a hot param
-  change. See `examples/buffer_replay_demo/`.
+  change. See `toolbox/cache/example/`.
 
 ### Deployment
 

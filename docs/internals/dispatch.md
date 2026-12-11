@@ -64,9 +64,8 @@ Record/replay is **not** a host facility either. A buffer-replay plugin captures
 packs (via its `process()`) into a ring and re-emits them with `emit()` on
 demand — that's the HDevelop-style "tune a Param, re-inspect the same frame"
 loop. Because a sealed pack is immutable, the re-emit is **byte-lossless**. See
-`examples/buffer_replay_demo` — its `inspect.cpp` drives the `cache` reference
-plugin (instance `buffer`) as the replay ring, with `pulse_src` as the live
-source.
+`toolbox/cache/example/` — its `inspect.cpp` drives the `cache` reference
+plugin (instance `buffer`) as the replay ring, with `cam` as the live source.
 
 ### Headless injection
 
