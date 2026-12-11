@@ -1,30 +1,45 @@
-// ws_openmp.test.mjs — opt-in OpenMP for the script path.
+// ws_openmp.test.mjs ??opt-in OpenMP for the script path.
 //
-// A project.json with "openmp": true makes the script compile with /openmp, so
-// `#pragma omp` actually parallelizes. We prove the flag took effect three ways:
-//   - the script #includes <omp.h> and calls omp_get_max_threads() — that only
-//     LINKS when /openmp is passed (vcomp140.dll), so a successful compile is
-//     itself proof;
-//   - the `_OPENMP` macro is defined only under /openmp;
-//   - a parallel-for reduction returns the correct sum.
+// A project.json with "openmp_max_threads": N makes the script compile with
+// /openmp. Regression guard for the loader-lock deadlock: the B2 pool warmup
+// (a `#pragma omp parallel`) used to run from a namespace-scope initializer in
+// xi_script_support.hpp, i.e. inside DllMain under the loader lock. vcomp
+// workers need that lock for DLL_THREAD_ATTACH, so with a cap >= 2 the master
+// waited at the join barrier forever and compile_and_load never replied. The
+// warmup is now the optional export xi_script_omp_warmup, called by the host
+// after LoadLibraryExA returns.
+//
+// We prove: compile_and_load with cap 4 REPLIES (bounded wait, not a hang) and
+// a run executes the OpenMP script correctly. The script reports through
+// xi::status() (retained status map, read back via cmd:status):
+//   - `_OPENMP` is defined only under /openmp, and omp_get_max_threads() only
+//     LINKS under /openmp (vcomp140.dll), so a successful compile is proof;
+//   - an xi::parallel_for reduction returns the correct sum.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { withBackend } from './helpers/client.mjs';
 
 const slash = (s) => s.split('\\').join('/');
 
 const CAP = 4;
+// Generous for a cold /openmp + OpenCV-PCH compile; a deadlocked load never replies.
+const COMPILE_REPLY_MS = 150000;
+
 const PROJECT_JSON = JSON.stringify({
     name: 'omp_probe', script: 'inspect.cpp', params: [], instances: [], openmp_max_threads: CAP,
 }, null, 2);
 
 const SCRIPT = `#include <xi/xi.hpp>
-#include <xi/xi_use.hpp>
+#include <xi/xi_status.hpp>
+#include <xi/xi_parallel.hpp>
 #include <omp.h>
+#include <atomic>
+#include <string>
 XI_SCRIPT_EXPORT
 void xi_inspect_entry(int){
 #ifdef _OPENMP
@@ -32,29 +47,20 @@ void xi_inspect_entry(int){
 #else
   const int omp_macro = 0;
 #endif
-  VAR(omp_enabled, omp_macro);            // 1 only if /openmp was passed
-  VAR(max_threads, omp_get_max_threads()); // links only under /openmp
-
-  // distinct threads the runtime actually spins up
-  int used = 0;
-  #pragma omp parallel
-  {
-    #pragma omp single
-    used = omp_get_num_threads();
-  }
-  VAR(used_threads, used);
-
-  // parallel-for reduction: sum 0..N-1 == N*(N-1)/2
+  const int max_threads = omp_get_max_threads();   // links only under /openmp
   const int N = 1000000;
-  long long sum = 0;
-  #pragma omp parallel for reduction(+:sum)
-  for (int i = 0; i < N; ++i) sum += i;
-  VAR(sum_ok, (sum == 499999500000LL) ? 1 : 0);
+  std::atomic<long long> sum{0};
+  xi::parallel_for(N, [&](int i){ sum.fetch_add(i, std::memory_order_relaxed); });
+  const int sum_ok = (sum.load() == 499999500000LL) ? 1 : 0;
+  xi::status("omp=" + std::to_string(omp_macro) + " max=" + std::to_string(max_threads) +
+             " sum_ok=" + std::to_string(sum_ok));
 }`;
 
-async function waitRsp(c, id) { for (;;) { const m = await c.nextText(); if (m.type === 'rsp' && m.id === id) return m; } }
+async function waitRsp(c, id, ms = 90000) {
+    for (;;) { const m = await c.nextText(ms); if (m.type === 'rsp' && m.id === id) return m; }
+}
 
-test('OpenMP opt-in (project.json "openmp_max_threads") compiles + caps threads', { skip: 'vars/preview/subscribe removed with VAR (branch refactor/remove-var-core) — pending preview plugin (observed via vars)' }, async () => {
+test('OpenMP cap >= 2: compile_and_load returns (no loader-lock deadlock) and runs', { timeout: 240000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'xi_omp_'));
     writeFileSync(join(dir, 'project.json'), PROJECT_JSON);
     const sp = join(dir, 'inspect.cpp');
@@ -65,17 +71,33 @@ test('OpenMP opt-in (project.json "openmp_max_threads") compiles + caps threads'
         assert.equal((await waitRsp(c, 1)).ok, true, 'open_project ok');
         // optimize:true so the compile path mirrors production (and isn't /Od)
         c.send({ type: 'cmd', id: 2, name: 'compile_and_load', args: { path: slash(sp), optimize: true } });
-        const r = await waitRsp(c, 2);
-        assert.equal(r.ok, true, 'compile ok — /openmp linked vcomp140.dll (proves the flag)');
+        const t0 = Date.now();
+        let r;
+        try { r = await waitRsp(c, 2, COMPILE_REPLY_MS); }
+        catch (e) {
+            assert.fail(`compile_and_load gave no reply in ${COMPILE_REPLY_MS} ms ??script DLL load ` +
+                        `deadlocked (OpenMP warmup under the loader lock?)`);
+        }
+        console.log(`compile_and_load replied in ${Date.now() - t0} ms`);
+        assert.equal(r.ok, true, `compile ok ??/openmp linked vcomp140.dll: ${JSON.stringify(r).slice(0, 400)}`);
+
         c.send({ type: 'cmd', id: 3, name: 'run' });
-        await waitRsp(c, 3);
-        let vars = null;
-        for (;;) { const m = await c.nextText(); if (m.type === 'vars') { vars = m.items; break; } }
-        const v = Object.fromEntries(vars.map(x => [x.name, x.value]));
-        console.log('vars:', JSON.stringify(v));
-        assert.equal(v.omp_enabled, 1, '_OPENMP defined → /openmp was passed');
-        assert.equal(v.max_threads, CAP, 'cap applied at load → omp_get_max_threads == openmp_max_threads');
-        assert.ok(v.used_threads >= 1 && v.used_threads <= CAP, 'parallel region ran within the cap');
-        assert.equal(v.sum_ok, 1, 'parallel-for reduction is correct');
+        assert.equal((await waitRsp(c, 3)).ok, true, 'run ok');
+        // cmd:run is async ??poll the retained status map for the script's report.
+        let text;
+        for (let i = 0, id = 10; i < 100 && !text; ++i, ++id) {
+            c.send({ type: 'cmd', id, name: 'status' });
+            const s = await waitRsp(c, id);
+            for (const v of Object.values(s.data ?? {})) {
+                if (typeof v?.text === 'string' && v.text.startsWith('omp=')) text = v.text;
+            }
+            if (!text) await sleep(100);
+        }
+        console.log('script status:', text);
+        assert.ok(text, 'script reported via xi::status');
+        assert.match(text, /omp=1/, '_OPENMP defined ??/openmp was passed');
+        assert.match(text, /sum_ok=1/, 'parallel_for reduction is correct');
+        const max = Number(/max=(\d+)/.exec(text)[1]);
+        assert.equal(max, CAP, 'cap applied at load — omp_get_max_threads == openmp_max_threads');
     });
 });

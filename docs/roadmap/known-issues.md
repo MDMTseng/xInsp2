@@ -38,6 +38,19 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Correctness — latent / edge (real, but not currently reachable or needs a rare race)
 
+- ~~**OpenMP script load deadlocked with `"openmp_max_threads"` >= 2 (or -1)**~~
+  **(FIXED 2026-12-12, branch `fix/omp-loader-lock-deadlock`).** The B2 pool
+  warmup (a `#pragma omp parallel` in `xi_script_support.hpp`) ran from a
+  namespace-scope initializer, i.e. inside `DllMain` under the loader lock; vcomp
+  workers block on that lock for `DLL_THREAD_ATTACH` while the master waits at the
+  join barrier, so `LoadLibraryExA` never returned and `compile_and_load` hung.
+  The warmup is now the optional export `xi_script_omp_warmup`, called by
+  `xi::script::load_script` after the load returns (absent = skipped; the cap
+  itself is still applied at load — `omp_set_num_threads` spawns no threads).
+  Follow-on found by the new test: freeing the last `/openmp` script unloaded
+  `vcomp140.dll` under its live pool threads (access violation); the loader now
+  pins the OpenMP runtime once loaded. Tests: ctest `omp_script_load`,
+  `ws_openmp.test.mjs`. Rule: never spawn threads from a script DLL's static init.
 - ~~**F4 — lane group config is a copy, not a live view**~~ **(FIXED 2026-06-27 —
   made self-consistent.)** `lane_for_` used to mix the lane's *copied* `cfg.name`
   with a *live* read of `project_.default_group`. It now reads

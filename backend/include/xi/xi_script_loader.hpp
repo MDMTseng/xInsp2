@@ -168,6 +168,31 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
         out.handle = nullptr;
         return false;
     }
+    // Optional OpenMP pool warmup (B2), exported by xi_script_support.hpp only in
+    // /openmp builds. It MUST run here, after LoadLibraryExA has returned and the
+    // loader lock is released — never from the DLL's static init: a parallel
+    // region inside DllMain deadlocks (vcomp workers block on the loader lock for
+    // DLL_THREAD_ATTACH while the master waits for them at the join barrier).
+    // Absent (non-OpenMP build / older DLL) = skip. Every script load (first
+    // load, hot-reload swap, runner) funnels through here, so all are covered.
+    using OmpWarmupFn = void (*)(void);
+    if (auto warm = reinterpret_cast<OmpWarmupFn>(GetProcAddress(h, "xi_script_omp_warmup")))
+        warm();
+#ifdef _WIN32
+    // Pin the OpenMP runtime for the life of the process once any script has
+    // pulled it in. The backend itself does not link vcomp, so the script DLL
+    // holds its only reference: FreeLibrary of the last /openmp script would
+    // unload vcomp140.dll while its persistent pool threads (spawned by the
+    // warmup above or by any parallel region) are still parked inside it ->
+    // access violation on the next scheduler tick. Pinning is idempotent and a
+    // no-op when the module is not loaded (non-OpenMP script).
+    // TODO(linux): libgomp — check whether dlclose of the last -fopenmp script
+    // has the same hazard (RTLD_NODELETE on a dlopen of libgomp would pin it).
+    for (const char* omp_rt : {"vcomp140.dll", "vcomp140d.dll"}) {
+        HMODULE pinned = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN, omp_rt, &pinned);
+    }
+#endif
     out.owner_id = ImagePool::alloc_owner_id();
     // Take ownership of the module via a refcounted lifetime token. Teardown
     // (owner-sweep + FreeLibrary) is deferred to the deleter so it runs only

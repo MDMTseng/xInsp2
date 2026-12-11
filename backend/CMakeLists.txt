@@ -882,6 +882,28 @@ add_dependencies(test_kv_migrate
 add_test(NAME kv_migrate COMMAND test_kv_migrate
          WORKING_DIRECTORY $<TARGET_FILE_DIR:test_kv_migrate>)
 
+# OpenMP loader-lock deadlock regression. omp_load_probe is built like a JIT'd
+# script with "openmp_max_threads": 4 (/openmp, XI_OMP_MAX_THREADS=4, the
+# force-included xi_script_support.hpp) and loaded through the REAL
+# xi::script::load_script with a bounded wait. A parallel region in the support
+# header's static init (DllMain, loader lock held) hangs that load forever.
+# TODO(linux): -fopenmp + "-include" variant (no loader lock on dlopen, but the
+# warmup export path should still be exercised).
+if(MSVC)
+    add_library(omp_load_probe SHARED tests/omp_load_probe.cpp)
+    target_link_libraries(omp_load_probe PRIVATE xi_core xi_opencv)
+    target_compile_definitions(omp_load_probe PRIVATE XI_OMP_MAX_THREADS=4)
+    target_compile_options(omp_load_probe PRIVATE /openmp /FIxi/xi_script_support.hpp)
+    add_executable(test_omp_script_load tests/test_omp_script_load.cpp)
+    target_link_libraries(test_omp_script_load PRIVATE xi_core)
+    target_compile_definitions(test_omp_script_load PRIVATE
+        OMP_LOAD_PROBE_DLL="$<TARGET_FILE:omp_load_probe>")
+    add_dependencies(test_omp_script_load omp_load_probe)
+    add_test(NAME omp_script_load COMMAND test_omp_script_load
+             WORKING_DIRECTORY $<TARGET_FILE_DIR:test_omp_script_load>)
+    set_tests_properties(omp_script_load PROPERTIES TIMEOUT 90)
+endif()
+
 # ---- Perf-regression gate (T0.3) ---------------------------------------
 # Promote the bench_* micro-benchmarks from "run manually" to ctest gates: each
 # runs the bench in --gate mode, parses its integer timing metrics, and FAILS if
