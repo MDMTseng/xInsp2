@@ -8,7 +8,7 @@
   "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order. process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
   "manifest": {
     "params": [],
-    "inputs":  [{"name": "any", "kind": "record", "doc": "sealed pack of values + images to expose, tagged by channel ($channel)"}],
+    "inputs":  [{"name": "any", "kind": "pack", "doc": "sealed pack of values + images to expose, tagged by channel ($channel)"}],
     "outputs": [],
     "exchange": [
       {"command": "subscribe",     "doc": "args {channels:[...]} -> { ok, subscribed:[...] } — gate which channels get encoded + pushed"},

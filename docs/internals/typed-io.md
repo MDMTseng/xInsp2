@@ -11,7 +11,7 @@ now, and how compile-checked keyed reads work on the sealed-pack data plane.
 > `<plugin>_schema.gen.h` (`xi_record_schema` keysets) halves went with it. What
 > survives is the **ABI-neutral key contract** — key *names* and *values* — plus
 > the typed-keyed reads the **pack plane** provides. The deleted layer is kept as
-> labeled history at the end ([What THE CUT retired](#what-the-cut-retired-record-typed-io)).
+> labeled history at the end ([What THE CUT retired](#what-the-cut-retired-record-typed-io--historical)).
 
 ## What the contract generator emits now — `contract/codegen/gen_contract.py`
 

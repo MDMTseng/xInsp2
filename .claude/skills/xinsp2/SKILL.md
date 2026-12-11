@@ -1,6 +1,6 @@
 ---
 name: xinsp2
-description: A Python client (`tools/xinsp2_py`) that wraps the xInsp2 backend WS protocol — compile a C++ inspection script, run it on a frame, read out VARs and image previews, dump runs to disk. Available when working on inspection scripts / plugins / projects in this repo. Use it, ignore it, or bypass it — whichever fits.
+description: A Python client (`tools/xinsp2_py`) that wraps the xInsp2 backend WS protocol — compile a C++ inspection script, run it on a frame, read the run outcome/verdict, and read script data-out from `expose` channels (XEX1 v3 frames, decoded by `qa/lib/xex1.py`); dump run reports to disk. Available when working on inspection scripts / plugins / projects in this repo. Use it, ignore it, or bypass it — whichever fits.
 ---
 
 # xinsp2 — what's available
@@ -9,8 +9,9 @@ This is a **map**, not a recipe. Pick what helps; skip what doesn't.
 
 ## What exists
 
-- **Python SDK** at `tools/xinsp2_py/` — sync `Client` over WebSocket. Wraps a few common commands (`compile_and_load`, `set_param`, `run`); everything else goes through `c.call(name, args)`. Source is small (~200 lines), read it if you want to know exactly what it does.
-- **`dump_run(run, dir)`** — writes a run to disk as `report.json` + decoded image files. Lets you `Read` artifacts later instead of holding bytes in memory. Optional.
+- **Python SDK** at `tools/xinsp2_py/` — sync `Client` over WebSocket. Wraps a few common commands (`compile_and_load`, `set_param`, `run`); everything else goes through `c.call(name, args)`. Source is one file (`client.py`, ~1k lines); read it if you want to know exactly what it does.
+- **`dump_run(run, dir)`** — writes a run's outcome metadata to disk as `report.json` (run_id, ms, verdict, raw data, events). It does not hold images. Optional.
+- **Script data-out** — the client no longer collects VARs. A script pushes a pack to the `expose` plugin (`xi::use("expose").push(pack)`, `$channel`); read it back with `qa/lib/xex1.py` (`subscribe` / `collect_frames` / `pull_latest` → `decode_xex1`). See `toolbox/expose/README.md`.
 - **Raw protocol** in `docs/reference/ws-protocol.md`. The SDK is a convenience layer; if it gets in the way, talk to the WS directly.
 
 ## When the SDK is probably worth it
@@ -36,10 +37,14 @@ from xinsp2 import Client
 with Client() as c:
     c.compile_and_load(r"<abs path to .cpp>")
     run = c.run(frame_path=r"<abs path>")
-    # run.vars              -> list of {name, kind, value/gid, ...}
-    # run.value("count")    -> scalar VAR
-    # run.image("gray")     -> PreviewFrame (gid, codec, w, h, payload)
-    # run.previews[gid]     -> raw access
+    # run.data / run.verdict / run.outcome -> the run outcome (no VARs)
+
+# script data-out: subscribe to an expose channel, then decode XEX1 frames
+import sys; sys.path.insert(0, r"<repo>/qa/lib"); import xex1
+xex1.subscribe(c, ["main"])                 # exchange_instance("expose", subscribe)
+run = c.run()
+frames = xex1.collect_frames(c)             # drained binary -> decoded v3 dicts
+# or: xex1.pull_latest(c, "main")           # the latest frame, pulled on demand
 ```
 
 `ProtocolError` from `compile_and_load` / `recompile_project_plugin`
@@ -89,7 +94,7 @@ c.recompile_project_plugin("local_contrast_detector")
 
 ## Things that worked before (not prescriptions)
 
-- **Param sweep**: loop `set_param` + `run` + `dump_run(prefix=…)`, tabulate scalar VARs, only open images for the interesting points.
+- **Param sweep**: loop `set_param` + `run` + `dump_run(prefix=…)`, tabulate values from the decoded `expose` frames, only look at images for the interesting points.
 - **A/B**: drive both variants client-side — `set_param` + `run` + `dump_run(prefix=…)` per variant, then diff the snapshots.
 - **Compile-fix**: catch `ProtocolError`, edit the .cpp based on the build log, retry.
 - **Live log mirror**: `c.on_log(print)` while iterating.
@@ -98,7 +103,7 @@ These are patterns observed to work, not the only way.
 
 ## Context vs disk
 
-`dump_run` exists because image bytes in conversation context are expensive. After dumping, `Read snapshots/run-NNNNNN/report.json` for shape, then read specific image files only when needed. If you're doing 1-2 runs and want everything in working memory, skip `dump_run` — use `run.image(...)` directly.
+Image bytes in conversation context are expensive. `dump_run` writes only `report.json` (outcome metadata); if you need pixels, decode the `expose` frame and write the image yourself, then `Read` the file only when needed.
 
 ## Seeing the VS Code UI
 

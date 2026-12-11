@@ -262,3 +262,43 @@ load-bearing contract that lives only in a comment/convention.
   `sdk/cmake/xinsp2_plugin.cmake:44-66` still `find_package(OpenCV REQUIRED …)`
   with only `C:/opencv/...` fallbacks, so a fresh external checkout without
   `OpenCV_DIR` set fails to configure.
+
+## 2026-12 doc-sweep findings (code, unfixed)
+
+Found by the 2026-12 doc sweeps (docs were fixed; the code below was not). Each
+line re-verified at the pickup-2026-12 integration. Correctness first.
+
+**Correctness**
+
+- `hmi/demo/inspect.cpp:14-35` — still uses `VAR(...)` + the legacy `void xi_inspect_entry(int)`; `VAR` no longer exists, so the HMI demo script doesn't compile (the demo shows empty cards).
+- `backend/include/xi/xi_pm_project.hpp:57-61` — the new-project template writes the retired `void xi_inspect_entry(int frame)` instead of `XI_INSPECT_ENTRY(t, frame)` (also NEXT §4 item 1).
+- `toolbox/data_output/data_output.cpp:23-25` — `get_def` `snprintf`s `output_dir` into JSON unescaped (`C:\out` → invalid JSON); `:43-56` — `set_def`/`exchange` dispatch by substring `find` (any `"save"` token anywhere triggers `save`).
+- `toolbox/synced_stereo/synced_stereo.cpp:86` — `set_def` doesn't clamp `fps` (`set_fps` clamps 1..120 at `:57-58`), so `fps>1000` makes `1000/fps` = 0 ms at `:173` → busy loop; `set_fps` without `value` silently keeps the old fps (`:56`).
+- `toolbox/imgcodec/imgcodec.cpp:241-249` — a non-`u8` `xi/image` blob falls through to `missing_input` instead of `wrong_type`.
+- API gap — `xi::PackIn::Blob` (`backend/include/xi/xi_abi.hpp:431-436`) has no handle member, yet `PackOut::adopt_blob`'s comment (`:252-253`) says to adopt "the handle a PackIn::blob() view carries" → a plugin cannot forward an input blob zero-copy.
+- `sdk/templates/medium/src/plugin.cpp:75` — `COLOR_BGR2GRAY` on RGB-ordered pool pixels (should be `COLOR_RGB2GRAY`; convention in `reference/data-types.md`).
+- `toolbox/expose/plugin.json` manifest — `params: []` though expose takes `frame_wire_v3` / `preview_compress` / `preview_quality` (`src/expose.cpp:274-293`); `exchange` omits `control` / `viewport` / `clear` / `get_latest` (`:207-264`).
+
+**Dead tests & fixtures**
+
+- `qa/qa_edge/driver.py:148-152` — QE-O1 looks for the deleted `qa/fe_supervisor_healthy` and silently falls back to the qa_edge dir (no project); `:172-176`, `:244-249` — QE-O2 / QE-L1 assume that dir is an armed crasher project, which doesn't exist, so the respawn-backoff and crash-storm paths are never exercised (QE-O2 degenerates into a second QE-O1; QE-L1 measures an idle FE).
+- `qa/qa_watchdog/inspect.cpp:21`, `qa/qa_recover/inspect.cpp:22` — `push` to `"expose"` without declaring an expose instance (`project.json` `instances: []`) → no-op (returns false + a use-miss warning); the drivers' docstrings claim a non-nt SKIP that the code doesn't implement.
+- `vscode-extension/test/e2e/hover_contract.cjs:32` + `webui_screenshot.cjs` — open the deleted `qa/blob_tracker` → dead tests.
+- No `stale_plugin_v11` fixture (`backend/CMakeLists.txt:341-344` builds only v9/v10) → the v11→v12 refusal is untested beyond the version arithmetic.
+
+**Stale config**
+
+- `trigger_policy` block in 12 `qa/*/project.json` + 6 `toolbox/*/example/project.json` (host ignores it: `xi_pm_project.hpp:442-444`).
+- Legacy `void xi_inspect_entry(int)` in 31 `qa/` files (23 `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
+- Deprecated `instance.json` `"isolation"` key in 49 files across 30 qa/toolbox projects.
+- `@1` image adapter (`add_image` / `builder_add_image` / `adopt_image`) in 9 qa dirs + 7 toolbox examples, plus `toolbox/mock_camera/mock_camera.cpp:285` and `toolbox/ui_egress/ui_egress.cpp:408`.
+- 39 `qa/` test dirs have no `README.md` (list: `for d in qa/*/; do [ -f $d/README.md ] || echo $d; done`).
+
+**Stale comments**
+
+- `backend/include/xi/xi_pm_project.hpp:337` (parses `trigger_policy`), `backend/include/xi/xi.hpp:26` (`use("expose").process(rec)` — it's `push(pack)`), `backend/include/xi/xi_use.hpp:443` (`VAR`), `:639` (`emit_record'd`), `backend/include/xi/xi_metrics.hpp:101` ("staged, not on master").
+- `backend/src/service_cmd_dispatch.cpp:89` ("rsp before vars"), `backend/src/service_cmd_observability.cpp:306-316` (`dropped_oldest`/`dropped_newest` — the reply emits `dropped` / `dropped_lifetime`).
+- `backend/tests/golden_plugin.cpp:3` (says ABI 11; current is 12), `sdk/templates/medium/src/plugin.cpp:12-13` (`pool_image`/`adopt_image` — the body uses the blob path), `toolbox/mock_camera/mock_camera.cpp:7-9` (`mock_camera.dll`; manifest says `xi-mock_camera.dll`), `toolbox/CMakeLists.txt:175` (dead `examples/preview_sink_demo`).
+- Dead code: `toolbox/json_source/json_source.cpp:38,120` (`json_set_path` / `apply_patch`, no callers outside each other).
+- Record / `current_trigger` era: `toolbox/cache/src/cache.cpp:11`, `toolbox/record_replay/record_replay.cpp:25`, `toolbox/json_source/json_source.cpp:5,184`, `toolbox/lut_owner/example/plugins/lut_client/src/lut_client.cpp:52`.
+- `toolbox/ui_egress/ui_egress.cpp:208` — `notify_one` after a push never flushes early: the timer's `wait_for` predicate (`:223`) only checks `!run_`, so the wake just re-waits.

@@ -22,8 +22,10 @@ and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
   (host cache). The single source of truth is `src/xex1_encode.hpp`.
 - **v3** (the **default** since v12, `frame_wire_v3:true`) — the canonical frame dump:
   `{v:3, channel, seq, frame:{key:[tag, value], ...}}`. Every entry carries its
-  `XI_PACK_TAG_*` so a loader recovers its type EXACTLY; images inline raw pixels
-  as `{w,h,c,px:<bin>}`. The generic pack→v3 walk lives in `src/xex1_pack_dump.hpp`
+  `XI_PACK_TAG_*` so a loader recovers its type EXACTLY; an image (a
+  self-describing `XI_PACK_TAG_BLOB` entry, spec 30) is dumped as ONE `bin` holding
+  the whole blob buffer verbatim (magic + descriptor + pad + payload — memory ==
+  wire; `xex1_pack_dump.hpp:92-103`). The generic pack→v3 walk lives in `src/xex1_pack_dump.hpp`
   (`encode_pack_v3`) and is SHARED with `record_save`, so expose's raw wire frame
   and record_save's on-disk `.xex1` file are BYTE-IDENTICAL for the same pack
   (the memory ≈ wire ≈ disk surface).

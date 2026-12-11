@@ -247,8 +247,13 @@ here gets erased on the next save.
 
 ### 4. Iterate
 
-Edit → rebuild DLL → backend hot-reloads. Plugins are trusted and load
-straight through — no certification step.
+There is **no DLL file-watcher**: rebuilding a standalone DLL out-of-band does
+not hot-reload it (and while the backend holds it loaded, Windows locks the file,
+so the link step usually fails). The supported loop is to mark the plugin
+`"build": "cmake"` in its `plugin.json` and run **xInsp2: Rebuild Plugins** (WS
+`cmd:rebuild_plugins`), which unloads → builds → reloads host-side — see
+[External libraries & CUDA](#external-libraries--cuda-cmake-plugins) below. Plugins are trusted and
+load straight through — no certification step.
 
 ---
 

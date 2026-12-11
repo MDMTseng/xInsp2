@@ -12,7 +12,7 @@ the serialization edge — and how the host refcounts it across the ABI.
 > `DocRegistry` γ-4 cross-ABI refcount, copy-on-write, `share_out`/`adopt_shared`,
 > the host `DocChunkPool`, and the `xi_yyjson_abi` load gate. Those mechanisms are
 > **gone**; they survive here only as the labeled history at the end
-> ([What THE CUT deleted](#what-the-cut-deleted-record-doc-plane), retained so old
+> ([What THE CUT deleted](#what-the-cut-deleted-record--doc-plane--historical), retained so old
 > links and log breadcrumbs still resolve). The live contract, fault semantics and
 > ingress live in [`pack-plane.md`](./pack-plane.md); this page is the
 > design-of-record for the Pack data layer's refcount + storage mechanics.

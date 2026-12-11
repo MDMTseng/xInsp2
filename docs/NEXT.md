@@ -27,13 +27,7 @@ Read, in this order:
 
 Build/test: [`../CONTRIBUTING.md`](../CONTRIBUTING.md) (first build + gate flags) → [`guides/build-and-run.md`](./guides/build-and-run.md) → [`testing.md`](./testing.md). Fresh machine: `tools/setup-windows.ps1`.
 
-**Build gotchas not yet written down in the guides** (doc gap — fold into `guides/build-and-run.md` when next touched):
-
-- `gate.py` configures `backend/build` with **Ninja Multi-Config** (`tools/gate.py:171`), but the guides show `cmake ... -A x64` (Visual Studio generator). Mixing them makes gate wipe the build dir on the generator switch (`_ensure_fresh_cache`). Set `XINSP2_CMAKE_GENERATOR="Visual Studio 17 2022"` to keep VS.
-- Ninja does not set up MSVC itself: the shell must have the **vcvars64** environment (INCLUDE/LIB/PATH) or the build fails with `C1083 cannot open 'windows.h'`. Import vcvars into a PowerShell session; `cmd.exe /c` from Git Bash tends to hang.
-- ccache (`backend/CMakeLists.txt`, optional) keys on absolute source path, so every worktree has its own cold cache.
-- Never pipe `cmake --build`/`ctest` into `tail` (masks the exit code). Check that ctest's "Test project" line names *your* worktree — a stale `build/` can point at another checkout.
-- Perf-labelled ctests (`perf_hotpath`, …) false-fail when the machine is loaded; re-run alone before calling it a regression.
+Build gotchas (Ninja vs VS generator, vcvars64, ccache, piping, perf ctests): [`guides/build-and-run.md` §3](./guides/build-and-run.md#3-build-from-source).
 
 ## 3. Decisions waiting on CT
 
@@ -60,8 +54,8 @@ Charter-autonomous unless noted. One line each; the linked doc is the home.
 7. **Structural residue** from the burr rounds (`PluginManager::project()` snapshot split, v1 ambient-trigger ratchet over ~30 example scripts, CapMetrics) → [`roadmap/burr-round2.md`](./roadmap/burr-round2.md), [`roadmap/burr-round3.md`](./roadmap/burr-round3.md).
 8. **Pre-existing backlog:** `extension.ts` `activate()` god-function (~2.3k lines), 14 ws-tests still defining their own `Client`, OpenCV still required at configure time with `C:/opencv` fallbacks, the `int` frame hint wrapping at 2^31 → [`roadmap/known-issues.md`](./roadmap/known-issues.md) bottom sections. (`ws_fallback_gate` is moot: the gate and its test were deleted at THE CUT.)
 9. **Codegen orphan emitters** (`.gen.ts`/`_gen.py`, no consumer): adopt or drop them for all plugins at once → [`new_gen/19`](./new_gen/19-hardening-backlog.md) R3.
-10. **Doc gaps:** move the §2 build gotchas into [`guides/build-and-run.md`](./guides/build-and-run.md). [`DOC_DEBT.md`](./DOC_DEBT.md) has 0 open entries; record new debt there (gated by `check_doc_debt.py`).
-11. **Stale fixtures / manifests found by the 2026-12 doc sweep:** `vscode-extension/test/e2e/hover_contract.cjs` + `webui_screenshot.cjs` open the deleted `qa/blob_tracker` (no fixture → dead tests); `qa/multi_source_surge/project.json` still carries a removed `trigger_policy` block; `toolbox/cache/plugin.json` still describes itself in `emit_record` terms.
+10. **Doc debt:** [`DOC_DEBT.md`](./DOC_DEBT.md) has 0 open entries; record new debt there (gated by `check_doc_debt.py`).
+11. **Code findings from the 2026-12 doc sweep** (unfixed; correctness first: HMI demo won't compile, `data_output` emits invalid JSON / substring command match, `synced_stereo` fps busy-loop, dead `qa_edge` checks, then dead tests, stale config, stale comments) → [`roadmap/known-issues.md`](./roadmap/known-issues.md#2026-12-doc-sweep-findings-code-unfixed).
 
 ## 5. Branch & worktree inventory (2026-12-12)
 
