@@ -157,6 +157,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
+| `ws_client_reconnect.test.mjs` | `WsClient` (`src/wsClient.ts`) against an in-process single-client WS stand-in: an explicit `connect()` racing the reconnect loop converges to ONE connection; a superseding `connect()` fails the old connection's in-flight cmds fast; a `503 single-client-busy` reject surfaces as `close` (no wedged CONNECTING socket) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
 | `ws_ordered_sink.test.mjs` | ordered output sink: `"sink": true` plugin (builds `sdk/examples/comm`) receives `use(sink).process()` in frame-arrival order under `dispatch_threads=4`, host-stamped `$seq` strictly increasing |

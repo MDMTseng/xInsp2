@@ -1286,6 +1286,12 @@ then closes the socket. Callers should treat 503 from the upgrade
 endpoint as "another client owns the backend; retry after they
 disconnect" rather than a backend health problem.
 
+Node clients on the `ws` package: listening to `unexpected-response` (the
+only way to read the 503 + `X-Xi-Reason`) disables the library's own
+handshake abort, so the listener must abort it (`ws.terminate()`) or the
+socket stays CONNECTING forever with no `close`. The shared `XiClient`
+(`ui-components/src/ws-client.mjs`) does this.
+
 Prior to FL r7 this case was not handled — a 2nd connection's SYN
 would sit in the kernel queue until Windows timed it out (~21 s),
 which surfaced to the caller as a long stall. The `accept()`-and-

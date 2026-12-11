@@ -127,6 +127,14 @@ export class XiClient {
           const reason = res && res.headers && res.headers["x-xi-reason"];
           upgradeReject = { statusCode: res && res.statusCode, reason,
                             busy: res && res.statusCode === 503 && reason === "single-client-busy" };
+          // The `ws` lib aborts a failed handshake ONLY when nobody listens to
+          // `unexpected-response`; by listening we took that job over. Without
+          // this abort the socket sits in CONNECTING forever — no error, no
+          // close — so connect() never settles and a reconnect loop driven off
+          // `close` (vscode-extension wsClient.ts) wedges on a busy backend.
+          // Aborting fires error + close (next tick), classified busy above.
+          try { if (typeof ws.terminate === "function") ws.terminate(); else ws.close(); }
+          catch { /* already closing */ }
         });
       }
       ws.onmessage = (ev) => this._onMessage(ev);
