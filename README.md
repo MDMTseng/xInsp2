@@ -80,7 +80,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder b;                  // request pack for the detector
     b.add_image("gray", xi::from_cv_mat(bm));
     b.add_i64("threshold", (int)thresh);      // slider value, no recompile
-    auto result = det.process(b.seal());      // drives det0's xi.pack@1 door
+    auto result = det.process(b.seal());      // drives detector0's xi.pack@1 door
 
     // Surface intermediates for the UI through the shipped `expose` plugin.
     xi::ScriptPackBuilder e;
@@ -102,8 +102,9 @@ Three primitives do all the heavy lifting:
 | `xi::use("expose")`| Surface an intermediate value/image for inspection in the UI |
 
 Parallelism is `xi::async(fn, args...)` + `Future<T>` with implicit
-await. Trigger-correlated multi-camera capture is
-`xi::current_trigger()`. **Script-first authoring.** A read-only
+await. The trigger arrives explicitly as `t` (`t.pack()`, `t.id_string()`,
+`t.sources()`); multi-camera correlation is a **gathering plugin** (e.g.
+`synced_stereo`) that emits one combined pack. **Script-first authoring.** A read-only
 pipeline graph view (`xinsp2.openPipelineGraph`) is available, but the
 script is the source of truth — there is no graph-based authoring
 editor.
@@ -115,7 +116,7 @@ editor.
 ```
 ┌──────────────────────────────┐       ┌────────────────────────────────┐
 │ xinsp-backend.exe            │       │ VS Code extension              │
-│   ├─ plugin scan + cert      │       │   ├─ Instances / Params tree   │
+│   ├─ plugin scan + certify   │       │   ├─ Instances / Params tree   │
 │   ├─ native_plugin JIT dll   │  WS   │   ├─ CodeLens on .cpp          │
 │   ├─ ImagePool (sharded)     │◀─────▶│   ├─ Viewer (vars + preview)   │
 │   ├─ TriggerBus              │ JSON  │   ├─ Plugin UI webviews        │
@@ -150,8 +151,9 @@ Key design choices:
   one deduplicated encode serves every consumer), and other plugins call it
   by name through a host-forwarded funnel with the same crash attribution
   and quarantine as every other boundary.
-- **Sharded refcounted ImagePool.** 16 shards, `shared_mutex`, 64-bit
-  internal counter.
+- **Refcounted ImagePool, mostly lock-free.** Flat slot array, 64-bit
+  generation-stamped handles (a stale handle fails cleanly instead of
+  aliasing a reused slot), magazine/shelf free-list caches.
 - **SEH → C++ exception translation.** Null deref, div/0, array overrun,
   C++ throw — all recoverable without killing the backend.
 - **Hot-reload with state.** Cross-frame script state lives in `xi::kv()`
@@ -359,13 +361,14 @@ See [`docs/guides/build-and-run.md`](docs/guides/build-and-run.md) for step-by-s
 
 ```bash
 # Backend + runner
-cmake -S backend -B backend/build -A x64 \
-    -DXINSP2_HAS_OPENCV=ON \
-    -DXINSP2_HAS_TURBOJPEG=ON \
-    -DXINSP2_HAS_IPP=ON
+# Backend + FE supervisor + runner + C++ tests (OpenCV required; add
+# -DXINSP2_HAS_IPP=ON to opt into IPP)
+cmake -S backend -B backend/build -A x64
 cmake --build backend/build --config Release
 
-# Plugins (mock_camera, blob_analysis, synced_stereo, …)
+# Shipped plugins (mock_camera, blob_analysis, imgcodec, expose, …).
+# libjpeg-turbo is detected here (imgcodec owns JPEG encode); force with
+# -DXINSP2_HAS_TURBOJPEG=ON/OFF.
 cmake -S toolbox -B toolbox/build -A x64
 cmake --build toolbox/build --config Release
 
@@ -399,11 +402,16 @@ This is the same script that produced the file on the Releases page.
 |-----------------------|-------------------------------------------------------------|
 | `backend/`            | The core: `xi::*` headers, WS server, ImagePool, TriggerBus |
 | `backend/src/service_main.cpp` | `xinsp-backend.exe` — full interactive server      |
+| `backend/src/fe_main.cpp`      | `xinsp-fe.exe` — thin FE supervisor (respawn, crash history) |
 | `backend/src/runner_main.cpp`  | `xinsp-runner.exe` — headless production runner    |
+| `fe/include/xi/`      | FE-side headers (crash report/history, respawn policy, BE health) |
 | `vscode-extension/`   | VS Code integration: TreeView, CodeLens, webviews, E2E      |
-| `toolbox/`            | Shipped plugins: `mock_camera`, `blob_analysis`, `data_output`, `json_source`, `record_save`, `threshold_op`, `synced_stereo` |
+| `toolbox/`            | Shipped plugins: `mock_camera`, `json_source`, `synced_stereo`, `blob_analysis`, `expose`, `ui_egress`, `imgcodec` (capability lib), `cache`, `record_save`, `record_replay`, `data_output`, `lut_owner`, `config_swap_probe`, `controls_demo`, plus `pluginlets/` and a runnable `example/` per plugin |
 | `sdk/`                | Plugin SDK: `scaffold.mjs`, `cmake/` module, `template/`, `testing/` helpers, worked examples |
-| `qa/`           | User-script examples (defect_detection, use_demo, …)        |
+| `qa/`                 | QA projects: `qa_*/` each a project + `driver.py` (run all with `python tools/run_qa.py`), plus `crash_tests/` |
+| `contract/`           | Plugin key contracts (`*.decl.json`) + the codegen that emits `_keys.gen.h` |
+| `ui-components/`, `hmi/` | Shared webview UI kit (xi-components) and the production HMI |
+| `tools/`              | Doc/CI gates, release + export scripts, the `xinsp2_py` Python WS client |
 | `docs/`               | Architecture, status, testing, protocol reference, guides   |
 
 ---
@@ -433,8 +441,8 @@ This is the same script that produced the file on the Releases page.
 - **Crash isolation.** SEH `_set_se_translator` wraps every script /
   plugin call site. A null deref in user code returns an error message;
   the backend stays up.
-- **CodeLens.** `⚙ Configure` / `🎚 Tune` / `👁 Preview` on every
-  `xi::use(...)` / `xi::Param<...>` site.
+- **CodeLens.** `⚙ Configure` on every `xi::use(...)` site and `🎚 Tune`
+  on every `xi::Param<...>` site.
 
 ### Image sources & dispatch
 
@@ -522,24 +530,33 @@ Full SDK docs: [`sdk/README.md`](sdk/README.md) and
 xInsp2/
 ├── README.md                ← you are here
 ├── docs/
-│   ├── architecture.md      ← technical map: components, data flow, lifecycles
-│   ├── status.md            ← what's shipping / WIP / planned (no parallel files)
+│   ├── README.md            ← doc index + "when to update what"
+│   ├── NEXT.md              ← continuing development: state, backlog, branches
+│   ├── overview.md          ← mental model + architecture in one picture
+│   ├── repository-map.md    ← per-package ownership / build / test / outputs
 │   ├── testing.md           ← test surface + how to run + how to add
-│   ├── protocol.md          ← WebSocket wire-format reference
-│   ├── guides/              ← task-shaped onboarding (adding a plugin, debugging, …)
-│   ├── reference/           ← per-API references (host_api, plugin-abi, instance-model, …)
-│   └── archive/             ← historical snapshots (M0 plan, retired audits)
+│   ├── guides/              ← task-shaped onboarding (write a script / plugin, debug, deploy, …)
+│   ├── reference/           ← exact contracts (c-abi, data-types, ws-protocol, instances)
+│   ├── internals/           ← shipped design-of-record (pack plane, dispatch, FE/BE, …)
+│   ├── roadmap/             ← planned / not scheduled + known issues
+│   ├── new_gen/             ← numbered design records + decision ledgers
+│   └── archive/             ← historical snapshots + removed subsystems
 ├── backend/
-│   ├── include/xi/          ← 50+ headers (xi_abi, xi_async, xi_pack, …)
-│   ├── src/
+│   ├── include/xi/          ← 80+ headers (xi_abi, xi_use, xi_pack, xi_async, …)
+│   ├── src/                 ← MAP.md (generated) indexes this directory
 │   │   ├── service_main.cpp ← xinsp-backend.exe (WS server)
+│   │   ├── fe_main.cpp      ← xinsp-fe.exe (supervisor)
 │   │   └── runner_main.cpp  ← xinsp-runner.exe (headless)
 │   ├── tests/               ← C++ unit tests (xi_core, pack, protocol, …)
 │   └── CMakeLists.txt
 ├── vscode-extension/        ← VS Code integration + Node E2E tests
-├── toolbox/                 ← shipped plugins
+├── fe/include/xi/           ← FE-side headers
+├── toolbox/                 ← shipped plugins (+ per-plugin example/ projects)
+├── contract/                ← plugin key contracts + codegen
+├── ui-components/ · hmi/    ← webview UI kit · production HMI
+├── tools/                   ← gates, release/export scripts, xinsp2_py client
 ├── sdk/                     ← plugin SDK (scaffold, cmake, template, examples)
-└── qa/                ← user-script examples + crash_tests
+└── qa/                      ← QA projects + driver.py each, crash_tests
 ```
 
 ---
@@ -548,10 +565,11 @@ xInsp2/
 
 | Layer                        | Command                                          | What it proves                                              |
 |------------------------------|--------------------------------------------------|-------------------------------------------------------------|
-| C++ unit                     | `ctest --test-dir backend/build -C Release` (12 targets) | Core types & traits; ImagePool concurrency; Pack paths |
+| C++ unit + gates             | `ctest --test-dir backend/build -C Release`      | Core types & traits; ImagePool concurrency; Pack paths; doc gates |
+| QA drivers                   | `python tools/run_qa.py [filter]`                | Every `qa/qa_*/driver.py` end-to-end against a live backend |
 | WS protocol                  | `node --test vscode-extension/test/ws_*.test.mjs` | Command surface, crash recovery, fragmentation, adversarial |
-| Multi-camera correlation     | `node vscode-extension/test/runMulticam.mjs`     | `synced_stereo` pairs left+right under same tid, 17/17      |
-| Record/replay                | `node vscode-extension/test/runRecordReplay.mjs` | Observer records → replay dispatches every event, 11/11     |
+| Multi-camera correlation     | `node vscode-extension/test/runMulticam.mjs`     | `synced_stereo` emits left+right as one pack per trigger    |
+| Record/replay                | `python qa/qa_pack_record_replay/driver.py`      | `record_save` → `.xex1` → `record_replay` re-emits byte-lossless |
 | Remote auth                  | `node vscode-extension/test/runRemoteAuth.mjs`   | Bearer accept/deny/401, back-compat, constant-time compare  |
 | User journey (full VS Code)  | `node vscode-extension/test/runUserJourney.mjs`  | 10 steps, 24 screenshots, real webview + UI assertions      |
 | Headless runner              | `node vscode-extension/test/runHeadlessRunner.mjs` | xinsp-runner.exe produces a correct per-frame JSON report |
@@ -560,9 +578,12 @@ xInsp2/
 
 ## Status
 
-See [`docs/roadmap/README.md`](docs/roadmap/README.md) for what's shipping and the
-locked-in decision log. Process isolation + SHM were removed 2026-05;
-all plugins run in-process.
+**Continuing development? Start at [`docs/NEXT.md`](docs/NEXT.md)** — current
+state, decisions waiting, the prioritized backlog, and the branch inventory.
+See [`docs/roadmap/README.md`](docs/roadmap/README.md) for what's shipping and
+[`docs/roadmap/known-issues.md`](docs/roadmap/known-issues.md) for the open bug
+list. Process isolation + SHM were removed 2026-05; all plugins run in-process
+(only the first-load scan/certify step runs in a throwaway child process).
 
 ---
 
@@ -618,6 +639,8 @@ next jump.
 | If you need to… | Read |
 |---|---|
 | Understand what xInsp2 is | This README |
+| Pick up development where it left off | [`docs/NEXT.md`](docs/NEXT.md) |
+| Find any doc | [`docs/README.md`](docs/README.md) |
 | See the technical map | [`docs/overview.md`](docs/overview.md) |
 | Know what's shipping vs WIP | [`docs/roadmap/README.md`](docs/roadmap/README.md) |
 | Run / add tests | [`docs/testing.md`](docs/testing.md) |

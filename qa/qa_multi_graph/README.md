@@ -25,7 +25,7 @@ The fork is **not** merely a branch inside the script. Each camera's
 every emitted trigger with the **emitting instance's** group
 (`service_dispatch.cpp`: `ev.group = instance_group(ev.leader_source)`) and
 `lane_for_()` routes it to that group's own `GroupLane` (defined in
-`service_dispatch.cpp`, held by the engine per `service_internal.hpp`) — its
+`service_state.hpp`, driven by `service_dispatch.cpp`) — its
 own bounded queue, its own worker thread(s), its own overflow policy, all
 declared in `project.json` → `parallelism.groups`. The script text is shared,
 but each *execution* runs on the trigger's own lane; `t.primary_source()`
@@ -51,7 +51,7 @@ keeps flowing with `fault=1` frames, so its wire `$seq` stays monotone
 through the outage.
 
 The driver's **count-based isolation proof**: inside the wall-clock span of
-line A's NG burst, line B's verdict rate must hold ≥ its nominal 10 fps floor
+line A's NG burst, line B's verdict rate must hold ≥ 50% of its nominal 10 fps (5/s floor)
 and ≥ 60% of its own pre-fault rate — plus line B stays all-OK with correct
 per-line results (`blob=2, 96x72, prov=detB`) and strictly increasing seqs.
 
@@ -82,6 +82,11 @@ time, and stops at the project/script lifecycle.
 ```
 python qa/qa_multi_graph/driver.py       # or: python tools/run_qa.py multi_graph
 ```
+
+Windows; backend + toolbox plugins (`mock_camera`, `blob_analysis`, `expose`)
+built. (`project.json` still carries a legacy `trigger_policy` block — ignored by
+the host since the ABI-v6 dispatch cleanup; lanes come from
+`parallelism.groups` + each camera's instance `"group"`.)
 
 Asserts: both lanes exist (`dispatch_stats`); routing purity (every `line_a`
 verdict is an "A …" message, every `line_b` a "B …"); line A OK exactly

@@ -1,6 +1,6 @@
 {
   "name": "imgcodec",
-  "description": "xi.imgcodec — the first official LIB plugin (capability plane, docs/new_gen/14). NO data plane: it never emits and nothing routes to it; on create it registers the capabilities xi.jpeg.encode (image + quality -> JPEG bytes, content-keyed dedup memo cache: one encode serves every consumer) and xi.image.decode (bytes -> image; stb_image format set — host_api->read_image_file's designated v12 eviction target). Consumers resolve get_interface(\"xi.cap\", 1) and call by name; versioning rides in the request pack ($v, $probe).",
+  "description": "xi.imgcodec — the first official LIB plugin (capability plane, docs/new_gen/14). NO data plane: it never emits and nothing routes to it; on create it registers the capabilities xi.jpeg.encode (image + quality -> JPEG bytes, content-keyed dedup memo cache: one encode serves every consumer) and xi.image.decode (bytes -> xi/image blob; stb_image format set — replaces host_api->read_image_file, evicted at v12). Consumers resolve get_interface(\"xi.cap\", 1) and call by name; versioning rides in the request pack ($v, $probe).",
   "dll": "xi-imgcodec.dll",
   "factory": "xi_plugin_create",
   "has_ui": false,
@@ -28,12 +28,12 @@
       {
         "name": "xi.jpeg.encode",
         "versions": "1",
-        "doc": "Pack in: image 'image' (1/3/4ch 8-bit), i64 'quality' (opt), i64 '$v' (opt, default 1) | bool '$probe'. Pack out: bin 'jpeg', i64 'cache_hit', i64 'encodes', i64 'hits'. Contract failure -> $fault pack."
+        "doc": "Pack in: xi/image blob 'image' (1/3/4ch u8), i64 'quality' (opt), i64 '$v' (opt, default 1) | bool '$probe'. Pack out: bin 'jpeg', i64 'cache_hit', i64 'encodes', i64 'hits'. Contract failure -> $fault pack."
       },
       {
         "name": "xi.image.decode",
         "versions": "1",
-        "doc": "Pack in: bin 'data' (PNG/JPEG/BMP/TGA/GIF/PSD/HDR/PIC), '$v'/'$probe' as above. Pack out: image 'image', i64 w/h/c. Contract failure -> $fault pack."
+        "doc": "Pack in: bin 'data' (PNG/JPEG/BMP/TGA/GIF/PSD/HDR/PIC), i64 'raw' (opt, 1 = native channel count), '$v'/'$probe' as above. Pack out: xi/image blob 'image', i64 w/h/c (raw 2-channel: bin 'pixels' + w/h/c). Contract failure -> $fault pack."
       }
     ],
     "exchange": [

@@ -9,6 +9,18 @@
 > therefore moot — the timing VARs were dropped and there is no `VAR`
 > macro to shadow a local any more. They are kept here as a record of
 > what the original run hit.
+>
+> **2026-12 status (THE CUT, ABI v12, and later).** The "records" pushed to
+> `expose` are now script-built packs (`xi::ScriptPackBuilder` →
+> `xi::use("expose").push(pack)`); `xi::Record` and `process()` on a sink are
+> retired. **P1-3** is superseded: the watchdog is per-worker under N > 1 and
+> hard-trips the backend (see `qa/qa_watchdog`). **P2-2** landed:
+> `t.primary_source()` / `t.has_source()` exist on the script `Trigger`
+> (`backend/include/xi/xi_use.hpp`). **P2-3**: the config-validation warnings
+> live in `backend/include/xi/xi_config_validate.hpp`; the
+> `examples/config_validation_demo/` path cited below is not in the tree.
+> Line numbers / file names quoted below (`service_main.cpp` lines,
+> `xi_var.hpp`, `xi_trigger_bus.hpp`) are as of the original run.
 
 Format per item: **symptom -> minimum repro -> root cause guess ->
 who fixes**.

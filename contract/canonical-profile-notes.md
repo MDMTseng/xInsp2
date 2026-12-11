@@ -244,8 +244,9 @@ a CONTRACT failure — a missing required entry, a wrong-typed one, a schema ske
 — it does NOT return `XI_PACK_NULL`. `XI_PACK_NULL` is reserved for a HARD
 internal failure (a caught crash / no pack plane). A contract failure is a
 normal SEALED pack carrying a fail-loud error, so the caller ALWAYS gets a
-pack to route to a verdict — the pack analogue of `xi::Record::na()` +
-`xi::contract`'s `$fault`. The convention (SDK `xi::PackOut::fault` /
+pack to route to a verdict — at the time the pack analogue of the Record
+plane's NA + `$fault` (the Record plane was deleted at v12; the pack `$fault`
+is now the only fail-loud marker). The convention (SDK `xi::PackOut::fault` /
 `xi::PackIn::is_fault`, keys in `xi::pack_contract`):
 
 - `"$fault"`        — str, the reason code, REUSING the `xi_contract.hpp` codes
@@ -253,9 +254,9 @@ pack to route to a verdict — the pack analogue of `xi::Record::na()` +
 - `"$fault_key"`    — str, the offending entry key (optional).
 - `"$fault_detail"` — str, a human message (optional).
 
-A consumer checks `has("$fault")` before reading results. The reason codes are
-identical to the Record path's `$fault.code`, so a script/health mapper treats a
-Record NA and a Pack fault the same way. (Reserved `$`-prefixed keys stay out of
+A consumer checks `has("$fault")` before reading results. (Pre-v12 the reason
+codes were kept identical to the Record path's `$fault.code` so a mapper treated
+both alike; since v12 only the pack fault exists.) (Reserved `$`-prefixed keys stay out of
 the plugin's declared schema keyset.)
 
 ### U1 addendum: provenance + the propagate contract (docs/new_gen/15)
@@ -282,8 +283,8 @@ deliberately no pack `"$na"`). The host use-funnel (`use_pack_process_cb`)
 short-circuits a fault input BEFORE the instance lookup — the plugin never
 runs; the result is a NEW sealed pack (sealed packs are immutable) carrying
 the original `$fault`/`$fault_key`/`$fault_detail` + `$seq`, with `$src` = the
-hop and the hop appended to `$prov` — mirroring the Record path's
-`Record::na(reason).set_src(name)` short-circuit. The push path stamps
+hop and the hop appended to `$prov` (this mirrored the pre-v12 Record path's
+NA short-circuit). The push path stamps
 nothing, ever (the byte-identical-dump guarantee stands). Script surface:
 `ScriptPack::is_fault()/fault_reason()/fault_key()/fault_detail()/src()/prov()`,
 `ScriptPackBuilder::fault()/src()`.

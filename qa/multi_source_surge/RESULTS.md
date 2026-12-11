@@ -141,6 +141,13 @@ self-describing XEX1 binary frames with the shared
 `VAR(name, name)` shadow footgun — there is no macro re-declaring a
 local any more. Detail in FRICTION.md.
 
+> **2026-12 note.** The `xi::Record` + `xi::use("expose").process(rec)`
+> path described above was itself retired at THE CUT (ABI v12). Today's
+> `inspect.cpp` builds the per-inspect record as a pack
+> (`xi::ScriptPackBuilder`, `"$channel"` = `runs`) and feeds the sink with
+> `xi::use("expose").push(pack)` — `process()` on a sink is rejected. The
+> decode side (`qa/lib/xex1.py`) is unchanged.
+
 ### Hot-reload across multiple instances is solid
 
 Five instances + 4.35 s mid-run rebuild + zero crashes + dispatch
@@ -156,7 +163,7 @@ expensive is cl.exe, not the framework.
 backend\build\Release\xinsp-backend.exe
 
 :: terminal 2 — driver
-cd examples\multi_source_surge
+cd qa\multi_source_surge
 python driver.py
 ```
 

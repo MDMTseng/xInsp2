@@ -1,21 +1,32 @@
 # cache (BufferReplay)
 
-Replay as plugin composition: the plugin-side record/replay store. `process(in)`
-captures the incoming record into a bounded ring; an exchange command re-emits a
-buffered record via `xi::emit_record` so the script re-runs on it — the
-HDevelop-style hot-param loop (buffer a frame, tune a Param, `replay_last` to
-re-inspect the SAME frame with the new value, no camera re-grab).
+Replay as plugin composition: the plugin-side buffer/replay store. Its
+`xi.pack@1` door (`process(PackIn&, PackOut&)`) **retains** the incoming sealed
+pack in a bounded ring; an exchange command re-emits a buffered pack with a
+fresh trigger id so the script re-runs on it — the HDevelop-style hot-param
+loop (buffer a frame, tune a Param, `replay_last` to re-inspect the SAME frame
+with the new value, no camera re-grab).
+
+```cpp
+// in the inspect script
+XI_INSPECT_ENTRY(t, frame) {
+    auto p = t.pack();
+    xi::use("buffer").process(p);   // retain this frame's sealed pack (no pixel copy)
+    // ... inspect with a tunable xi::Param ...
+}
+// then, from the UI / a driver (cmd as an OBJECT, not a string):
+//   exchange_instance("buffer", {"command":"replay_last"})
+```
 
 ## Open payload, typed control surface
 
-cache replays **whatever** record it captured — it is producer-agnostic by
-design, so the buffered payload is an **open schema** (docs/new_gen/02, like
+cache replays **whatever** pack it captured — it is producer-agnostic by design,
+so the buffered payload is an **open schema** (docs/new_gen/02, like
 `record_save` / `expose`). There is deliberately no typed view over the buffered
 data.
 
-What *is* a fixed, declarable vocabulary is its rich **command** surface, its ring
-**config**, and the small `process()` **capture-ack**. Those follow the plugin
-data contract:
+What *is* a fixed, declarable vocabulary is its **command** surface, its ring
+**config**, and the small capture **ack**.
 
 ## Keys — one source of truth
 
@@ -25,16 +36,16 @@ compile from it.
 
 | Surface | Key | Type | Notes |
 |---------|-----|------|-------|
-| config  | `capacity`  | int  | ring size (settable) |
-| config  | `count`     | int  | current ring occupancy — records + packs (read-only) |
-| config  | `packs`     | int  | of which are retained sealed packs (read-only) |
+| config  | `capacity`  | int  | ring size (settable; default 16, min 1) |
+| config  | `count`     | int  | current ring occupancy (read-only) |
+| config  | `packs`     | int  | retained sealed packs (read-only; `== count` since v12 — kept for driver/UI compat) |
 | config  | `replaying` | bool | a timed replay is in flight (read-only) |
 | command | `command`   | string | `replay_last` / `replay_all` / `replay` / `replay_timed` / `stop_replay` / `clear` / `set_capacity` |
-| command | `n`         | int  | `replay_last` count / `replay_timed` limit |
+| command | `n`         | int  | `replay_last` count (default 1) / `replay_timed` limit (last n) |
 | command | `index`     | int  | **required** for `replay` |
-| command | `speed`     | double | `replay_timed` pacing scale |
+| command | `speed`     | double | `replay_timed` pacing scale (default 1.0; >1 faster) |
 | command | `value`     | int  | **required** for `set_capacity` |
-| output  | `buffered`  | int  | ring size after a `process()` capture |
+| ack     | `buffered`  | i64  | ring size after a capture (the door's output pack) |
 
 Schema version: `xi::cache::kSchemaVersion` (currently **1**). A config built
 against a different version is rejected by `set_def`; an absent stamp (legacy
@@ -49,10 +60,12 @@ doing nothing:
 { "error": "missing_input", "key": "index", "expected_type": "int" }
 ```
 
-Unknown commands still fall through to `get_def()` — the driver "status" idiom
-the `examples/buffer_replay_demo` relies on.
+(`wrong_type` when the payload is present but not a number.) Unknown commands
+fall through to `get_def()` — the driver "status" idiom.
 
-## Using it from a driver / script
+## Using it from a driver
+
+`cache_io.h` types the control vocabulary (`Config`, `Command`, `Status`):
 
 ```cpp
 #include "cache_io.h"
@@ -62,28 +75,27 @@ host.set_def(buf, xi::cache::Config().capacity(32));
 host.exchange(buf, xi::cache::Command::replay_last(1));
 host.exchange(buf, xi::cache::Command::replay_timed(2.0));   // paced x2, background
 
-auto st = xi::cache::Status{ host.get_def(buf) };
-// process() ack, when a script drives capture directly:
-xi::cache::Capture cap{ xi::use("buffer").process(rec) };   // cap.buffered()
+auto st = xi::cache::Status{ host.get_def(buf) };            // capacity/count/packs/replaying
 ```
 
-## Pack retention (polaris2 wave-2 — bilingual)
+The capture ack is a pack: read `buffered` with the pack accessors (e.g.
+`xi::use("buffer").process(p).get_i64("buffered")` in a script).
 
-cache speaks **both** currencies through **one ring**. Alongside the Record path
-above it publishes the `xi.pack@1` pack-in/pack-out door
-([`XI_PLUGIN_PACK_DOOR`](./src/cache.cpp)), and a ring `Entry` is a variant: a
-deep-copied **Record**, or a **retained reference to a sealed host Pack**.
+## Pack retention
 
-- **Capture** (`process(PackIn&, PackOut&)`): the door `retain`s the incoming
-  sealed pack into the ring and acks `{buffered: N}` — the same ack shape the
-  Record path returns. Retaining a sealed pack keeps it **and its pool image
-  handles** alive *beyond the frame that produced it*: this is the whole point
-  of a buffer/replay store on the pack plane.
+Since v12 the ring holds ONE currency: every entry is a **retained reference to
+a sealed host Pack**.
+
+- **Capture**: the door `retain`s the incoming sealed pack into the ring and acks
+  `{buffered: N}`. Retaining a sealed pack keeps it **and its pool image
+  handles** alive *beyond the frame that produced it* — the whole point of a
+  buffer/replay store on the pack plane.
 - **Replay** re-emits the **same sealed pack handle** through the host emit door
-  (`emit_pack`) with a **fresh trigger id** — **zero pixel copy**. The replay
-  commands are ring-agnostic (they act on whichever entry kind sits at the
-  target slot); `replay_timed` paces **one loop** over the variant entry, so
-  records and packs interleave and replay in capture order.
+  (`emit_pack`) with a **fresh trigger id** — **zero pixel copy**.
+  `replay_last` / `replay_all` / `replay` emit back-to-back; `replay_timed`
+  replays on a background worker paced by the original inter-capture gaps
+  (scaled by `speed`), one loop over the ring in capture order. `stop_replay`
+  (and `clear`) cancel it.
 - **Eviction / `clear` / `set_capacity` shrink / teardown** all `release` every
   retained pack — dropping the ring's owning ref, which frees the sealed pack
   and its pool buffers when no live consumer remains.
@@ -92,41 +104,33 @@ deep-copied **Record**, or a **retained reference to a sealed host Pack**.
 replayed event carries the *identical* handle the ring holds, and
 `ImagePool::cumulative().live_now` is **unchanged** across a replay.
 
-### Retention safety & the one registry finding
+### Retention safety
 
 A retained pack outliving its producer is safe by construction:
 `ImagePool::release_all_for` (the producer-destroy owner sweep) drops **exactly
 one ref per entry** rather than force-freeing — an image a cache pack still holds
 (refcount > 1) survives, orphaned to the anonymous owner and freed by its last
-holder. That contract was written **naming buffer_replay** as the caching
-consumer it protects, and the static-teardown `g_image_pool_alive` guard means
-even a pack destroyed after the pool is gone releases safely. So there is **no
-ordering hazard** at project close *provided the plugin releases its own refs* —
-which the destructor does.
+holder; the static-teardown `g_image_pool_alive` guard means even a pack
+destroyed after the pool is gone releases safely.
 
-The asymmetry this finding flagged is now **closed** (pack-plane hardening):
-the PackRegistry keeps an owner-tagged ref ledger and
-`PackRegistry::release_all_for` is the exact analogue of the ImagePool's
-sweep. A pack-retaining plugin that forgets to release on destroy has its
-outstanding refs reclaimed by the adapter dtor / script unload, with a
-"swept N leaked pack ref(s)" diagnostic — mirroring leaked images. Releasing
-on teardown is still good manners (a swept ref is a reported bug, not a
-feature); cache discharges it in `~BufferReplay`, so its sweep count is 0.
-The regression test for the original scenario lives in
+The PackRegistry keeps the matching owner-tagged ref ledger
+(`PackRegistry::release_all_for`): a pack-retaining plugin that forgets to
+release on destroy has its outstanding refs reclaimed by the adapter dtor /
+script unload, with a "swept N leaked pack ref(s)" diagnostic. Releasing on
+teardown is still the plugin's job (a swept ref is a reported bug); cache does it
+in `~BufferReplay`, so its sweep count is 0. The `replay_timed` worker takes its
+own owner-neutral refs and the exchange thread releases its owner-tagged bridge
+refs, so the ledger stays symmetric. The regression test lives in
 `backend/tests/test_pack_door.cpp` (owner-sweep section).
 
 ## Tests
 
-`tests/test_cache.cpp` asserts: `replay` with no `index` and `set_capacity` with
-no `value` → structured faults; an unknown command falls through to `get_def`;
-the `Config`/`Command`/`Capture`/`Status` happy path (capture climbs the buffered
-ack, `replay_last` re-emits through a host emit sink, `clear` empties the ring);
-and a config schema skew → `set_def` rejects it.
+`tests/test_cache_pack.cpp` (ctest `cache_pack_test`) drives the real DLL:
+capture N packs → ring stats + the `PackRegistry` / `ImagePool` oracles climb by
+N; eviction and `clear` release; **zero-copy** replay (same sealed handle, fresh
+id, stable pool live-count, identical image bytes); and destroy releases
+everything back to baseline. (The Record-era `test_cache.cpp` was deleted at
+v12.) Run via `ctest -C Release -R cache_pack_test` from the toolbox build dir.
 
-`tests/test_cache_pack.cpp` covers the **pack** side against the real DLL: capture
-N packs → ring stats + the `PackRegistry` / `ImagePool` oracles climb by N;
-eviction and `clear` release; **zero-copy** replay (same sealed handle, fresh id,
-stable pool live-count, identical image bytes); a mixed records+packs ring
-replays in order; and destroy releases everything back to baseline.
-
-Run both via `ctest -C Release -R cache` from `toolbox/build`.
+End to end: `example/` (`python tools/run_qa.py example_cache` — asserts a
+replay run arrives with the camera stopped).
