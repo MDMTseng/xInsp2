@@ -1,6 +1,13 @@
 # Interactive tool registry — design sketch
 
-> **Status: design only, not implemented. Now a sub-part of**
+> **Status: partially shipped** (verified at `cad2572`, 2026-12). The *pull-model*
+> teach tools — `xi-image-editor` + a tool registry — landed as task #77 (`1940007`,
+> 2026-06-25; the editor now lives at
+> `toolbox/pluginlets/live-view/ui/widgets/xi-image-editor.svelte`). The host-initiated
+> `xi_host_request_editor` path designed below is **not built** (no such symbol in
+> `backend/`, `vscode-extension/src/` or `ui-components/src/`).
+>
+> **Now a sub-part of**
 > [`webui-and-ui-export.md`](./webui-and-ui-export.md) — the draw-on-image teach
 > tools are the `setup`-section tooling of that broader Web Component library.
 > This page keeps the detailed tool-registry + `xi_host_request_editor` design.

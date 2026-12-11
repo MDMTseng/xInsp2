@@ -1,6 +1,13 @@
 # `expose` plugin + script-output transport (design)
 
-**Status:** design **converged 2026-06-30, ready to implement**. Graduates to `internals/` on ship.
+**Status:** **SHIPPED** (verified at `cad2572`, 2026-12). Design converged 2026-06-30; the
+plugin landed the same day (`d4616b9` producer side, `37ab96a` self-contained UI) and now
+lives at `toolbox/expose/` — its [README](../../toolbox/expose/README.md) is the doc of
+record (wire frames, pull semantics), with the script-side API in
+[`../guides/write-a-script.md`](../guides/write-a-script.md). This page is kept as design
+history: it predates THE CUT (v12), so its `xi::Record` / `emit_record` wording is
+superseded — scripts now `xi::use("expose").push(pack)` a sealed pack carrying
+`$channel` + producer-stamped `$seq`. The "⚠️ does not exist yet" notes below are stale.
 **Supersedes:** the `preview` plugin naming + its image-only subscription model.
 **Driver:** the v9 `vars`-core removal left "how does arbitrary script data get out?" answered only by an awkwardly-named, asymmetric path. See the integrator friction report (`plugins/docs/xinsp2_issue_doc/2026-06-30-v9-vars-removal-friction.md`, F-1/F-2/F-6) for the concrete DX evidence.
 **Related:** `internals/dispatch.md` (emit_record + ordered sinks + `$seq`), `roadmap/run-result.md` (the single verdict), `internals/comms-sidecar.md` (the sidecar last-word model), `roadmap/webui-and-ui-export.md`.
