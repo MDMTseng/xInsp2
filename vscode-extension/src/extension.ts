@@ -468,6 +468,9 @@ export function activate(context: vscode.ExtensionContext) {
     let currentProjectPath: string | undefined;
     // Set by the Step Map block (declared later in activate); called on project (re)open.
     let stepMapProjectHook: (() => void) | undefined;
+    // Set by the Step Map block: drop every remembered trace (the run-id space and
+    // the script both restart on these events). `rescan` = markers may differ too.
+    let stepMapResetHook: ((why: string, rescan: boolean) => void) | undefined;
     // Absolute path of the open project's inspection script (from project.json's
     // `script` field — NOT a hardcoded filename, since projects pick their own).
     // Drives the editor-toolbar Compile/Run buttons via the xinsp2.isActiveScript
@@ -515,7 +518,8 @@ export function activate(context: vscode.ExtensionContext) {
         currentProjectName = name;
         currentScriptPath = folder ? resolveScriptPath(folder) : undefined;
         refreshActiveScriptCtx();
-        if (folder) stepMapProjectHook?.();   // Step Map: rescan + resubscribe (expose forgets on reopen)
+        if (folder) stepMapProjectHook?.();   // Step Map: reset + rescan + resubscribe (expose forgets on reopen)
+        else stepMapResetHook?.('project closed', true);
     };
     const updateProjectStatus = () => {
         if (currentProjectName) {
@@ -1068,6 +1072,7 @@ export function activate(context: vscode.ExtensionContext) {
     let stepMarkers: StepMarker[] = [];
     let stepLastTrace: StepTrace | undefined;
     let stepLastCrash: StepTrace | undefined;
+    let stepCrashAt: Date | undefined;
     let stepPostTimer: ReturnType<typeof setTimeout> | undefined;
     const STEP_SINK = 'expose';
     const stepLineDeco = vscode.window.createTextEditorDecorationType({
@@ -1080,7 +1085,10 @@ export function activate(context: vscode.ExtensionContext) {
 
     function scanStepMap(): StepMarker[] {
         const fsmod = require('fs') as typeof import('fs');
-        let entries = gatherScriptFiles();
+        // The script only (+ its #include closure). inspect_* siblings are NOT
+        // entries: a script compiles one TU, so an uncompiled sibling would show
+        // phantom nodes.
+        let entries = currentScriptPath ? [currentScriptPath] : [];
         if (!entries.length) {
             const ed = vscode.window.activeTextEditor;
             if (ed?.document.languageId === 'cpp' && ed.document.uri.scheme === 'file') entries = [ed.document.uri.fsPath];
@@ -1092,7 +1100,16 @@ export function activate(context: vscode.ExtensionContext) {
             if (d) return d.getText();
             try { return fsmod.readFileSync(f, 'utf8'); } catch { return undefined; }
         };
-        return scanStepSources(collectStepSources(entries, { read }, root));
+        let includeDirs: string[] = [];          // project.json include_dirs (extra /I)
+        if (currentProjectPath) {
+            try {
+                const pj = JSON.parse(fsmod.readFileSync(path.join(currentProjectPath, 'project.json'), 'utf8'));
+                if (Array.isArray(pj.include_dirs))
+                    includeDirs = pj.include_dirs.filter((d: any) => typeof d === 'string')
+                        .map((d: string) => path.resolve(currentProjectPath!, d));
+            } catch { /* no / unreadable project.json */ }
+        }
+        return scanStepSources(collectStepSources(entries, { read }, root, includeDirs));
     }
     function postStepStatus() {
         if (!stepMapPanel) return;
@@ -1103,8 +1120,11 @@ export function activate(context: vscode.ExtensionContext) {
             const cs = applyTrace(stepMarkers, stepLastCrash).states;
             threwAt = cs.findIndex(s => s.threw);
             const xs = stepLastCrash.steps.find(s => s.x === 1);
-            crash = `Run ${stepLastCrash.run} threw` + (xs ? ` in step “${xs.p}” (${xs.f}:${xs.l})` : ' before any step') +
-                    ' — its trace is delivered with the next successful run.';
+            const when = stepCrashAt ? stepCrashAt.toLocaleTimeString() : '';
+            crash = `Last crash: run ${stepLastCrash.run} threw` +
+                    (xs ? ` in step “${xs.p}” (${path.basename(xs.f)}:${xs.l})` : ' before any step') +
+                    ` — reported ${when} with the next successful run; the node marked “threw” is from that run, ` +
+                    `the colours are from ${t ? 'run ' + t.run : 'no run yet'}.`;
         }
         const ng = t ? t.steps.filter(s => s.s === 'ng').length : 0;
         const summary = t ? `${t.steps.length} step(s) ran` + (ng ? ` · ${ng} NG` : ' · all ok') : '';
@@ -1133,16 +1153,34 @@ export function activate(context: vscode.ExtensionContext) {
             stepMapPanel?.webview.postMessage({ type: 'note', text: `subscribe failed: ${e?.message || e}` });
         }
     }
+    // Forget every remembered trace. Run ids restart per backend process and a new
+    // project / recompiled script has different markers, so nothing older than
+    // these events may colour the map (no run-id watermark across them).
+    function resetStepMapState(why: string, rescan: boolean) {
+        stepLastTrace = undefined;
+        stepLastCrash = undefined;
+        stepCrashAt = undefined;
+        if (!stepMapPanel) return;
+        if (rescan) renderStepMap();               // re-render posts nothing until 'ready'
+        else postStepStatus();
+        stepMapPanel.webview.postMessage({ type: 'note', text: `Cleared (${why}).` });
+    }
     function onStepFrame(buf: Buffer) {
         if (!stepMapPanel || buf.length < 8 || buf.readUInt32BE(0) !== 0x58455831) return;   // 'XEX1'
-        // Cheap pre-filter before a full decode: the channel name sits in the head.
-        if (buf.subarray(0, 96).indexOf(STEPS_CHANNEL) < 0) return;
+        // Cheap pre-filter before a full decode. The v3 header map (v, channel,
+        // seq) precedes the frame body, so the channel name sits in the first few
+        // dozen bytes; 512 leaves room for a much longer header (a false negative
+        // here would only hide a frame; the full decode below re-checks).
+        if (buf.subarray(0, 512).indexOf(STEPS_CHANNEL) < 0) return;
         const body = decodeXEX1(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
         if (!body || body.channel !== STEPS_CHANNEL) return;
         const trace = parseStepTrace(body.values);
         if (!trace) return;
-        if (trace.x === 1) stepLastCrash = trace;          // carried crashed-run trace
-        if (!stepLastTrace || trace.run >= stepLastTrace.run) stepLastTrace = trace;
+        // Latest ARRIVAL wins (no run-id comparison: ids restart per backend). A
+        // carried crashed-run trace ("x":1) only feeds the crash banner — it is
+        // delivered just before the newer run's own trace.
+        if (trace.x === 1) { stepLastCrash = trace; stepCrashAt = new Date(); }
+        else stepLastTrace = trace;
         scheduleStepStatus();
     }
     async function revealStep(i: number) {
@@ -1159,23 +1197,23 @@ export function activate(context: vscode.ExtensionContext) {
         stepDecoTimer = setTimeout(() => ed.setDecorations(stepLineDeco, []), 2500);
     }
 
-    stepMapProjectHook = () => { if (stepMapPanel) { renderStepMap(); subscribeStepChannel(); } };
+    stepMapProjectHook = () => { resetStepMapState('project opened', true); subscribeStepChannel(); };
+    stepMapResetHook = resetStepMapState;
 
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.openStepMap', () => {
             if (!stepMapPanel) {
                 stepMapPanel = vscode.window.createWebviewPanel(
                     'xinsp2.stepMap', 'Step Map', vscode.ViewColumn.Beside, { enableScripts: true });
-                stepMapPanel.onDidDispose(() => {
-                    stepMapPanel = undefined;
-                    if (client?.connected && currentProjectPath)
-                        sendCmd('exchange_instance', { name: STEP_SINK,
-                            cmd: { command: 'unsubscribe', channels: [STEPS_CHANNEL] } }).catch(() => {});
-                });
+                // No unsubscribe on close: expose keeps ONE global subscription set
+                // (no ref-count), so unsubscribing would cut every other client
+                // (expose webUI, HMI). The trace is tiny; it stays subscribed.
+                stepMapPanel.onDidDispose(() => { stepMapPanel = undefined; });
                 stepMapPanel.webview.onDidReceiveMessage(async (msg: any) => {
                     if (msg?.type === 'reveal') await revealStep(Number(msg.i));
                     else if (msg?.type === 'ready') postStepStatus();
                     else if (msg?.type === 'rescan') { renderStepMap(); subscribeStepChannel(); }
+                    else if (msg?.type === 'dismissCrash') { stepLastCrash = undefined; postStepStatus(); }
                 });
             }
             renderStepMap();
@@ -1289,6 +1327,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     client.on('open', () => {
         output.appendLine('[xinsp2] connected to backend');
+        stepMapResetHook?.('backend (re)connected', false);
         vscode.window.setStatusBarMessage('xInsp2: connected', 3000);
         setCtx('connected', true);
         updateHealthStatus(true);
@@ -1398,6 +1437,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     client.on('close', () => {
         output.appendLine('[xinsp2] disconnected');
+        stepMapResetHook?.('backend disconnected', false);
         setCtx('connected', false);
         setCtx('hasProject', false);
         setCtx('hasInstances', false);
@@ -1500,6 +1540,7 @@ export function activate(context: vscode.ExtensionContext) {
             showCompiling(msg.data?.path);
         } else if (msg.type === 'event' && msg.name === 'compile_finished') {
             showCompileDone(msg.data?.ok !== false, msg.data?.path);
+            if (msg.data?.ok !== false) stepMapResetHook?.('script recompiled', true);
         } else if (msg.type === 'rsp') {
             // Responses are dispatched via pending map (simple approach).
             const handler = pendingRsp.get(msg.id);

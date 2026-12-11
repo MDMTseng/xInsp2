@@ -10,6 +10,10 @@
 //   3. A thrown run (k=2) is reported with the next run (k=3): crashRun is set.
 //   4. Click → code: the reveal path opens inspect_steps.hpp with the cursor on
 //      the marker line.
+//   5. Stale state never survives (review H1): after a backend CRASH + auto-respawn the map is
+//      cleared and the new process's runs (whose ids restart below the old ones)
+//      colour it again; a PROJECT SWITCH clears it and rescans; a crash banner
+//      does not survive either.
 //   Screenshots: screenshot/step_map_*.png (human spot-check).
 
 const vscode = require('vscode');
@@ -25,6 +29,21 @@ const SCRIPT_PATH = path.join(PROJECT, 'inspect.cpp').split('\\').join('/');
 
 const screenshotDir = path.join(REPO, 'screenshot');
 const shot = makeShooter(screenshotDir, 'step_map');
+
+// The backend this E2E's extension spawned: an xinsp-backend.exe from THIS
+// worktree's build (never touch another tree's or the user's processes).
+function killOwnBackend() {
+    const { execFileSync } = require('child_process');
+    const exe = path.join(REPO, 'backend', 'build', 'Release', 'xinsp-backend.exe').toLowerCase();
+    const ps = "Get-CimInstance Win32_Process -Filter \"Name='xinsp-backend.exe'\" | " +
+               "ForEach-Object { [string]$_.ProcessId + '|' + $_.ExecutablePath }";
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8' });
+    const pids = out.split(String.fromCharCode(10)).map(l => l.trim()).filter(Boolean)
+        .map(l => l.split('|')).filter(([, p]) => (p || '').toLowerCase() === exe).map(([pid]) => Number(pid));
+    assert.strictEqual(pids.length, 1, 'exactly one backend from this worktree is running: ' + pids);
+    process.kill(pids[0]);
+    return pids[0];
+}
 
 function tabOpen(label) {
     for (const group of vscode.window.tabGroups.all)
@@ -69,7 +88,7 @@ async function run() {
     assert.ok(tabOpen('Step Map'), 'Step Map webview tab must open');
     let st = api.stepMapState();
     console.log('  markers:', st.markers.map(m => `${m.name}@${path.basename(m.file)}:${m.line}`).join(', '));
-    assert.strictEqual(st.markers.length, 12, '12 XI_STEP markers in inspect.cpp + inspect_steps.hpp');
+    assert.strictEqual(st.markers.length, 15, '15 XI_STEP markers in inspect.cpp + inspect_steps.hpp');
     const helperIdx = st.markers.findIndex(m => m.name === 'helper');
     assert.ok(helperIdx >= 0 && path.basename(st.markers[helperIdx].file) === 'inspect_steps.hpp'
               && st.markers[helperIdx].line === 9, 'helper marker found in the #included header');
@@ -125,6 +144,44 @@ async function run() {
     assert.strictEqual(ed.selection.active.line, 8, 'cursor on line 9 (0-based 8)');
     console.log('  ✓ click → inspect_steps.hpp:9');
     shot('click_to_code');
+
+    // 5a) backend crash + respawn: old run ids are higher than the new process's ids.
+    const oldRun = api.stepMapState().run;
+    assert.ok(api.stepMapState().crashRun != null, 'crash banner present before restart');
+    // Kill THIS extension's backend (the xr worktree's exe, our port) the way a
+    // watchdog hard-trip / crash would; the extension's auto-respawn restarts it.
+    killOwnBackend();
+    await waitFor(() => api.stepMapState().run === undefined, 15000, 'state cleared on disconnect');
+    assert.strictEqual(api.stepMapState().crashRun, undefined, 'crash banner cleared');
+    const killedAt = Date.now();
+    const back = await api.waitConnected(120000);
+    console.log('  reconnect after', Date.now() - killedAt, 'ms, connected =', back);
+    assert.ok(back, 'backend respawns + reconnects');
+    await waitFor(() => api.projectFolder && api.scriptPath, 30000, 'project restored');
+    const cr2 = await api.sendCmd('compile_and_load', { path: SCRIPT_PATH });
+    assert.ok(cr2.ok, 'recompile after restart: ' + (cr2.error || ''));
+    await vscode.commands.executeCommand('xinsp2.openStepMap');   // rescan + resubscribe
+    await sleep(800);
+    const r5 = await api.sendCmd('run');
+    const rid5 = r5.data && r5.data.run_id;
+    assert.ok(rid5 < oldRun, `new process run id ${rid5} restarts below the old ${oldRun}`);
+    await waitFor(() => api.stepMapState().run === rid5, 15000, 'post-restart trace of run ' + rid5);
+    s = byName();
+    assert.strictEqual(s.measure, 'ok', 'fresh OK run after restart (k=0) is accepted');
+    assert.strictEqual(api.stepMapState().crashRun, undefined);
+    console.log(`  ✓ restart: run ${oldRun} → cleared → run ${rid5} accepted`);
+    await sleep(400);
+    shot('after_restart');
+
+    // 5b) project switch clears + rescans (qa_run_result has no XI_STEP markers).
+    await vscode.commands.executeCommand('xinsp2.openProject', path.join(REPO, 'qa', 'qa_run_result'));
+    await waitFor(() => api.stepMapState().markers.length === 0 && api.stepMapState().run === undefined,
+                  15000, 'map cleared + rescanned for the other project');
+    console.log('  ✓ project switch: map cleared (0 markers, no run)');
+    await vscode.commands.executeCommand('xinsp2.openProject', PROJECT);
+    await waitFor(() => api.stepMapState().markers.length === 15 && api.stepMapState().run === undefined,
+                  15000, 'map rescanned on switching back');
+    console.log('  ✓ switch back: 15 markers, no stale run');
 
     const shots = fs.readdirSync(screenshotDir).filter(f => f.startsWith('step_map_') && f.endsWith('.png'));
     console.log('  screenshots:', shots.join(', '));

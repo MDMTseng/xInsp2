@@ -192,18 +192,37 @@ run. It is a small template for a panel that combines a **static scan** with a
 **live `expose` channel**:
 
 - **Pure model** — `src/stepMap.ts` (no `vscode` import, unit-tested by
-  `test/step_map.test.mjs`): `collectStepSources()` follows quoted `#include`s from
-  the script (+ `inspect_*` siblings) under the project folder;
-  `scanStepMarkers()` lexes out comments / strings / raw strings first;
-  `applyTrace()` maps a trace step to a node by (file basename, line), falling
-  back to (basename, name) when the scan is stale; `renderStepMapHtml()`.
-- **Live data** — on panel open, on every project (re)open and from the panel's
-  Rescan button the extension sends `exchange_instance` →
-  `{command:"subscribe", channels:["xi.steps"]}` to the `expose` instance (expose
-  forgets subscriptions on reconnect). Frames arrive on the WS client's `binary`
-  event; `src/xex1Decoder.js` is a **verbatim copy** of the decoder in
-  `toolbox/expose/ui/index.html` (the test fails if the two drift). Status posts
-  to the webview are throttled to 10 Hz.
+  `test/step_map.test.mjs`):
+  - `collectStepSources()` starts from the script only, because a script compiles
+    one TU and `inspect_*` siblings are not entries. It follows the project
+    headers that script `#include`s, resolving the way cl.exe does: `"x"` → the
+    includer's folder, then project.json `include_dirs`; `<x>` →
+    `include_dirs`. Only files under the project folder are followed.
+  - `scanStepMarkers()` lexes out comments / strings / raw strings first.
+  - `applyTrace()` maps a trace step to a node, and only when the match is
+    unambiguous. It tries the full `__FILE__` path + line first. If the script was
+    compiled from elsewhere, it falls back to basename + line, but only when that
+    basename names one scanned file. If the scan is stale after an edit, it falls
+    back to the name within that file, but only when one marker has it. Anything
+    else is listed as unmatched, never guessed.
+  - `renderStepMapHtml()` renders the panel.
+- **Live data** — the extension sends `exchange_instance` →
+  `{command:"subscribe", channels:["xi.steps"]}` to the `expose` instance on panel
+  open, on every project (re)open, and from the panel's Rescan button. It must,
+  because expose forgets subscriptions on reconnect. Closing the panel does **not**
+  unsubscribe: expose keeps one global subscription set with no ref-count, so
+  that would cut the expose webUI / HMI too.
+  - Frames arrive on the WS client's `binary` event. `src/xex1Decoder.js` is a
+    **verbatim copy** of the decoder in `toolbox/expose/ui/index.html`, and the
+    test fails if the two drift.
+  - The latest **arrival** wins; there is no run-id comparison, because ids
+    restart per backend process.
+  - All state is dropped on disconnect, reconnect (incl. crash + respawn),
+    project open / close / switch, and a successful recompile. Stale colours,
+    run headers and crash banners never survive.
+  - A carried crashed-run trace only feeds a dismissable "last crash" banner,
+    which says which run it is from.
+  - Status posts to the webview are throttled to 10 Hz.
 - **Click → code** — `showTextDocument` + `revealRange` + a 2.5 s whole-line
   decoration.
 - The Pipeline Graph panel (`xinsp2.openPipelineGraph`) is separate and

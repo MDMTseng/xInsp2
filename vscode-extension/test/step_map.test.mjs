@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import {
-    scanStepMarkers, scanQuotedIncludes, collectStepSources, scanStepSources,
+    scanStepMarkers, scanQuotedIncludes, scanIncludes, collectStepSources, scanStepSources,
     parseStepTrace, applyTrace, STEPS_CHANNEL, renderStepMapHtml,
 } from '../src/stepMap.ts';
 
@@ -39,7 +39,7 @@ test('scan: qa_steps inspect.cpp + #included header, code order', () => {
     const ms = scanStepSources(srcs);
     const byName = Object.fromEntries(ms.map(m => [m.name, m]));
     assert.deepEqual(ms.map(m => m.name), [
-        'bench_a', 'bench_b', 'p_first', 'p_second', 'p_third',
+        'bench_a', 'bench_b', 'pf_outer', 'pf_body', 'p_first', 'p_body', 'p_second', 'p_third',
         'acquire', 'bench', 'fallback', 'measure', 'explode', 'judge', 'helper']);
     assert.equal(path.basename(byName.helper.file), 'inspect_steps.hpp');
     assert.equal(byName.helper.line, 9);
@@ -71,6 +71,23 @@ test('scan: comments, strings, raw strings, char literals are ignored', () => {
     assert.deepEqual(ms.map(m => [m.name, m.line]), [
         ['real1', 6], ['after_char', 9], ['after_sep', 10], ['multi', 12], ['q"uote', 14], ['名稱', 16]]);
     assert.deepEqual(scanQuotedIncludes(text), ['a.hpp']);
+});
+
+test('includes: quoted → includer dir then include_dirs; <...> → include_dirs; root-bounded', () => {
+    const files = {
+        '/p/inspect.cpp': [
+            '#include "lane.hpp"', '#include <xi/xi.hpp>', '#include <proj/util.hpp>',
+            '#include "../outside.hpp"', 'XI_STEP("main");'].join('\n'),
+        '/p/lane.hpp': ['#include "deep.hpp"', 'XI_STEP("lane");'].join('\n'),
+        '/p/inc/deep.hpp': 'XI_STEP("deep");',          // found only via include_dirs
+        '/p/inc/proj/util.hpp': 'XI_STEP("util");',      // angled, via include_dirs
+        '/outside.hpp': 'XI_STEP("outside");',           // outside the project root
+    };
+    const io = { read: (f) => files[path.resolve(f).split(path.sep).join('/').replace(/^[A-Za-z]:/, '')] };
+    const srcs = collectStepSources(['/p/inspect.cpp'], io, '/p', ['/p/inc']);
+    assert.deepEqual(scanStepSources(srcs).map(m => m.name), ['main', 'lane', 'deep', 'util']);
+    assert.deepEqual(scanIncludes(['#include <a/b.h>', '#include "c.h"'].join('\n')),
+        [{ target: 'a/b.h', angled: true }, { target: 'c.h', angled: false }]);
 });
 
 test('decoder copy is byte-identical to the expose webUI decoder', () => {
@@ -114,30 +131,42 @@ test('real xi.steps frame (from qa_steps) decodes and maps onto the scan', () =>
     assert.deepEqual(unmatched, []);
     const st = Object.fromEntries(ms.map((m, i) => [m.name, states[i].status]));
     assert.deepEqual(st, {
-        bench_a: 'none', bench_b: 'none', p_first: 'none', p_second: 'none', p_third: 'none',
+        bench_a: 'none', bench_b: 'none', pf_outer: 'none', pf_body: 'none',
+        p_first: 'none', p_body: 'none', p_second: 'none', p_third: 'none',
         acquire: 'ok', bench: 'none', fallback: 'none', measure: 'ok', explode: 'none',
         judge: 'ok', helper: 'ok' });
+    // "f" is the full compile-time path; it maps by exact path in the tree that
+    // produced it, and by unique basename anywhere else (another checkout).
+    assert.ok(trace.steps.every(s2 => /[\\/]qa_steps[\\/]inspect(_steps)?\.(cpp|hpp)$/.test(s2.f)));
 });
 
-test('applyTrace: ng / threw, stale-line fallback by name, unmatched', () => {
+test('applyTrace: full-path match, unique-basename fallback, stale-line name fallback, never guesses', () => {
     const ms = [
         { name: 'a', file: '/p/inspect.cpp', line: 10 },
         { name: 'b', file: '/p/inspect.cpp', line: 20 },
         { name: 'c', file: '/p/lane.hpp',    line: 5 },
+        { name: 'u', file: '/p/x/util.hpp',  line: 3 },
+        { name: 'u', file: '/p/y/util.hpp',  line: 3 },
+        { name: 'd', file: '/p/inspect.cpp', line: 40 },
+        { name: 'd', file: '/p/inspect.cpp', line: 50 },
     ];
-    const trace = { v: 1, run: 7, x: 1, steps: [
-        { p: 'a', f: 'inspect.cpp', l: 10, s: 'ok' },
-        { p: 'b', f: 'inspect.cpp', l: 22, s: 'ng', x: 1 },   // line moved after an edit
-        { p: 'gone', f: 'inspect.cpp', l: 30, s: 'ok' },
+    const trace = { v: 1, run: 7, steps: [
+        { p: 'a', f: '/p/inspect.cpp', l: 10, s: 'ok' },                 // exact path
+        { p: 'b', f: 'D:/elsewhere/inspect.cpp', l: 20, s: 'ng', x: 1 }, // unique basename
+        { p: 'u', f: '/p/y/util.hpp', l: 3, s: 'ng' },                  // exact path, not x/util
+        { p: 'u', f: '/q/util.hpp', l: 3, s: 'ok' },                    // ambiguous basename
+        { p: 'c', f: '/p/lane.hpp', l: 7, s: 'ok' },                    // line moved: name fallback
+        { p: 'd', f: '/p/inspect.cpp', l: 44, s: 'ok' },                // two "d": no guess
+        { p: 'gone', f: '/p/inspect.cpp', l: 30, s: 'ok' },
     ] };
     const { states, unmatched } = applyTrace(ms, trace);
-    assert.deepEqual(states, [
-        { status: 'ok', threw: false }, { status: 'ng', threw: true }, { status: 'none', threw: false }]);
-    assert.deepEqual(unmatched.map(s => s.p), ['gone']);
+    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ng', 'ok', 'none', 'ng', 'none', 'none']);
+    assert.equal(states[1].threw, true);
+    assert.deepEqual(unmatched.map(s2 => s2.p + '@' + s2.l), ['u@3', 'd@44', 'gone@30']);
     assert.equal(parseStepTrace({ trace: '{"v":2,"steps":[]}' }), undefined);
     assert.equal(parseStepTrace({ trace: 'not json' }), undefined);
     assert.equal(parseStepTrace({}), undefined);
     const html = renderStepMapHtml(ms, '/p');
-    assert.equal((html.match(/class="node none"/g) || []).length, 3);
+    assert.equal((html.match(/class="node none"/g) || []).length, ms.length);
     assert.ok(html.includes('lane.hpp:5'));
 });

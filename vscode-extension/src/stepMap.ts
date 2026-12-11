@@ -114,16 +114,24 @@ export function scanStepMarkers(text: string, file: string): StepMarker[] {
     return out;
 }
 
-// Quoted #include targets (outside comments), in source order.
-export function scanQuotedIncludes(text: string): string[] {
+export interface IncludeRef { target: string; angled: boolean; }
+
+// #include targets (outside comments), in source order. `angled` = <…>.
+export function scanIncludes(text: string): IncludeRef[] {
     const { code, literals } = maskSource(text);
-    const re = /^[ \t]*#[ \t]*include[ \t]*"/gm;
-    const out: string[] = [];
+    const re = /^[ \t]*#[ \t]*include[ \t]*(?:"|<([^>\n]+)>)/gm;
+    const out: IncludeRef[] = [];
     for (let m; (m = re.exec(code)); ) {
+        if (m[1] !== undefined) { out.push({ target: m[1].trim(), angled: true }); continue; }
         const raw = literals.get(m.index + m[0].length - 1);
-        if (raw) out.push(raw);
+        if (raw) out.push({ target: raw, angled: false });
     }
     return out;
+}
+
+// Quoted #include targets (outside comments), in source order.
+export function scanQuotedIncludes(text: string): string[] {
+    return scanIncludes(text).filter(r => !r.angled).map(r => r.target);
 }
 
 export interface SourceIO {
@@ -131,27 +139,40 @@ export interface SourceIO {
 }
 
 // The script's sources in code order: each entry file, then (depth-first, in
-// include order) the project headers it #includes with quotes. Includes that do
-// not resolve to a readable file under `root` (SDK / system headers) are skipped.
-export function collectStepSources(entries: string[], io: SourceIO, root?: string): SourceText[] {
+// include order) the PROJECT headers it #includes. Resolution mirrors cl.exe:
+// "x" → the including file's folder, then `includeDirs` (project.json
+// include_dirs, the extra /I); <x> → `includeDirs` only. Only files under `root`
+// are followed (SDK / system / external headers are skipped). Not modelled:
+// #if / #ifdef (a marker in a disabled block still shows, grey).
+export function collectStepSources(entries: string[], io: SourceIO, root?: string,
+                                   includeDirs: string[] = []): SourceText[] {
     const seen = new Set<string>();
     const out: SourceText[] = [];
     const norm = (p: string) => path.resolve(p).toLowerCase();
     const rootN = root ? norm(root) + path.sep : undefined;
-    const visit = (file: string) => {
+    const inRoot = (p: string) => !rootN || norm(p).startsWith(rootN);
+    const resolveInc = (from: string, inc: IncludeRef): { file: string; text: string } | undefined => {
+        const cands = [...(inc.angled ? [] : [path.dirname(from)]), ...includeDirs]
+            .map(d => path.resolve(d, inc.target));
+        for (const c of cands) {
+            if (!inRoot(c)) continue;
+            const text = seen.has(norm(c)) ? '' : io.read(c);
+            if (text !== undefined) return { file: c, text };
+        }
+        return undefined;
+    };
+    const visit = (file: string, text: string | undefined) => {
         const key = norm(file);
         if (seen.has(key)) return;
         seen.add(key);
-        const text = io.read(file);
         if (text === undefined) return;
         out.push({ file, text });
-        for (const inc of scanQuotedIncludes(text)) {
-            const target = path.resolve(path.dirname(file), inc);
-            if (rootN && !norm(target).startsWith(rootN)) continue;
-            visit(target);
+        for (const inc of scanIncludes(text)) {
+            const r = resolveInc(file, inc);
+            if (r && !seen.has(norm(r.file))) visit(r.file, r.text);
         }
     };
-    for (const e of entries) visit(e);
+    for (const e of entries) visit(e, io.read(e));
     return out;
 }
 
@@ -182,28 +203,52 @@ export function parseStepTrace(values: Record<string, unknown> | undefined): Ste
 export type NodeStatus = 'ok' | 'ng' | 'none';
 export interface NodeState { status: NodeStatus; threw: boolean; }
 
-// Map a trace onto scanned markers: exact (file basename, line) first, then
-// (basename, name) for a scan that went stale after an edit. Markers absent
-// from the trace are "none" (not run / no data → grey).
+// Map a trace onto scanned markers. "f" is the marker's __FILE__ (the full path
+// for a script compiled in place). Tiers, each requiring an UNAMBIGUOUS match:
+//   1. same full path + line;
+//   2. same basename + line, when that basename names exactly one scanned file
+//      (the script was compiled from another location, e.g. a working copy);
+//   3. same name in that file, when exactly one untaken marker has it (the scan
+//      went stale after an edit moved the line).
+// Anything else is reported as unmatched, never guessed. Markers absent from the
+// trace are "none" (not run / no data → grey).
 export function applyTrace(markers: StepMarker[], trace: StepTrace | undefined):
         { states: NodeState[]; unmatched: TraceStep[] } {
     const states: NodeState[] = markers.map(() => ({ status: 'none', threw: false }));
     const unmatched: TraceStep[] = [];
     if (!trace) return { states, unmatched };
-    const base = (f: string) => path.basename(f).toLowerCase();
-    const taken = new Set<number>();
-    const pending: TraceStep[] = [];
-    for (const st of trace.steps) {
-        const i = markers.findIndex((m, k) => !taken.has(k) && m.line === st.l && base(m.file) === (st.f || '').toLowerCase());
-        if (i < 0) { pending.push(st); continue; }
-        taken.add(i);
-        states[i] = { status: st.s === 'ng' ? 'ng' : 'ok', threw: st.x === 1 };
+    const norm = (f: string) => path.resolve(f.replace(/\\/g, '/')).replace(/\\/g, '/').toLowerCase();
+    const base = (f: string) => path.basename(f.replace(/\\/g, '/')).toLowerCase();
+    const filesByBase = new Map<string, Set<string>>();
+    for (const m of markers) {
+        const b = base(m.file);
+        if (!filesByBase.has(b)) filesByBase.set(b, new Set());
+        filesByBase.get(b)!.add(norm(m.file));
     }
-    for (const st of pending) {
-        const i = markers.findIndex((m, k) => !taken.has(k) && m.name === st.p && base(m.file) === (st.f || '').toLowerCase());
-        if (i < 0) { unmatched.push(st); continue; }
+    // The scanned file a trace "f" refers to: exact path, else a unique basename.
+    const fileFor = (f: string): string | undefined => {
+        const n = norm(f || '');
+        for (const set of filesByBase.values()) if (set.has(n)) return n;
+        const set = filesByBase.get(base(f || ''));
+        return set && set.size === 1 ? [...set][0] : undefined;
+    };
+    const taken = new Set<number>();
+    const set = (i: number, st: TraceStep) => {
         taken.add(i);
         states[i] = { status: st.s === 'ng' ? 'ng' : 'ok', threw: st.x === 1 };
+    };
+    const pending: { st: TraceStep; file: string }[] = [];
+    for (const st of trace.steps) {
+        const file = fileFor(st.f);
+        if (!file) { unmatched.push(st); continue; }
+        const i = markers.findIndex((m, k) => !taken.has(k) && m.line === st.l && norm(m.file) === file);
+        if (i < 0) { pending.push({ st, file }); continue; }
+        set(i, st);
+    }
+    for (const { st, file } of pending) {
+        const c = markers.map((m, k) => k).filter(k =>
+            !taken.has(k) && markers[k].name === st.p && norm(markers[k].file) === file);
+        if (c.length === 1) set(c[0], st); else unmatched.push(st);
     }
     return { states, unmatched };
 }
@@ -230,7 +275,8 @@ export function renderStepMapHtml(markers: StepMarker[], projectDir?: string): s
   .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
   .run { font-weight: 600; }
   .hint { color: var(--vscode-descriptionForeground); font-size: 12px; }
-  .banner { display: none; margin: 0 0 10px; padding: 6px 10px; border-left: 3px solid var(--ng);
+  .banner { display: none; gap: 10px; align-items: center; justify-content: space-between;
+            margin: 0 0 10px; padding: 6px 10px; border-left: 3px solid var(--ng);
             background: var(--vscode-inputValidation-errorBackground, #f8514922); font-size: 12px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
   .node { all: unset; box-sizing: border-box; cursor: pointer; display: grid; grid-template-columns: 12px 1fr;
@@ -256,7 +302,8 @@ export function renderStepMapHtml(markers: StepMarker[], projectDir?: string): s
     <span class="hint" id="note">Status from the <code>xi.steps</code> channel of the <code>expose</code> instance.</span>
     <button class="act" id="rescan" title="Rescan the script for XI_STEP markers and resubscribe">⟳ Rescan</button>
   </div>
-  <div class="banner" id="banner"></div>
+  <div class="banner" id="banner"><span id="bannerText"></span>
+    <button class="act" id="dismiss" title="Hide this crash report">Dismiss</button></div>
   <div class="grid">${markers.length ? cards
         : '<div class="empty">No <code>XI_STEP("…")</code> markers found in the script or its #included project headers.</div>'}</div>
   <div id="unmatched"></div>
@@ -265,6 +312,7 @@ export function renderStepMapHtml(markers: StepMarker[], projectDir?: string): s
   const nodes = [...document.querySelectorAll('.node')];
   for (const el of nodes) el.addEventListener('click', () => vscode.postMessage({ type: 'reveal', i: +el.dataset.i }));
   document.getElementById('rescan').addEventListener('click', () => vscode.postMessage({ type: 'rescan' }));
+  document.getElementById('dismiss').addEventListener('click', () => vscode.postMessage({ type: 'dismissCrash' }));
   const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   window.addEventListener('message', (ev) => {
     const m = ev.data || {};
@@ -278,7 +326,8 @@ export function renderStepMapHtml(markers: StepMarker[], projectDir?: string): s
     });
     document.getElementById('run').textContent = m.run != null ? 'Run ' + m.run + ' · ' + m.summary : 'No run yet';
     const b = document.getElementById('banner');
-    if (m.crash) { b.style.display = 'block'; b.textContent = m.crash; } else { b.style.display = 'none'; }
+    if (m.crash) { b.style.display = 'flex'; document.getElementById('bannerText').textContent = m.crash; }
+    else { b.style.display = 'none'; }
     const u = document.getElementById('unmatched');
     u.innerHTML = (m.unmatched && m.unmatched.length)
       ? 'Ran but not in the current scan (rescan after editing?): ' + m.unmatched.map(s => esc(s.p) + ' (' + esc(s.f) + ':' + s.l + ')').join(', ')

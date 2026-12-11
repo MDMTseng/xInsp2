@@ -157,7 +157,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
-| `step_map.test.mjs` | Step Map model (`--experimental-strip-types`, `npm run test:stepmap`): `XI_STEP` static scan across `#include`d headers (comments/strings ignored), the XEX1 decoder copy == the expose webUI's + v3 goldens, a real `xi.steps` frame from `qa_steps` mapped onto the scan |
+| `step_map.test.mjs` | Step Map model (`--experimental-strip-types`, `npm run test:stepmap`): `XI_STEP` static scan across `#include`d headers (quoted / `<…>` / `include_dirs`, root-bounded; comments/strings ignored), the XEX1 decoder copy == the expose webUI's + v3 goldens, a real `xi.steps` frame from `qa_steps` mapped onto the scan, unambiguous-only trace matching (full path → unique basename → unique name) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
 | `ws_ordered_sink.test.mjs` | ordered output sink: `"sink": true` plugin (builds `sdk/examples/comm`) receives `use(sink).process()` in frame-arrival order under `dispatch_threads=4`, host-stamped `$seq` strictly increasing |
@@ -231,7 +231,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
-| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 12 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG / crashed-run banner), click → `inspect_steps.hpp:9` (5 screenshots) |
+| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 15 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG / crashed-run banner), click → `inspect_steps.hpp:9`, then the stale-state cases: backend killed + auto-respawned (run ids restart lower) → cleared and recoloured; project switch → cleared + rescanned (6 screenshots) |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
@@ -421,10 +421,14 @@ Precise wording so the baselines aren't over-read:
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
 - **Step markers (Step Map phase 1)** — `qa/qa_steps/` proves the `xi.steps`
-  trace from `XI_STEP`: ok/NG/not-run statuses, first-NG attribution, an
-  exception's trace carried to the next run (+ `XI_SYS_CRASHED`), per-run isolation
-  on 4 dispatch threads, in-script ns/marker. Unit level: ctest `xi_step`
-  (`backend/tests/test_xi_step.cpp`, incl. zero-allocation check).
+  trace from `XI_STEP`: ok/NG/not-run statuses, last-write-wins NG attribution
+  (NG-then-OK → no red), an exception's trace carried to the next run (+
+  `XI_SYS_CRASHED`), `xi::parallel_for` body markers/NG never attributed, per-run
+  isolation on 4 dispatch threads each running a `parallel_for`, in-script
+  ns/marker. Unit level: ctest `xi_step` (`backend/tests/test_xi_step.cpp`, built
+  `/openmp`: OMP-thread non-attribution incl. thread 0, reserved band, SEH,
+  truncation with NG + exception sites, and per-path cost with an allocation
+  counter on armed / truncated / unarmed-8-thread paths).
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`

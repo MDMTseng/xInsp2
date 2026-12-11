@@ -47,18 +47,29 @@ export class WsClient extends EventEmitter {
 
     connect(): void {
         if (this.closed) return;
+        // ONE live connection. connect() is called both by the reconnect loop
+        // below and explicitly (initial spawn, auto-respawn, Restart Backend), so
+        // a second call used to leave TWO XiClients racing: `this.xi` pointed at
+        // the newest (possibly still-failing) one while the other one opened, so
+        // `connected` read false and sendCmd() silently dropped commands until
+        // they timed out. The newest call now supersedes: the previous client is
+        // closed and every event / retry of a superseded client is ignored.
+        const prev = this.xi;
         const xi = new XiClient(this.url, { WebSocketImpl: this.WsImpl });
         this.xi = xi;
+        const live = () => this.xi === xi;
+        if (prev) { try { prev.close(); } catch { /* already down */ } }
 
-        xi.onOpen(() => this.emit('open'));
+        xi.onOpen(() => { if (live()) this.emit('open'); });
         xi.onClose(() => {
             // XiClient emits exactly one `close` per connection (pre-open failure
             // OR post-open drop). Mirror the original's reconnect-on-close loop —
             // any close while not disposed schedules a fresh connect after the
             // backoff, so a bounced/respawned backend is re-attached automatically.
+            if (!live()) return;                 // superseded by a newer connect()
             this.emit('close');
             if (!this.closed) {
-                setTimeout(() => this.connect(), this.reconnectMs);
+                setTimeout(() => { if (live()) this.connect(); }, this.reconnectMs);
             }
         });
         // Re-emit every inbound application frame as the flat `json` event the
@@ -66,10 +77,12 @@ export class WsClient extends EventEmitter {
         // own correlation map (they resurface via sendCmd below), so only the
         // unsolicited channels — events, instance lists, log lines — pass through
         // here; that is exactly the set the extension's `json` handler routes.
-        xi.onEvent((msg) => this.emit('json', msg));
-        xi.onInstances((msg) => this.emit('json', msg));
-        xi.onLog((msg) => this.emit('json', msg));
-        xi.onBinary((data) => this.emit('binary', Buffer.isBuffer(data) ? data : Buffer.from(data)));
+        xi.onEvent((msg) => { if (live()) this.emit('json', msg); });
+        xi.onInstances((msg) => { if (live()) this.emit('json', msg); });
+        xi.onLog((msg) => { if (live()) this.emit('json', msg); });
+        xi.onBinary((data) => {
+            if (live()) this.emit('binary', Buffer.isBuffer(data) ? data : Buffer.from(data));
+        });
 
         // The wrapper drives reconnect off the `close` event, so a pre-open
         // connect failure is expected here — swallow the rejection.

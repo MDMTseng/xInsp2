@@ -10,6 +10,8 @@
 > click → code). The guard is named `XI_STEP_RUN()` (this proposal's `XI_TRACE_RUN`).
 > Phase-1 trace schema and semantics:
 > [`../guides/write-a-script.md`](../guides/write-a-script.md#step-markers-xi_step).
+> NG colouring follows the host's last-write-wins verdict; review follow-ups and
+> the phase-2 backlog: [Phase 1 as built](#phase-1-as-built--review-follow-ups-and-phase-2-backlog).
 > Not built: `xi::each`/`show`/`check`, timing, auto verdict, layout sidecar,
 > route line, scrubber, CodeLens, HMI bindings, params/audit, the `expose`
 > `subscribed` query, every core addition.
@@ -461,6 +463,74 @@ The existing `verdict`, `yield`, `throughput`, `groups` cards are unchanged.
   take effect on the next run.
 - **Audit.** `audit.jsonl` in the project: time, role (+ user if available), key,
   old → new, layer, reason. Shown in the HMI params page and the code map details.
+
+## Phase 1 as built — review follow-ups and phase-2 backlog
+
+An independent review of the phase-1 slice (2026-12-12) found 1 HIGH, 6 MEDIUM
+and 10 LOW issues.
+
+**Fixed on the branch:**
+- **Stale panel state.** The panel no longer keeps old state after a backend
+  restart, a project switch or a recompile. It drops all state on those events,
+  the latest arrival wins with no run-id watermark, and the crash banner can be
+  dismissed and says which run it is from.
+- **NG attribution.** It now follows the host's last-write-wins verdict,
+  including the reserved band.
+- **Parallel code.** Markers and verdicts in parallel code are never attributed:
+  `xi::in_parallel_region()` covers the `parallel_for` depth on the calling
+  thread plus `omp_in_parallel()`. Worker verdicts are correlated by run context.
+- **Marker cost.** The marker is O(1) and allocation-free on every path: a
+  per-site slot, a per-run stamp, and a one-branch unarmed path after its single
+  warning.
+- **Tests.** Added `parallel_for` × dispatch tests, truncation with NG +
+  exception sites, an allocation counter on all paths, and E2E crash-respawn and
+  project-switch cases.
+- **Truncation slot clobber.** Fixed.
+- **Phantom sibling sources.** Fixed.
+- **Includes.** `include_dirs` and `<…>` includes are now followed.
+- **Matching.** It uses the full path and never guesses.
+- **Nested guard inside OpenMP.** It is now inert.
+- **Unsubscribe on close.** Removed.
+- **Prefilter window.** Widened.
+- **Extension WS client.** Fixed a pre-existing double-`connect()` race, which
+  left a respawned backend unreachable.
+
+**Deferred: phase 2 / core decisions**
+- **Crash-safe delivery (M4, core decision for CT).** A crashed run's staged
+  pushes are dropped by design, so its trace rides the next successful run.
+  - A script that crashes on every frame never shows its crashing step.
+  - Only the latest crash is kept.
+  - A hot reload or an ordered-mode stop-wake loses the carried trace.
+
+  Options: a non-staged diagnostics path, such as a "deliver even on crash" push
+  flag, or flushing diagnostics-only sinks for crashed runs. Alternatively, log
+  the crash trace through the host log at guard time.
+- **Run-scoped step state.** Key the per-run state off the A4 run context (already
+  propagated to workers) instead of `thread_local`, with a lock-free worker append
+  buffer. This makes `xi::each`, worker markers and async checks attributable,
+  and replaces the hash-slotted worker-verdict correlation, which a rare collision
+  between concurrent inspects can defeat.
+- **The DLL emits its own site table.** Today the extension regex-scans sources.
+  Instead, the DLL could emit its `XI_STEP` sites (e.g. via a named section or an
+  export read after compile). That removes:
+  - `#if` / `#ifdef` blindness: a marker in a disabled block shows grey;
+  - template / generic-lambda instantiations sharing one `(f,l)`: they surface as
+    "unmatched";
+  - stale-scan heuristics.
+- **Nested `XI_STEP_RUN()` on an `xi::async` worker** still arms there, and its
+  push is rejected off-thread (-6, logged). It needs run-scoped state, above.
+- **A raw `#pragma omp parallel` without `/openmp`.** The pragma is ignored and
+  the code runs inline, so its markers count as normal code. This is consistent
+  with running serially.
+- **Ref-counted `expose` subscriptions.** The Step Map no longer unsubscribes,
+  so a closed panel leaves `xi.steps` subscribed. The trace is tiny, but the
+  subscription is invisible.
+- **Combined view (L10).** The grid shows the latest run while the "threw" mark
+  comes from the carried crashed run. The banner names both runs. A per-node
+  history strip would be clearer.
+- **Pre-filter layout dependency.** The extension's frame pre-filter looks for the
+  channel name in the first 512 bytes of the frame. A long-header test would pin
+  this down.
 
 ## Implementation plan
 
