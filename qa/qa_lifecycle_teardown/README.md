@@ -18,7 +18,9 @@ source** several times; survival with no minidump is the signal.
 Self-contained under `./fixtures/burst_proj`: two `burst_source` instances (a source
 that emits on its own thread) driving a trivial inspect. One fixture supplies both
 properties the checks need — live plugin instances for `#7`, and a self-emitting source
-for the `#6` close-mid-stream race.
+for the `#6` close-mid-stream race. (Its `project.json` still carries a legacy
+`trigger_policy` block; the host has ignored that key since the ABI-v6 dispatch
+cleanup, so it is inert.)
 
 Earlier revisions borrowed sibling example projects (`../qa_sink_shared_doc` for `#7`,
 `../burst_pipeline` for `#6`); both were removed by THE CUT (commit `0042385`), which

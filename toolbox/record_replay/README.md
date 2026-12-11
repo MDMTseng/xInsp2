@@ -14,8 +14,9 @@ record_replay (source): <base>.xex1 --shared parse--> sealed pack -> emit
 
 The file is parsed by `toolbox/expose/src/xex1_pack_parse.hpp` — the same
 untrusted-disk edge the host-side loader uses (magic/version gate, ingress
-canonicalization, tagged entry walk, tag/value agreement + image-dim sanity
-enforced). The reserved `$channel`/`$seq` entries are restored **first** (from
+canonicalization, tagged entry walk, tag/value agreement + blob-head
+validation enforced). Blob entries (`xi/image` included) are rebuilt through the
+`xi.pack@4` blob door, byte-identical. The reserved `$channel`/`$seq` entries are restored **first** (from
 the frame header the sink lifted them into), then every frame entry in wire
 order, each rebuilt by its on-wire `XI_PACK_TAG_*`.
 
@@ -31,19 +32,22 @@ copy (disk bytes are untrusted and pool handles are host-minted); after
 
 ## Driving model
 
-One `process()` call replays the **next** file (lexicographic order) and
-returns a small ack Record — the payload rides the pack plane:
+record_replay is a **pull source**: its `xi.pack@1` door (`XI_PLUGIN_PACK_DOOR`)
+is the tick. Each door call (`xi::use("replay").process(pack)` from the script,
+or a host tick) replays the **next** file (lexicographic order) by emitting it as
+a sealed pack via `new_pack()` + `emit()` — the same emit path mock_camera /
+json_source / synced_stereo take. The emitted pack lands as the *next* trigger;
+the door's own output pack is empty (the source ack) and the tick input is
+ignored. Progress is visible through `get_def` / `get_status`
+(`position` / `total`).
 
-```
-{ "replayed":true, "file":"cap_000001.xex1", "channel":"cam0", "seq":7,
-  "entries":6, "position":1, "total":10 }
-```
-
-A parse failure (truncated/forged/tagless-v2-draft file) emits a sealed
-`$fault` pack (fail loud, the pilot convention: code `bad_replay_file`, detail
-= the parser's reason) and the ack carries the error; the cursor still
-advances, so one bad file cannot wedge a replay loop. Pre-v3 files are refused
-by design — see `docs/new_gen/13-replay-file-migration.md`.
+Nothing is emitted when `enabled` is false, `dir` is empty, or the files are
+exhausted with `loop:false` (the source simply stops). A parse failure
+(truncated/forged/tagless-v2-draft file) emits a sealed `$fault` pack instead
+(fail loud: code `bad_replay_file`, `$fault_key` `file`, detail = the parser's
+reason, plus a `file` entry naming it); the cursor still advances, so one bad
+file cannot wedge a replay loop. Pre-v3 files are refused by design — see
+`docs/new_gen/13-replay-file-migration.md`.
 
 ## Config
 
@@ -55,8 +59,11 @@ by design — see `docs/new_gen/13-replay-file-migration.md`.
 
 Exchange commands: `{"command":"rewind"}` (rescan + restart),
 `{"command":"set_dir"|"set_loop"|"set_enabled", "value":...}`, `get_status`.
-`get_def` reflects `position`/`total` for progress display.
+Every command replies with the def, which also reflects `position`/`total` for
+progress display.
 
-record_replay is a **source**: it publishes no pack-in door
-(`XI_PLUGIN_PACK_DOOR`); it emits via `new_pack()` + `emit()` exactly like
-mock_camera / json_source / synced_stereo in pack mode.
+## Tests
+
+`tests/record_replay_pack_test.cpp` (ctest `record_replay_pack_test`); end to
+end: `example/` (`python tools/run_qa.py example_record_replay`) and
+`qa/qa_pack_record_replay/`.

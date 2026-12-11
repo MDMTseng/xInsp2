@@ -1,23 +1,50 @@
 # record_save
 
-Saves inspection results to disk. **Bilingual** (docs/new_gen/10 gate P3): it
-consumes both currencies and writes a different on-disk shape for each.
+Saves inspection results to disk. Its data plane is the `xi.pack@1` pack door
+(`XI_PLUGIN_PACK_DOOR`, docs/new_gen/10 gate P3): each sealed pack it receives
+is written as **one `<base>.xex1` file — the canonical XEX1-v3 dump**. (The
+Record-era door that wrote `<base>.json` + `<base>_<key>.bmp` was deleted at
+v12 with the Record data plane.)
 
-## Two doors
-
-| Door | Entry point | Writes |
-| --- | --- | --- |
-| **Record** (legacy) | `process(const Record&)` | `<base>.json` + one `<base>_<key>.bmp` per image |
-| **Pack** (canonical) | `process(PackIn&, PackOut&)` | one `<base>.xex1` per capture — the canonical XEX1-v3 dump |
-
-Both honour the same config (`output_dir`, `naming_rule`, `enabled`); `<base>` is
-`naming_rule` rendered with `{count}` / `{timestamp}`. The Record door is
-**unchanged** — a Record-era project keeps getting its `.json` + `.bmp` exactly as
-before. A project that routes packs here gets the `.xex1` dump instead.
+`<base>` is `naming_rule` rendered with `{count}` (6-digit, zero-padded, the
+NEXT capture number) / `{timestamp}` (`%Y%m%d_%H%M%S`, local time). A rendered
+base that is empty or contains `/`, `\`, `..` or `:` is refused (no write
+outside `output_dir`). The file is written atomically (temp + rename); `count`
+advances **only** after a successful write.
 
 record_save is **open-schema** (no `_keys`): it persists whatever entries a pack
 carries, without producer knowledge, via the generic `count()/key_at()/tag_at()`
 walk (doc 07 §2 self-description).
+
+## Config (`set_def` / instance `config`)
+
+| key           | type   | default          | notes |
+|---------------|--------|------------------|-------|
+| `output_dir`  | string | `""`             | created on demand; resolved against the **backend's** working directory |
+| `naming_rule` | string | `frame_{count}`  | `{count}` / `{timestamp}` tokens |
+| `enabled`     | bool   | `false`          | the sink writes nothing until enabled |
+
+`get_def` also reports the read-only `count`.
+
+## Commands (`exchange`)
+
+| command           | payload          | effect |
+|-------------------|------------------|--------|
+| `set_output_dir`  | `value` (string) | set `output_dir` |
+| `set_naming_rule` | `value` (string) | set `naming_rule` |
+| `set_enabled`     | `value` (bool)   | set `enabled` |
+| `reset_count`     | —                | `count = 0` |
+
+Every command replies with the current def.
+
+## The ack pack
+
+The door's output pack is the receipt:
+
+| outcome | entries |
+|---------|---------|
+| written | `saved:true`, `count`, `base_name` (`<base>.xex1`), `format:"xex1.v3"`, `bytes` |
+| refused | `saved:false`, `reason` (`disabled`, `no output_dir set`, `create_directories failed: …`, unsafe `naming_rule`, `write failed …`) |
 
 ## The `.xex1` v3 format
 
@@ -29,12 +56,14 @@ followed by a canonical max-width msgpack map:
 ```
 
 The reserved `$channel` / `$seq` entries are lifted to the top-level
-`channel` / `seq` fields; every other entry lands in `frame` as a
-**`[tag, value]` pair** — `tag` is the entry's pack-plane `XI_PACK_TAG_*`
-(i64 0 / f64 1 / str 2 / bin 3 / image 4 / mp 5), `value` is the canonical
-bytes: scalars/str/bin as their canonical value, nested msgpack verbatim, and an
-image as a descriptor map `{ "w":.., "h":.., "c":.., "px":<bin pixels> }`
-(doc 07 D2: pool pixels inlined as `bin` on export).
+`channel` / `seq` fields (only when the pack actually carried them); every other
+entry lands in `frame` as a **`[tag, value]` pair** — `tag` is the entry's
+pack-plane `XI_PACK_TAG_*` (i64 0 / f64 1 / str 2 / bin 3 / mp 5 / bool 6 /
+blob 8; 4 and 7 are the retired IMAGE/TENSOR gaps), `value` is the canonical
+bytes: scalars/str/bin as their canonical value, nested msgpack verbatim, and a
+**blob** (spec 30 — `xi/image` included) as its ENTIRE self-describing buffer
+(magic + descriptor + pad + payload) inlined as one `bin` (memory == wire).
+The dump skips an unknown tag; the loader refuses one.
 
 > **Why the tag (v3 vs the v2 draft).** The tagless v2 draft dumped bare values,
 > so on readback an image descriptor was indistinguishable from a genuine nested
@@ -75,9 +104,11 @@ a foreign artifact, so the parser does **not** feed the bytes straight to
 declared-vs-actual length checks, string-keyed + duplicate-key rejection, and a
 refusal to import a forged pool-handle `ext` (a fabricated pointer into the pool).
 On top of that, the v3 parser **enforces tag/value agreement** (a tag that
-contradicts its value's msgpack kind refuses the whole file) and **image dim
-sanity** (`w*h*c` must equal the pixel payload length — a forged descriptor
-cannot make the pack builder read out of bounds). Only trusted, canonicalized
+contradicts its value's msgpack kind refuses the whole file) and **blob head
+validation** (a blob entry must be a `bin` whose bytes pass `blob_head_validate`
+— magic, descriptor length in bounds, canonical descriptor map, payload offset
+in range — and stay under the 1 GiB pool cap, so a forged descriptor cannot make
+the pack builder read out of bounds). Only trusted, canonicalized
 bytes are spliced into the rebuilt pack.
 
 The entry **tag rides the wire** in v3, so load-back recovers every entry's type
@@ -90,9 +121,13 @@ docs/new_gen/13-replay-file-migration.md.
 
 ## Tests
 
-`toolbox/record_save/tests/record_save_pack_test.cpp` drives the real DLL's pack door: it persists a
+`toolbox/record_save/tests/record_save_pack_test.cpp` (ctest
+`record_save_pack_test`) drives the real DLL's pack door: it persists a
 multi-entry pack (scalars + nested msgpack + image), asserts the file bytes equal
 the shared encoder's output, loads it back through the untrusted-disk ingress and
-asserts entries + image pixels are identical, checks a truncated file is refused,
-and confirms the Record door still writes its `.json` — with the image pool
-balanced at the end.
+asserts entries + image pixels are identical (channel/seq lifted), checks a
+truncated file is refused, and checks the image pool + pack registry return to
+baseline.
+
+End to end: `example/` (`python tools/run_qa.py example_record_save`),
+`toolbox/example/` (failures-only capture), and `qa/qa_pack_record_replay/`.

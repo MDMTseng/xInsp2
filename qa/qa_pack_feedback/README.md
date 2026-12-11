@@ -13,7 +13,7 @@ through its own `xi.pack@1` door: the bilingual source, both directions.
         │                (per trigger, one frame)          │
         ▼                                                  │
   mock_camera ──emit pack {frame, seq, gain}──▶ script     │
-  (pack mode)                                   1 SENSE    │
+  (source)                                      1 SENSE    │
         ▲                                       2 ANALYZE  │  mean intensity
         │                                       3 DECIDE   │  cmd = gain·T/mean
         └──── control pack {command:"set_gain", value} ────┘
@@ -42,7 +42,7 @@ whole envelope: starts unconverged → in band within 8 frames → monotone
 approach → stays in band → every ack echoes the command → at least one
 frame's echoed gain equals the previous frame's command (the latency contract
 observed on the wire). Verdicts ride the run_result plane (`xi::ok`/`xi::ng`);
-**zero `xi::Record`**.
+pure pack plane, no Record-era API.
 
 ## The closed-loop pattern (frame-latency contract)
 
@@ -70,8 +70,9 @@ What the pack plane promises a control loop today:
 
 ## Files
 
-- `inspect.cpp` — the loop: sense → analyze → decide → actuate, ~40 lines.
-- `instances/cam/instance.json` — pack mode, 64×48 @ 20 fps, initial gain 0.2
+- `inspect.cpp` — the loop (`XI_INSPECT_ENTRY(t, frame)`): sense → analyze →
+  decide → actuate, ~45 lines of code.
+- `instances/cam/instance.json` — 64×48 @ 20 fps, initial gain 0.2
   (deliberately dim so the run *demonstrates* convergence, not a no-op).
 - `driver.py` — spawns the backend, runs the project, asserts the convergence
   envelope on the run_result verdicts.

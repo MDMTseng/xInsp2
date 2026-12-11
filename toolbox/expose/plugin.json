@@ -1,19 +1,19 @@
 {
   "name": "expose",
-  "description": "The official script data-out surface (the VAR replacement). A script surfaces records via the generic xi::use(\"expose\").process(rec) with rec.set(\"$channel\", id) — no special header. Keeps the latest record per channel; for SUBSCRIBED channels JPEG-encodes images through the host cache and PUSHES the whole record as one atomic XEX1 binary frame (host emit_binary). Subscription is tracked here (exchange subscribe/unsubscribe) since the core broadcasts; clients filter by channel. Self-contained webUI (ui/index.html, has_ui). Pull views: list_channels / get.",
+  "description": "The official script data-out surface (the VAR replacement). A script pushes a sealed pack built with xi::ScriptPackBuilder via xi::use(\"expose\").push(pack), naming its channel with a \"$channel\" entry — no special header. Keeps the latest XEX1 frame per channel; for SUBSCRIBED channels PUSHES the whole pack as one atomic XEX1 binary frame (host emit_binary; default wire v3 = the canonical pack dump, with an optional full-res JPEG preview via the xi.jpeg.encode capability). Subscription is tracked here (exchange subscribe/unsubscribe) since the core broadcasts; clients filter by channel. Self-contained webUI (ui/index.html, has_ui). Pull views: list_channels / get.",
   "dll": "xi-expose.dll",
   "factory": "xi_plugin_create",
   "has_ui": true,
   "sink": true,
-  "_sink_doc": "ordered output sink: the host stages use(\"expose\").process() and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order.",
+  "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order. process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
   "manifest": {
     "params": [],
-    "inputs":  [{"name": "any", "kind": "record", "doc": "values + images to expose, tagged by channel ($channel)"}],
+    "inputs":  [{"name": "any", "kind": "record", "doc": "sealed pack of values + images to expose, tagged by channel ($channel)"}],
     "outputs": [],
     "exchange": [
       {"command": "subscribe",     "doc": "args {channels:[...]} -> { ok, subscribed:[...] } — gate which channels get encoded + pushed"},
       {"command": "unsubscribe",   "doc": "args {channels:[...]} -> { ok, subscribed:[...] }"},
-      {"command": "list_channels", "doc": "{ count, channels: { name: {seen, image_count, subscribed} } } — UI tabs"},
+      {"command": "list_channels", "doc": "{ count, channels: { name: {seen, subscribed} } } — UI tabs"},
       {"command": "get",           "doc": "args {channel} -> { found, channel, seq, frame_b64 } (the same XEX1 frame, base64'd, built on demand)"}
     ]
   }

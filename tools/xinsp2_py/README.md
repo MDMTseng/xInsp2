@@ -2,7 +2,7 @@
 
 Thin synchronous client for the xInsp2 backend WS protocol. Designed to be
 driven from a script — including AI agents using a code-execution sandbox
-(Claude Code / Claude API). Spec: [`docs/protocol.md`](../../docs/protocol.md).
+(Claude Code / Claude API). Spec: [`docs/reference/ws-protocol.md`](../../docs/reference/ws-protocol.md).
 
 ## Install
 

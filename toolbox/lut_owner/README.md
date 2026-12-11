@@ -20,7 +20,7 @@ give them a canonical-mp schema and let them ride the pack (sizing doctrine).
    crosses the ABI but handle entries and query answers.
 2. **Immutable after construction** (seal semantics): `shared_ptr<const Lut>`;
    mutation = build a new one.
-3. **Lifetime = ring/generation lease** (pre-v12): N slots (`ring_slots`
+3. **Lifetime = ring/generation lease**: N slots (`ring_slots`
    config, default 8), LRU-recycled under pressure; every recycle bumps the
    slot generation from a DLL-lifetime **monotonic** counter — generations are
    never reused, even across instance reinit, so a stale handle can never
@@ -50,7 +50,7 @@ stale.
 
 ## Proof
 
-- plugins ctest `cap_lut_owner_test` — the real DLL through the real
+- toolbox ctest `cap_lut_owner_test` — the real DLL through the real
   capability plane: build/dedup/query, handle hop between two consumers with
   zero rebuild, ring-pressure recycle → `stale_handle`, `recycle_all` →
   `stale_handle`, wrong-type → `wrong_type`, dump byte-determinism, `$probe`/
@@ -58,3 +58,5 @@ stale.
 - QA `qa/qa_resource_handle` — live service: script → consumer door →
   capability; the handle entry rides packs through a door hop to a second
   consumer; build-counter pinned; stale + wrong-type faults surfaced cleanly.
+- example `example/` — `python tools/run_qa.py example_lut_owner`: build-once/query-many,
+  `recycle_all` → one stale report + rebuild, and graceful degrade with no owner.

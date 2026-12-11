@@ -12,33 +12,45 @@ Design + rationale: [`../docs/roadmap/webui-and-ui-export.md`](../docs/roadmap/w
 
 ```
 src/
-  components/        Svelte components, each a custom element (<svelte:options customElement=…/>)
-    xi-slider / xi-number / xi-toggle / xi-radio / xi-dropdown   key-bound controls (value prop + change/input events)
+  components/        APP-owned Svelte custom elements (<svelte:options customElement=…/>)
+    xi-button / xi-badge     generic buttons + status badge
     xi-trace.svelte          watch an output key across runs (update(items); latest/history; sparkline)
-    xi-image-viewer.svelte   canvas viewer: wheel-zoom/pan/pixel-probe; tap-out setFrame/fit + pixelpick/viewchange
-    xi-image-editor.svelte   teach editor: draw point/rect/polygon (pull model); tap-out setFrame/setTool + commit/cancel
   dashboard/         the HMI dashboard, importable (one source, used by hmi/ + external apps)
     cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats)
     layout.mjs       N-ary split/tabs layout engine (pure)
     dashboard.mjs    mountDashboard(host,{client,dashboard}) — render cards from a config + feed from WS
-  lib/
-    viewport.mjs     pure pan/zoom math (unit-tested), generalizes imageViewerPanel.ts
-    tools.mjs        teach-tool state machines (point/rect/polygon) + registerTool
-    options.mjs      normalize an options array / JSON-string attribute for radio/dropdown
+  demo/              TeachPanel reference app-custom widget (registerTeachPanelDemo)
   ws-client.mjs      XiClient — generic transport: connect + version check + cmd/exchange +
                      event/log/instances subscriptions + onBinary(raw bytes) passthrough
-  auto-panel.mjs     mountPanel(host,{client,instance,descriptor?}) — descriptor → wired
-                     widget sections; inferDescriptor(def) for a zero-config panel
-  index.js           registers all xi-* elements; re-exports XiClient + mountPanel + dashboard
-demo/
-  index.html         drop-in usage of <xi-slider> (vanilla)
-  poc.html           end-to-end PoC: viewer + slider wired to a live backend over WS
-test/                node tests (viewport invariants + jsdom element smoke + live-backend WS smoke)
+  auto-panel.mjs     mountPanel / mountParamPanel — descriptor or manifest params → wired widgets
+  renderers.mjs      renderDescriptor — descriptor-driven blob renderers (image/heatmap/profile/overlay/table/hex)
+  vscode-shim.mjs    acquireVsCodeApi shim (run a plugin's webview UI in a browser)
+  exchange-envelope.mjs  the ONE {type:'exchange'} / {type:'status'} bridge envelope (shared with the extension)
+  canonical-mp.mjs   dependency-free canonical-msgpack codec (the pack profile)
+  pluginlet-mount.mjs mountPluginlets — runtime mount of a plugin's declared pluginlet UIs
+  index.js           registers all xi-* elements; re-exports the above
+demo/                index.html (drop-in <xi-slider>), poc.html (viewer + slider vs a live backend),
+                     dashboard.html, schema.html (controls plet mountSchema)
+export/create-webapp.mjs   external-webapp scaffold (see "UI export" below)
+test/                node tests (jsdom widget smokes, renderers, codec, live-backend WS smokes)
+e2e/                 Playwright specs (dashboard / hmi / webapp) — `npm run e2e`
 dist/                build output (git-ignored)
 ```
 
-`npm test` runs 8 checks: the viewport pan/zoom invariants (deterministic), the
-built `<xi-slider>` jsdom smoke, and the WS-shim round-trip against a real backend.
+**Pluginlet-owned widgets live with their pluginlet, not here** (doc 37): the
+key-bound controls (`xi-slider` / `xi-number` / `xi-toggle` / `xi-radio` /
+`xi-dropdown` / `xi-text`, plus `mountSchema` / `registerWidget`) are under
+[`../toolbox/pluginlets/controls/ui/`](../toolbox/pluginlets/controls/ui/), and the
+canvas viewer / teach editor (`xi-image-viewer` / `xi-image-editor`, the
+`viewport.mjs` pan/zoom math and `tools.mjs` teach tools) under
+[`../toolbox/pluginlets/live-view/ui/`](../toolbox/pluginlets/live-view/ui/). The
+`xi-pluginlet-ui` vite plugin compiles them into this bundle from each
+`pluginlet.json`, and `index.js` re-exports them, so consumers still import
+everything from `@xinsp2/components`.
+
+`npm test` runs the node suite: the pluginlet viewport/tools/options unit tests,
+the jsdom widget smokes, renderers + canonical-msgpack + XEX1 golden checks, and
+the WS-shim smokes against a real backend.
 Open `demo/poc.html` against a running backend to exercise the browser-interactive
 parts (canvas render, drag/zoom, pixel probe, live preview) by hand.
 
@@ -47,7 +59,8 @@ parts (canvas render, drag/zoom, pixel probe, live preview) by hand.
 ```
 npm install
 npm run build      # → dist/xi-components.esm.js (ESM) + dist/xi-components.js (UMD drop-in)
-npm test           # jsdom element smoke + WS-shim smoke vs a real backend
+npm test           # node suite (unit + jsdom smokes + WS-shim smokes vs a real backend)
+npm run e2e        # Playwright browser specs
 ```
 
 ## Two consumption models (same library)
