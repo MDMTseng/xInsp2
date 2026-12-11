@@ -174,7 +174,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 | `ws_defect.test.mjs` | `defect_detection.cpp` end-to-end |
 | `ws_reload_verify.test.mjs` | hot-reload preserves state, params, fresh code |
 | `ws_adversarial.test.mjs` | malformed JSON, huge payload, rapid-fire, path injection, double-start |
-| `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc. |
+| `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc.; the `create_project` starter `inspect.cpp` uses `XI_INSPECT_ENTRY` and compiles + runs as written |
 | `ws_comprehensive.test.mjs` | compile fail, value verification, JPEG preview, project open |
 | `ws_fixturing.test.mjs` | test-fixture helpers and backend-lifecycle helpers |
 | `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |

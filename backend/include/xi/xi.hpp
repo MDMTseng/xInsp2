@@ -23,7 +23,8 @@
 //
 // and call cv:: directly on xi::as_cv_mat(img) / Image::create_in_pool().
 // Script output goes through the `expose` plugin
-// (xi::use("expose").process(rec)), not a core macro — the old
+// (xi::use("expose").push(pack), pack = a sealed xi::ScriptPackBuilder),
+// not a core macro — the old
 // VAR()/value-store path was removed in v9.
 //
 
