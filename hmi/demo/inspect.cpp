@@ -19,7 +19,7 @@
 #include <cmath>
 
 XI_INSPECT_ENTRY(t, frame) {
-    XI_STEP_RUN();                       // arms this run's step trace (first line)
+    XI_TRACE_RUN();                      // arms this run's step trace (first line)
     (void)t;
 
     XI_STEP("synth");

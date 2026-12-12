@@ -1175,7 +1175,8 @@ static void test_gating() {
         CHECK_EQ(len(t["checks"]), 1u);
         CHECK_EQ(len(t["vals"]), 0u);
     }
-    // default level for an OK run is `summary` on the live push too (contract §2.5)
+    // a live viewer gets `full` even with the default `.level = summary`
+    // (lead ruling, contract §2.5); `.level` governs the product path only
     set_subscribed(true);
     xi::step_detail::reset_rate_();
     take_pushed();
@@ -1184,13 +1185,23 @@ static void test_gating() {
     CHECK_EQ(p.size(), 1u);
     if (p.size() == 1) {
         CHECK_EQ(p[0].sink, std::string("expose"));
-        CHECK_EQ(p[0].level, std::string("summary"));
+        CHECK_EQ(p[0].level, std::string("full"));
         CHECK_EQ(p[0].verdict, 1);
         CHECK(p[0].run_uid.size() > 17 && p[0].run_uid.substr(p[0].run_uid.size() - 4) == "-390");
         Doc t(p[0].trace);
-        CHECK_EQ(sval(t["level"]), std::string("summary"));
-        CHECK_EQ(len(t["steps"]), 0u);
+        CHECK_EQ(sval(t["level"]), std::string("full"));
+        CHECK_EQ(len(t["steps"]), 1u);
         CHECK_EQ(sval(t["run_uid"]), p[0].run_uid);
+    }
+    // live viewer + product sink: full to the viewer, summary to the product sink
+    xi::step_detail::reset_rate_();
+    take_pushed();
+    { RunScope rs(391); XI_TRACE_RUN({.product_sink = "rec"}); XI_STEP("s"); xi::show("v", 1); }
+    p = take_pushed();
+    CHECK_EQ(p.size(), 2u);
+    for (auto& q : p) {
+        if (q.sink == "expose") CHECK_EQ(q.level, std::string("full"));
+        else { CHECK_EQ(q.sink, std::string("rec")); CHECK_EQ(q.level, std::string("summary")); }
     }
     // OK-run rate limit (10 Hz default); NG always sent
     set_subscribed(true);

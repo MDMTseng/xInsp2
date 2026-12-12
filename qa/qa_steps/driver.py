@@ -4,14 +4,14 @@ qa_steps — the Step Map P1 end-to-end test (transport), against a live backend
 Contract: docs/roadmap/step-map-ui/contract.md §2.5 (levels, rate, product path),
 §2.6 (gate word, xi.show via ui-egress, eviction, crash path), §2.9 (the P1
 transport interface). The script (inspect.cpp) marks steps with the contract
-API; until package P0's <xi/xi_step.hpp> lands, the markers come from the
-local stand-in xi_step_stub.hpp, while the TRANSPORT is the real one
+API (<xi/xi_step.hpp>, package P0) over the real TRANSPORT
 (<xi/xi_step_transport.hpp> + the expose / ui_egress / record_save plugins).
 
 Sections (each prints one line; failures are collected):
   1 TRACE     an OK run's xi.trace/1 arrives on "xi.steps": $seq == run == run_id,
               run_uid "<16 hex>-<run>", pack tags level/run_uid/verdict, Chinese
-              names intact, auto verdict OK; level summary vs full; the
+              names intact, auto verdict OK; a live viewer gets full even at
+              `.level = summary` (the product path stays summary, see 8); the
               ui-components decoder (step-trace.mjs) decodes it (node).
   2 NG        auto verdict from the first failing check: run_result -2, the
               trace is full (full_on_fail), msg "slot[1]/量測:寬度 6.31 ∉ …",
@@ -219,7 +219,7 @@ def main() -> int:
                 (tr.get("run") == rid, f"run {tr.get('run')} != run_id {rid}"),
                 (re.fullmatch(r"[0-9a-f]{16}-%d" % rid, tr.get("run_uid", "")) is not None,
                  f"run_uid {tr.get('run_uid')!r}"),
-                (tr.get("level") == "summary", f"level {tr.get('level')} (OK run default = summary)"),
+                (tr.get("level") == "full", f"level {tr.get('level')} (a live viewer always gets full)"),
                 (names == ["取像", "定位", "量測", "回報"], f"sites {names}"),
                 (tr.get("scopes") == [["slot", -1]], f"scopes {tr.get('scopes')}"),
                 (tr.get("files") == ["inspect.cpp", "report_step.hpp"]
@@ -227,8 +227,8 @@ def main() -> int:
                 ([i[3] for i in tr.get("iters", [])] == [1, 1, 1], f"iters {tr.get('iters')}"),
                 ((tr.get("verdict") or {}).get("src") == "auto" and tr["verdict"].get("code") == 1,
                  f"verdict {tr.get('verdict')}"),
-                (tr.get("steps") == [], f"summary OK run keeps no ordinary steps: {tr.get('steps')}"),
-                (tg.get("level") == "summary" and tg.get("run_uid") == tr.get("run_uid")
+                (len(tr.get("steps", [])) == 8, f"live OK run at .level=summary is still full: {len(tr.get('steps', []))} steps"),
+                (tg.get("level") == "full" and tg.get("run_uid") == tr.get("run_uid")
                  and tg.get("verdict") == 1, f"pack tags {[(k, tg.get(k)) for k in ('level', 'run_uid', 'verdict')]}"),
                 (col.results[rid].get("code") == 1, f"run_result {col.results[rid].get('code')}"),
             ]
@@ -238,7 +238,7 @@ def main() -> int:
         col.wait(lambda: rid_full in col.traces, timeout=10)
         trf = col.traces.get(rid_full) or {}
         nd = node_decode(trf) if trf else None
-        print(f"1 TRACE: summary run {rid}: {json.dumps(tr, ensure_ascii=False)[:160]}…")
+        print(f"1 TRACE: .level=summary live run {rid}: {json.dumps(tr, ensure_ascii=False)[:160]}…")
         print(f"         full run {rid_full}: {len(trf.get('steps', []))} steps, "
               f"{len(trf.get('vals', []))} vals, {len(trf.get('shows', []))} shows; node decode: {nd}")
         if trf.get("level") != "full" or len(trf.get("steps", [])) != 8 or len(trf.get("shows", [])) != 4:

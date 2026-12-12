@@ -3,9 +3,9 @@
 // through expose publish_diag, levels + the OK-run rate limit, and step images
 // on "xi.show:<path>" through ui-egress, tagged with the run.
 //
-// The step markers come from xi_step_stub.hpp — a minimal stand-in for package
-// P0's <xi/xi_step.hpp> (same API names). The transport is the real one
-// (<xi/xi_step_transport.hpp>). Swap the include when P0 lands.
+// The step markers are the real <xi/xi_step.hpp> (package P0); the transport
+// under it is <xi/xi_step_transport.hpp> (package P1). Line numbers matter:
+// driver.py and the extension's scan tests assert marker sites.
 //
 // Driven by params (set_param from driver.py, no recompile):
 //   mode    0 OK · 1 NG (寬度 of slot[1] out of range, code 2) · 2 THROW in
@@ -17,7 +17,7 @@
 #include <xi/xi.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_result.hpp>
-#include "xi_step_stub.hpp"
+#include <xi/xi_step.hpp>
 #include "report_step.hpp"   // a marker in a project header (回報)
 
 #include <array>
@@ -36,7 +36,7 @@ static xi::Image gray(int seed) {
 }
 
 XI_INSPECT_ENTRY(t, frame) {
-    XI_TRACE_RUN({.level = (xi::step_tx::Level)(int)level, .ok_max_hz = (double)ok_hz,
+    XI_TRACE_RUN({.level = (xi::trace::Level)(int)level, .ok_max_hz = (double)ok_hz,
                   .product_sink = (int)product ? "rec" : nullptr});
     (void)t; (void)frame;
     const int m = mode;

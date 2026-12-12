@@ -245,6 +245,7 @@ static void test_plan() {
     Rate r;
     Plan x = plan_run(p, Outcome::ok, true, r, 0);
     CHECK(x.send() && x.live && !x.product && x.level == Level::summary);
+    CHECK(x.live_level == Level::full);                   // a live viewer always gets full
     x = plan_run(p, Outcome::ok, true, r, 50'000);        // 50 ms later, 10 Hz cap
     CHECK(!x.send());
     x = plan_run(p, Outcome::ng, true, r, 60'000);        // NG: always, full
@@ -269,6 +270,7 @@ static void test_plan() {
     p.product_sink = "rec";
     x = plan_run(p, Outcome::ok, false, r2, 9);
     CHECK(x.send() && x.product && !x.live && x.level == Level::full);
+    CHECK(x.live_level == Level::off);                    // nobody live: nothing built for it
     p.product_sink = "";
     CHECK(!plan_run(p, Outcome::ok, false, r2, 10).send());
 }

@@ -65,7 +65,8 @@
 //     acquire load per run) and re-queries the subscribed set only when it
 //     moved. No gate word → "xi.steps" fails open, show channels fail closed.
 //   * At run end, xi::step_tx::plan_run applies `.level` (off / summary / full,
-//     full on an NG or error run), the OK-run rate limit and `.product_sink`;
+//     full on an NG or error run; a live viewer subscribed to "xi.steps" always
+//     gets full, `.level = off` is truly off), the OK-run rate limit and `.product_sink`;
 //     the trace is built only when something is sent, then pushed as one pack
 //     {$channel:"xi.steps", $seq:run, trace, level, run_uid, verdict} to the
 //     live sink (XI_STEP_SINK, default "expose") and/or the product sink.
@@ -1313,19 +1314,30 @@ private:
         const bool live = gate_().steps_wanted();
         const ::xi::step_tx::Plan plan = ::xi::step_tx::plan_run(pol, outcome, live, g_rate, mono_ns_() / 1000);
         if (!plan.send()) return;                               // nobody watching: nothing built
-        trace::Level lv = plan.level == ::xi::step_tx::Level::full ? trace::full : trace::summary;
-        W w{a.out, a.out + kOutCap};
-        if (!encode_(a, w, lv, false, v)) {
-            lv = trace::summary;
-            w = W{a.out, a.out + kOutCap};
-            if (!encode_(a, w, lv, false, v)) return;
+        // A live viewer always gets `full`; the product sink gets plan.level.
+        // Same level (or one destination) → one encode, one pack.
+        const auto to_tr = [](::xi::step_tx::Level l) { return l == ::xi::step_tx::Level::full ? trace::full : trace::summary; };
+        const auto send_ = [&](trace::Level want, bool live, bool product) {
+            trace::Level lv = want;
+            W w{a.out, a.out + kOutCap};
+            if (!encode_(a, w, lv, false, v)) {
+                lv = trace::summary;
+                w = W{a.out, a.out + kOutCap};
+                if (!encode_(a, w, lv, false, v)) return;
+            }
+            const ScriptPack p = ::xi::step_tx::build_trace_pack(
+                std::string_view(a.out, size_t(w.p - a.out)), a.run, run_uid_(a),
+                lv == trace::full ? ::xi::step_tx::Level::full : ::xi::step_tx::Level::summary,
+                v.present ? v.code : 0);
+            if (live && ::xi::step_tx::push_trace(XI_STEP_SINK, p)) g_pushes.fetch_add(1, std::memory_order_relaxed);
+            if (product && ::xi::step_tx::push_trace(a.opt.product_sink, p)) g_pushes.fetch_add(1, std::memory_order_relaxed);
+        };
+        if (plan.live && plan.product && plan.live_level != plan.level) {
+            send_(to_tr(plan.live_level), true, false);
+            send_(to_tr(plan.level), false, true);
+        } else {
+            send_(to_tr(plan.live ? plan.live_level : plan.level), plan.live, plan.product);
         }
-        const ScriptPack p = ::xi::step_tx::build_trace_pack(
-            std::string_view(a.out, size_t(w.p - a.out)), a.run, run_uid_(a),
-            lv == trace::full ? ::xi::step_tx::Level::full : ::xi::step_tx::Level::summary,
-            v.present ? v.code : 0);
-        if (plan.live && ::xi::step_tx::push_trace(XI_STEP_SINK, p)) g_pushes.fetch_add(1, std::memory_order_relaxed);
-        if (plan.product && ::xi::step_tx::push_trace(a.opt.product_sink, p)) g_pushes.fetch_add(1, std::memory_order_relaxed);
     }
 
     // WARN, at most once per 2 s per check site (script OK + failing check) or

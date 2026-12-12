@@ -422,7 +422,7 @@ XI_INSPECT_ENTRY(t, frame) {
 | Option | Default | Meaning |
 |---|---|---|
 | `.auto_verdict` | `true` | write the verdict when the script wrote none (below) |
-| `.level` | `xi::trace::summary` | `off` / `summary` / `full` for an OK run, live and product alike (`summary` = tables, iterations and verdict without the step entries of an OK run; `off` sends nothing, the verdict is still written). Ask for `xi::trace::full` while you look at the map. |
+| `.level` | `xi::trace::summary` | `off` / `summary` / `full` for an OK run on the product path (`summary` = tables, iterations and verdict without the step entries of an OK run). A live viewer (the step map panel, CodeLens) always gets `full`. `off` is truly off: nothing is sent, not even for NG or a crash; the verdict is still written. |
 | `.full_on_fail` | `true` | an NG or error run (a failing check counts, even when the script wrote OK) is sent `full` |
 | `.ok_max_hz` | `10` | OK runs are sent at most this often per destination (`<= 0`: every run); NG and error runs always |
 | `.product_sink` | none | an instance name that receives the trace pack every run (for `record_save`, the HMI NG log), subscribed or not |

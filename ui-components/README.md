@@ -187,7 +187,7 @@ geometry/color math is testable and reusable outside the canvas.
 
 The web/HMI view of the Step Map (phase 1,
 [`../docs/roadmap/step-map-and-hmi.md`](../docs/roadmap/step-map-and-hmi.md)). A
-script with `XI_STEP_RUN()` + `XI_STEP("…")` markers pushes one `xi.steps` trace
+script with `XI_TRACE_RUN()` + `XI_STEP("…")` markers pushes one `xi.steps` trace
 per run to its `expose` instance. This element shows one node per step site:
 **green** = ran ok, **red** = the NG verdict's step or an exception, **grey** =
 not run in the latest run. Each status also has a glyph (✓ ✕ –) and a status word

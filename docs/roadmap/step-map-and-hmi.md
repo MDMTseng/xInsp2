@@ -302,7 +302,7 @@ the hot path, trivially destructible for hot reload). On workers it needs the
   `gen` moved. No gate word: `xi.steps` fails open, show channels fail closed.
   Show images go through ui-egress, tagged with the run's `seq` + `run_uid` + step
   site; expose evicts a show channel's frame on unsubscribe. The script-side calls
-  are [contract 禮2.9](./step-map-ui/contract.md#29-transport-interface-p1--p0).
+  are [contract §2.9](./step-map-ui/contract.md#29-transport-interface-p1--p0).
 
 ### Trace schema
 

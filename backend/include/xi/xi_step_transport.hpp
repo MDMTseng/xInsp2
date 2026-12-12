@@ -472,15 +472,18 @@ private:
 };
 
 struct Plan {
-    Level level   = Level::off;   // what to build
-    bool  live    = false;        // push to the live sink ("xi.steps" subscribed)
-    bool  product = false;        // push to Policy::product_sink
+    Level level      = Level::off;   // what to build for the product sink
+    Level live_level = Level::off;   // what to build for the live sink: always full
+    bool  live    = false;           // push to the live sink ("xi.steps" subscribed)
+    bool  product = false;           // push to Policy::product_sink
     bool send() const noexcept { return level != Level::off && (live || product); }
 };
 
 // Decide what one finished run sends. `live_wanted` = Gate::steps_wanted().
-// level off sends nothing (the guard still writes the verdict). The rate slot
-// is consumed only when something is actually sent.
+// level off sends nothing (the guard still writes the verdict) — truly off, no
+// NG override. A live viewer (xi.steps subscribed) always gets `full`; `.level`
+// applies to the product path only (production with no viewer: summary, full
+// on NG/error). The rate slot is consumed only when something is actually sent.
 inline Plan plan_run(const Policy& pol, Outcome out, bool live_wanted, Rate& rate,
                      long long now_us) noexcept {
     Plan p;
@@ -491,6 +494,7 @@ inline Plan plan_run(const Policy& pol, Outcome out, bool live_wanted, Rate& rat
     if (!p.live && !p.product) return p;
     if (!fail && !rate.admit(pol.ok_max_hz, now_us)) { p.live = p.product = false; return p; }
     p.level = (fail && pol.full_on_fail) ? Level::full : pol.level;
+    if (p.live) p.live_level = Level::full;
     return p;
 }
 
