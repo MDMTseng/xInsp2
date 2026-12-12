@@ -857,11 +857,14 @@ int main(int argc, char** argv) {
     // send_text + push_recent_error may be called from any dispatch worker.
     xi::log_sink() = [](int32_t level, const char* msg, int64_t /*ts_ms*/) {
         if (level < 2 || !msg) return;                 // only WARN(2)/ERROR(3) escalate
+        // Ring first, then the live push: a client that reacts to the WS log
+        // message by sending cmd:recent_errors must always find the entry
+        // (the reverse order raced — the query could land before the push).
+        if (level >= 3) push_recent_error("plugin", msg);
         if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire)) {
             xp::LogMsg lm; lm.level = (level >= 3) ? "error" : "warn"; lm.msg = msg;
             s->send_text(lm.to_json());
         }
-        if (level >= 3) push_recent_error("plugin", msg);
     };
 
     // P2.4 watchdog. Always-on monitor thread; acts when any in-flight inspect

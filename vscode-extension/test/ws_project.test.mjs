@@ -12,7 +12,7 @@ import WebSocket from 'ws';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
-const scriptPath = resolve(__dirname, '../../examples/user_with_instance.cpp');
+const scriptPath = resolve(__dirname, 'fixtures/user_with_instance.cpp');
 
 function randomPort() { return 30000 + Math.floor(Math.random() * 20000); }
 

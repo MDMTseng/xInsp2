@@ -191,7 +191,7 @@ test('crash recovery: normal script produces correct output after SEH crash', as
         await c.nextText();
 
         // First: compile and run crash script
-        const crashPath = scriptPath('crash_tests/null_deref.cpp');
+        const crashPath = resolve(import.meta.dirname, '../../qa/crash_tests/null_deref.cpp');
         const cr1 = await compileScript(c, crashPath);
         assert.equal(cr1.ok, true, 'crash script compiles');
 
