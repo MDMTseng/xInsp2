@@ -1,8 +1,32 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "xInsp2 plugin.json contribution and capability declarations",
+  "title": "xInsp2 plugin.json conventions v1",
   "type": "object",
+  "required": ["name", "description", "dll", "factory", "has_ui", "manifest"],
   "properties": {
+    "name": { "$ref": "#/$defs/nonblank" },
+    "description": { "$ref": "#/$defs/nonblank" },
+    "dll": { "$ref": "#/$defs/nonblank" },
+    "factory": { "$ref": "#/$defs/nonblank" },
+    "has_ui": { "type": "boolean" },
+    "json_fallback": false,
+    "manifest": {
+      "type": "object",
+      "required": ["inputs", "outputs"],
+      "properties": {
+        "inputs": { "type": "array", "items": { "$ref": "#/$defs/port" } },
+        "outputs": { "type": "array", "items": { "$ref": "#/$defs/port" } }
+      }
+    },
+    "contracts": {
+      "type": "object",
+      "required": ["produces", "consumes"],
+      "additionalProperties": false,
+      "properties": {
+        "produces": { "$ref": "#/$defs/contractList" },
+        "consumes": { "$ref": "#/$defs/contractList" }
+      }
+    },
     "provides": { "type": "array", "items": { "$ref": "#/$defs/cap" } },
     "requires": {
       "type": "array",
@@ -68,6 +92,19 @@
     }
   },
   "$defs": {
+    "nonblank": { "type": "string", "pattern": "\\S" },
+    "port": {
+      "type": "object",
+      "required": ["key", "type"],
+      "properties": {
+        "key": { "$ref": "#/$defs/nonblank" },
+        "type": { "$ref": "#/$defs/nonblank" }
+      }
+    },
+    "contractList": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^xi\\.[a-z][a-z0-9_.-]*/[1-9][0-9]*(?![\\s\\S])" }
+    },
     "cap": { "type": "string", "pattern": "^[^@ ]+@[^@ ]+$" },
     "named": {
       "type": "object",

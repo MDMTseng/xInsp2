@@ -7,5 +7,26 @@
   "requires": [
     { "iface": "xi.pack", "min": 1 },
     { "iface": "xi.cap", "min": 1 }
-  ]
+  ],
+  "manifest": {
+    "inputs": [
+      { "key": "handle", "type": "mp", "required": false },
+      { "key": "bkeys", "type": "mp", "required": false },
+      { "key": "bvals", "type": "mp", "required": false },
+      { "key": "qkeys", "type": "mp", "required": false }
+    ],
+    "outputs": [
+      { "key": "have_cap", "type": "int" },
+      { "key": "build_rc", "type": "int" },
+      { "key": "b_fault", "type": "string" },
+      { "key": "handle", "type": "mp" },
+      { "key": "built", "type": "int" },
+      { "key": "builds", "type": "int" },
+      { "key": "query_rc", "type": "int" },
+      { "key": "q_fault", "type": "string" },
+      { "key": "values", "type": "mp" },
+      { "key": "found", "type": "int" },
+      { "key": "q_builds", "type": "int" }
+    ]
+  }
 }

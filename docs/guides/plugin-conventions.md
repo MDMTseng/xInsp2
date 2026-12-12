@@ -1,7 +1,7 @@
 # Toolbox plugin conventions v1
 
-Use these rules for new plugins and migrations. The tools check a subset
-offline. The core does no new per-run work.
+Use these rules for new plugins and migrations. The lint validates
+`plugin.json` offline against the [SDK plugin schema](../../sdk/plugin.schema.json).
 
 ## Declare the interface
 
@@ -30,8 +30,10 @@ such as `required:false` or `doc` can clarify conditional entries. List
 known fields across commands, replies and emissions. Use `[]` where
 there are no fixed keys (for example, cache accepts arbitrary packs).
 Keep capability signatures and configuration in their own sections.
-Omit `json_fallback`. The optional top-level [contracts](../contracts/README.md)
-declaration advertises supported shapes independently of the key list.
+Omit `json_fallback`. The optional top-level `contracts` declaration
+advertises supported shapes independently of the key list. When present,
+include both `produces` and `consumes` as arrays of versioned contract IDs.
+See the [pack contract catalogue](../contracts/README.md).
 
 ## Process a frame
 

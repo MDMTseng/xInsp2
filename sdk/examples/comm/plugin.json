@@ -7,7 +7,7 @@
   "sink": true,
   "manifest": {
     "params": [],
-    "inputs": [{"name": "any", "kind": "pack", "doc": "any sealed pack + i64 \"$seq\" (frame arrival id, stamped before seal)"}],
+    "inputs": [{"key": "$seq", "type": "int", "doc": "Frame arrival ID, stamped before sealing the pack"}],
     "outputs": [],
     "exchange": [
       {"command": "get_received", "doc": "-> {received:[seq,...], count} — the $seq values seen, in delivery order"},

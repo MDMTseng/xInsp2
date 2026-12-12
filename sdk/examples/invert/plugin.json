@@ -3,5 +3,9 @@
   "description": "Inverts pixel values of the input image",
   "dll": "invert.dll",
   "factory": "xi_plugin_create",
-  "has_ui": false
+  "has_ui": false,
+  "manifest": {
+    "inputs": [{ "key": "src", "type": "image" }],
+    "outputs": [{ "key": "dst", "type": "image" }, { "key": "pixels", "type": "int" }]
+  }
 }

@@ -410,23 +410,25 @@ See [`examples/counter/ui/index.html`](examples/counter/ui/index.html) for a min
 
 ## `plugin.json` manifest
 
+Use the [SDK plugin schema](plugin.schema.json) for conventions v1 manifests.
+
 ```json
 {
   "name": "my_plugin",
   "description": "What it does (shown in the + picker)",
   "dll": "my_plugin.dll",
   "factory": "xi_plugin_create",
-  "has_ui": true
+  "has_ui": true,
+  "manifest": { "inputs": [], "outputs": [] }
 }
 ```
 
 - `name` — **required**; must be unique across all plugins on disk
-- `description` — optional; shown in the instance-creation picker
-- `dll` — optional; defaults to `<name>.dll`, relative to the plugin folder
-- `factory` — optional; defaults to `xi_plugin_create` (what `XI_PLUGIN_IMPL` emits).
-  Override only if you export a non-standard symbol name
-- `has_ui` — optional; `true` means the host expects `ui/index.html` next
-  to the DLL. Any other value (or absence) means "no UI"
+- `description` — shown in the instance-creation picker
+- `dll` — filename relative to the plugin folder
+- `factory` — use `xi_plugin_create` for plugins that use `XI_PLUGIN_IMPL`
+- `has_ui` — set to `true` for a webview, which defaults to `ui/index.html`
+- `manifest` — declares fixed pack inputs and outputs
 
 ---
 

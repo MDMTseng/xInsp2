@@ -27,6 +27,14 @@ class PluginLintTest(unittest.TestCase):
         return run.stdout
 
     def test_clean(self):
+        self.doc["provides"] = ["probe.frame@1"]
+        self.doc["requires"] = ["xi.ui.egress@1", {"iface": "xi.pack", "min": 1},
+                                {"iface": "xi.cap"}]
+        self.doc["contributes"] = {
+            "cards": [{"id": "preview", "title": "Preview", "kind": "image",
+                       "contract": "xi.report/1", "source": {"channel": "preview"}}],
+            "layers": [{"id": "boxes", "title": "Boxes", "contract": "xi.overlay/1"}],
+        }
         self.assertIn("0 warning(s)", self.check(0, "--strict"))
 
     def test_schema(self):
@@ -34,8 +42,10 @@ class PluginLintTest(unittest.TestCase):
         self.doc.update(json_fallback=False, contributes=[], contracts={"produces": 1})
         self.doc["manifest"] = dict(inputs=[dict(name="img", kind="image")], outputs={})
         output = self.check()
-        for key in ("has_ui", "json_fallback", "contributes", "contracts", "inputs", "outputs"):
-            self.assertIn(key, output)
+        for field in ("has_ui", "json_fallback", "contributes", "contracts.produces",
+                      "contracts.consumes", "manifest.inputs[0].key",
+                      "manifest.inputs[0].type", "manifest.outputs"):
+            self.assertIn(f"warning: $.{field} ", output)
 
     def test_required_fields(self):
         self.doc = {}
@@ -44,8 +54,46 @@ class PluginLintTest(unittest.TestCase):
             self.assertIn(key, output)
 
     def test_bad_major(self):
-        self.doc["contracts"]["produces"] = ["xi.overlay/0"]
-        self.assertIn("contracts.produces", self.check(1, "--strict"))
+        self.doc["contracts"]["produces"] = ["xi.overlay/0", "xi.overlay/1\n"]
+        self.doc["contracts"]["other"] = []
+        output = self.check(1, "--strict")
+        self.assertIn("$.contracts.produces[0]", output)
+        self.assertIn("$.contracts.produces[1]", output)
+        self.assertIn("$.contracts.other", output)
+
+    def test_nonblank(self):
+        self.doc["description"] = " \t"
+        self.doc["manifest"]["inputs"][0]["type"] = ""
+        output = self.check(1, "--strict")
+        self.assertIn("$.description", output)
+        self.assertIn("$.manifest.inputs[0].type", output)
+
+    def test_contributions(self):
+        self.doc["contributes"] = {
+            "panel": {"entry": ""},
+            "cards": [{"title": "Preview", "kind": "graph", "source": {}}],
+            "layers": [{"id": "boxes", "title": "Boxes", "contract": "xi.frame/1"}],
+        }
+        output = self.check(1, "--strict")
+        for field in ("panel.entry", "cards[0].id", "cards[0].kind", "cards[0].source",
+                      "layers[0].contract"):
+            self.assertIn(f"warning: $.contributes.{field} ", output)
+
+    def test_capabilities(self):
+        self.doc["provides"] = ["missing-version"]
+        self.doc["requires"] = ["missing-version", {"min": 1}, {"iface": "xi.pack", "min": 0},
+                                {"iface": "xi.cap", "min": True}]
+        output = self.check(1, "--strict")
+        self.assertIn("$.provides[0]", output)
+        for index in range(4):
+            self.assertIn(f"$.requires[{index}]", output)
+
+    def test_nested_manifest(self):
+        nested = self.plugin / "example" / "plugins" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "plugin.json").write_text("[]", encoding="utf8")
+        output = self.check(1, "--strict")
+        self.assertIn(f"{nested / 'plugin.json'}:1: warning: $ must be of type object", output)
 
     def test_handlers(self):
         (self.plugin / "src.cpp").write_text(

@@ -4,6 +4,10 @@
   "dll": "counter.dll",
   "factory": "xi_plugin_create",
   "has_ui": true,
+  "manifest": {
+    "inputs": [],
+    "outputs": [{ "key": "count", "type": "int" }]
+  },
   "contributes": {
     "panel": { "entry": "ui/index.html" }
   }
