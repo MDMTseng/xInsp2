@@ -185,9 +185,13 @@ function overviewGeometry(ov) {
 
 function ensureLayout() {
   const size = (tpl) => { const el = nodeEl(tpl); return { w: el ? el.offsetWidth : 196, h: el ? el.offsetHeight : 96 }; };
-  if (!S.layoutFromFile && !Object.keys(S.layout.nodes).length && S.scan.steps.length) {
+  if (!S.layoutFromFile && !S.userMoved && S.scan.steps.length) {
+    // No sidecar yet: everything is auto, nothing dotted; the file is created on
+    // the first drag. Until then the auto layout follows the nodes' LIVE sizes —
+    // a node grows when a run fills in values, checks, grids and thumbnails, so a
+    // layout measured on the idle map (panel opened before the first run) overlaps.
     const L = autoLayout(S.scan, size);
-    S.layout = { ...S.layout, nodes: L.nodes };   // no sidecar yet: everything is auto, nothing dotted; the file is created on the first drag
+    S.layout = { ...S.layout, nodes: L.nodes };
   } else {
     for (const k of placeMissing(S.scan, S.layout, size)) S.autoKeys.add(k);
   }
@@ -559,6 +563,7 @@ function onMapMove(ev) {
   const dx = (ev.clientX - drag.x) / S.zoom, dy = (ev.clientY - drag.y) / S.zoom;
   if (!drag.moved && Math.hypot(dx, dy) < 4) return;
   drag.moved = true;
+  S.userMoved = true;
   drag.keys.forEach((k, j) => { S.layout.nodes[k] = { x: Math.max(0, Math.round(drag.start[j].x + dx)), y: Math.max(0, Math.round(drag.start[j].y + dy)) }; S.autoKeys.delete(k); });
   layoutGeometry();
 }
@@ -583,6 +588,7 @@ function onKey(ev) {
     const step = ev.shiftKey ? 32 : 8, tpl = node.dataset.tpl, p = S.layout.nodes[tpl];
     const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[k];
     S.layout.nodes[tpl] = { x: Math.max(0, p.x + d[0]), y: Math.max(0, p.y + d[1]) };
+    S.userMoved = true;
     S.autoKeys.delete(tpl); node.classList.remove('auto');
     layoutGeometry(); scheduleSave();
     return;
@@ -759,7 +765,7 @@ function onMessage(ev) {
   switch (m.type) {
     case 'init':
       S.file = m.file || ''; setScan(m.scan, !!m.stale);
-      S.layout = m.layout ? parseLayout(m.layout) : emptyLayout(); S.layoutFromFile = !!m.layout; S.autoKeys.clear();
+      S.layout = m.layout ? parseLayout(m.layout) : emptyLayout(); S.layoutFromFile = !!m.layout; S.userMoved = false; S.autoKeys.clear();
       S.conn = m.conn || 'idle'; S.wire = m.trace || null; S.origin = 'live'; S.held = null; S.fitted = false;
       rebuild({ keepView: false }); render();
       // a CodeLens click that opened the panel (contract §4: init carries view.sel)
@@ -779,6 +785,11 @@ function onMessage(ev) {
       break;
     case 'conn': S.conn = m.conn; S.connNote = m.note || ''; renderBar(); break;
     case 'reset': stopPlay(); S.cur = null; S.tzoom = ''; S.wire = null; S.held = null; S.images.clear(); S.origin = 'live'; rebuild(); postView(); render(); break;
+    case '__test': {   // E2E only (xinsp2.stepMap.__test {type:'__toPanel'}): drive the webview's own test hook
+      const f = window.__stepMap && window.__stepMap[m.fn];
+      if (typeof f === 'function') f(...(m.args || []));
+      break;
+    }
     case 'show':
       if (!S.M.trace || m.runUid !== S.M.trace.runUid) break;   // D6: never an image under another run's values
       if (m.site) {      // the runtime cannot tell `#n`: drop an image of another site with the same name
@@ -810,4 +821,4 @@ loadUi();
 render();
 post({ type: 'ready', file: S.file });
 // test hook (screenshots / DOM tests): the current state, read-only
-window.__stepMap = { S, render, goto, nav, select, setFocus, exitReplay, fitZoom, applyZoom };
+window.__stepMap = { S, render, goto, nav, select, setFocus, exitReplay, fitZoom, applyZoom, scrollNodeIntoView };

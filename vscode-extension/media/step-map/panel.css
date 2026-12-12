@@ -259,8 +259,10 @@ body.vscode-high-contrast .node.cur, body.vscode-high-contrast-light .node.cur {
   grid-template-rows: auto minmax(0, 1fr); gap: 4px 18px; height: var(--details-h, 230px); min-width: 0; }
 #details > .col { overflow: auto; min-height: 0; }
 @media (max-width: 900px) {
-  #details { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; overflow: auto; align-content: start; }
-  #details > .col { overflow: visible; }
+  /* one column; rows sized to their content (min-height:0 from the wide layout
+     let a fixed-height pane squash a row, so the next heading overlapped a table) */
+  #details { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-auto-rows: max-content; overflow: auto; align-content: start; }
+  #details > .col { overflow: visible; min-height: auto; }
 }
 #split { grid-area: split; height: 5px; cursor: row-resize; border-top: 1px solid var(--line); background: transparent; touch-action: none; }
 #split:hover, #split.on { background: color-mix(in srgb, var(--acc) 40%, transparent); }

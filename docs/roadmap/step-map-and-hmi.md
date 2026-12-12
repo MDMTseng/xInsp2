@@ -707,7 +707,10 @@ and 10 LOW issues.
 
 Built on `exp/step-map-webcomp` for the HMI and any web page
 ([`../../ui-components/README.md`](../../ui-components/README.md#step-map--xi-step-map)).
-Same `xi.steps` format, same green / red / grey, same owner-keyed
+Since wave 1 the runtime sends `xi.trace/1`; `step-map.mjs` `parseTraceJson`
+adapts it to the flat phase-1 shape (one node per concrete path, `ng`/`error` →
+red, `x:1` on the step an exception left) until P4 rewrites the card on
+`step-model.mjs`. Same green / red / grey, same owner-keyed
 subscribe / unsubscribe-on-removal rule as the panel. It differs from the panel because a web page has no source and
 no editor:
 

@@ -113,6 +113,9 @@ async function run() {
     // Point the host at the workspace script (no backend → no project open).
     host.deps.scriptPath = () => SCRIPT;
     host.deps.projectPath = () => ws;
+    // What a finished compile does: the stale baseline (host.stale, P2a) is the
+    // text as of now, so the "stale" state below is an edit after this compile.
+    host.onCompiled(true);
 
     // Scan: the real one once P2a finds steps, else the fixture's (+ contract defaults).
     // While the placeholder scanner returns no steps, every rescan (the host

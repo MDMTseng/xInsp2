@@ -79,7 +79,10 @@ export class StepMapEditor implements vscode.Disposable {
     private readonly dim: vscode.TextEditorDecorationType;
     private readonly selBar: vscode.TextEditorDecorationType;
     private readonly curBar: vscode.TextEditorDecorationType;
-    /** A scanned file changed since the last compile (cleared by host reset). */
+    /** A scanned file changed since the last compile. Set at once on an edit (so
+     *  the lenses dim without waiting for the debounced rescan); every rescan then
+     *  makes it host.stale (P2a's StaleTracker), so an undo back to the compiled
+     *  text clears it, as in the panel. */
     private stale = false;
     /** The scan as of the last compile: the trace joins through it while stale. */
     private compiled: import('./stepMapContract').ScanModel | undefined;
@@ -118,6 +121,7 @@ export class StepMapEditor implements vscode.Disposable {
             registerLensSource({ provide: (d) => this.lenses(d), onDidChange: this.lensChanged.event }),
             vscode.commands.registerCommand(SELECT_STEP_CMD, (tpl: string, reveal = true) => this.selectFromLens(tpl, reveal)),
             host.onDidScan((scan) => {
+                this.stale = host.stale;
                 if (!this.stale) this.compiled = scan;
                 this.revealedCheck(); this.refreshSoon(); this.syncViewer();
             }),

@@ -62,4 +62,18 @@ test("HMI connects, renders the demo dashboard, streams live verdicts and step s
   expect(d.path).toBe("report");
   expect(d.file).toMatch(/inspect\.cpp$/);
   expect(d.line).toBeGreaterThan(0);
+
+  // HMI_SHOTS_DIR: screenshots of the live dashboard (dark / forced colours)
+  // once an NG frame is on the steps card — the step map docs' live_hmi_*.png.
+  if (process.env.HMI_SHOTS_DIR) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // The HMI is dark-only (no prefers-color-scheme rules): dark + forced colours.
+    for (const [name, media] of [["dark", { colorScheme: "dark", forcedColors: "none" }],
+                                 ["hc", { colorScheme: "dark", forcedColors: "active" }]]) {
+      await page.emulateMedia(media);
+      await expect.poll(async () => await node("diagnose").getAttribute("class"), { timeout: 30_000, intervals: [100] })
+        .toMatch(/\bng\b/);
+      await page.screenshot({ path: join(process.env.HMI_SHOTS_DIR, `live_hmi_${name}.png`) });
+    }
+  }
 });

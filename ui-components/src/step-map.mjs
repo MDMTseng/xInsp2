@@ -40,17 +40,37 @@
 // the SHOWN run only, so it clears on the next good run.
 //
 import { decodeXEX1 } from "./xex1.mjs";
+import { decodeTrace } from "./step-trace.mjs";
 
 export const STEPS_CHANNEL = "xi.steps";
 
-/** Parse a v1 trace JSON string. undefined if it is not one. */
+/** Parse a trace JSON string into the flat v1 shape. undefined if it is not one.
+ *  An `xi.trace/1` trace (the current runtime, contract §2) is ADAPTED, not
+ *  misread: decoded with step-trace.mjs, then one flat entry per execution in
+ *  time order — path, site, "ng" for ng/error, `x:1` for the step an exception
+ *  left. This keeps the HMI's steps card live until P4 rewrites it on the new
+ *  model (step-model.mjs). */
 export function parseTraceJson(raw) {
   if (typeof raw !== "string") return undefined;
   try {
     const t = JSON.parse(raw);
+    if (t && t.schema === "xi.trace/1") return fromTrace1(t);
     if (!t || t.v !== 1 || !Array.isArray(t.steps)) return undefined;
     return t;
   } catch { return undefined; }
+}
+
+function fromTrace1(t) {
+  const d = decodeTrace(t);
+  const steps = [...d.steps].sort((a, b) => a.t0 - b.t0 || a.i - b.i).map((e) => {
+    const s = { p: e.path, f: e.f, l: e.l, s: e.s === "ng" || e.s === "error" ? "ng" : "ok" };
+    if (e.s === "error") s.x = 1;
+    return s;
+  });
+  const out = { v: 1, run: d.run, steps };
+  if (d.crashed) out.x = 1;
+  if (d.trunc) out.trunc = 1;
+  return out;
 }
 
 /** Parse the "trace" str value of an xi.steps pack. undefined if not a v1 trace. */

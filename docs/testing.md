@@ -260,6 +260,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `step_map_editor.cjs` | `runStepMapEditor.mjs` |
 | `step_map_panel.cjs` | `runStepMapPanel.mjs` |
+| `step_map_live.cjs` | `runStepMapLive.mjs` |
 | `viewer_run.cjs` | opens the viewer panel and asserts the rendered layout |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
 
@@ -305,6 +306,23 @@ playhead. The webview cannot be driven from the extension host, so the panel's
 messages are injected through the hidden `xinsp2.stepMap.__test` command; the
 webview side is `step_map_panel.test.mjs`. Screenshots in dark, light and high
 contrast: `screenshot/step_map_panel_*.png`.
+
+`step_map_live.cjs` is the whole step map against a real Release backend (the
+integration test of wave 1): `runStepMapLive.mjs` copies
+`test/fixtures/step_map_live` (the template sample as a real script, param `mode`
+0 OK · 1 NG · 2 amber · 3 crash, images on 取像 / 定位口袋, a marker in a header)
+and `step_map_nomarker` (no `XI_STEP`) to a fresh `%TEMP%\xi_stepmap_live_iso`
+(removed afterwards; `STEP_MAP_KEEP_ISO=1` keeps it), compiles, opens the panel
+and asserts: a live viewer gets `full` although `.level` is `summary`; NG, amber
+(`verdict.warn`) and crash (`publish_diag`) traces reach host + panel; the
+panel's `subscribe` reaches expose and step images come back as `show` with
+`run_uid` + `site`; stale = `host.stale` (an unsaved edit, cleared by undo); the
+D9 overview and `openInstance`. Screenshots (panel + CodeLens + gutter, the whole
+window) for ok / ng / replay / amber / crash / stale / overview × dark / light /
+high contrast → `docs/screenshots/step_map/live_<state>_<theme>.png`
+(`STEP_MAP_SHOTS_DIR` overrides, `STEP_MAP_NO_SHOTS=1` skips). The HMI half:
+`HMI_SHOTS_DIR=<dir> npx playwright test e2e/hmi.spec.mjs` in `ui-components/`
+writes `live_hmi_{dark,hc}.png` (the HMI is dark-only).
 
 **Step map screenshots** (`test/step_map_shots.mjs`, not an E2E): the real
 webview bundle in Chromium (Playwright from `ui-components/node_modules`) with

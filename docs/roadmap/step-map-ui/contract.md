@@ -85,7 +85,7 @@ One JSON object per run, the `"trace"` string entry of an expose pack on channel
 `xi.steps` (`$seq` = `xi::run_id()`), and of the product-path pack (§2.5). The
 `"schema": "xi.trace/1"` field replaces the unreleased phase-1 `"v": 1`; the
 phase-1 parsers reject it (no silent collision), and the phase-1 consumers in the
-extension were deleted (D12).
+extension were deleted (D12). `<xi-step-map>` (HMI) adapts it explicitly (§6).
 
 ### 2.2 Fields
 
@@ -468,10 +468,13 @@ and its `docs/testing.md` rows. Generated bundles (`hmi/lib/`,
 | **P2c** editor + Pipeline Graph | CodeLens in `InstanceCodeLensProvider` (spec §6), decorations (selected, replay), cursor → `select`, Problems wiring; **remove the Pipeline Graph** with **D9's fallback**: a script with no `XI_STEP` markers gets an instance overview (the `xi::use` instances as plain nodes, no wires) in the step map panel (P2c supplies the node list from `scan.uses`, P2b renders it); dataflow edges are dropped; a separate core-minimization commit deletes the `graph_capture` / `graph_snapshot` core commands + docs | `vscode-extension/src/stepMapDecorations.ts`; new `vscode-extension/src/stepMapLens.ts` (pure); `vscode-extension/src/instanceCodeLens.ts`; `vscode-extension/src/extension.ts` (Pipeline Graph removal; the step map lines stay as P0′ left them); `vscode-extension/package.json` (except P2b's two contributions); backend `graph_capture`/`graph_snapshot` code + tests + `docs/reference/ws-protocol.md` rows; Pipeline Graph docs |
 | **P3** route + replay | spec §7/§8 (route lines, in-memory replay of live runs); recorded replay only after P1's product path | after P2b merges: the P2b webview files and `ui-components/src/step-model.mjs` (edges, sequence nav) pass to P3 |
 
-Kept unchanged: `<xi-step-map>` (`ui-components/src/components/xi-step-map.mjs`)
-and its phase-1 model `ui-components/src/step-map.mjs`, as the seed of the P4
-`flow` card (rewritten on the new model in P4). Until then it shows nothing for
-`xi.trace/1` traces (its parser accepts only the phase-1 `v:1`).
+Kept: `<xi-step-map>` (`ui-components/src/components/xi-step-map.mjs`) and its
+phase-1 model `ui-components/src/step-map.mjs`, as the seed of the P4 `flow` card
+(rewritten on the new model in P4). Until then `parseTraceJson` **adapts** an
+`xi.trace/1` trace explicitly (decoded with `step-trace.mjs`, flattened to one
+`{p, f, l, s, x?}` per execution, `ng`/`error` → `ng`), so the HMI demo's steps
+card stays live (integration fix, wave 1). Any other unknown shape is still
+rejected.
 
 Deferred (D10): `each_parallel` lanes on the time bar (`<async>` only), geometry
 overlays, §14 perf targets beyond a measured budget, orphan re-attach UI and

@@ -146,7 +146,7 @@ class StepMapPanel {
 
     testState() {
         return { open: true, ready: this.ready, stale: this.host.stale, out: this.log.out.slice(), in: this.log.in.slice(),
-            subscribe: this.log.subscribe.slice(), layoutFile: this.store.boundTo };
+            subscribe: this.log.subscribe.slice(), layoutFile: this.store.boundTo, shows: this.log.out.filter((t) => t === 'show').length };
     }
 
     dispose(): void {
@@ -168,10 +168,13 @@ export function registerStepMapPanel(host: StepMapHost, context: VS.ExtensionCon
         // E2E hook (not in package.json): what the panel host sent and received.
         // With a PanelToHost message, the E2E plays the webview's part (the webview
         // itself cannot be driven from the extension host).
-        vscode.commands.registerCommand('xinsp2.stepMap.__test', async (inject?: PanelToHost) => {
+        // `{type: '__toPanel', msg}` instead posts `msg` to the webview (its
+        // `__test` message calls window.__stepMap[fn](...args): replay, zoom).
+        vscode.commands.registerCommand('xinsp2.stepMap.__test', async (inject?: PanelToHost | { type: '__toPanel'; msg: unknown }) => {
             const p = StepMapPanel.current;
             if (!p) return { open: false };
-            if (inject) await p.inject(inject);
+            if (inject && inject.type === '__toPanel') p.panel.webview.postMessage((inject as { msg: unknown }).msg);
+            else if (inject) await p.inject(inject as PanelToHost);
             return p.testState();
         }),
         { dispose: () => StepMapPanel.current?.panel.dispose() },
