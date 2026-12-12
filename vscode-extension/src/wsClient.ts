@@ -30,6 +30,12 @@ export class WsClient extends EventEmitter {
     private reconnectMs: number;
     private authSecret?: string;
     private closed = false;
+    // True while the live XiClient has opened and its `close` hasn't been
+    // emitted yet — i.e. consumers currently believe we're connected.
+    private opened = false;
+    // Pending reconnect backoff timer (kept so dispose()/supersede can clear it
+    // instead of leaving it to keep the event loop alive for reconnectMs).
+    private retryTimer: ReturnType<typeof setTimeout> | null = null;
     private readonly WsImpl: unknown;
 
     constructor(opts: WsClientOptions) {
@@ -57,22 +63,38 @@ export class WsClient extends EventEmitter {
         // hold its in-flight cmds for the `ws` lib's 30 s close timeout; this way
         // they reject at once, exactly once) and every event / retry of a
         // superseded client is ignored.
+        //
+        // If the superseded client had OPENED, consumers believe they're
+        // connected, so `close` is emitted synchronously here: they observe a
+        // proper close -> open cycle (extension.ts's close handler resets
+        // verdicts / health / hasProject, and its open handler replays
+        // open_project + compile_and_load only after a close). Only the
+        // superseded socket's own LATE close is swallowed (live() gate below).
+        this.clearRetry();
         const prev = this.xi;
+        const prevOpened = this.opened;
         const xi = new XiClient(this.url, { WebSocketImpl: this.WsImpl });
         this.xi = xi;
+        this.opened = false;
         const live = () => this.xi === xi;
         if (prev) { try { prev.terminate('connection superseded'); } catch { /* already down */ } }
+        if (prevOpened) this.emit('close');
 
-        xi.onOpen(() => { if (live()) this.emit('open'); });
+        xi.onOpen(() => { if (live()) { this.opened = true; this.emit('open'); } });
         xi.onClose(() => {
             // XiClient emits exactly one `close` per connection (pre-open failure
             // OR post-open drop). Mirror the original's reconnect-on-close loop —
             // any close while not disposed schedules a fresh connect after the
             // backoff, so a bounced/respawned backend is re-attached automatically.
             if (!live()) return;                 // superseded by a newer connect()
+            this.opened = false;
             this.emit('close');
             if (!this.closed) {
-                setTimeout(() => { if (live()) this.connect(); }, this.reconnectMs);
+                this.clearRetry();
+                this.retryTimer = setTimeout(() => {
+                    this.retryTimer = null;
+                    if (live()) this.connect();
+                }, this.reconnectMs);
             }
         });
         // Re-emit every inbound application frame as the flat `json` event the
@@ -88,7 +110,9 @@ export class WsClient extends EventEmitter {
         });
 
         // The wrapper drives reconnect off the `close` event, so a pre-open
-        // connect failure is expected here — swallow the rejection.
+        // connect failure is expected here — swallow the rejection. (A malformed
+        // URL makes XiClient's constructor call throw; XiClient still emits
+        // `close` for it, so the loop keeps retrying until setUrl() fixes it.)
         xi.connect().catch(() => { /* close handler schedules the retry */ });
     }
 
@@ -106,12 +130,22 @@ export class WsClient extends EventEmitter {
             }));
     }
 
+    // Hard close, like supersede: terminate() rejects in-flight cmds at once
+    // instead of holding them for the `ws` lib's 30 s close timeout against a
+    // half-dead peer (each still surfaces once as an ok:false `rsp`, settling
+    // the caller's id map). Clearing `xi` first gates the socket's late
+    // close, so a disposed client emits no `close` and schedules no retry.
     dispose(): void {
         this.closed = true;
-        if (this.xi) {
-            try { this.xi.close(); } catch {}
-            this.xi = null;
-        }
+        this.opened = false;
+        this.clearRetry();
+        const xi = this.xi;
+        this.xi = null;
+        if (xi) { try { xi.terminate('client disposed'); } catch {} }
+    }
+
+    private clearRetry(): void {
+        if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
     }
 
     get connected(): boolean {

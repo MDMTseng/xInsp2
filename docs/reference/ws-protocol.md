@@ -1296,6 +1296,16 @@ replacing (e.g. a reconnect superseding a half-dead one), use
 the close handshake and rejects every in-flight `cmd` immediately (once),
 instead of waiting up to the `ws` lib's 30 s close timeout for the peer.
 
+An `XiClient` holds one connection at a time: its socket handlers share one
+pending-cmd map, so a second `connect()` on the same instance while the first
+socket is live lets the old socket's close reject the new one's cmds. To
+replace a connection, wait for `close` or use a new `XiClient` (the extension's
+`WsClient` does the latter, and emits `close` for a superseded connection that
+had opened, so its consumers always see close → open). Every `connect()`
+attempt produces exactly one `close` if it doesn't stay open, including a
+synchronous `WebSocket` constructor throw (malformed URL), so a reconnect loop
+driven off `close` doesn't stop.
+
 Prior to FL r7 this case was not handled — a 2nd connection's SYN
 would sit in the kernel queue until Windows timed it out (~21 s),
 which surfaced to the caller as a long stall. The `accept()`-and-

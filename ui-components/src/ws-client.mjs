@@ -115,7 +115,18 @@ export class XiClient {
   _connectOnce(opts = {}) {
     return new Promise((resolve, reject) => {
       let ws, opened = false;
-      try { ws = new this._WS(this.url); } catch (e) { reject(e); return; }
+      // A synchronous constructor throw (malformed URL, e.g. after a caller
+      // changed it) never reaches a socket handler, so emit the one `close`
+      // here too: a consumer's reconnect loop is driven off `close` and would
+      // otherwise stop silently. Not tagged `beforeOpen` — opts.retry does not
+      // re-attempt it (retrying the same bad URL can't succeed); a caller that
+      // can fix the URL reconnects from `close`.
+      try { ws = new this._WS(this.url); }
+      catch (e) {
+        this._emit("close", { busy: false, code: null, reason: (e && e.message) || "connect failed" });
+        reject(e);
+        return;
+      }
       ws.binaryType = "arraybuffer";
       this.ws = ws;
       // The node `ws` lib exposes the failed HTTP upgrade response (statusCode +

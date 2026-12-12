@@ -116,3 +116,23 @@ test("real backend: the 2nd client's connect rejects (single-client enforced)", 
     if (child.exitCode === null) { child.kill(); await sleep(100); }
   }
 });
+
+test("a synchronous WebSocket constructor throw (bad URL) still emits one close", async () => {
+  // A consumer's reconnect loop is driven off `close` (vscode-extension
+  // wsClient.ts); a throw that only rejected would stop it silently.
+  class ThrowingWS { constructor() { throw new SyntaxError("Invalid URL: not a url"); } }
+  const c = new XiClient("not a url", { WebSocketImpl: ThrowingWS });
+  const closes = [];
+  c.onClose((i) => closes.push(i));
+  const p = c.connect();
+  assert.equal(closes.length, 1, "close emitted synchronously");
+  assert.equal(closes[0].busy, false);
+  assert.match(closes[0].reason, /Invalid URL/);
+  await assert.rejects(p, (e) => e instanceof SyntaxError && !e.beforeOpen && !("busy" in e));
+  // opts.retry does not re-attempt it (the same bad URL can't succeed).
+  let ctor = 0;
+  class CountingWS { constructor() { ctor++; throw new SyntaxError("bad"); } }
+  const c2 = new XiClient("x", { WebSocketImpl: CountingWS });
+  await assert.rejects(c2.connect({ retry: { attempts: 3 } }));
+  assert.equal(ctor, 1, "not retried by opts.retry");
+});

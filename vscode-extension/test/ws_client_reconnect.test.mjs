@@ -25,7 +25,15 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 import { WsClient } from '../src/wsClient.ts';
 
-function randomPort() { return 30000 + Math.floor(Math.random() * 20000); }
+// Ask the OS for a free port (a random pick can land in a Windows excluded port
+// range -> listen EACCES). Released before use, so it also serves as a dead port.
+function randomPort() {
+    return new Promise((resolve, reject) => {
+        const srv = createServer();
+        srv.once('error', reject);
+        srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+    });
+}
 
 // Backend stand-in. `upgrades` counts every handshake attempt (accepted or 503).
 function startServer(port) {
@@ -86,7 +94,7 @@ async function waitConnected(client, ms) {
 }
 
 test('explicit connect() during the reconnect loop converges to ONE connection', { timeout: 20000 }, async () => {
-    const port = randomPort();
+    const port = await randomPort();
     const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 50 });
     client.on('error', () => {});
     let server;
@@ -125,7 +133,7 @@ test('a single-client-busy reject does not wedge the reconnect loop', { timeout:
     // XiClient listens to the `ws` lib's `unexpected-response` (to read the 503
     // reason), which disables the lib's own handshake abort — the busy socket
     // used to stay CONNECTING forever with no close, so the loop never retried.
-    const port = randomPort();
+    const port = await randomPort();
     const server = await startServer(port);
     const { default: WebSocket } = await import('ws');
     const owner = new WebSocket(`ws://127.0.0.1:${port}`);   // another client owns the backend
@@ -149,7 +157,7 @@ test('a single-client-busy reject does not wedge the reconnect loop', { timeout:
 });
 
 test('a superseding connect() rejects the old connection\'s in-flight commands', { timeout: 20000 }, async () => {
-    const port = randomPort();
+    const port = await randomPort();
     const server = await startServer(port);
     const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 50 });
     client.on('error', () => {});
@@ -179,7 +187,7 @@ test('supersede hard-closes a half-dead peer: in-flight cmds reject at once, exa
     // A graceful close() waits for the peer's close frame (the `ws` lib's close
     // timeout is 30 s); a half-dead peer never sends it, so the old connection's
     // in-flight cmds used to hang that long. Supersede now terminate()s.
-    const port = randomPort();
+    const port = await randomPort();
     const server = await startServer(port);
     const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 50 });
     client.on('error', () => {});
@@ -211,7 +219,121 @@ test('supersede hard-closes a half-dead peer: in-flight cmds reject at once, exa
         await sleep(300);                // let the old socket's own error/close land
         assert.equal(rsps.get(11), 1, 'hang cmd rejected exactly once');
         assert.equal(rsps.get(12), 1, 'freeze cmd rejected exactly once');
-        assert.equal(closes, 0, 'no `close` surfaced for the superseded socket (no disconnected flash)');
+        assert.equal(closes, 1, 'exactly one `close` for the superseded (opened) socket — the synthetic one; its late socket close is swallowed');
+    } finally {
+        client.dispose();
+        await stopServer(server);
+    }
+});
+
+test('superseding an OPEN connection emits close synchronously: close -> open, never open -> open', { timeout: 20000 }, async () => {
+    // attach-mode "Restart Backend" calls connect() while the current socket is
+    // healthy. The extension's open handler replays open_project/compile_and_load
+    // and its close handler resets per-connection state, so it must see a close
+    // between the two opens.
+    const port = await randomPort();
+    const server = await startServer(port);
+    const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 50 });
+    client.on('error', () => {});
+    const seq = [];
+    client.on('open', () => seq.push('open'));
+    client.on('close', () => seq.push('close'));
+    try {
+        client.connect();
+        assert.ok(await waitConnected(client, 3000), 'initial connect');
+        await sleep(20);
+        client.connect();
+        assert.deepEqual(seq, ['open', 'close'], '`close` is emitted synchronously inside connect()');
+        assert.ok(await waitConnected(client, 3000), 'the superseding connection opens');
+        await sleep(300);   // let the old socket's own close land (must stay swallowed)
+        assert.deepEqual(seq, ['open', 'close', 'open'], 'exactly one close between the opens');
+
+        // A supersede of a never-opened (still failing) connection emits nothing.
+        const n = seq.length;
+        await stopServer(server);
+        await sleep(200);   // drop -> close -> retry loop against a dead port
+        const afterDrop = seq.length;
+        assert.equal(seq[afterDrop - 1], 'close');
+        client.connect();
+        await sleep(30);
+        assert.equal(seq.filter((e) => e === 'open').length, 2, 'no spurious open');
+        assert.ok(seq.length >= n + 1);
+        for (let i = 1; i < seq.length; ++i) {
+            assert.ok(!(seq[i] === 'open' && seq[i - 1] === 'open'), `no open -> open at ${i}: ${seq}`);
+        }
+    } finally {
+        client.dispose();
+    }
+});
+
+test('dispose() hard-closes: in-flight cmds against a half-dead peer reject at once', { timeout: 20000 }, async () => {
+    const port = await randomPort();
+    const server = await startServer(port);
+    const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 50 });
+    client.on('error', () => {});
+    let closes = 0;
+    client.on('close', () => { ++closes; });
+    try {
+        client.connect();
+        assert.ok(await waitConnected(client, 3000), 'initial connect');
+        const a = waitRsp(client, 21, 1500);
+        client.sendCmd(21, 'freeze');      // the peer goes half-dead
+        await sleep(100);
+        const t0 = Date.now();
+        client.dispose();
+        const r = await a;
+        const ms = Date.now() - t0;
+        assert.equal(r.ok, false);
+        assert.ok(ms < 500, `rejected at once, not after the 30 s close timeout (${ms} ms)`);
+        await sleep(200);
+        assert.equal(closes, 0, 'a disposed client emits no close');
+        assert.equal(client.connected, false);
+    } finally {
+        client.dispose();
+        await stopServer(server);
+    }
+});
+
+test('dispose() / supersede clear the pending reconnect timer', { timeout: 20000 }, async () => {
+    // Backend down: every close schedules a retry after reconnectMs. Counting
+    // live timers via the handle WsClient keeps: dispose() must clear it so it
+    // can't hold the event loop open for reconnectMs.
+    const port = await randomPort();
+    const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 60000 });
+    client.on('error', () => {});
+    let closes = 0;
+    client.on('close', () => { ++closes; });
+    client.connect();
+    const end = Date.now() + 3000;
+    while (closes === 0 && Date.now() < end) await sleep(10);
+    assert.equal(closes, 1, 'refused connect surfaces as close');
+    assert.ok(client.retryTimer, 'a backoff timer is pending');
+    const t = client.retryTimer;
+    client.connect();                  // supersede clears it
+    assert.equal(client.retryTimer, null, 'supersede cleared the pending timer');
+    assert.notEqual(t, null);
+    while (closes === 1 && Date.now() < end) await sleep(10);
+    assert.ok(client.retryTimer, 'the new close re-armed one timer');
+    client.dispose();
+    assert.equal(client.retryTimer, null, 'dispose() cleared the pending timer');
+    // If the 60 s timer leaked, node --test would hang on this file; the
+    // assertions above check the handle directly.
+});
+
+test('a malformed URL (constructor throw) keeps the reconnect loop alive; setUrl() recovers', { timeout: 20000 }, async () => {
+    const port = await randomPort();
+    const server = await startServer(port);
+    const client = new WsClient({ url: 'not a url', reconnectMs: 50 });
+    client.on('error', () => {});
+    let closes = 0;
+    client.on('close', () => { ++closes; });
+    try {
+        client.connect();
+        assert.equal(closes, 1, 'the synchronous throw surfaces as close');
+        await sleep(200);
+        assert.ok(closes >= 2, `the loop kept retrying (${closes} closes)`);
+        client.setUrl(`ws://127.0.0.1:${port}`);
+        assert.ok(await waitConnected(client, 3000), 'the next retry uses the fixed URL and connects');
     } finally {
         client.dispose();
         await stopServer(server);
