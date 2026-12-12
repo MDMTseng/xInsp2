@@ -4904,10 +4904,16 @@ class $c {
     for (const n of e || [])
       this.seeds.push(n), this._site(n.p ?? n.path ?? n.name, n.f ?? n.file, n.l ?? n.line, !0);
   }
-  /** Fold one trace in. Returns "crash" for a crashed run's trace, else "run". */
+  /** Fold one trace in. Returns "crash" (a crashed run's trace, now shown),
+   *  "run" (a normal run, now shown) or "old": with parallel dispatch a run can
+   *  arrive AFTER a newer one — it never replaces the newer shown run (an older
+   *  crash still updates the banner if it is the newest crash). Run ids restart
+   *  per backend process: hosts call clearRuns() on a restart / recompile. */
   apply(e) {
-    for (const n of e.steps) this._site(n.p, n.f, n.l);
-    return this.shown = e, e.x === 1 ? ((!this.crash || this.crash.run !== e.run) && (this.crashDismissed = !1), this.crash = e, "crash") : "run";
+    const n = Number(e.run), r = e.x === 1;
+    if (r && (!this.crash || n > Number(this.crash.run)) && (this.crash = e, this.crashDismissed = !1), this.shown && n < Number(this.shown.run)) return "old";
+    for (const i of e.steps) this._site(i.p, i.f, i.l);
+    return this.shown = e, r ? "crash" : "run";
   }
   /** Hide the "last crash" banner until the next crash. */
   dismissCrash() {
@@ -5066,7 +5072,7 @@ class Ac extends HTMLElement {
     return n ? (this.feedTrace(n), !0) : !1;
   }
   feedTrace(e) {
-    !e || !Array.isArray(e.steps) || (this._stale && this._model.shown && Number(e.run) < Number(this._model.shown.run) && this._model.clearRuns(), this._model.apply(e) === "run" && (this._stale = !1), this._schedule());
+    !e || !Array.isArray(e.steps) || (this._stale && this._model.shown && Number(e.run) < Number(this._model.shown.run) && this._model.clearRuns(), this._model.apply(e) !== "old" && (this._stale = !1), this._schedule());
   }
   set markers(e) {
     this._model.seed(e), this._schedule();
