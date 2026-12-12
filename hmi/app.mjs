@@ -120,6 +120,9 @@ function renderCard(card) {
   const el = document.createElement(C ? `xi-card-${card.type}` : "div");
   if (!C) { el.textContent = `unknown card: ${card.type}`; el.style.cssText = "background:#3a1e1e;color:#f88;padding:8px;border-radius:6px"; }
   el.binding = card.bind || {}; el.config = card.config || {};
+  // A card with a `client` property (the `steps` card) reads its own expose
+  // channel through the shared client (it opens no WS of its own).
+  if (C && "client" in el) el.client = client;
   el.style.minWidth = "0"; el.style.minHeight = "0"; el.style.overflow = "hidden";
   if (C) cards.push(el);
   return el;
@@ -208,7 +211,7 @@ function renderTabs(node, path) {
   const restyle = () => {
     tabEls.forEach((t, k) => { const on = k === active;
       t.style.background = on ? "#1e1e1e" : "#121212"; t.style.color = on ? "#ddd" : "#888"; });
-    bodies.forEach((b, k) => { b.style.display = k === active ? "" : "none"; });
+    bodies.forEach((b, k) => { b.style.display = k === active ? (b.dataset.disp || "") : "none"; });
   };
   const show = (i) => { if (i === active) return; active = i; layout = setActive(layout, path, i); restyle(); };
 
@@ -232,6 +235,7 @@ function renderTabs(node, path) {
 
     const body = renderNode(tb.child, [...path, i]);  // all bodies rendered + fed
     body.style.cssText += ";position:absolute;inset:0;min-width:0;min-height:0;border:1px solid #333;border-radius:0 6px 6px 6px;overflow:hidden";
+    body.dataset.disp = body.style.display;   // a split body is display:flex — restore it, not ""
     bodies.push(body); bodyHost.appendChild(body);
   });
 
@@ -326,8 +330,10 @@ buildControls();
 // correlation, and connection lifecycle — so this page no longer hand-rolls a
 // second envelope parser. The shim doesn't auto-reconnect (by design); the HMI
 // keeps its own 1.5 s reconnect loop and wires the shim's lifecycle events to the
-// on-page diagnostics. Binary frames are ignored (no onBinary subscription): a
-// plugin's own webUI owns preview/vars/gid decode, not this generic host.
+// on-page diagnostics. This host ignores binary frames: a plugin's own webUI
+// owns preview/vars/gid decode. The one exception is the `steps` card, whose
+// <xi-step-map> subscribes + decodes the expose "xi.steps" channel itself
+// through this client (renderCard hands it over).
 const client = new XiClient(WS_URL);
 let statsTimer = 0, reconnectPending = false;
 

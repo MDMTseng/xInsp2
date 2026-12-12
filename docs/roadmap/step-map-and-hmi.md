@@ -7,7 +7,10 @@
 > `expose`), the optional `xi::result` observer hook in `xi_result.hpp`, and the
 > VS Code **Step Map** panel (`xinsp2.openStepMap`: static scan incl. `#include`d
 > project headers, grid in code order, green/red/grey from the latest trace,
-> click → code). The guard is named `XI_STEP_RUN()` (this proposal's `XI_TRACE_RUN`).
+> click → code). On `exp/step-map-webcomp`: the web/HMI side, the
+> `<xi-step-map>` element in `ui-components` (same statuses; a click emits a
+> `xi-step-select` DOM event) and an HMI `steps` card, see
+> [Phase 1 web component](#phase-1-web-component-xi-step-map). The guard is named `XI_STEP_RUN()` (this proposal's `XI_TRACE_RUN`).
 > Phase-1 trace schema and semantics:
 > [`../guides/write-a-script.md`](../guides/write-a-script.md#step-markers-xi_step).
 > NG colouring follows the host's last-write-wins verdict; review follow-ups and
@@ -531,6 +534,28 @@ and 10 LOW issues.
 - **Pre-filter layout dependency.** The extension's frame pre-filter looks for the
   channel name in the first 512 bytes of the frame. A long-header test would pin
   this down.
+
+## Phase 1 web component (`<xi-step-map>`)
+
+Built on `exp/step-map-webcomp` for the HMI and any web page
+([`../../ui-components/README.md`](../../ui-components/README.md#step-map--xi-step-map)).
+Same `xi.steps` format, same green / red / grey, same subscribe-never-unsubscribe
+rule as the panel. It differs from the panel because a web page has no source and
+no editor:
+
+- **No static scan.** Nodes are the sites seen in traces this session, plus any a
+  host seeds with `markers`. A step that never ran is not shown until it runs
+  once; after that it turns grey on runs that skip it. The phase-2 "DLL emits its
+  own site table" item would close this gap (the element could seed from it).
+- **Click** emits `xi-step-select` `{path, file, line}` instead of opening code.
+- **Grouping.** A name with `/` (`"measure/edge"`) shows as `edge` under a
+  `measure` heading. Phase 1 has no scopes, so this is name-based only.
+- **Stale.** On a dropped connection the map is kept but dimmed and dashed until a
+  trace arrives on the new connection.
+
+Demo: `node hmi/serve.mjs` runs `hmi/demo` (now `XI_STEP`-marked, with an `expose`
+instance); the Overview tab has a `steps` card. Screenshot:
+[`../screenshots/step_map_web_hmi.png`](../screenshots/step_map_web_hmi.png).
 
 ## Implementation plan
 
