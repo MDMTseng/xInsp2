@@ -378,8 +378,19 @@ class Client:
         *,
         token: str | None = None,
         auth_mode: str = "bearer",
+        role: str | None = None,
     ):
         """Create a client (one client = one connection).
+
+        Seats
+        -----
+        The backend serves several clients at once but only ONE holds the control
+        seat (the first connection while it is free); the rest are read-only
+        observers (they receive every event / log / frame and may run only the
+        read-only commands). ``role="observer"`` asks NOT to take the seat even
+        when it is free (``?role=observer`` on the upgrade URL). After connect(),
+        ``self.role`` / ``self.conn`` hold what the backend granted, and
+        :meth:`claim_control` takes the seat (``force=True`` demotes the holder).
 
         Auth
         ----
@@ -414,7 +425,14 @@ class Client:
             raise ValueError(
                 f"auth_mode must be 'bearer' or 'hmac', got {auth_mode!r}"
             )
+        if role is not None:
+            if role != "observer":
+                raise ValueError(f"role must be None or 'observer', got {role!r}")
+            if "role=" not in url:
+                url += ("&" if "?" in url else "?") + "role=observer"
         self.url = url
+        self.conn: int | None = None        # this connection's id (from the hello)
+        self.role: str | None = None        # "control" | "observer" (from the hello / claim_control)
         self.timeout = timeout
         self._token = token
         self._auth_mode = auth_mode
@@ -491,7 +509,10 @@ class Client:
         ev = self._inbox_events.get(timeout=self.timeout)
         if ev.get("name") != "hello":
             raise ProtocolError(f"expected hello event, got {ev}")
-        return ev.get("data", {})
+        hello = ev.get("data", {})
+        self.conn = hello.get("conn")       # absent on a pre-seat backend
+        self.role = hello.get("role")
+        return hello
 
     def close(self):
         self._closed = True
@@ -576,6 +597,14 @@ class Client:
 
     def ping(self) -> dict:
         return self.call("ping")
+
+    def claim_control(self, force: bool = False) -> dict:
+        """Take the control seat. Raises when another connection holds it and
+        ``force`` is False; ``force=True`` demotes the current holder to observer.
+        Returns ``{"conn", "role", "previous"}``."""
+        r = self.call("claim_control", {"force": True} if force else {})
+        self.role = "control"
+        return r
 
     def version(self) -> dict:
         return self.call("version")

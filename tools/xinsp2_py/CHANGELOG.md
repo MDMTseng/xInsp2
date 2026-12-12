@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — multi-client seats
+
+- `Client(url, role="observer")` connects as an observer (`?role=observer`: never takes
+  the backend's control seat). After `connect()`, `client.role` / `client.conn` hold what
+  the backend granted (`None` against a pre-seat backend). `client.claim_control(force=False)`
+  takes the seat (`force=True` demotes the current controller). Observers may run only
+  read-only commands; see `docs/reference/ws-protocol.md` "Seats".
+
 ## 0.3.0 — handshake auth + contract-type tie-in
 
 Additive and backward-compatible: `Client(...)` with no `token=` behaves

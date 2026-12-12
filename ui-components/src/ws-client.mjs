@@ -25,18 +25,22 @@ export const BUSY_CLOSE_CODE = 4003;
 // RegExp/string/function to checkVersion — see connect().
 export const XI_VERSION_RE = /\d+\.\d+\.\d+/;
 
-// Classify why a socket closed. `busy` means the backend refused us because
-// another client already owns it (single-client enforcement, ws-protocol.md
-// "Single-client enforcement") — a retry-when-they-leave condition, distinct from
-// "backend down". Detectable two ways: the node `ws` lib surfaces the raw 503 +
+// The backend's 503 `X-Xi-Reason` for "no free connection slot": `connection-limit`
+// (multi-client backends, ws-protocol.md "Seats") or the legacy `single-client-busy`
+// (pre-seat backends, which served exactly one client). Both mean the same thing here.
+const BUSY_REASON_RE = /single-client-busy|connection-limit/i;
+
+// Classify why a socket closed. `busy` means the backend refused us because it has
+// no free connection slot (ws-protocol.md "Seats" / connection cap) — a retry-when-
+// someone-leaves condition, distinct from "backend down". Detectable two ways: the node `ws` lib surfaces the raw 503 +
 // `X-Xi-Reason` header (captured in `upgradeReject`); a browser only sees the
 // proxy's BUSY_CLOSE_CODE / reason relayed on the close event.
 function classifyClose(closeEvt, upgradeReject) {
   const code = closeEvt && typeof closeEvt.code === "number" ? closeEvt.code : null;
   const reason = (closeEvt && closeEvt.reason) || "";
-  if (upgradeReject && upgradeReject.busy) return { busy: true, code, reason: "single-client-busy" };
-  if (code === BUSY_CLOSE_CODE || /single-client-busy/i.test(reason)) {
-    return { busy: true, code, reason: reason || "single-client-busy" };
+  if (upgradeReject && upgradeReject.busy) return { busy: true, code, reason: upgradeReject.reason || "connection-limit" };
+  if (code === BUSY_CLOSE_CODE || BUSY_REASON_RE.test(reason)) {
+    return { busy: true, code, reason: reason || "connection-limit" };
   }
   return { busy: false, code, reason };
 }
@@ -44,10 +48,19 @@ function classifyClose(closeEvt, upgradeReject) {
 export class XiClient {
   /**
    * @param {string} url  e.g. "ws://127.0.0.1:7823/"
-   * @param {{WebSocketImpl?: any}} [opts]  inject a WebSocket impl (node tests)
+   * @param {{WebSocketImpl?: any, role?: "observer"}} [opts]  inject a WebSocket impl
+   *   (node tests); `role: "observer"` asks the backend NOT to give this connection the
+   *   control seat even when it is free (a viewer such as an HMI) — it is sent as
+   *   `?role=observer` on the upgrade URL.
    */
   constructor(url, opts = {}) {
-    this.url = url;
+    this.url = opts.role === "observer" && !/[?&]role=/.test(url)
+      ? url + (url.includes("?") ? "&" : "?") + "role=observer"
+      : url;
+    // This connection's id + seat, learned from the backend's `hello` and kept current
+    // by `control_changed` (null until the hello arrives). See claimControl().
+    this.conn = null;
+    this.role = null;                   // "control" | "observer"
     this._WS = opts.WebSocketImpl || (typeof WebSocket !== "undefined" ? WebSocket : null);
     if (!this._WS) throw new Error("no WebSocket implementation (pass opts.WebSocketImpl in node)");
     this.ws = null;
@@ -137,7 +150,7 @@ export class XiClient {
         ws.on("unexpected-response", (_req, res) => {
           const reason = res && res.headers && res.headers["x-xi-reason"];
           upgradeReject = { statusCode: res && res.statusCode, reason,
-                            busy: res && res.statusCode === 503 && reason === "single-client-busy" };
+                            busy: res && res.statusCode === 503 && BUSY_REASON_RE.test(reason || "") };
           // The `ws` lib aborts a failed handshake ONLY when nobody listens to
           // `unexpected-response`; by listening we took that job over. Without
           // this abort the socket sits in CONNECTING forever — no error, no
@@ -160,7 +173,7 @@ export class XiClient {
         failedBeforeOpen = true;
         const info = classifyClose(ev, upgradeReject);
         this._emit("close", info);
-        const e = new Error(info.busy ? "single-client-busy: another client owns the backend"
+        const e = new Error(info.busy ? "single-client-busy: the backend has no free connection slot"
                                       : "connection failed before open");
         e.busy = info.busy; e.reason = info.reason; e.code = info.code;
         e.beforeOpen = true;   // marks this as a retriable pre-open failure (see connect())
@@ -217,7 +230,20 @@ export class XiClient {
       }
       return;
     }
+    if (msg.type === "event") this._trackSeat(msg);
     if (this._listeners[msg.type]) this._emit(msg.type, msg);
+  }
+
+  // Keep this.conn / this.role in step with the backend's seat events (before any
+  // listener runs, so a handler reading client.role sees the new value).
+  _trackSeat(msg) {
+    const d = msg.data || {};
+    if (msg.name === "hello" && typeof d.conn === "number") {
+      this.conn = d.conn;
+      this.role = d.role === "control" ? "control" : "observer";
+    } else if (msg.name === "control_changed" && this.conn !== null) {
+      this.role = d.controller === this.conn ? "control" : "observer";
+    }
   }
 
   _parseData(d) {
@@ -258,6 +284,10 @@ export class XiClient {
   // sel: { instances?, group?, plugin? }
   commitGroup(sel)                { return this.cmd("commit_group", sel); }
   run(args)                       { return this.cmd("run", args); }
+  // Take the control seat (ws-protocol.md "Seats"). Resolves {conn, role, previous};
+  // rejects when another connection holds it and `force` is not set. force demotes the
+  // current controller to observer.
+  claimControl(force = false)     { return this.cmd("claim_control", force ? { force: true } : {}); }
 
   // --- subscriptions (return an unsubscribe fn) ---------------------------
   on(type, cb) {
