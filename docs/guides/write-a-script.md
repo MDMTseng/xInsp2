@@ -358,6 +358,123 @@ a `run_result` event per run (and one
 per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 [`../roadmap/run-result.md`](../roadmap/run-result.md).
 
+## Step markers (`XI_STEP`)
+
+> **Experimental — API may change.** Branch `exp/step-map-p1` only (Step Map
+> phase 1); `xi_step.hpp` carries the same `EXPERIMENTAL` banner. Design and the
+> not-built remainder: [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md).
+
+Mark regions of the script as named **steps**; the VS Code **Step Map** panel
+(`xInsp2: Open Step Map`) shows one node per marker and colours it from the last
+run: green = ran, red = NG, grey = did not run / no data. Click a node to jump to
+its line.
+
+```cpp
+#include <xi/xi_step.hpp>
+
+XI_INSPECT_ENTRY(t, frame) {
+    XI_STEP_RUN();                    // FIRST line: arms this run's step trace
+    XI_STEP("acquire");
+    auto f = t.pack();
+    if (!f) {
+        XI_STEP("no frame");          // only runs on a missing frame (else grey)
+        return;
+    }
+    XI_STEP("measure");
+    bool too_wide = w > maxW;
+    XI_STEP("judge");
+    if (too_wide) xi::ng(2, "too wide");   // final verdict NG, written here → "judge" red
+    else          xi::ok(1);
+}
+```
+
+- **Boundaries.** A step starts at its `XI_STEP("name")` and ends at the next
+  marker that *executes* (C++ blocks do not matter; steps are flat) or at run end.
+  Markers may sit in `#include`d project headers (they show with that file's name).
+- **Status.** Every executed step is `ok`, except two that are `ng`:
+  - the step that was open at the run's **last** `xi::result` write, if that final
+    verdict is NG. This follows the host's last-write-wins rule, so the map always
+    agrees with `run_result`. NG then OK colours nothing; NG in A then NG in B
+    colours B. A code in the reserved band (`<= -990000`), which the host records
+    as NA, colours nothing. So does an NG set before the first marker.
+  - the step an exception escaped from (C++ or a translated SEH fault).
+
+  A marker that did not execute is absent from the trace.
+- **The name** must be a plain string literal `"…"` (UTF-8 is fine — scripts
+  compile with `/utf-8`). `u8"…"` and non-literals do not compile: the panel's
+  static scan reads the literal.
+- **Output.** At run end `XI_STEP_RUN()` pushes one pack to the `expose` instance,
+  **only while some client subscribes `xi.steps`** on it (demand gating: the
+  guard asks expose's `subscribed` query and caches the answer per script DLL,
+  "yes" for 250 ms and "no" for 50 ms, so a new viewer gets traces within about
+  50 ms; with no subscriber the trace is neither built nor pushed).
+  To pick another instance, `#define XI_STEP_SINK "name"` identically in every
+  file, before the first include. The pack has `$channel` = `xi.steps`, `$seq` =
+  `xi::run_id()`, and a str entry `trace`:
+  `{"v":1,"run":N,"steps":[{"p":"measure","f":"inspect.cpp","l":17,"s":"ng"}]}`
+  - each executed site appears once, in first-execution order;
+  - **`p` (the step path, i.e. the name) is the node's identity.** Both Step Map
+    views key nodes by it, so a node, and anything bound to it, survives a line
+    move. `f` and `l` are only where a click jumps to;
+  - `f` is the marker's file relative to the script's folder (the folder of the
+    file that holds `XI_STEP_RUN()`), `/`-separated: `inspect.cpp`,
+    `steps/edge.hpp`. A file outside that folder is sent as its basename only. No
+    absolute build path ever leaves the machine;
+  - **the same name at two sites** (two `XI_STEP("check")` markers) is one node.
+    Both sites are listed in the trace; the node is red if either is, and a click
+    opens the first site in code order. Give the steps distinct names if you want
+    two nodes (the
+    design's automatic `check#2` suffix needs the phase-2 site table);
+  - `"x":1` marks the step an exception escaped from (and, at the top level, a
+    crashed run's trace);
+  - `"trunc":1` means a site beyond the first 1024 distinct `XI_STEP` sites of
+    the script ran. That site is not listed, unless it is the NG or exception step.
+
+  The project needs an `expose` instance. Without one, the push is skipped with
+  one warning and the run is unaffected.
+- **Exceptions.** The host drops a crashed run's staged pushes (its verdict is the
+  framework's `XI_SYS_CRASHED` as usual), so while the exception unwinds the
+  guard sends the crashed run's trace (`"x":1`, the throwing step `ng` + `"x":1`)
+  another way:
+  - **on the channel, at once:** through `xi::use("expose").exchange(
+    {command:"publish_diag", channel:"xi.steps", seq, values:{trace}})`. An
+    exchange runs inline (it is not staged), and expose pushes the frame
+    immediately to subscribers of `xi.steps`. So every view (VS Code, HMI,
+    webUI) shows the crashed run as it happens, also when the script crashes on
+    every frame. It is not stored for pull. A sink without `publish_diag` drops it.
+  - **in the host log, for people:** one short WARN line,
+    `xi.steps: run N threw in step "explode" (inspect.cpp:63)` (`threw before any
+    step` when no marker had run; the name is JSON-escaped). It is throttled: one
+    line per 2 s while the same step keeps crashing, a different step is logged
+    at once, and the skipped count is added to the next line. No tool parses
+    this line; it is not a data contract.
+- **Threads and parallel code.** Per-run state is thread-local to the inspect
+  call, so parallel dispatch (`dispatch_threads > 1`) is safe. Code inside an
+  `xi::parallel_for` body, on any OpenMP thread including the inspect thread
+  itself, or inside any OpenMP region, is **parallel code**. So is code on
+  `xi::async` / worker threads. There:
+  - a marker neither opens a step nor moves the open one (warned once per marker);
+  - an `xi::result` colours no step, and if it is the run's last write, the run
+    shows no red step;
+  - an NG written after the region lands on the step that encloses the
+    `parallel_for`.
+
+  This holds with or without `/openmp`; the query is `xi::in_parallel_region()`.
+  The worker-verdict check is keyed by run context. It is hash-slotted, so two
+  concurrently running inspects that collide can, rarely, miss it.
+- **Cost.** O(1) and allocation-free on every path. Each marker site gets a slot
+  once, and a per-run stamp dedupes. Roughly 4–8 ns per armed marker (a
+  `parallel_for`-depth load, plus `omp_in_parallel()` under `/openmp`), and about
+  2 ns for an ignored (unarmed) marker after its one warning. Per run: with no
+  subscriber, the cached gate check is about 16 ns and nothing is allocated (a
+  whole gated run with 3 markers measured about 50 ns); with a subscriber, one
+  small pack goes out (about 1.2 µs to build and push in the unit test).
+- **Misuse fails loud.** `XI_STEP` without `XI_STEP_RUN()` in the run → ignored and
+  warned once per marker. A second `XI_STEP_RUN()` in a helper or inside parallel
+  code → ignored with a warning. A nested `XI_STEP_RUN()` inside an `xi::async`
+  body arms on that worker, and the host rejects its push off-thread (logged):
+  don't do that.
+
 ## Reading a frame from disk
 
 The host still hands the script a `frame_path` per `cmd:run` (the Python
@@ -920,8 +1037,8 @@ quarantined instance.
 **out**, reading the reply) is `xi::use("name").process(pack)` — the request-reply
 path shown under [`xi::use`](#xiuse--calling-plugins). A fault input
 short-circuits host-side: the plugin never runs and you get back a fault pack
-with this instance appended to `$prov`. Runnable end to end in
-`examples/pack_pilot/` (and the `qa/qa_pack_pilot/` regression).
+with this instance appended to `$prov`. Runnable end to end in the
+`qa/qa_pack_pilot/` regression.
 
 ## Parallel dispatch (`parallelism.dispatch_threads`)
 
@@ -943,9 +1060,9 @@ is serial. Add to `project.json`:
 
 …to fan out across **N concurrent inspect calls**. A burst of 4 frames
 arriving in the same 10 ms window now lands on 4 worker threads that
-all run `xi_inspect_entry` simultaneously. See `examples/burst_dispatch/`
-for a baseline measurement; with `sleep_ms=50` per inspect and
-`fps=100`, N=1 yields ~16 events/sec, N=4 yields ~58.
+all run `xi_inspect_entry` simultaneously. `qa/multi_source_surge/` sweeps
+`dispatch_threads` 1 vs N under bursty multi-source load, and
+`qa/qa_group_parallelism/` checks the per-group `max_parallel` cap.
 
 `queue_depth` (default 100) bounds how many trigger events buffer
 when workers are busy. `overflow` picks the policy when the queue
@@ -985,7 +1102,7 @@ unlimited); capped at 10000.
   matches trigger order and `run_id` is monotonic on the wire. Compute still
   runs fully parallel; only emission is gated (a small latency cost). Use it
   when a downstream consumer assumes in-order results. See
-  `examples/qa_result_order/`.
+  `qa/qa_pack_order/` (arrival vs completion under `dispatch_threads=4`).
 
 Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
 
@@ -1094,8 +1211,7 @@ When in doubt, leave `dispatch_threads` at 1.
 When a script grows — e.g. one block of logic per lane — split it into multiple
 **headers** and `#include` them into `inspect.cpp`. Everything works in those
 headers exactly as inline: `xi::use()`, `xi::status()`, `xi::kv()`, the pack
-reads/builders. See
-[`examples/multi_file_script`](../../examples/multi_file_script).
+reads/builders.
 
 **Naming convention:** the script-side files share the script's stem — the
 primary `inspect.cpp` plus `inspect_*.hpp` siblings in the same folder. The
@@ -1164,8 +1280,7 @@ Then `#include <foo.h>` and call into it. At runtime the dependency DLL
 (`foo.dll`) must be found: the backend puts the **project folder** on the DLL
 search path, so dropping `foo.dll` in the project folder works (it's also fine
 next to `xinsp-backend.exe`). Relative `include_dirs`/`link_libs` resolve against
-the project folder. Worked end-to-end example:
-[`examples/script_external_dll`](../../examples/script_external_dll).
+the project folder.
 
 > Why the project folder and not next to the script: the compiled script DLL
 > lives in a temp build dir, loaded with `LOAD_LIBRARY_SEARCH_USER_DIRS` so only

@@ -346,13 +346,35 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   "args": { "name":"expose", "cmd": { "command":"list_channels" } } }
 ```
 
-- `subscribe` / `unsubscribe` — add/remove channel ids from the push set.
+- `subscribe` / `unsubscribe` — `{ channels:[...], owner?, session? }` add/remove
+  channel ids from the push set, **ref-counted per `owner`**. A channel is pushed
+  while any owner holds it, so one viewer leaving never cuts another. Give each
+  viewer its own `owner` string and unsubscribe it when the viewer goes away.
+  `unsubscribe` with an `owner` and no `channels` drops every channel that owner
+  holds. A call without an `owner` uses the legacy anonymous owner `""`, which is
+  idempotent and matches the old single-set behaviour. `session` names the client
+  connection (any id the client picks, one per WebSocket). The core is
+  single-client and tells plugins nothing about disconnects. So the first
+  subscribe/unsubscribe from a **new** session drops every owner of an older one,
+  and a viewer that died without unsubscribing can't hold the gate open. (Until
+  the next client subscribes, a dead viewer's ref is still held.) The reply
+  is `{ ok, subscribed:[...], owners:{channel:n} }`.
 - `get` (pull latest) — returns `{ found, channel, seq, frame_b64 }`, where
   `frame_b64` is base64 of the **same `XEX1` frame**; decode it with the same
   decoder. `expose` keeps exactly one latest frame per channel (plugin state, not
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
+- `subscribed` — `{ channel? }` → `{ ok, gen, channel, subscribed:<bool>, owners:n }` (no
+  `channel`: `subscribed` is the list). `gen` bumps whenever the subscribed set
+  changes. Lets a producer skip building a pack nobody watches.
+- `publish_diag` — `{ channel, seq, values:{key: str|number|bool} }` → `{ ok,
+  channel, pushed }`. Builds one pack from `values` and pushes it as a normal
+  `XEX1` frame on `channel` **at once**, only if the channel is subscribed; it is
+  not stored for `get`. Meant for diagnostics sent from a script while a run
+  unwinds: `xi::use(name).exchange()` runs inline, so it is not dropped with the
+  crashed run's staged pushes. `xi_step.hpp` uses it for the `xi.steps` trace
+  of a crashed run.
 
 ### The `XEX1` binary frame (one record = one atomic frame)
 
@@ -641,7 +663,7 @@ is how that accumulation becomes visible: it ticks once per such crash. The leak
 bounded in practice by the `on_fault` quarantine (a repeatedly-faulting instance
 escalates to `refuse` and stops being entered), and the design is documented in
 `docs/internals/data-layer.md`. The class is dissolved entirely by the v3 all-msgpack
-pack plane (`docs/new_gen/07`), which removes the shared-doc handshake this leak
+pack plane (`docs/new_gen/07-uniform-keyed-buffer-plane.md`), which removes the shared-doc handshake this leak
 protects. Until then, the counter is the operator's signal to distinguish "one crash
 ever" from "leaking every N frames".
 
@@ -1100,7 +1122,7 @@ that feed the script compile: `"include_dirs"` (extra `cl /I` paths) and
 project folder. The matching dependency DLL is found at runtime because the
 backend adds the project folder to the process DLL search path. See
 [`guides/write-a-script.md`](../guides/write-a-script.md) → "Using an external
-library / DLL" and [`examples/script_external_dll`](../../examples/script_external_dll).
+library / DLL".
 
 **Working-copy mode.** `open_project` accepts `"working_copy": true`: the
 backend then operates on a `<project>/.xinsp_work` scratch copy (resume if

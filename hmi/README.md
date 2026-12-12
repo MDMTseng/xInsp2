@@ -23,8 +23,9 @@ This spawns the backend headless on `hmi/demo/` (continuous via `--autostart-fps
 serves this folder over HTTP with a same-origin `/ws` proxy, and prints the URL to
 open (`http://127.0.0.1:8770/`). You should see the demo
 `dashboard.json` cards updating live: an OK/NG **verdict**, a **yield** %, a
-completed-parts **throughput** rate, and (on the Groups tab) live **dispatch
-groups** — all fed from the backend event stream. (Windows; backend must be built.
+completed-parts **throughput** rate, a **Steps** map (see below), and (on the
+Groups tab) live **dispatch groups** — fed from the backend event stream. (Windows;
+backend and `toolbox/` (for the `expose` plugin) must be built.
 The HMI is the sole WS client — close any VS Code session on the same backend port
 first.)
 
@@ -42,7 +43,17 @@ index.html?ws=ws://<host>:<port>/&dashboard=./dashboard.json
 | `app.mjs` | WS host — connect, consume the generic event stream, lay out the grid, `feed()` cards |
 | `lib/xi-components.esm.js` | vendored ui-components bundle: the `xi-*` elements, cards, and layout engine |
 | `dashboard.json` | the layout: a **split-pane tree** of `{dir:"row"\|"col",weights,children}` nodes with `{card:{type,bind,config}}` leaves |
-| `demo/` | a source-less project whose script emits a synthetic live stream |
+| `demo/` | a source-less project whose script emits a synthetic verdict stream, with `XI_STEP` markers and an `expose` instance for the Steps card |
+
+**Steps card** (Step Map phase 1, `exp/step-map-webcomp`): card type `steps` hosts
+`<xi-step-map>`. It is the one card that reads binary frames: `app.mjs` hands it
+the shared client, and it subscribes the `expose` instance's `xi.steps` channel
+and decodes those frames itself. Green = step ran ok, red = the NG verdict's step
+or an exception, grey = not run in the latest run (glyphs ✓ ✕ – as well). In the
+demo an in-band frame runs `judge/pass` and skips `measure/diagnose`; an
+out-of-band frame does the reverse. A node click emits `xi-step-select`
+`{path,file,line}`; the HMI does nothing with it. Details:
+[`../ui-components/README.md`](../ui-components/README.md#step-map--xi-step-map).
 
 The cards, layout engine, and `XiClient` now live in the shared
 [`ui-components`](../ui-components/) library; the HMI vendors the built bundle.

@@ -1,6 +1,16 @@
 # Step map + HMI binding — design
 
-> **Status: proposal, not started.** Written 2026-12-11 from the NodeUXLab UX study.
+> **Status: in progress on `feat/step-map` (P0 → P3).** Written 2026-12-11 from the
+> NodeUXLab UX study as a proposal; a phase-1 slice (flat `XI_STEP` + status nodes +
+> click-to-code, see [Phase 1 as built](#phase-1-as-built--review-follow-ups-and-phase-2-backlog))
+> was merged in from `exp/step-map-p1`. The 2026-12-12 handoff supersedes the old
+> "phase 1 = status only" limit; the full plan P0 → P3 is now the work. Decisions
+> taken on 2026-12-12 are in [Decisions (2026-12-12)](#decisions-2026-12-12); where
+> they differ from the text below, the decisions win. The interfaces the parallel
+> work packages code against (trace v1 JSON, static-scan types, webview protocol,
+> layout file, file ownership) are fixed in
+> [`step-map-ui/contract.md`](./step-map-ui/contract.md).
+>
 > Checked against xInsp2 `master` at `cad2572` (2026-07-31). Every API name prefixed
 > `XI_STEP` / `xi::step*` / `xi::each` / `xi::show` / `xi::check` is **new and
 > proposed**; everything else (`xi::ScriptPackBuilder`, `xi::use("expose").push`,
@@ -151,7 +161,7 @@ XI_INSPECT_ENTRY(t, frame) {
 | API | Semantics |
 |---|---|
 | `XI_TRACE_RUN(opts?)` | RAII guard, first statement of the entry. Resets the per-run state; at scope exit closes the open step, flushes the trace and (if `auto_verdict`, default on) writes the verdict. Options: `{.auto_verdict = true, .level = xi::trace::summary}`. |
-| `XI_STEP("name")` | Expands to `::xi::step_mark(u8"name", __FILE__, __LINE__)`. Closes the current step of the current scope, opens a new one. The literal is required (the static scan reads it). |
+| `XI_STEP("name")` | Expands to a function-local `static constexpr` site `{"" "name", __FILE__, __LINE__}` plus a call that marks it. A **plain** `"…"` UTF-8 literal (scripts compile `/std:c++20 /utf-8`; a `u8"…"` literal is `char8_t` in C++20 and does not fit — the `"" name` concatenation rejects it at compile time). Closes the current step of the current scope, opens a new one. The literal is required (the static scan reads it). |
 | `xi::step_end()` | Optional explicit close (time after it is attributed to the scope, not a step). |
 | `auto v = xi::step("name", [&]{ … return x; })` | Scoped form for a step that returns a value or must end exactly. Same path rules. |
 | `xi::each("name", range)` | Range adaptor. `operator++` closes iteration *i* (its open step) and opens *i+1*. The range temporary's destructor closes the last iteration (covers `break` and exceptions). Yields elements by reference; `xi::each_index()` gives *i*. |
@@ -459,6 +469,186 @@ The existing `verdict`, `yield`, `throughput`, `groups` cards are unchanged.
 - **Audit.** `audit.jsonl` in the project: time, role (+ user if available), key,
   old → new, layer, reason. Shown in the HMI params page and the code map details.
 
+## Phase 1 as built — review follow-ups and phase-2 backlog
+
+An independent review of the phase-1 slice (2026-12-12) found 1 HIGH, 6 MEDIUM
+and 10 LOW issues.
+
+**Fixed on the branch:**
+- **Stale panel state.** The panel no longer keeps old state after a backend
+  restart, a project switch or a recompile. It drops all state on those events,
+  the latest arrival wins with no run-id watermark, and the crash banner can be
+  dismissed and says which run it is from.
+- **NG attribution.** It now follows the host's last-write-wins verdict,
+  including the reserved band.
+- **Parallel code.** Markers and verdicts in parallel code are never attributed:
+  `xi::in_parallel_region()` covers the `parallel_for` depth on the calling
+  thread plus `omp_in_parallel()`. Worker verdicts are correlated by run context.
+- **Marker cost.** The marker is O(1) and allocation-free on every path: a
+  per-site slot, a per-run stamp, and a one-branch unarmed path after its single
+  warning.
+- **Tests.** Added `parallel_for` × dispatch tests, truncation with NG +
+  exception sites, an allocation counter on all paths, and E2E crash-respawn and
+  project-switch cases.
+- **Truncation slot clobber.** Fixed.
+- **Phantom sibling sources.** Fixed.
+- **Includes.** `include_dirs` and `<…>` includes are now followed.
+- **Matching.** It never guesses (now by step path, see the architecture round).
+- **Nested guard inside OpenMP.** It is now inert.
+- **Unsubscribe on close.** Removed.
+- **Prefilter window.** Widened.
+- **Extension WS client.** Fixed a pre-existing double-`connect()` race, which
+  left a respawned backend unreachable.
+
+**Phase 1 UI pass (same branch):**
+- **Crash visibility (was M4), first fix: host log at guard time** (superseded by
+  `publish_diag`, see the architecture round below). No ABI, core
+  or hot-path change; the extra work runs only on the crash path. During
+  unwinding, the `XI_STEP_RUN()` guard writes the crashed run's trace as one
+  WARN `host_api->log` line: `xi.steps: run N threw in step "…" (file:line)
+  trace={…}`. The log path is not staged, so it reaches WS clients at once. That
+  covers crash loops and hot reloads too. The Step Map draws the crashed run from
+  it immediately. The `xi.steps` channel format is unchanged, and the carried
+  copy still rides the next run for log-less subscribers (HMI / webUI).
+  - **Options rejected.** A "deliver on crash" push flag, or flushing
+    diagnostics-only sinks for crashed runs, would change the host's
+    crashed-run invariant or the ABI. Marking the "last active step" from
+    `run_error` would be a guess, because the extension has no data for it.
+  - **Limits.** A crash trace above 16 KB logs only the throwing step. The line
+    also appears in the backend log and the extension output channel, once per
+    crashed run. A fault that kills the process (an unrecoverable stack
+    overflow) may not unwind far enough to log.
+- **Panel.** A node rail in code order with step-path group boxes. Status uses
+  shape + glyph as well as colour, and theme variables
+  (light / dark / high contrast). The header shows the run, the summary and a
+  connection pill. The cursor node is outlined. There is an empty state with a
+  how-to.
+- **Robustness.** A disconnect keeps the last map, greyed and labelled stale. A
+  `WebviewPanelSerializer` restores the panel after a reload. Traces map by
+  step path (see the architecture round below), so a moved project or a moved
+  line still maps. Project-relative `script` paths are resolved with `path.resolve`.
+- **Combined view (was L10).** Resolved: the panel no longer lays a carried
+  crash's "threw" mark over a newer run. The crashed run is shown as itself, then
+  only as a banner.
+
+**Architecture round (review `rv-arch`, 2026-12-12):**
+- **Path is the identity.** Trace schema `v:1` is now defined as: `"p"` (the
+  step path) is the node identity; `"f"`/`"l"` are only the jump target. Both
+  consumers (the VS Code panel and `<xi-step-map>`) key nodes by `p`. `"f"` is
+  sent relative to the script folder (the folder of the `XI_STEP_RUN()` file),
+  or as a basename for a file outside it, so no absolute build path is
+  broadcast. The same path at two sites is one node: red if either site is, and
+  it jumps to the first site in code order. The design's `name#2` suffix waits
+  for the phase-2 DLL site table.
+
+- **Hook hygiene.** The single public `xi::g_result_hook_` slot (the last
+  installer silently won) is now `xi::detail::add_result_observer()`: a fixed
+  table of 4 observers per script DLL, registration idempotent, never replaced.
+  If the table is full, `XI_STEP_RUN()` warns once and the map colours no NG
+  step. The stale "first NG" comment is fixed (the rule is last-write-wins).
+  No ABI change (`XI_ABI_VERSION` stays 12).
+- **Experimental.** `xi_step.hpp` is marked `EXPERIMENTAL — API may change` in
+  its header and in write-a-script. `XI_STEP_SINK` (default `"expose"`) and the
+  `xi.steps` channel belong to this script-library layer, not to the core: the
+  header is built only on public script API.
+
+- **Single source.** The VS Code panel now imports the shared model
+  `ui-components/src/step-map.mjs` (and through it `xex1.mjs`) instead of its own
+  fold and decoder copy (`xex1Decoder.js` is deleted; esbuild bundles the
+  import). Both views therefore have the same rules: one node per path, the
+  newest arrival is shown (a crashed run as itself), an older crash is a banner,
+  and a node's threw mark comes from the shown run only, so the web ⚠ is no
+  longer sticky. The only decoder drift test left guards `xex1.mjs` against the
+  expose webUI's self-contained copy.
+
+- **Crash path: structured, immediate, plugin layer.** Verified first: a
+  script's `xi::use(sink).exchange()` from inside a crashing run is delivered
+  inline (host `use_exchange_cb` → `inst->exchange()` → the plugin's
+  `emit_binary`), unlike `push()`, which is staged and dropped with the run
+  (`qa_steps` asserts the crashed trace arrives before the next run starts).
+  So `expose` got a `publish_diag` exchange command (subscription-gated, pushed
+  at once, not stored for pull) and the guard sends the crashed run's trace
+  through it. Both UIs consume it from the channel. The JSON-in-log contract is
+  gone: the WARN line is now a short human summary (run, step, file:line,
+  escaped name), throttled to one line per 2 s per step with a skipped count.
+  The next-run carry is removed. With `dispatch_threads>1` the newest run id
+  wins in both views (an older crash only updates the banner), and the web ⚠
+  clears on the next good run. No core or ABI change.
+
+- **Demand gating.** A normal run builds and pushes its trace only while
+  `xi.steps` is subscribed. The script asks expose's new `subscribed` exchange
+  query (the design's "one expose addition"; it returns the flag plus a `gen`
+  counter) and caches the answer per script DLL: "yes" 250 ms, "no" 50 ms, one
+  refreshing thread at a time, fail-open for a sink that does not know the
+  query. The `xi.ui.sink` `$probe` was not reused because the cap plane is not
+  addressed by instance name (`XI_STEP_SINK` is). Measured (ctest `xi_step`,
+  Release): cached check 16 ns/run, a whole gated run with 3 markers 49 ns and
+  0 allocations, versus about 1.2 µs to build and push when subscribed. A
+  crashed run is not gated by the cache (expose gates `publish_diag` itself).
+- **Subscription lifetime (hardening round).** expose now ref-counts
+  subscriptions per `owner` (one per viewer). Each client connection has a
+  `session` id, and the first call from a new session drops older sessions'
+  owners. The core is single-client and tells plugins nothing about
+  disconnects. The VS Code panel unsubscribes when it is closed (not when
+  hidden, so it never comes back showing a stale run as Live). `<xi-step-map>`
+  unsubscribes in `disconnectedCallback` and on a client swap. Once the last
+  viewer leaves, the gate goes off within the 250 ms "yes" TTL (qa_steps §8,
+  expose_pack_test (E)). Remaining gap: a viewer whose connection dies with
+  nobody reconnecting keeps its ref until the next client subscribes. Closing
+  that gap needs a core disconnect signal for plugins.
+
+**Deferred: phase 2 / core decisions**
+- **Crash-safe delivery on the channel.** Resolved without a core change by
+  `publish_diag` (architecture round above). Still open: the crash path builds
+  `std::string`s during unwinding; an SEH fault that corrupted the heap could
+  fault again there. Build into a preallocated buffer.
+- **Run-scoped step state.** Key the per-run state off the A4 run context (already
+  propagated to workers) instead of `thread_local`, with a lock-free worker append
+  buffer. This makes `xi::each`, worker markers and async checks attributable,
+  and replaces the hash-slotted worker-verdict correlation, which a rare collision
+  between concurrent inspects can defeat.
+- **The DLL emits its own site table.** Today the extension regex-scans sources.
+  Instead, the DLL could emit its `XI_STEP` sites (e.g. via a named section or an
+  export read after compile). That removes:
+  - `#if` / `#ifdef` blindness: a marker in a disabled block shows grey;
+  - template / generic-lambda instantiations sharing one `(f,l)`: they surface as
+    "unmatched";
+  - stale-scan heuristics.
+- **Nested `XI_STEP_RUN()` on an `xi::async` worker** still arms there, and its
+  push is rejected off-thread (-6, logged). It needs run-scoped state, above.
+- **A raw `#pragma omp parallel` without `/openmp`.** The pragma is ignored and
+  the code runs inline, so its markers count as normal code. This is consistent
+  with running serially.
+- **Ref-counted `expose` subscriptions.** Done (subscription lifetime, above);
+  only the dead-connection-no-reconnect case is left.
+- **Per-node history strip.** The last N runs per node, so an intermittent NG
+  shows without watching every run.
+- **Pre-filter layout dependency.** The extension's frame pre-filter looks for the
+  channel name in the first 512 bytes of the frame. A long-header test would pin
+  this down.
+
+## Phase 1 web component (`<xi-step-map>`)
+
+Built on `exp/step-map-webcomp` for the HMI and any web page
+([`../../ui-components/README.md`](../../ui-components/README.md#step-map--xi-step-map)).
+Same `xi.steps` format, same green / red / grey, same owner-keyed
+subscribe / unsubscribe-on-removal rule as the panel. It differs from the panel because a web page has no source and
+no editor:
+
+- **No static scan.** Nodes are the sites seen in traces this session, plus any a
+  host seeds with `markers`. A step that never ran is not shown until it runs
+  once; after that it turns grey on runs that skip it. The phase-2 "DLL emits its
+  own site table" item would close this gap (the element could seed from it).
+- **Click** emits `xi-step-select` `{path, file, line}` instead of opening code.
+- **Grouping.** A name with `/` (`"measure/edge"`) shows as `edge` under a
+  `measure` heading. Phase 1 has no scopes, so this is name-based only.
+- **Stale.** On a dropped connection the map is kept but dimmed and dashed until a
+  trace arrives on the new connection.
+
+Demo: `node hmi/serve.mjs` runs `hmi/demo` (now `XI_STEP`-marked, with an `expose`
+instance); the Overview tab has a `steps` card. Screenshot:
+[`../screenshots/step_map_web_hmi.png`](../screenshots/step_map_web_hmi.png).
+
 ## Implementation plan
 
 | Phase | Deliverable | Touches | Done when |
@@ -508,7 +698,7 @@ The existing `verdict`, `yield`, `throughput`, `groups` cards are unchanged.
 
 ## How to start on the dev machine
 
-1. Decide Q1–Q3 (the roadmap README already lists this sketch under "Not scheduled").
+1. Q1–Q3 are decided: see [Decisions (2026-12-12)](#decisions-2026-12-12).
 2. P0 first: write `xi_step.hpp` + `qa/qa_steps/` against an in-memory sink. It
    is self-contained and settles the trace schema the rest depends on.
 3. Then P1 (one `expose` command) and P2 (extension), which give the first visible

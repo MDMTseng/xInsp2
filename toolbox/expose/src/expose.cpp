@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -184,17 +185,61 @@ public:
         const std::string c = p["command"].as_string();
         std::lock_guard<std::mutex> lk(mu_);
 
+        // Subscriptions are REF-COUNTED by owner (one viewer = one owner key):
+        //   {command:"subscribe"|"unsubscribe", channels:[...], owner?, session?}
+        //   {command:"unsubscribe", owner, session?}   (no channels) -> every
+        //                                               channel that owner holds
+        // A channel is subscribed while ANY owner holds it, so one viewer leaving
+        // never cuts another. Owner-less calls are the legacy anonymous owner ""
+        // (idempotent, exactly the old single-set behaviour for old clients).
+        // `session` names the client CONNECTION the owner lives on (any string the
+        // client picks per connection). The core is single-client and tells
+        // plugins nothing about disconnects, so the first subscribe/unsubscribe
+        // from a NEW session drops every owner of an older session: that
+        // connection is gone, and a viewer that died without unsubscribing must
+        // not hold the gate open for the next client. (Anonymous / session-less
+        // owners are untouched.) Reply: {ok, subscribed:[channels], owners:{ch:n}}.
         if (c == "subscribe" || c == "unsubscribe") {
             const bool sub = (c == "subscribe");
+            const std::string owner   = p["owner"].as_string();
+            const std::string session = p["session"].as_string();
+            if (!session.empty() && session != session_) {
+                for (auto it = owners_.begin(); it != owners_.end(); ) {
+                    for (auto o = it->second.begin(); o != it->second.end(); )
+                        o = (!o->second.empty() && o->second != session) ? it->second.erase(o) : std::next(o);
+                    it = it->second.empty() ? (unsub_channel_(it->first), owners_.erase(it)) : std::next(it);
+                }
+                session_ = session;
+            }
+            auto drop = [&](const std::string& name) {
+                auto it = owners_.find(name);
+                if (it == owners_.end() || !it->second.erase(owner)) return;
+                if (it->second.empty()) { unsub_channel_(name); owners_.erase(it); }
+            };
+            if (!sub && !owner.empty() && !p["channels"].is_array()) {
+                std::vector<std::string> held;
+                for (auto& [name, os] : owners_) if (os.count(owner)) held.push_back(name);
+                for (auto& name : held) drop(name);
+            }
             p["channels"].for_each([&](const char*, const xi::Json& v) {
                 const std::string name = v.as_string();
                 if (name.empty()) return;
-                if (sub) { subscribed_.insert(name); }
-                else     { subscribed_.erase(name); controls_.erase(name); }  // drop stale controls
+                if (sub) {
+                    owners_[name][owner] = session;
+                    if (subscribed_.insert(name).second) ++sub_gen_;
+                } else {
+                    drop(name);
+                }
             });
             auto arr = xi::Json::array();
-            for (auto& s : subscribed_) arr.push(s);
-            return xi::Json::object().set("ok", true).set("subscribed", arr).dump();
+            auto refs = xi::Json::object();
+            for (auto& s : subscribed_) {
+                arr.push(s);
+                auto it = owners_.find(s);
+                refs.set(s.c_str(), (int64_t)(it == owners_.end() ? 0 : it->second.size()));
+            }
+            return xi::Json::object().set("ok", true).set("subscribed", arr)
+                .set("owners", refs).dump();
         }
         // GENERIC upstream control relay (doc 37): a UI widget reports some control
         // state for a channel; we store the latest per (channel, key) and hand it
@@ -237,6 +282,76 @@ public:
             }
             return xi::Json::object().set("ok", false).set("channel", channel)
                 .set("reason", "not subscribed").dump();
+        }
+        // Cheap subscription QUERY for script-side producers that want to skip
+        // BUILDING a pack nobody watches (xi_step.hpp caches the answer for a
+        // few ms per script DLL). `gen` bumps on every subscribe-set change.
+        //   {command:"subscribed", channel?} → {ok, gen, channel, subscribed:<bool>}
+        //                                     (no channel → {ok, gen, subscribed:[...]})
+        if (c == "subscribed") {
+            const std::string channel = p["channel"].as_string();
+            auto o = xi::Json::object();
+            o.set("ok", true).set("gen", (int64_t)sub_gen_);
+            if (!channel.empty()) {
+                auto it = owners_.find(channel);
+                return o.set("channel", channel).set("subscribed", subscribed_.count(channel) != 0)
+                    .set("owners", (int64_t)(it == owners_.end() ? 0 : it->second.size())).dump();
+            }
+            auto arr = xi::Json::array();
+            for (auto& s : subscribed_) arr.push(s);
+            return o.set("subscribed", arr).dump();
+        }
+        // DIAGNOSTICS push (Step Map crash path, xi_step.hpp): a script that is
+        // unwinding a crashed run sends its step trace here through
+        // xi::use(sink).exchange(). Its staged push()es are dropped with the
+        // crashed run (the host's crashed-run invariant), but exchange() runs
+        // INLINE, so this frame reaches subscribers at once — crash loops
+        // included — without any core or ABI change. Subscription-gated (no
+        // subscriber → no encode, no push) and NOT stored for pull: the pull
+        // "latest" stays the last good run's frame.
+        //   {command:"publish_diag", channel, seq, values:{key: str|number|bool}}
+        //   → {ok:true, channel, pushed:<bool>}
+        if (c == "publish_diag") {
+            const std::string channel = p["channel"].as_string();
+            if (channel.empty())
+                return xi::Json::object().set("ok", false).set("reason", "missing channel").dump();
+            if (!subscribed_.count(channel))
+                return xi::Json::object().set("ok", true).set("channel", channel)
+                    .set("pushed", false).dump();
+            const xi_pack_v1* pk = pack_iface();
+            if (!pk) return xi::Json::object().set("ok", false).set("reason", "no pack door").dump();
+            xi_pack_builder b = pk->builder_new();
+            pk->builder_add_str(b, xi::pack_contract::kChannel, channel.c_str(), (int32_t)channel.size());
+            const int64_t seq = (int64_t)p["seq"].as_double(0);
+            pk->builder_add_i64(b, xi::pack_contract::kSeq, seq);
+            p["values"].for_each([&](const char* k, const xi::Json& v) {
+                if (!k || !*k || k[0] == '$') return;           // reserved keys stay ours
+                if (v.is_string()) {
+                    const std::string sv = v.as_string();
+                    pk->builder_add_str(b, k, sv.c_str(), (int32_t)sv.size());
+                } else if (v.is_number()) {
+                    pk->builder_add_f64(b, k, v.as_double());
+                } else if (v.is_bool() && pk->builder_add_bool) {
+                    pk->builder_add_bool(b, k, v.as_bool() ? 1 : 0);
+                }
+            });
+            xi_pack_handle h = pk->builder_seal(b);
+            if (h == XI_PACK_NULL)
+                return xi::Json::object().set("ok", false).set("reason", "seal failed").dump();
+            // Encode via the SAME v1/v3 wire choice as the pack door (no images
+            // here, so the preview path never runs). mu_ is held: the builders
+            // below only take mu_ themselves on the v3 preview path, which an
+            // image-free pack never reaches — call the raw dumps directly.
+            std::vector<uint8_t> frame;
+            {
+                xi::PackIn in(pk, h);
+                frame = wire_v3_ ? build_v3_from_pack_(in, channel, (uint64_t)seq)
+                                 : build_v1_from_pack_(in, channel, (uint64_t)seq);
+            }
+            pk->release(h);
+            emit_binary(frame);
+            return xi::Json::object().set("ok", true).set("channel", channel)
+                .set("pushed", true).dump();
         }
         if (c == "list_channels") {
             auto chans = xi::Json::object();
@@ -533,7 +648,17 @@ private:
     std::map<std::string, Channel>  channels_;
     uint64_t                        touch_ctr_ = 0;      // monotonic write order for bounded eviction
     static constexpr size_t         kMaxChannels = 256;  // cap on retained channels (F-B)
-    std::set<std::string>           subscribed_;
+    std::set<std::string>           subscribed_;    // channels with >= 1 owner (hot-path lookup)
+    uint64_t                        sub_gen_ = 0;   // bumps on every subscribed_ change
+    // channel -> {owner -> session}: the ref-count behind subscribed_ (see the
+    // subscribe exchange). Owner "" = legacy anonymous subscriber.
+    std::map<std::string, std::map<std::string, std::string>> owners_;
+    std::string                     session_;       // newest client connection seen
+    // A channel lost its last owner: leave the subscribed set, drop its controls.
+    void unsub_channel_(const std::string& name) {
+        if (subscribed_.erase(name)) ++sub_gen_;
+        controls_.erase(name);
+    }
     // Upstream CONTROL relay (doc 37): channel -> {key -> value}, the browser's
     // latest control state for that channel, handed back verbatim in the
     // xi.ui.sink probe reply so the PRODUCER can react (crop to a viewport, change

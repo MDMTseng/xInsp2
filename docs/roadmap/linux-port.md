@@ -1,6 +1,12 @@
 # Cross-platform port (Linux / ARM / macOS) — inventory, effort + going-forward rule
 
-> **Status: Linux (aarch64) build EXECUTED on the `linux-build` branch.** The
+> **Status (re-verified at `cad2572`, 2026-12):** the `polaris2/linux-build` branch is
+> **merged to master** (`d5d73b1`, 2026-07-22). One correction to the text below: the
+> watchdog is no longer "cooperative-cancel + `_Exit`" — the cooperative-cancel layer was
+> removed (`93de38b`, 2026-07-11); it is one phase (overrun → grace → hard `_Exit` +
+> respawn), still portable.
+>
+> **Linux (aarch64) build EXECUTED on the `linux-build` branch.** The
 > headless backend now configures, builds, links, and passes the ctest suite on
 > Linux/GCC (developed on ARM64 — Raspberry Pi, Debian, g++ 14). Phase 0 (build
 > green), Phase-1 core loop (runtime g++ compile driver + `.so` load), Phase-2 FE

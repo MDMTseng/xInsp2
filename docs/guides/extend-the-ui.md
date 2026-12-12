@@ -181,6 +181,91 @@ without real mouse events:
 
 ---
 
+## Worked example: the Step Map panel (`xinsp2.openStepMap`)
+
+> **Experimental — branch `exp/step-map-p1` only.** Script side:
+> [`write-a-script.md` → Step markers](./write-a-script.md#step-markers-xi_step).
+
+`xInsp2: Open Step Map` opens a `WebviewPanel` that shows the script's
+`XI_STEP("…")` markers as node cards on a vertical rail, in code order (two
+columns when the panel is wide), coloured from the last run. A step path
+`"measure/edges"` is drawn as node `edges` inside a `measure` group box
+(consecutive markers with the same prefix share one box). Status is never colour
+only: green **✓** filled circle = ran ok, red **✕** filled square = NG or
+exception (`!` + "threw here" on the throwing step), hollow **–** ring on a
+dashed card = did not run. Colours come from VS Code theme variables
+(`testing.iconPassed` / `testing.iconFailed` / `disabledForeground`), so light,
+dark and high-contrast themes all work. The header shows the run number, a
+summary (`4 of 15 ran · 1 NG`) and a connection pill (*Live* / *No "expose"
+instance* / *Disconnected — stale* / *Not connected*). The node for the step
+containing the editor cursor is outlined. With no markers, the panel explains
+how to add them. It is a small template for a panel that combines a **static
+scan** with a **live `expose` channel**:
+
+- **Pure parts** — `src/stepMap.ts` (no `vscode` import, unit-tested by
+  `test/step_map.test.mjs`) on top of the **shared model**
+  `ui-components/src/step-map.mjs`, the same file `<xi-step-map>` uses. The
+  extension imports it (esbuild bundles it; `step-map.d.mts` types it), so the
+  trace fold, the crash / banner rules and the XEX1 decode
+  (`ui-components/src/xex1.mjs`) exist once:
+  - `collectStepSources()` starts from the script only, because a script compiles
+    one TU and `inspect_*` siblings are not entries. It follows the project
+    headers that script `#include`s, resolving the way cl.exe does: `"x"` → the
+    includer's folder, then project.json `include_dirs`; `<x>` →
+    `include_dirs`. Only files under the project folder are followed.
+  - `scanStepMarkers()` lexes out comments / strings / raw strings first.
+  - `stepNodes()` makes one node per **step path** (the identity), in scan
+    order; a path marked at several sites is one node whose click target is its
+    first site, and `duplicateNote()` says so in the panel. The nodes seed a
+    `StepModel({learn:false})`: trace steps bind by path only (`f`, `l` never
+    match), and a path no scanned marker carries is listed as unmatched.
+  - `groupMarkers()` / `cursorStepIndex()` give the group boxes and the cursor
+    node. `buildStepView()` builds the header, summary, banner and node states
+    that are posted to the webview (`stepMapState().view` in the `__test__` API).
+  - `renderStepMapHtml()` renders the panel (CSP with a script nonce).
+- **Live data** — the extension sends `exchange_instance` →
+  `{command:"subscribe", channels:["xi.steps"], owner:"vscode.stepMap", session}`
+  to the `expose` instance on panel open, on every project (re)open (a reopened
+  project has a fresh expose instance), and from the panel's Rescan button.
+  `session` is re-rolled on every WS open. Closing the panel sends the matching
+  `unsubscribe`. expose ref-counts per owner, so other viewers (expose webUI,
+  HMI) keep theirs, and the script stops building the trace once nobody holds
+  `xi.steps`. A hidden panel stays subscribed, so it never comes back showing a
+  stale run as Live.
+  - Frames arrive on the WS client's `binary` event and are decoded by the
+    shared `traceFromFrame()` (the extension keeps no decoder copy of its own;
+    the one drift test left guards `ui-components/src/xex1.mjs` against the
+    expose webUI's self-contained copy in `toolbox/expose/ui/index.html`).
+  - The **newest run** wins (highest run id): with `dispatch_threads>1` an older
+    run that finishes late, a crashed one included, never repaints a newer one.
+    Run ids restart per backend process, so everything is cleared on reconnect
+    and recompile first (below).
+  - **Crashed runs** are drawn at once, from the channel like any other run: the
+    script's guard publishes the trace through expose's `publish_diag` exchange
+    while the exception unwinds (an exchange is not staged, so it is not dropped
+    with the crashed run's pushes). The panel shows that run (the throwing node
+    red with `!`) until a newer run arrives. After that the crash stays as a
+    dismissable "Last crash: run N threw in step …" banner. The panel no longer
+    reads the backend log.
+  - **Disconnect** keeps the last map, greys it out and labels it *stale*
+    (`Run N (stale)`, pill *Disconnected — stale*). Everything is dropped on
+    reconnect (incl. crash + respawn, where run ids restart lower), project
+    open / close / switch, a successful recompile, and closing the panel (no
+    traces are tracked while it is closed, so a reopened panel waits for a run).
+  - **Reload**: a `WebviewPanelSerializer` (activation event
+    `onWebviewPanel:xinsp2.stepMap`) restores the panel after a window reload. It
+    rescans and resubscribes.
+  - Status posts to the webview are throttled to 10 Hz.
+- **Click → code** — `showTextDocument` + `revealRange` + a 2.5 s whole-line
+  decoration.
+- The Pipeline Graph panel (`xinsp2.openPipelineGraph`) is separate and
+  unchanged.
+- E2E: `vscode-extension/test/runStepMap.mjs` (suite `e2e/step_map.cjs`).
+
+![Step Map, dark theme: a crashed run drawn immediately (explode threw), groups bench / parallel](../screenshots/step_map_p1_crash_dark.png)
+
+![Step Map, light theme: an NG run (measure red), cursor node outlined](../screenshots/step_map_p1_ng_light.png)
+
 ## Sending diagnostics (squiggles)
 
 The extension owns one `DiagnosticCollection` named `'xinsp2'`. To add

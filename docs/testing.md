@@ -77,6 +77,17 @@ vscode-extension/test/
   ├── *.test.mjs        ← Node integration suites (`node --test`)
   ├── run*.mjs          ← E2E launchers (drive a real backend)
   └── e2e/              ← VS Code Extension Host suites (@vscode/test-electron)
+ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm test`;
+                         list in package.json). e.g. xi-step-map.dom.mjs: XEX1
+                         decoder copy == expose webUI's, a real xi.steps frame →
+                         rendered statuses, reconnect/stale, click event, HMI card,
+                         subscription lifetime (owner per element, session per
+                         socket, unsubscribe on removal / client swap)
+ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
+                         (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
+                         verdict/yield/throughput/steps cards, live OK/NG, the
+                         Steps map coloured from xi.steps (ok / NG / not run),
+                         click → xi-step-select
 ```
 
 ---
@@ -157,6 +168,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
+| `step_map.test.mjs` | Step Map model (`--experimental-strip-types`, `npm run test:stepmap`): `XI_STEP` static scan across `#include`d headers (quoted / `<…>` / `include_dirs`, root-bounded; comments/strings ignored), the XEX1 decoder copy == the expose webUI's + v3 goldens, a real `xi.steps` frame from `qa_steps` mapped onto the scan, unambiguous-only trace matching (full path → unique longest path suffix, for a moved project / relative `__FILE__` → unique name), the crashed-run log line parser, step-path groups, cursor → step, the header/banner view model, panel HTML (badges, groups, empty states, CSP nonce) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
 | `ws_ordered_sink.test.mjs` | ordered output sink: `"sink": true` plugin (builds `sdk/examples/comm`) receives `use(sink).process()` in frame-arrival order under `dispatch_threads=4`, host-stamped `$seq` strictly increasing |
@@ -168,7 +180,6 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 | `ws_compile_reload.test.mjs` | compile_and_load + version increment |
 | `ws_crash.test.mjs` | null deref / div0 / array overrun → backend survives |
 | `ws_plugins.test.mjs` | plugin scan + create_instance |
-| `ws_fallback_gate.test.mjs` | γ-4 load gate: yyjson-layout-incompatible plugin (no `xi_yyjson_abi`) refused at load; `json_fallback:true` opt-in loads it |
 | `ws_cache_input.test.mjs` | γ-4 v4-4 end-to-end: a real plugin caches its input doc across frames (zero-copy); frame N reads frame N-1's input back |
 | `ws_project.test.mjs` | save_project / load_project / open_project |
 | `ws_defect.test.mjs` | `defect_detection.cpp` end-to-end |
@@ -231,17 +242,21 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
+| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 15 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG), a crashed run drawn immediately from its log line (explode red + threw) then replaced by the next run with a "Last crash" banner, click → `inspect_steps.hpp:9` + cursor highlight following the editor, then: backend killed → map kept and labelled stale → auto-respawned (run ids restart lower) → cleared and recoloured; light-theme NG + crash shots; project switch → cleared + rescanned; closing the panel releases its `xi.steps` ref (expose `subscribed` → false) (10 screenshots) |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
 | `viewer_run.cjs` | opens the viewer panel and asserts the rendered layout |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
 
-`hover_contract.cjs` opens `examples/blob_tracker`, lets the managed
+`hover_contract.cjs` opens `qa/blob_tracker`, lets the managed
 backend connect, and asserts that hovering `xi::use("det")` resolves to the
 plugin's copyable Inputs/Outputs/Params contract (read-only — it never
 recompiles the plugin, so it can run alongside a backend that already has
-`blob_centroid_detector.dll` loaded).
+`blob_centroid_detector.dll` loaded). **Known gap:** its fixture
+`blob_tracker` (and the `blob_centroid_detector` plugin) was deleted in THE CUT
+(ABI v12) and `qa/blob_tracker` does not exist, so this test and
+`webui_screenshot.cjs` currently have no fixture to open.
 
 `webui_screenshot.cjs` opens the same project, runs `xinsp2.openInstanceUI`
 for the `det` instance, asserts the webview panel tab actually opened (via
@@ -343,32 +358,24 @@ Precise wording so the baselines aren't over-read:
   per-thread breadcrumbs + PDB symbolication, see
   `docs/guides/debug.md`). `docs/archive/ipc-shm.md` documents
   the removed mesh for historical reference only.
-  `examples/plugin_crash_forensics/` is the regression that proves the
-  net: it arms a plugin to crash the backend from a raw (unmanaged)
-  thread, then asserts the minidump + crash report survive with the
-  dispatch thread's `last_phase="inspect"` breadcrumb intact.
-  `examples/fe_supervisor/` is the next layer up: it runs the
-  `xinsp-fe.exe` supervisor against an auto-crashing project and asserts
-  the FE detects each death, records its crash forensics (from the backend
-  log), respawns rate-limited, latches `down` at the cap, and leaves no
-  orphaned backend. It also asserts the FE's
-  **crash-history** JSONL (`xi_crash_history.hpp`): one record per death,
-  `consecutive` counting up 1..N, the final death marked `cap_hit=true`,
-  forensics + minidump path on each; and the FE **status channel**
-  (`xi_fe_status.hpp` → `fe-status.json`): a latched `down` state carrying the
-  death reason + forensics, the value a UI reads instead of inferring it
-  from a WS disconnect. (Windows-only; skips on non-`nt`.)
+  The end-to-end crash-storm regressions (`plugin_crash_forensics`: raw-thread
+  crash → minidump + `last_phase` breadcrumb; `fe_supervisor`: FE respawn,
+  `down` latch at the cap, no orphan) were deleted in THE CUT (ABI v12) and have
+  no direct replacement yet. What still covers the net: `backend/tests/test_qa_edge.cpp`
+  (ctest `qa_edge` — the FE crash-report parser + **crash-history** JSONL,
+  `xi_crash_history.hpp`, incl. negative cases) and `qa/qa_recover/` (a live FE +
+  backend that crashes then heals: crash-history records + the FE **status
+  channel**, `xi_fe_status.hpp` → `fe-status.json`, returning to `healthy`).
+  (Windows-only; skips on non-`nt`.)
 - **PLC comms as a plugin** (the `xinsp-comms` gateway + `xi::comms` were removed;
   see `docs/archive/comms-gateway.md`). Line-safe-on-crash is no longer brokered by
   the core or the FE: a comms plugin spawns its **own sidecar process** that holds
   the PLC link, watches the backend process handle, and signals the PLC to go
   line-safe when the backend dies (the `set_safe_state` ABI verb + the FE
   PLC-delivery sink were removed 2026-06).
-  `examples/script_external_dll/` — a user **script** using an external DLL:
-  proves `project.json` `include_dirs` + `link_libs` feed the script compile and
-  that the dependency DLL is found at runtime from the project folder (on the DLL
-  search path). Builds a tiny `extmath.dll`, compiles+loads the script, asserts
-  `ext_add(2,3)==5`.
+- **Script external DLL** (`project.json` `include_dirs` + `link_libs`): its
+  end-to-end regression (`script_external_dll`) was deleted in THE CUT; no
+  current test covers it.
 - **Phase G stress + race** (#92; see
   `docs/archive/fe-be-split-test-plan.md` "Phase G"). Beyond the `test_qa_fault` /
   `test_qa_race` units above: `qa/qa_recover/` proves the **recover-and-clear** transition
@@ -387,11 +394,9 @@ Precise wording so the baselines aren't over-read:
   `qa/qa_reentrancy/` demonstrates the same model end-to-end (`python
   driver.py` → VERDICT: PASS) — a 4-thread pool pokes serial / parallel / capped
   probe instances and asserts max concurrency 1 / ≥2 / 1.
-- **Plugin dependency-DLL base-name clash** — `examples/dll_version_clash/`
-  (`python run_experiment.py`) builds two versions of a same-named dependency and
-  proves the Windows loader's one-module-per-base-name rule across three load
-  modes (full-path → no clash, by-name same-name → clash, by-name distinct → no
-  clash).
+- **Plugin dependency-DLL base-name clash** — the `dll_version_clash` experiment
+  (Windows loader's one-module-per-base-name rule) was deleted in THE CUT; the
+  rule itself is documented in `docs/guides/write-a-plugin.md`.
 - **Per-worker watchdog** — `qa/qa_watchdog/` proves the inspect watchdog
   now fires under `dispatch_threads > 1` (it tracks a deadline slot per worker,
   not one global slot) and that a hard trip (inspect still wedged after the
@@ -410,7 +415,7 @@ Precise wording so the baselines aren't over-read:
   `--working-copy`, and a hard-kill of the backend → FE respawn resumes the
   scratch with the uncommitted edit intact. See
   `docs/guides/deploy.md`. Windows-only; skip on non-`nt`.
-- **Result ordering** — `examples/qa_result_order/` proves
+- **Result ordering** — `qa/qa_pack_order/` proves
   `parallelism.result_order: "arrival"`. The same uneven-timing script runs
   under both modes with `dispatch_threads=4`: **completion** reorders (out-of-order
   `run_id`s on the wire), **arrival** emits in frame-arrival order (zero
@@ -426,6 +431,23 @@ Precise wording so the baselines aren't over-read:
   `project.json` `runtime` block applied on open).
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
+- **Step markers (Step Map phase 1)** — `qa/qa_steps/` proves the `xi.steps`
+  trace from `XI_STEP`: ok/NG/not-run statuses, last-write-wins NG attribution
+  (NG-then-OK → no red), an exception's trace delivered at once through
+  expose's `publish_diag` exchange (before the next run starts, exactly once;
+  + `XI_SYS_CRASHED`), script-relative `f`, `xi::parallel_for` body markers/NG never attributed, per-run
+  isolation on 4 dispatch threads each running a `parallel_for`, in-script
+  ns/marker, and demand gating (expose `subscribed` query; no trace while
+  unsubscribed, traces again after re-subscribing), and subscription lifetime
+  (§8: two owners, one leaves → traces continue, the last leaves → none after
+  the 250 ms TTL; a connection that closed without unsubscribing is dropped by
+  the next session). expose's owner ref-count is also unit-tested in ctest
+  `expose_pack_test` (E). Unit level: ctest `xi_step` (`backend/tests/test_xi_step.cpp`, built
+  `/openmp`: OMP-thread non-attribution incl. thread 0, reserved band, SEH,
+  publish_diag on crash + the throttled/escaped crash log line, result-observer
+  table, script-relative `f`, demand gating with the ns/run of the cached check,
+  truncation with NG + exception sites, and per-path cost with an allocation
+  counter on armed / truncated / unarmed-8-thread paths).
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`
@@ -435,20 +457,14 @@ Precise wording so the baselines aren't over-read:
   project via `tools/export_bundle.py`, then runs the bundle backend with `--aot`
   and a **stripped PATH** (no `cl.exe`) and still inspects — proving prebuilt
   plugin/script DLLs load with no compiler on the target.
-- **ImagePool throughput** — `backend/tests/bench_image_pool` (manual, not a
-  ctest): create/release cost; its header records why buffer reuse isn't worth it.
-- **In-process Record handoff** — `backend/tests/bench_record` (gated as
-  `perf_record`): measures the **actual** cost of a Record crossing an in-process
-  plugin boundary — the doc-**pointer** adoption + image addref/release path
-  (`Record::share_out` → `adopt_shared`, `xi::Image` pool addref), **not** a JSON
-  serialize/parse round trip. The primary gated metric is
-  `record_handoff_docptr_ns_n50`; path-aware sub-measurements cover the
-  image-addref handoff, copy-on-write mutation, and nested-record + image-bag
-  handoff. JSON serialize+parse is kept only as an **exploratory** (`exp_`-keyed,
-  non-gating) comparison because it is the layout-incompatible **fallback**, not
-  the common path. The bench needs only the vendored yyjson (builds on a clean
-  checkout); the optional `serde_vendor` sources (MPack/CWPack, see
-  `backend/tests/serde_vendor/FETCH.md`) only add an exploratory serde-floor table.
+- **ImagePool throughput** — `backend/tests/bench_image_pool.cpp` (gated as
+  `perf_image_pool`): create/release cost; its header records why buffer reuse isn't worth it.
+- **Pack-plane per-frame cost** — `backend/tests/bench_pack.cpp` (gated as
+  `perf_pack`): absolute ns/op for pack build, free, sealed typed reads and
+  move-on-hop. It replaced `bench_record` / `perf_record`, which measured the
+  Record in-process handoff and were removed with the Record data plane in THE
+  CUT (ABI v12). `backend/tests/bench_hotpath.cpp` (`perf_hotpath`) measures the
+  full emit → bus → lane → inspect → ordered-result span.
 - **Linux** build path untested (Windows-first WS server, SEH usage,
   `cl.exe` compile driver).
 - **Multi-client server** deliberately deferred to S6.

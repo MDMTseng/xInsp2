@@ -4,6 +4,13 @@
 > **C-1 (ImagePool pixel recycling) shipped 2026-07-13** (`perf/imagepool-sizeclass`);
 > the remaining items are findings-only.
 >
+> **[re-verified at `cad2572`, 2026-12] B-1 moot:** the pack-v3 slab rewrite (`d8fe140`,
+> 2026-07-14) replaced the "linear ≤ 24 / `unordered_map` at seal" index with one binary
+> search on a hash-sorted directory (`backend/include/xi/xi_pack.hpp`), so there is no
+> per-pack map to build. File:line refs in the findings below predate the slab and the
+> 2026-07 backend split; the other items (A-1..A-4, B-3, B-4) were **not** re-measured —
+> treat them as unverified.
+>
 > **[2026-07-11] TypedPack deleted (commit `cba51fe`):** the in-process
 > `TypedPack<Schema>`/`TypedPackBuilder` container this page benchmarks was
 > deleted (0 production consumers; the `frame_micro_typed_ns` perf baseline was

@@ -13,13 +13,20 @@
 > the WS protocol. The HMI's per-pass value + image plumbing described below
 > (`vars` items, preview frames, `subscribe` by image name + `gid`) therefore no
 > longer has a live core source; surfacing script output for the HMI now goes
-> through the shipped **`expose` plugin** — the script builds a `xi::Record`, tags
-> it with a string `"$channel"`, and calls `xi::use("expose").process(rec)`; the
-> HMI subscribes per channel over the plugin's `exchange` and renders one atomic
-> `XEX1` frame (values + JPEG images) per channel. The one core path still live is
-> the `run_result` event (verdict/yield cards). Treat the `VAR`/`vars`/preview/`gid`
-> references in this doc as the *pre-refactor* design; the `expose` channel model
-> replaces them. Only the verdict cards work as-is today.
+> through the shipped **`expose` plugin** — since THE CUT (v12) the script builds a
+> sealed pack (`xi::ScriptPackBuilder`) carrying a string `"$channel"` + its own
+> `"$seq"`, and calls `xi::use("expose").push(pack)` (see
+> [`../guides/write-a-script.md`](../guides/write-a-script.md)); a consumer subscribes
+> per channel over the plugin's `exchange` and renders one atomic `XEX1` frame
+> (values + images) per channel. The one core path still live is the `run_result`
+> event. Treat the `VAR`/`vars`/preview/`gid` references in this doc as the
+> *pre-refactor* design. **Re-verified at `cad2572` (2026-12):** the shared
+> dashboard ships only the generic cards `verdict` / `throughput` / `yield` /
+> `groups` (`ui-components/src/dashboard/cards.mjs`), plus, on
+> `exp/step-map-webcomp`, `steps` (an `<xi-step-map>` that reads the expose
+> `xi.steps` channel through the host's client); the `image` / `value` / `spc`
+> cards listed under v1 below were deleted in `738830d` (2026-06-30) and `hmi/`
+> does not decode `XEX1` frames.
 
 ## The gap
 

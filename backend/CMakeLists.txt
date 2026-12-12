@@ -545,6 +545,22 @@ if(NOT MSVC)
 endif()
 add_test(NAME script_pack COMMAND test_script_pack)
 
+# Step Map phase 1 — script-side step markers (xi_step.hpp): flat steps, NG
+# attribution (host last-write-wins) through the xi_result.hpp observer hook,
+# crashed-run carry-over (C++ + SEH), parallel_for non-attribution, misuse
+# warnings, truncation, per-run isolation, and per-path marker cost + zero allocs.
+# Host-role TU like test_script_pack.
+add_executable(test_xi_step tests/test_xi_step.cpp)
+target_link_libraries(test_xi_step PRIVATE xi_core)
+if(MSVC)
+    target_compile_options(test_xi_step PRIVATE /openmp)   # real multi-threaded parallel_for
+else()
+    target_compile_options(test_xi_step PRIVATE -fopenmp)
+    target_link_options(test_xi_step PRIVATE -fopenmp)
+    target_link_libraries(test_xi_step PRIVATE pthread)
+endif()
+add_test(NAME xi_step COMMAND test_xi_step)
+
 add_executable(test_yyjson tests/test_yyjson.cpp)
 target_link_libraries(test_yyjson PRIVATE yyjson)
 target_include_directories(test_yyjson PRIVATE

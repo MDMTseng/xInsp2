@@ -78,31 +78,31 @@ id/timestamp fidelity, which is a separate feature).
 
 ## Reference example
 
-`examples/buffer_replay_demo/` is the runnable reference:
-- `inspect.cpp` — captures each live frame into instance `buffer`, computes a
-  `thresh`-dependent `over` count, and publishes results to the `expose` sink on
-  channel `"runs"`.
-- `driver.py` — end-to-end regression: fires more frames than `capacity` and
-  asserts the ring bounds; then replays the **same** buffered frame under two
-  `thresh` values and asserts `over` tracks the threshold — proving the replay
-  re-runs `inspect()` on the buffered frame with no re-grab. Runs its own backend
-  on a private port (so it is unaffected by a running VS Code extension holding
-  the default `7823`).
+`toolbox/cache/example/` is the runnable reference project:
+- `inspect.cpp` — retains each live frame into instance `buffer`
+  (`xi::use("buffer").process(p)`), computes a `mean` verdict that depends on
+  the tunable `bright_limit` Param, and publishes to the `expose` sink on
+  channel `"cache"`.
+- `driver.py` — end-to-end check: streams the `cam` instance, **stops** it,
+  sends `buffer` a `replay_last`, and asserts a further `run_result` arrives —
+  with the camera stopped that run can only have come from the ring. Spawns its
+  own backend on a free port.
 
 Run it:
 
 ```
-cd examples/buffer_replay_demo
-PYTHONPATH=../../tools/xinsp2_py:../lib python driver.py
+python tools/run_qa.py example_cache
 ```
 
-Expected: `RESULT: PASS` (ring bound + hot-param re-inspect + no-re-buffer + clear).
+(or `python toolbox/cache/example/driver.py` directly). Ring bounds, eviction,
+zero-copy replay and teardown release are covered against the real DLL by
+`toolbox/cache/tests/test_cache_pack.cpp` (ctest `cache_pack_test`).
 
 ## Scope
 
 The `cache` plugin is an **in-memory** ring — it does not persist to disk and
 does not preserve original trigger ids / arrival timestamps on replay. For
-deterministic on-disk capture and byte-identical replay (a journal + a
-`replay_source`), that is a separate, larger feature tracked in the record-replay
-design notes; `cache` covers the practical "buffer the last N frames and
-re-inspect" need.
+on-disk capture and replay use the `record_save` + `record_replay` plugins
+(`toolbox/record_save`, `toolbox/record_replay`; regression
+`qa/qa_pack_record_replay/`); `cache` covers the practical "buffer the last N
+frames and re-inspect" need.
