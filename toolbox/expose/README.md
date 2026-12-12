@@ -28,9 +28,22 @@ and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
   and record_save's on-disk `.xex1` file are BYTE-IDENTICAL for the same pack
   (the memory ≈ wire ≈ disk surface).
 
+## Subscriptions: ref-counted per owner
+
+`{command:"subscribe"|"unsubscribe", channels:[...], owner?, session?}`. A channel
+is subscribed while **any** owner holds it. Each viewer passes its own `owner` and
+unsubscribes it when it goes away; another viewer's subscription is untouched.
+`unsubscribe {owner}` without `channels` releases everything that owner holds. A
+call with no `owner` is the legacy anonymous owner `""` (idempotent, the old
+behaviour). `session` is the client's per-connection id. The core is
+single-client and gives plugins no disconnect signal, so the first call from a
+new session drops every owner of older sessions. That way a viewer that died
+without unsubscribing doesn't keep the gate open for the next client. The reply
+is `{ok, subscribed:[...], owners:{channel:n}}`.
+
 ## Subscription query (`subscribed`)
 
-`{command:"subscribed", channel}` → `{ok, gen, channel, subscribed:<bool>}` (omit
+`{command:"subscribed", channel}` → `{ok, gen, channel, subscribed:<bool>, owners:n}` (omit
 `channel` for the whole list). `gen` bumps on every change to the subscribed set.
 It lets a script-side producer skip BUILDING a pack nobody watches, not only the
 push: `xi_step.hpp` asks it for `xi.steps` and caches the answer for a few ms.

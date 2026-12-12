@@ -584,8 +584,17 @@ and 10 LOW issues.
   Release): cached check 16 ns/run, a whole gated run with 3 markers 49 ns and
   0 allocations, versus about 1.2 µs to build and push when subscribed. A
   crashed run is not gated by the cache (expose gates `publish_diag` itself).
-  Caveat: the views never unsubscribe (no ref-count in expose yet), so once
-  any viewer has opened, the gate stays "yes" until the backend restarts.
+- **Subscription lifetime (hardening round).** expose now ref-counts
+  subscriptions per `owner` (one per viewer). Each client connection has a
+  `session` id, and the first call from a new session drops older sessions'
+  owners. The core is single-client and tells plugins nothing about
+  disconnects. The VS Code panel unsubscribes when it is closed (not when
+  hidden, so it never comes back showing a stale run as Live). `<xi-step-map>`
+  unsubscribes in `disconnectedCallback` and on a client swap. Once the last
+  viewer leaves, the gate goes off within the 250 ms "yes" TTL (qa_steps §8,
+  expose_pack_test (E)). Remaining gap: a viewer whose connection dies with
+  nobody reconnecting keeps its ref until the next client subscribes. Closing
+  that gap needs a core disconnect signal for plugins.
 
 **Deferred: phase 2 / core decisions**
 - **Crash-safe delivery on the channel.** Resolved without a core change by
@@ -609,9 +618,8 @@ and 10 LOW issues.
 - **A raw `#pragma omp parallel` without `/openmp`.** The pragma is ignored and
   the code runs inline, so its markers count as normal code. This is consistent
   with running serially.
-- **Ref-counted `expose` subscriptions.** The Step Map no longer unsubscribes,
-  so a closed panel leaves `xi.steps` subscribed. The trace is tiny, but the
-  subscription is invisible.
+- **Ref-counted `expose` subscriptions.** Done (subscription lifetime, above);
+  only the dead-connection-no-reconnect case is left.
 - **Per-node history strip.** The last N runs per node, so an intermittent NG
   shows without watching every run.
 - **Pre-filter layout dependency.** The extension's frame pre-filter looks for the
@@ -622,8 +630,8 @@ and 10 LOW issues.
 
 Built on `exp/step-map-webcomp` for the HMI and any web page
 ([`../../ui-components/README.md`](../../ui-components/README.md#step-map--xi-step-map)).
-Same `xi.steps` format, same green / red / grey, same subscribe-never-unsubscribe
-rule as the panel. It differs from the panel because a web page has no source and
+Same `xi.steps` format, same green / red / grey, same owner-keyed
+subscribe / unsubscribe-on-removal rule as the panel. It differs from the panel because a web page has no source and
 no editor:
 
 - **No static scan.** Nodes are the sites seen in traces this session, plus any a

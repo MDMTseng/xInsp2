@@ -1081,6 +1081,13 @@ export function activate(context: vscode.ExtensionContext) {
     const stepModel = new StepModel({ learn: false });
     let stepCrashAt: Date | undefined;
     let stepConn: StepConn = 'idle';
+    // expose ref-counts subscriptions per OWNER and drops an older client
+    // connection's owners when a new SESSION shows up (the core is single-client
+    // and tells plugins nothing about disconnects). One owner = this panel; one
+    // session = one WS connection (re-rolled on every open).
+    const STEP_OWNER = 'vscode.stepMap';
+    let stepSession = '';
+    const newStepSession = () => 'vscode-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     let stepCursor = -1;
     let stepPostTimer: ReturnType<typeof setTimeout> | undefined;
     const STEP_SINK = 'expose';
@@ -1142,13 +1149,13 @@ export function activate(context: vscode.ExtensionContext) {
         stepMapPanel.webview.html = renderStepMapHtml(stepNodeList, currentProjectPath,
             { script: entries[0], note: duplicateNote(stepMarkers) });   // posts nothing until 'ready'
     }
-    // expose clears its subscriptions on reconnect / reload, so this runs on panel
-    // open / restore, on every project (re)open and from the panel's Rescan button.
+    // Idempotent (same owner): runs on panel open / restore, on every project
+    // (re)open (a reopened project has a fresh expose instance) and from Rescan.
     async function subscribeStepChannel() {
         if (!stepMapPanel || !client?.connected || !currentProjectPath) return;
         try {
             const r = await sendCmd('exchange_instance', { name: STEP_SINK,
-                cmd: { command: 'subscribe', channels: [STEPS_CHANNEL] } });
+                cmd: { command: 'subscribe', channels: [STEPS_CHANNEL], owner: STEP_OWNER, session: stepSession } });
             if (!client?.connected) return;
             stepConn = r?.ok ? 'live' : 'nosink';
             const note = r?.ok ? `Subscribed to ${STEPS_CHANNEL} on “${STEP_SINK}”.`
@@ -1159,6 +1166,15 @@ export function activate(context: vscode.ExtensionContext) {
             stepMapPanel?.webview.postMessage({ type: 'note', text: `subscribe failed: ${e?.message || e}` });
         }
         postStepStatus();
+    }
+    // The panel went away: release OUR ref so expose's gate (and the script's
+    // trace build) turns off once no other viewer holds xi.steps. Fire-and-forget;
+    // a dead connection needs nothing (the next session drops our owner).
+    function unsubscribeStepChannel() {
+        if (!client?.connected) return;
+        sendCmd('exchange_instance', { name: STEP_SINK,
+            cmd: { command: 'unsubscribe', channels: [STEPS_CHANNEL], owner: STEP_OWNER, session: stepSession } })
+            .catch(() => { /* backend gone / no expose: nothing to release */ });
     }
     // Forget every remembered trace. Run ids restart per backend process and a new
     // project / recompiled script has different markers, so nothing older than
@@ -1217,7 +1233,7 @@ export function activate(context: vscode.ExtensionContext) {
     };
     stepMapResetHook = resetStepMapState;
     stepMapConnHook = (connected) => {
-        if (connected) { stepConn = 'idle'; resetStepMapState('backend (re)connected', false); return; }
+        if (connected) { stepSession = newStepSession(); stepConn = 'idle'; resetStepMapState('backend (re)connected', false); return; }
         stepConn = 'stale';                       // keep the last map, grey it out, label it
         postStepStatus();
     };
@@ -1226,15 +1242,16 @@ export function activate(context: vscode.ExtensionContext) {
     function adoptStepMapPanel(panel: vscode.WebviewPanel) {
         stepMapPanel = panel;
         panel.webview.options = { enableScripts: true };
-        // No unsubscribe on close: expose keeps ONE global subscription set
-        // (no ref-count), so unsubscribing would cut every other client
-        // (expose webUI, HMI). The trace is tiny; it stays subscribed.
+        // Closing the panel releases its xi.steps ref (expose ref-counts per
+        // owner, so other viewers keep theirs). Not on hide: a hidden tab is one
+        // click from visible and must not come back showing a stale run as Live.
         // Traces are not tracked while no panel is open (onStepFrame
         // return early), so forget the last one: a reopened panel must not draw a
         // run from before it was closed as if it were the latest ("Live").
         panel.onDidDispose(() => {
             if (stepMapPanel !== panel) return;
             stepMapPanel = undefined;
+            unsubscribeStepChannel();
             stepModel.clearRuns(); stepCrashAt = undefined;
         });
         panel.webview.onDidReceiveMessage(async (msg: any) => {

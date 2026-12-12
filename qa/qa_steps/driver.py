@@ -29,6 +29,11 @@ Asserts:
      red step; an NG after the region lands on the enclosing "pf_outer".
   7. DEMAND GATING: expose's `subscribed` query answers; with xi.steps
      unsubscribed no trace is pushed; re-subscribed, the next run's is.
+  8. SUBSCRIPTION LIFETIME (expose ref-counts per owner, drops a dead
+     connection's owners): two viewers subscribe; one leaves -> traces keep
+     coming; the other leaves -> no trace once the script's 250 ms "yes" TTL has
+     passed. A viewer whose connection closes WITHOUT unsubscribing is dropped
+     by the next connection's first subscribe (new session).
   6. PARALLEL (dispatch_threads=4, `start` at a high fps, overlapping runs, each
      run doing a parallel_for): every trace's NG step matches run_id % 3 of ITS
      OWN $seq and the body marker never shows — per-run state never leaks.
@@ -292,6 +297,57 @@ def main() -> int:
         print(f"demand gating: 5 unsubscribed runs -> {len(col.order) - n0 - (1 if rid in col.traces else 0)} "
               f"traces; resubscribed run {rid} traced: {rid in col.traces}")
 
+        # 8. SUBSCRIPTION LIFETIME: two owners on one connection, ref-counted.
+        def ex(cli, cmd):
+            return cli.exchange_instance("expose", cmd)
+
+        def gated_runs(cli, cl, n=4):
+            """n runs started > the 250 ms yes-TTL from now; returns traces pushed."""
+            time.sleep(0.35)
+            cl.wait(lambda: False, timeout=0.3)
+            n0 = len(cl.order)
+            rs = [cli.call("run", {})["run_id"] for _ in range(n)]
+            cl.wait(lambda: all(r in cl.results for r in rs), timeout=10)
+            cl.wait(lambda: False, timeout=0.4)
+            return len(cl.order) - n0
+
+        unsubscribe(c, [CHANNEL])                          # drop section 7's anonymous ref
+        S1 = "qa-s1"
+        ex(c, {"command": "subscribe", "channels": [CHANNEL], "owner": "panel", "session": S1})
+        r = ex(c, {"command": "subscribe", "channels": [CHANNEL], "owner": "hmi", "session": S1})
+        if (r.get("owners") or {}).get(CHANNEL) != 2:
+            fails.append(f"8: two owners expected, got {r}")
+        ex(c, {"command": "unsubscribe", "channels": [CHANNEL], "owner": "panel", "session": S1})
+        q = ex(c, {"command": "subscribed", "channel": CHANNEL})
+        kept = gated_runs(c, col)
+        if not (q.get("subscribed") is True and q.get("owners") == 1) or kept == 0:
+            fails.append(f"8: one viewer left -> gate must stay on ({q}, {kept} traces)")
+        ex(c, {"command": "unsubscribe", "channels": [CHANNEL], "owner": "hmi", "session": S1})
+        t_off = time.time()
+        q = ex(c, {"command": "subscribed", "channel": CHANNEL})
+        off = gated_runs(c, col)
+        if q.get("subscribed") is not False or off != 0:
+            fails.append(f"8: last viewer left -> gate must go off ({q}, {off} traces)")
+        print(f"lifetime: 1 of 2 viewers left -> {kept} traces; both left -> {off} traces "
+              f"(runs checked over the {int((time.time() - t_off) * 1000)} ms after the last leave)")
+
+        # A viewer dies with its connection (no unsubscribe); the next connection
+        # (new session) drops it on its first subscribe.
+        ex(c, {"command": "subscribe", "channels": [CHANNEL], "owner": "panel", "session": S1})
+        c.close()
+        c = connect(PORT)
+        assert c, "no reconnect"
+        col = Collector(c)
+        S2 = "qa-s2"
+        r = ex(c, {"command": "subscribe", "channels": [CHANNEL], "owner": "hmi", "session": S2})
+        if (r.get("owners") or {}).get(CHANNEL) != 1:
+            fails.append(f"8: the dead connection's owner must be dropped, got {r}")
+        ex(c, {"command": "unsubscribe", "channels": [CHANNEL], "owner": "hmi", "session": S2})
+        dead = gated_runs(c, col)
+        if dead != 0:
+            fails.append(f"8: {dead} traces after the only live viewer left (dead owner kept the gate on)")
+        print(f"lifetime: dead connection's viewer dropped by the next session -> {dead} traces")
+
         c.call("close_project")
         c.close()
     except Exception as e:
@@ -308,7 +364,7 @@ def main() -> int:
         print("VERDICT: FAIL: xi.steps step-map trace e2e")
         return 1
     print("VERDICT: PASS: xi.steps traces: statuses, not-run absence, NG + exception attribution, "
-          "parallel_for non-attribution, parallel isolation")
+          "parallel_for non-attribution, parallel isolation, demand gating, subscription lifetime")
     return 0
 
 

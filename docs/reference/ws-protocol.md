@@ -346,14 +346,26 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   "args": { "name":"expose", "cmd": { "command":"list_channels" } } }
 ```
 
-- `subscribe` / `unsubscribe` — add/remove channel ids from the push set.
+- `subscribe` / `unsubscribe` — `{ channels:[...], owner?, session? }` add/remove
+  channel ids from the push set, **ref-counted per `owner`**. A channel is pushed
+  while any owner holds it, so one viewer leaving never cuts another. Give each
+  viewer its own `owner` string and unsubscribe it when the viewer goes away.
+  `unsubscribe` with an `owner` and no `channels` drops every channel that owner
+  holds. A call without an `owner` uses the legacy anonymous owner `""`, which is
+  idempotent and matches the old single-set behaviour. `session` names the client
+  connection (any id the client picks, one per WebSocket). The core is
+  single-client and tells plugins nothing about disconnects. So the first
+  subscribe/unsubscribe from a **new** session drops every owner of an older one,
+  and a viewer that died without unsubscribing can't hold the gate open. (Until
+  the next client subscribes, a dead viewer's ref is still held.) The reply
+  is `{ ok, subscribed:[...], owners:{channel:n} }`.
 - `get` (pull latest) — returns `{ found, channel, seq, frame_b64 }`, where
   `frame_b64` is base64 of the **same `XEX1` frame**; decode it with the same
   decoder. `expose` keeps exactly one latest frame per channel (plugin state, not
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
-- `subscribed` — `{ channel? }` → `{ ok, gen, channel, subscribed:<bool> }` (no
+- `subscribed` — `{ channel? }` → `{ ok, gen, channel, subscribed:<bool>, owners:n }` (no
   `channel`: `subscribed` is the list). `gen` bumps whenever the subscribed set
   changes. Lets a producer skip building a pack nobody watches.
 - `publish_diag` — `{ channel, seq, values:{key: str|number|bool} }` → `{ ok,

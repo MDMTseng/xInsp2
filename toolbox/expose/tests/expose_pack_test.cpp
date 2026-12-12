@@ -15,6 +15,7 @@
 //   * v1 default — without the opt-in, the same walk produces the legacy XEX1-v1
 //     display frame (v:1), so existing clients keep working by default.
 //   * SUBSCRIPTION GATING — an unsubscribed channel emits nothing.
+//   * OWNERS — subscriptions ref-counted per owner; a new session drops the old one's.
 //
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for the loader below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
@@ -258,6 +259,60 @@ int main() {
         fi->release(in);
         CHECK(g_emitted.empty());
     }
+
+    // ---------------------------------------------------------------------
+    // (E) Owner ref-count + session drop: one viewer leaving never cuts another;
+    //     a new client connection (session) drops the old connection's owners.
+    // ---------------------------------------------------------------------
+    SECTION("owners: ref-counted per owner; new session drops the old one's");
+    auto subq = [&](const char* ch) {
+        return expose->exchange(std::string("{\"command\":\"subscribed\",\"channel\":\"") + ch + "\"}");
+    };
+    auto is_on = [&](const char* ch) { return subq(ch).find("\"subscribed\":true") != std::string::npos; };
+    auto ex = [&](const std::string& j) { return expose->exchange(j); };
+    // two viewers on connection s1
+    ex("{\"command\":\"subscribe\",\"channels\":[\"steps\"],\"owner\":\"panel\",\"session\":\"s1\"}");
+    std::string r = ex("{\"command\":\"subscribe\",\"channels\":[\"steps\"],\"owner\":\"hmi\",\"session\":\"s1\"}");
+    CHECK(r.find("\"owners\":{\"steps\":2}") != std::string::npos);
+    ex("{\"command\":\"subscribe\",\"channels\":[\"steps\"],\"owner\":\"hmi\",\"session\":\"s1\"}");  // idempotent
+    CHECK(subq("steps").find("\"owners\":2") != std::string::npos);
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"steps\"],\"owner\":\"panel\",\"session\":\"s1\"}");
+    CHECK(is_on("steps"));                                   // hmi still holds it
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"steps\"]}"); // anonymous leave: not hmi's ref
+    CHECK(is_on("steps"));
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"steps\"],\"owner\":\"hmi\",\"session\":\"s1\"}");
+    CHECK(!is_on("steps"));                                  // last owner gone
+    // owner-wide unsubscribe (no channels): drops every channel it holds
+    ex("{\"command\":\"subscribe\",\"channels\":[\"a\",\"b\"],\"owner\":\"w\",\"session\":\"s1\"}");
+    ex("{\"command\":\"unsubscribe\",\"owner\":\"w\",\"session\":\"s1\"}");
+    CHECK(!is_on("a") && !is_on("b"));
+    // a viewer dies without unsubscribing; the NEXT connection drops it
+    ex("{\"command\":\"subscribe\",\"channels\":[\"steps\",\"cam0\"],\"owner\":\"panel\",\"session\":\"s1\"}");
+    ex("{\"command\":\"subscribe\",\"channels\":[\"legacy\"]}");          // anonymous: survives
+    ex("{\"command\":\"subscribe\",\"channels\":[\"cam0\"],\"owner\":\"hmi\",\"session\":\"s2\"}");
+    CHECK(!is_on("steps"));                                  // s1's panel dropped
+    CHECK(subq("cam0").find("\"owners\":1") != std::string::npos);
+    CHECK(is_on("legacy"));
+    // gating follows the ref-count on the hot path too
+    g_emitted.clear();
+    {
+        xi_pack_handle in = build_input();                   // channel cam0 (held by hmi)
+        xi_pack_handle ack = expose->run_pack_door(in);
+        if (ack) fi->release(ack);
+        fi->release(in);
+        CHECK(g_emitted.size() == 1);
+    }
+    ex("{\"command\":\"unsubscribe\",\"owner\":\"hmi\",\"session\":\"s2\"}");
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"legacy\"]}");
+    g_emitted.clear();
+    {
+        xi_pack_handle in = build_input();
+        xi_pack_handle ack = expose->run_pack_door(in);
+        if (ack) fi->release(ack);
+        fi->release(in);
+        CHECK(g_emitted.empty());
+    }
+    CHECK(ex("{\"command\":\"subscribed\"}").find("\"subscribed\":[]") != std::string::npos);
 
     // ---- teardown + pool balance ----
     xi::binary_sink() = nullptr;

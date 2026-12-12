@@ -19,6 +19,8 @@
 //      ids restart below the old ones) colour it again; a PROJECT SWITCH clears
 //      it and rescans; a crash banner does not survive either.
 //   6. Light + dark theme screenshots of the panel.
+//   7. Closing the panel releases its xi.steps owner ref: expose's
+//      `subscribed` query flips to false (it was 1 owner while open).
 //   Screenshots: screenshot/step_map_*.png (human spot-check).
 
 const vscode = require('vscode');
@@ -244,6 +246,27 @@ async function run() {
     await waitFor(() => api.stepMapState().markers.length === 15 && api.stepMapState().run === undefined,
                   15000, 'map rescanned on switching back');
     console.log('  ✓ switch back: 15 markers, no stale run');
+
+    // 7) Subscription lifetime: the panel holds ONE owner ref on xi.steps;
+    //    closing it releases the ref, so expose's gate (and the script's trace
+    //    build) goes off.
+    const subQ = async () => {
+        const r = await api.sendCmd('exchange_instance',
+            { name: 'expose', cmd: { command: 'subscribed', channel: 'xi.steps' } });
+        assert.ok(r.ok, 'expose subscribed query: ' + (r.error || ''));
+        return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+    };
+    let q = await subQ();
+    for (let t0 = Date.now(); !(q.subscribed === true) && Date.now() - t0 < 5000; q = await subQ()) await sleep(150);
+    assert.strictEqual(q.subscribed, true, 'panel open → xi.steps subscribed: ' + JSON.stringify(q));
+    assert.strictEqual(q.owners, 1, 'one owner (the panel), however often it resubscribed');
+    for (const group of vscode.window.tabGroups.all)
+        for (const tab of group.tabs)
+            if (tab.label === 'Step Map') await vscode.window.tabGroups.close(tab);
+    await waitFor(() => !tabOpen('Step Map'), 5000, 'Step Map tab closed');
+    for (let t0 = Date.now(); q.subscribed !== false && Date.now() - t0 < 5000; q = await subQ()) await sleep(150);
+    assert.strictEqual(q.subscribed, false, 'panel closed → xi.steps unsubscribed: ' + JSON.stringify(q));
+    console.log('  ✓ closing the panel releases its xi.steps ref (expose gate off)');
 
     const shots = fs.readdirSync(screenshotDir).filter(f => f.startsWith('step_map_') && f.endsWith('.png'));
     console.log('  screenshots:', shots.join(', '));

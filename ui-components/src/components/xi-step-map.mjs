@@ -12,10 +12,12 @@
 //
 // Data: set `el.client = <connected or connecting XiClient>`. The element then
 //   - subscribes the channel on the expose instance (exchange
-//     {command:"subscribe",channels:["xi.steps"]}) on every `open` — expose clears
-//     its subscriptions on reconnect — and never unsubscribes (expose keeps ONE
-//     global subscription set, no ref-count: unsubscribing would cut other
-//     viewers; the trace is tiny);
+//     {command:"subscribe",channels:["xi.steps"],owner,session}) on every `open`,
+//     and unsubscribes (same owner) when removed from the DOM or handed another
+//     client. expose ref-counts per owner (one per element), so another viewer
+//     keeps its subscription; `session` is one id per WebSocket shared by every
+//     element on that client, so a dead page's owners are dropped by the next
+//     connection;
 //   - decodes XEX1 binary frames on that channel (src/xex1.mjs, the expose
 //     webUI's decoder verbatim);
 //   - on `close` keeps the last map but marks it STALE (dimmed, dashed, header
@@ -30,6 +32,20 @@
 //   A web page has no editor; the host decides what a click means.
 //
 import { StepModel, STEPS_CHANNEL, traceFromFrame, threwStep, baseName } from "../step-map.mjs";
+
+// expose subscription identity: owner = this element, session = the client's
+// current WebSocket (all elements on one connection share it; a reconnect gets
+// a new one, which makes expose drop the previous connection's owners).
+let ownerSeq = 0;
+const rid = () => Math.random().toString(36).slice(2, 10);
+const sessions = new WeakMap();
+const sessionOf = (c) => {
+  const ws = c && c.ws;
+  if (!ws) return "";
+  let s = sessions.get(ws);
+  if (!s) { s = "web-" + rid(); sessions.set(ws, s); }
+  return s;
+};
 
 const CSS = `
   :host { display:block; box-sizing:border-box; height:100%; overflow:auto;
@@ -77,6 +93,8 @@ class XiStepMap extends HTMLElement {
     this._model = new StepModel();
     this._offs = [];
     this._client = null;
+    this._owner = "xi-step-map#" + (++ownerSeq) + "-" + rid();   // expose subscription owner
+    this._subscribedOn = null;   // client our subscribe went out on (unsubscribe target)
     this._conn = "none";     // none | open | closed
     this._stale = false;     // last map is from a previous connection
     this._note = "";
@@ -112,6 +130,7 @@ class XiStepMap extends HTMLElement {
   }
   disconnectedCallback() {
     this._offs.forEach((off) => off()); this._offs = [];
+    this._unsubscribe(this._client);
     if (this._raf) { (globalThis.cancelAnimationFrame || clearTimeout)(this._raf); this._raf = 0; }
   }
 
@@ -119,6 +138,7 @@ class XiStepMap extends HTMLElement {
   get client() { return this._client; }
   set client(c) {
     this._offs.forEach((off) => off()); this._offs = [];
+    if (this._client && this._client !== c) this._unsubscribe(this._client);
     this._client = c || null;
     this._conn = "none";
     if (!c || !this.isConnected) { this._schedule(); return; }   // attaches on connect
@@ -140,8 +160,10 @@ class XiStepMap extends HTMLElement {
   async _subscribe() {
     const c = this._client;
     if (!c) return;
+    this._subscribedOn = c;
     try {
-      const r = await c.exchange(this.sink, { command: "subscribe", channels: [this.channel] });
+      const r = await c.exchange(this.sink, { command: "subscribe", channels: [this.channel],
+                                              owner: this._owner, session: sessionOf(c) });
       if (c !== this._client) return;              // client swapped while awaiting
       this._note = r && r.ok === false ? `subscribe refused by “${this.sink}”` : "";
     } catch (e) {
@@ -149,6 +171,17 @@ class XiStepMap extends HTMLElement {
       this._note = `no “${this.sink}” instance answered (${(e && e.message) || e}) — add an expose instance named “${this.sink}”`;
     }
     this._schedule();
+  }
+
+  // Release this element's ref (fire-and-forget; nothing to do on a closed
+  // socket: the next connection's session drops it on the expose side).
+  _unsubscribe(c) {
+    if (!c || this._subscribedOn !== c || !c.ws || c.ws.readyState !== 1) return;
+    this._subscribedOn = null;
+    Promise.resolve()
+      .then(() => c.exchange(this.sink, { command: "unsubscribe", channels: [this.channel],
+                                          owner: this._owner, session: sessionOf(c) }))
+      .catch(() => {});
   }
 
   // ---- data ----------------------------------------------------------------

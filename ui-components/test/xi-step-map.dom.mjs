@@ -92,8 +92,13 @@ test("renders the golden frame: green + ✓ cue, grey for a site absent from the
   const c = new FakeClient(true);
   el.client = c;
   await settle();
-  assert.deepEqual(c.exchanges, [{ name: "expose", cmd: { command: "subscribe", channels: ["xi.steps"] } }],
+  assert.equal(c.exchanges.length, 1);
+  const { name: sinkName, cmd: sub } = c.exchanges[0];
+  assert.equal(sinkName, "expose");
+  assert.deepEqual([sub.command, sub.channels], ["subscribe", ["xi.steps"]],
     "subscribes xi.steps on the expose instance when already open");
+  assert.match(sub.owner, /^xi-step-map#\d+-/, "as its own owner (expose ref-counts per owner)");
+  assert.match(sub.session, /^web-/, "tagged with the connection's session");
   assert.equal(el.state, "empty");
   assert.match(el.shadowRoot.querySelector(".empty").textContent, /XI_STEP_RUN\(\)/, "empty state explains what is needed");
 
@@ -191,7 +196,7 @@ test("reconnect: close → stale (map kept, dimmed); open → re-subscribe, stil
 
   c.ws.readyState = 1; c.emit("open", {});
   await settle();
-  assert.equal(c.exchanges.length, 2, "re-subscribed (expose forgets subscriptions on reconnect)");
+  assert.equal(c.exchanges.length, 2, "re-subscribed on reconnect (new connection = new session)");
   assert.equal(el.state, "stale", "still stale until a trace arrives on the new connection");
   assert.match(el.shadowRoot.querySelector(".pill").textContent, /stale — waiting/);
 
@@ -227,6 +232,52 @@ test("subscribe failure is surfaced; removal drops client listeners, re-insert r
   assert.equal(c.count(), 0, "a removed element does not keep listening");
   w.document.body.appendChild(el);
   assert.equal(c.count(), 3, "re-attached on reconnect to the DOM");
+});
+
+test("subscription lifetime: per-element owner, shared session; removal / client swap unsubscribe", async () => {
+  w.document.body.innerHTML = "<xi-step-map></xi-step-map><xi-step-map></xi-step-map>";
+  const [a, b] = w.document.body.children;
+  const c = new FakeClient(true);
+  a.client = c; b.client = c;
+  await settle();
+  const subs = c.exchanges.map((e) => e.cmd);
+  assert.deepEqual(subs.map((s) => s.command), ["subscribe", "subscribe"]);
+  assert.notEqual(subs[0].owner, subs[1].owner, "one owner per element");
+  assert.equal(subs[0].session, subs[1].session, "one session per connection, shared");
+
+  a.remove();
+  await settle();
+  const u1 = c.exchanges[2] && c.exchanges[2].cmd;
+  assert.deepEqual(u1 && [u1.command, u1.channels, u1.owner, u1.session],
+    ["unsubscribe", ["xi.steps"], subs[0].owner, subs[0].session], "removed element releases ITS ref only");
+  assert.equal(c.exchanges.length, 3);
+
+  w.document.body.appendChild(a);                // re-insert: subscribes again, same owner
+  await settle();
+  assert.deepEqual([c.exchanges[3].cmd.command, c.exchanges[3].cmd.owner], ["subscribe", subs[0].owner]);
+
+  // a reconnect is a new WebSocket -> a new session (expose drops the old one's owners)
+  c.ws = { readyState: 1 };
+  c.emit("open", {});
+  await settle();
+  const fresh = c.exchanges.slice(4).map((e) => e.cmd);
+  assert.equal(fresh.length, 2);
+  assert.ok(fresh.every((s) => s.command === "subscribe" && s.session !== subs[0].session));
+  assert.equal(fresh[0].session, fresh[1].session);
+
+  const c2 = new FakeClient(true);               // handed another client: release on the old one
+  b.client = c2;
+  await settle();
+  assert.deepEqual([c.exchanges[6].cmd.command, c.exchanges[6].cmd.owner], ["unsubscribe", subs[1].owner]);
+  assert.equal(c2.exchanges[0].cmd.command, "subscribe");
+
+  c.ws.readyState = 3;                           // closed socket: nothing to send
+  a.remove();
+  await settle();
+  assert.equal(c.exchanges.length, 7, "no unsubscribe on a closed connection");
+  b.remove();
+  await settle();
+  assert.equal(c2.exchanges.at(-1).cmd.command, "unsubscribe");
 });
 
 test("HMI `steps` card: mountDashboard hands it the shared client", async () => {

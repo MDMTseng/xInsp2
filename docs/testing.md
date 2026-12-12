@@ -80,7 +80,9 @@ vscode-extension/test/
 ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm test`;
                          list in package.json). e.g. xi-step-map.dom.mjs: XEX1
                          decoder copy == expose webUI's, a real xi.steps frame →
-                         rendered statuses, reconnect/stale, click event, HMI card
+                         rendered statuses, reconnect/stale, click event, HMI card,
+                         subscription lifetime (owner per element, session per
+                         socket, unsubscribe on removal / client swap)
 ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
                          (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
                          verdict/yield/throughput/steps cards, live OK/NG, the
@@ -240,7 +242,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
-| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 15 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG), a crashed run drawn immediately from its log line (explode red + threw) then replaced by the next run with a "Last crash" banner, click → `inspect_steps.hpp:9` + cursor highlight following the editor, then: backend killed → map kept and labelled stale → auto-respawned (run ids restart lower) → cleared and recoloured; light-theme NG + crash shots; project switch → cleared + rescanned (10 screenshots) |
+| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 15 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG), a crashed run drawn immediately from its log line (explode red + threw) then replaced by the next run with a "Last crash" banner, click → `inspect_steps.hpp:9` + cursor highlight following the editor, then: backend killed → map kept and labelled stale → auto-respawned (run ids restart lower) → cleared and recoloured; light-theme NG + crash shots; project switch → cleared + rescanned; closing the panel releases its `xi.steps` ref (expose `subscribed` → false) (10 screenshots) |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
@@ -436,7 +438,11 @@ Precise wording so the baselines aren't over-read:
   + `XI_SYS_CRASHED`), script-relative `f`, `xi::parallel_for` body markers/NG never attributed, per-run
   isolation on 4 dispatch threads each running a `parallel_for`, in-script
   ns/marker, and demand gating (expose `subscribed` query; no trace while
-  unsubscribed, traces again after re-subscribing). Unit level: ctest `xi_step` (`backend/tests/test_xi_step.cpp`, built
+  unsubscribed, traces again after re-subscribing), and subscription lifetime
+  (§8: two owners, one leaves → traces continue, the last leaves → none after
+  the 250 ms TTL; a connection that closed without unsubscribing is dropped by
+  the next session). expose's owner ref-count is also unit-tested in ctest
+  `expose_pack_test` (E). Unit level: ctest `xi_step` (`backend/tests/test_xi_step.cpp`, built
   `/openmp`: OMP-thread non-attribution incl. thread 0, reserved band, SEH,
   publish_diag on crash + the throttled/escaped crash log line, result-observer
   table, script-relative `f`, demand gating with the ns/run of the cached check,

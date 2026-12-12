@@ -201,11 +201,13 @@ map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, 
 ```
 
 - **Transport.** On every `open` the element sends
-  `exchange_instance(sink, {command:"subscribe", channels:["xi.steps"]})` (expose
-  forgets subscriptions on reconnect) and decodes the XEX1 frames on that channel
-  with `src/xex1.mjs`. It never unsubscribes: expose keeps one global
-  subscription set, so an unsubscribe would cut other viewers (same rule as the
-  VS Code panel). A host with its own transport calls `feedFrame(bytes)` or
+  `exchange_instance(sink, {command:"subscribe", channels:["xi.steps"], owner, session})`
+  and decodes the XEX1 frames on that channel with `src/xex1.mjs`. `owner` is
+  unique per element. `session` is one id per WebSocket, shared by every element
+  on that client. When the element is removed from the DOM, or handed another
+  client, it sends the matching `unsubscribe`. expose ref-counts per owner, so
+  other viewers keep their subscription, and a new session drops a dead
+  connection's owners. A host with its own transport calls `feedFrame(bytes)` or
   `feedTrace(trace)` instead.
 - **Nodes.** One node per **step path** (`p`, the identity; `f`/`l` are only
   the click target, `f` relative to the script folder). A page has no source to

@@ -224,11 +224,14 @@ scan** with a **live `expose` channel**:
     that are posted to the webview (`stepMapState().view` in the `__test__` API).
   - `renderStepMapHtml()` renders the panel (CSP with a script nonce).
 - **Live data** — the extension sends `exchange_instance` →
-  `{command:"subscribe", channels:["xi.steps"]}` to the `expose` instance on panel
-  open, on every project (re)open, and from the panel's Rescan button. It must,
-  because expose forgets subscriptions on reconnect. Closing the panel does **not**
-  unsubscribe: expose keeps one global subscription set with no ref-count, so
-  that would cut the expose webUI / HMI too.
+  `{command:"subscribe", channels:["xi.steps"], owner:"vscode.stepMap", session}`
+  to the `expose` instance on panel open, on every project (re)open (a reopened
+  project has a fresh expose instance), and from the panel's Rescan button.
+  `session` is re-rolled on every WS open. Closing the panel sends the matching
+  `unsubscribe`. expose ref-counts per owner, so other viewers (expose webUI,
+  HMI) keep theirs, and the script stops building the trace once nobody holds
+  `xi.steps`. A hidden panel stays subscribed, so it never comes back showing a
+  stale run as Live.
   - Frames arrive on the WS client's `binary` event and are decoded by the
     shared `traceFromFrame()` (the extension keeps no decoder copy of its own;
     the one drift test left guards `ui-components/src/xex1.mjs` against the
