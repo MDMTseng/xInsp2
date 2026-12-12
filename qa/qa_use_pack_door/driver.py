@@ -188,7 +188,7 @@ def main() -> int:
         if len(frames["qa2"]) < 5:
             fails.append(f"too few frames on channel qa2 (got {len(frames['qa2'])}, want >=5)")
         for fr in frames["qa2"]:
-            err = check_binary_image((fr.get("images") or {}).get("gray"))
+            err = check_binary_image((fr.get("images") or {}).get("frame"))
             if err:
                 fails.append(f"qa2 synthetic image wrong: {err}")
                 break

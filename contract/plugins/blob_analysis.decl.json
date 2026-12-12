@@ -2,11 +2,11 @@
   "$comment": "ONE declaration per plugin — the single source of truth the wave-3 codegen turns into <plugin>_keys.gen.h + _schema.gen.h + _io.gen.h + TS/Py types + a docs keys table. TRANSCRIBED from the hand-written toolbox/blob_analysis/blob_analysis_keys.h + _io.h (the headers are today's truth). A decl stays in the constrained field family the repo governs: object with typed fields, required/optional, ranges, nested shapes for arrays — no combinators/conditionals. See contract/codegen/README.md and docs/new_gen/02-plugin-data-contract.md.",
   "plugin": "blob_analysis",
   "namespace": "xi::blob",
-  "schema_version": 1,
+  "schema_version": 2,
   "role": "operator",
   "title": "blob_analysis — threshold + connected-component blob detector.",
   "inputs": [
-    { "key": "gray",      "type": "image", "required": true,  "channels": 1, "doc": "image (required, 1-channel)" },
+    { "key": "frame",      "type": "image", "required": true,  "channels": 1, "doc": "image (required, 1-channel)" },
     { "key": "threshold", "type": "int",   "required": false, "default": 128, "doc": "int (optional, default 128)" },
     { "key": "min_area",  "type": "int",   "required": false, "default": 10,  "doc": "int (optional, default 10)" },
     { "key": "max_area",  "type": "int",   "required": false, "default": 999999, "doc": "int (optional, default 999999)" },

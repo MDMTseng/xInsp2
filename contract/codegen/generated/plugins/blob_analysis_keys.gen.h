@@ -9,11 +9,11 @@
 
 namespace xi::blob {
 
-inline constexpr int kSchemaVersion = 1;
+inline constexpr int kSchemaVersion = 2;
 
 namespace keys {
 
-inline constexpr const char* kGray = "gray";  // image (required, 1-channel)
+inline constexpr const char* kFrame = "frame";  // image (required, 1-channel)
 inline constexpr const char* kThreshold = "threshold";  // int (optional, default 128)
 inline constexpr const char* kMinArea = "min_area";  // int (optional, default 10)
 inline constexpr const char* kMaxArea = "max_area";  // int (optional, default 999999)

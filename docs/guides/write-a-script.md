@@ -66,7 +66,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // Chain into a plugin's pack door: build a pack, seal it, drive the door.
     xi::ScriptPackBuilder b;
-    b.add_image("gray", blur);
+    b.add_image("frame", blur);
     b.add_i64("thresh", (int)thresh);                // slider value, no recompile
     auto result = xi::use("detector0").process(b.seal());
     if (result.is_fault()) { xi::ng(1, "detector0 fault"); return; }
@@ -204,7 +204,7 @@ The host owns instances; the script proxies to them via `xi::UseProxy`.
 ```cpp
 auto& det = xi::use("detector0");
 xi::ScriptPackBuilder b;
-b.add_image("gray", img);
+b.add_image("frame", img);
 b.add_i64("t", 50);
 auto out = det.process(b.seal());       // drives det's xi.pack@1 door
 ```
@@ -712,7 +712,7 @@ range from silent-wrong-output to a backend crash:
 
    ```cpp
    auto f = t.pack();                                  // inspect thread
-   auto img = f.get_image("gray");
+   auto img = f.get_image("frame");
    xi::parallel_for(rows, [&, f](int y){               // any worker thread
        // f is valid here — the ScriptPack copy keeps the pack + pixels alive
        process_row(img->pixels, y);

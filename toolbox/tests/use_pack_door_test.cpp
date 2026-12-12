@@ -20,7 +20,7 @@
 //      last copy releases the registry entry (live_frames balances).
 //   3. TRIGGER CHAINING — the literal P2 story: an event pack on an explicit
 //      xi_trigger_view → t.pack() → use("det0").process(t.pack()) → result.
-//   4. FAIL-LOUD CONTRACT — input missing "gray" returns a NORMAL sealed pack
+//   4. FAIL-LOUD CONTRACT — input missing "frame" returns a NORMAL sealed pack
 //      stamped "$fault"=missing_input (not an empty pack).
 //   5. FAIL-CLOSED EDGES — unknown instance (-1), Record-only plugin with no
 //      door (-4, json_source), empty input pack, and an older host (callback
@@ -158,7 +158,7 @@ static xi_pack_handle build_square_pack(const xi_pack_v1* fi, int W = 16, int H 
     for (int y = 5; y < 10; ++y)
         for (int x = 5; x < 10; ++x) gray[(size_t)y * W + x] = 255;
     xi_pack_builder b = fi->builder_new();
-    fi->builder_add_image(b, bkeys::kGray, W, H, 1, gray.data());
+    fi->builder_add_image(b, bkeys::kFrame, W, H, 1, gray.data());
     fi->builder_add_i64(b, bkeys::kThreshold, 128);
     fi->builder_add_i64(b, bkeys::kMinArea, 1);
     return fi->builder_seal(b);
@@ -266,7 +266,7 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
-    SECTION("(4) fail-loud contract: missing 'gray' -> sealed $fault pack, not empty");
+    SECTION("(4) fail-loud contract: missing 'frame' -> sealed $fault pack, not empty");
     {
         xi_pack_builder b = fi->builder_new();
         fi->builder_add_i64(b, bkeys::kThreshold, 100);          // no gray image
@@ -276,6 +276,7 @@ int main() {
         if (out) {
             auto fault = out.get_str("$fault");
             CHECK(fault && *fault == "missing_input");
+            CHECK(out.fault_key().value_or("") == xi::pack_contract::kFrame);
             CHECK(!out.get_i64(bkeys::kBlobCount));              // no results on the failure pack
         }
     }
@@ -379,14 +380,14 @@ int main() {
     {
         xi::ScriptPackBuilder b;
         CHECK(b.valid());
-        CHECK(b.fault("frame_timeout", "gray", "sensor dropped the frame"));
+        CHECK(b.fault("frame_timeout", "frame", "sensor dropped the frame"));
         CHECK(b.src("qa_src"));
         CHECK(b.add_i64("$seq", 41));
         auto f = b.seal();
         CHECK(f.valid());
         CHECK(f.is_fault());
         CHECK(f.fault_reason() && *f.fault_reason() == "frame_timeout");
-        CHECK(f.fault_key() && *f.fault_key() == "gray");
+        CHECK(f.fault_key() && *f.fault_key() == "frame");
         CHECK(f.fault_detail() && *f.fault_detail() == "sensor dropped the frame");
         CHECK(f.src() && *f.src() == "qa_src");
         CHECK(!f.prov());                                    // origin: no chain yet
@@ -401,7 +402,7 @@ int main() {
         for (int y = 5; y < 10; ++y)
             for (int x = 5; x < 10; ++x) gray[(size_t)y * 16 + x] = 255;
         xi_pack_builder b = fi->builder_new();
-        fi->builder_add_image(b, bkeys::kGray, 16, 16, 1, gray.data());
+        fi->builder_add_image(b, bkeys::kFrame, 16, 16, 1, gray.data());
         fi->builder_add_i64(b, bkeys::kThreshold, 128);
         fi->builder_add_i64(b, bkeys::kMinArea, 1);
         fi->builder_add_str(b, "$fault", "upstream_timeout", 16);
@@ -415,7 +416,7 @@ int main() {
         CHECK(out.is_fault());
         CHECK(out.fault_reason() && *out.fault_reason() == "upstream_timeout");
         CHECK(!out.get_i64(bkeys::kBlobCount));              // no results were computed
-        CHECK(!out.get_image(bkeys::kGray));                 // the poisoned payload is NOT carried
+        CHECK(!out.get_image(bkeys::kFrame));                 // the poisoned payload is NOT carried
         CHECK(out.get_i64("$seq").value_or(-1) == 7);        // frame identity rides along
         CHECK(out.src() && *out.src() == "det0");            // the skipped hop owns the result
         CHECK(out.prov() && *out.prov() == "det0");
@@ -458,7 +459,7 @@ int main() {
     SECTION("(9) U1 provenance chain across two chained doors");
     {
         // Happy-path chain: det0's result (a REAL door run) feeds det1. det1's
-        // door runs and faults on contract (no 'gray' in det0's output) — a
+        // door runs and faults on contract (no 'frame' in det0's output) — a
         // PLUGIN-MINTED fault, auto-stamped by the door glue: $src = det1,
         // $prov = det0's chain + det1.
         auto in   = own_pack(build_square_pack(fi), fi);
@@ -469,7 +470,7 @@ int main() {
         CHECK(out0.prov() && *out0.prov() == "det0");        // unattributed input -> chain starts here
         auto out1 = xi::use("det1").process(out0);
         CHECK(g_door_calls == calls_before + 2);             // BOTH doors genuinely ran
-        CHECK(out1.valid() && out1.is_fault());              // contract fault: no 'gray' entry
+        CHECK(out1.valid() && out1.is_fault());              // contract fault: no 'frame' entry
         CHECK(out1.fault_reason() && *out1.fault_reason() == "missing_input");
         CHECK(out1.src() && *out1.src() == "det1");
         CHECK(out1.prov() && *out1.prov() == "det0/det1");   // the chain accumulated

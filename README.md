@@ -78,13 +78,14 @@ XI_INSPECT_ENTRY(t, frame) {
     cv::GaussianBlur(gm, bm, cv::Size(k, k), (double)sigma);
 
     xi::ScriptPackBuilder b;                  // request pack for the detector
-    b.add_image("gray", xi::from_cv_mat(bm));
+    b.add_image("frame", xi::from_cv_mat(bm));
     b.add_i64("threshold", (int)thresh);      // slider value, no recompile
     auto result = det.process(b.seal());      // drives detector0's xi.pack@1 door
 
     // Surface intermediates for the UI through the shipped `expose` plugin.
     xi::ScriptPackBuilder e;
     e.add_str("$channel", "detection");
+    e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_image("input", img->width, img->height, img->channels, img->pixels.data());
     xi::use("expose").push(e.seal());
 
@@ -258,6 +259,7 @@ buffer style as any C++ file (IntelliSense, save, format).
 
 ```cpp
 #include <xi/xi.hpp>
+#include <xi/xi_cv.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_script_pack.hpp>
 #include <xi/xi_result.hpp>
@@ -271,16 +273,23 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!img) { xi::result(0, "missing frame"); return; }  // NA
 
     xi::ScriptPackBuilder b;
-    b.add_image("gray", img->width, img->height, img->channels, img->pixels.data());
+    // mock_camera emits RGB. blob_analysis needs a monochrome frame.
+    cv::Mat rgb(img->height, img->width, CV_8UC3, (void*)img->pixels.data());
+    cv::Mat mono;
+    cv::cvtColor(rgb, mono, cv::COLOR_RGB2GRAY);
+    b.add_image("frame", xi::from_cv_mat(mono));
     auto detection = det.process(b.seal());
 
-    xi::use("saver0").push(f);             // record_save captures the frame as .xex1
+    if (detection.is_fault()) { xi::ng(1, "detector fault"); return; }
 
     // Surface the input for the UI via the shipped `expose` plugin.
     xi::ScriptPackBuilder e;
     e.add_str("$channel", "input");
+    e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_image("input", img->width, img->height, img->channels, img->pixels.data());
-    xi::use("expose").push(e.seal());
+    auto view = e.seal();
+    xi::use("saver0").push(view);
+    xi::use("expose").push(view);
     xi::ok(1, "done");
 }
 ```
@@ -495,12 +504,12 @@ public:
     using xi::Plugin::Plugin;
     void process(xi::PackIn& in, xi::PackOut& out) override {
         int64_t t = in.i64_or("threshold", 128);
-        auto gray = in.image("gray");                       // zero-copy view
+        auto gray = in.image_blob("frame");                       // zero-copy view
         if (!gray) {
-            out.fault(xi::contract::kMissingInput, "gray", "need a 'gray' image");
+            out.fault(xi::contract::kMissingInput, "frame", "need a 'frame' image");
             return;                                         // fail-loud, pack-shaped
         }
-        cv::Mat src(gray->height, gray->width, CV_8UC1, (void*)gray->pixels);
+        cv::Mat src(gray->height, gray->width, CV_8UC1, (void*)gray->payload.data());
         cv::Mat dst;
         cv::threshold(src, dst, (double)t, 255, cv::THRESH_BINARY);
         out.image("dst", gray->width, gray->height, 1, dst.data).i64("t_used", t);

@@ -112,7 +112,7 @@ migration), `qa_cap_imgcodec` (capability plane).
 |---|---|
 | `auto img = t.image("frame");` | `auto f = t.pack(); auto img = f.get_image("frame");` — zero-copy pixels + dims; `cv::Mat` wraps the span directly |
 | `t.meta()["seq"].as_int(0)` | `f.get_i64("seq").value_or(0)` — metadata rides as ordinary pack entries |
-| `det.process(xi::Record().image("gray", g).set("thresh", v))` | `xi::ScriptPackBuilder b; b.add_image("gray", g); b.add_i64("thresh", v); auto r = xi::use("det0").process(b.seal());` |
+| `det.process(xi::Record().image("gray", g).set("thresh", v))` | `xi::ScriptPackBuilder b; b.add_image("frame", g); b.add_i64("threshold", v); auto r = xi::use("det0").process(b.seal());` |
 | `result["blob_count"].as_int(0)` | `r.get_i64("blob_count").value_or(0)` — typed, optional-returning |
 | Nested trees: `rec["items[0].score"]` | One `add_mp(key, xi::mp::Writer)` subtree at build; read via `r.get_mp(key)` + `xi::mp::Reader`, or enumerate unknown packs with `r.for_each(...)` |
 | `rec.is_na()` / `na_reason()` | `r.is_fault()` / `fault_reason()` — check BEFORE reading results; `src()`/`prov()` name the producer and the hop chain (doc 15) |

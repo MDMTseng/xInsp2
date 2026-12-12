@@ -40,6 +40,20 @@
 namespace xi {
 namespace pack_contract {
 
+// Data contracts (docs/contracts). These names carry no dispatch semantics.
+inline constexpr std::string_view kFrameContract   = "xi.frame/1";
+inline constexpr std::string_view kReportContract  = "xi.report/1";
+inline constexpr std::string_view kOverlayContract = "xi.overlay/1";
+inline constexpr std::string_view kOriginContract  = "xi.origin/1";
+inline constexpr std::string_view kFaultContract   = "xi.fault/1";
+
+inline constexpr std::string_view kFrame = "frame";
+inline constexpr std::string_view kOrigin = "$origin";
+inline constexpr std::string_view kOriginLive   = "live";
+inline constexpr std::string_view kOriginReplay = "replay";
+inline constexpr std::string_view kOriginInject = "inject";
+inline constexpr std::string_view kOriginTrial  = "trial";
+
 // --- Reserved pack keys ------------------------------------------------------
 // Fail-loud, Pack-shaped: a contract failure is a NORMAL sealed pack carrying
 // these top-level entries (so the caller always gets a pack to route to a

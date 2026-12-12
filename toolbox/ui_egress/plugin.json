@@ -37,5 +37,6 @@
       { "command": "stats", "doc": "-> {pushes, flushes, encodes, dedup_hits, dedup_collisions, dropped_no_sub, raw_fallbacks, raw_passthrough, flush_errors, lru_entries, registered} — encodes vs dedup_hits is the dedup proof" },
       { "command": "clear", "doc": "drain the retained slots + encode LRU -> {ok:true}" }
     ]
-  }
+  },
+  "contracts": {"produces": [], "consumes": ["xi.fault/1"]}
 }

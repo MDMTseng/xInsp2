@@ -43,7 +43,7 @@ So the isolation you get per line is real dispatch isolation:
 ## The deliberate fault (U1 pack fault path)
 
 camA seqs `[60, 120)` (a ~2s window) are poisoned in-script: the script mints
-a fault pack via `xi::ScriptPackBuilder::fault("frame_timeout", "gray", …)`
+a fault pack via `xi::ScriptPackBuilder::fault("frame_timeout", "frame", …)`
 and feeds it to `detA`. The host funnel short-circuits — the door never runs,
 the reason + `$seq` are carried, `$prov` stamps `detA` — and the verdict is
 NG carrying the chain (same semantics as `qa_pack_fault_path`). Channel "a"

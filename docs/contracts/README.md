@@ -1,0 +1,39 @@
+# Pack data contracts
+
+A contract names a data shape carried in a sealed pack. A plugin can produce
+or consume several shapes in one pack. Scripts, pluginlets, tools, HMI cards
+and sinks can agree on keys without sharing a plugin implementation. The
+core does no contract negotiation or validation. Existing pack mechanics
+such as fault propagation still apply.
+
+Use `xi.<name>/<major>` with a stable lowercase name and a positive decimal
+major. Breaking changes (removing a key, changing a type, unit or meaning,
+or requiring a new field) need a new major. Within a major, add optional
+fields only. Readers ignore unknown fields and tolerate missing additions.
+The major is independent of ABI and plugin schema versions.
+
+Declare support at the top level of `plugin.json`. For example, a detector
+that accepts frames and can return faults declares
+
+```json
+{
+  "contracts": {
+    "produces": ["xi.fault/1"],
+    "consumes": ["xi.frame/1"]
+  }
+}
+```
+
+Use both arrays, even if one is empty. This is descriptive metadata only.
+It installs no dependencies and adds no keys. Omission makes no claim.
+See [plugin conventions](../guides/plugin-conventions.md) for manifest I/O.
+C++ names live in `xi::pack_contract` in
+[xi_pack_contract.hpp](../../backend/include/xi/xi_pack_contract.hpp).
+
+| Contract | Scope |
+|---|---|
+| [xi.frame/1](frame.md) | Image input and UI projection |
+| [xi.report/1](report.md) | Status and producer-defined measurements |
+| [xi.overlay/1](overlay.md) | UI geometry and coordinate spaces |
+| [xi.origin/1](origin.md) | Live and non-live runs |
+| [xi.fault/1](fault.md) | Failure, provenance and sequence |

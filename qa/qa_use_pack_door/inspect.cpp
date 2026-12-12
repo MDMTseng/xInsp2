@@ -53,7 +53,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     xi::ScriptPackBuilder b;
     bool built = b.valid();
-    built = b.add_image("gray", W, H, 1, gray.data()) && built;
+    built = b.add_image("frame", W, H, 1, gray.data()) && built;
     built = b.add_i64("threshold", 128) && built;
     built = b.add_i64("min_area", 1) && built;
     built = b.add_mp("meta", meta) && built;
@@ -96,7 +96,7 @@ XI_INSPECT_ENTRY(t, frame) {
     pbuilt = pb.add_str("$channel", "qa2") && pbuilt;
     pbuilt = pb.add_i64("$seq", seq) && pbuilt;
     pbuilt = pb.add_i64("seq", seq) && pbuilt;
-    pbuilt = pb.add_image("gray", W, H, 1, gray.data()) && pbuilt;
+    pbuilt = pb.add_image("frame", W, H, 1, gray.data()) && pbuilt;
     auto preview = pb.seal();
     const bool pushed2 = pbuilt && preview.valid() && xi::use("expose").push(preview);
 

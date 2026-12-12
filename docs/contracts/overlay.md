@@ -1,0 +1,88 @@
+# xi.overlay/1
+
+This is the planned overlay pluginlet vocabulary. The host plugin puts
+the projection and its target image in **one UI pack** on `ui/<instance>`
+with the same `$seq`. Never put overlay geometry in the product report
+or burn it into image pixels. A readout can carry a copy of `report`.
+Independent latest-frame channels could mix results from different runs.
+
+Use the prefix `plet/xi.overlay/` with three entries. `$v` is integer 1,
+`meta` and `draw` are nested canonical MessagePack. A decoded example
+omitting the sibling `frame` blob follows.
+
+```json
+{
+  "$channel":"ui/blob0", "$seq":42,
+  "plet/xi.overlay/$v":1,
+  "plet/xi.overlay/meta":{
+    "src":{"plugin":"blob_analysis","instance":"blob0"},
+    "settings":{"threshold":128}, "units":{"area":"px2"}, "status":"ok",
+    "layers":[{"id":"results","label":"Results"}],
+    "roles":{"bbox":{"label":"Bounds"}}
+  },
+  "plet/xi.overlay/draw":[
+    {"target":"frame","w":640,"h":480,"prims":[
+      {"k":"rect","id":"7","role":"bbox","layer":"results","st":"ok",
+       "x":10,"y":20,"w":8,"h":6,"v":{"area":48},"label":"#7"}
+    ]}
+  ]
+}
+```
+
+## Coordinates and grouping
+
+Each `draw` group names a sibling image `target`, its original `w,h`,
+an array `prims` and optional `space`. Subpixel coordinates refer to
+the full-resolution target. Integer positions are pixel centres.
+Apply the [frame projection](frame.md) only when displaying the image.
+
+For a derived target specify `space:{id,parent,to_parent:[a,b,c,d,e,f]}`.
+The six numbers form a row-major 2 by 3 affine map. Parent coordinates
+are `x' = a*x + b*y + c` and `y' = d*x + e*y + f`. Compose parent
+maps to the camera original (root). For example, a crop starting at
+`(80,20)` has `{"id":"roi","parent":"cam0","to_parent":[1,0,80,0,1,20]}`.
+Ignore this transform on the target itself. Without a known mapping,
+draw only on that target.
+
+## Objects
+
+Every primitive has `k` (kind), `id` (object), `role` (open semantic
+class such as `edge`, `fit`, `roi`, `centroid`, `outlier` or `dimension`)
+and `layer` (a declared layer id). Use one id for a contour, box and
+centroid that share a table row and selection. Optional fields are
+
+* `st` for `ok`, `ng` or `na` styling. Omission is informational.
+* `v` for named numeric or string values, and `label` for display text.
+* `style` for suggestions `stroke`, `fill`, `width`, `dash`, `alpha`.
+  Colours are `#rrggbb` or tokens `ok`, `ng`, `warn`, `neutral`,
+  `accent`, `accent-2` through `accent-8`. Stroke widths and marker
+  sizes use screen pixels.
+
+| Kind | Geometry (question mark means optional) |
+|---|---|
+| `point`, `points` | `x,y` or flat `pts:[x,y,...]`, `mk?` (dot, cross, x, ring), `r?` |
+| `line` | `x0,y0,x1,y1,arrow?` |
+| `polyline` | Flat `pts`, `closed` |
+| `rect` | Top-left `x,y,w,h` |
+| `rrect` | `cx,cy,w,h,a` with angle in radians from +x toward +y |
+| `circle`, `arc` | `cx,cy,r`, plus `a0,a1` for arcs |
+| `text` | `x,y,text,anchor?` |
+| `mask` | `ref` naming a sibling raster blob, `x?,y?,cmap?,alpha?` |
+
+Custom kinds use a registered draw hook. Skip and count unsupported
+kinds. Result primitives are read-only. Interactive edit handles come
+from current definition geometry, separate from the measured result.
+
+## Metadata and proposed limits
+
+`meta` carries `src:{plugin,instance}`, a flat `settings` snapshot from
+the run, `units` by value key, overall `status`, `layers` in drawing
+order (`id,label,debug?`), and `roles` by role id (`label,style?`).
+When dropping data include `trunc:{prims,points}` counts.
+
+The draft budgets 4096 primitives and 100000 points, simplifying paths
+at 0.5 px before truncating and rounding coordinates to 0.01 px. Limit
+`id` to 32 UTF-8 bytes and `label` and `text` to 64 each at character
+boundaries. Proposed egress policy drops an oversized overlay (default
+256 KiB), counts it and keeps the image. These limits and whole-pack
+forwarding await implementation.

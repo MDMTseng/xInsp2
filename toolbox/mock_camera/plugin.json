@@ -4,5 +4,18 @@
   "dll": "xi-mock_camera.dll",
   "factory": "xi_plugin_create",
   "has_ui": true,
-  "json_fallback": true
+  "contracts": {"produces": ["xi.frame/1", "xi.fault/1"], "consumes": []},
+  "manifest": {
+    "inputs": [
+      {"key": "command", "type": "string"},
+      {"key": "value", "type": "double"}
+    ],
+    "outputs": [
+      {"key": "frame", "type": "image"},
+      {"key": "seq", "type": "int"},
+      {"key": "gain", "type": "double"},
+      {"key": "ack", "type": "string"},
+      {"key": "streaming", "type": "bool"}
+    ]
+  }
 }

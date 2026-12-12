@@ -1,5 +1,8 @@
 # Data types at the boundary — Pack, Image, typed I/O
 
+See [pack data contracts](../contracts/README.md) for versioned shapes carried in these entries.
+
+
 What crosses between a script and a plugin: a **Pack** (a sealed, keyed, typed
 container) carrying **Images** (refcounted pixel handles).
 The mechanics live in [`../internals/pack-plane.md`](../internals/pack-plane.md)

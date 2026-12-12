@@ -11,6 +11,11 @@ in its pack form: keys named once, fail-loud required inputs reported as a
 normal sealed pack carrying `$fault`
 ([docs/new_gen/15-pack-fault-semantics.md](../../docs/new_gen/15-pack-fault-semantics.md)).
 
+Schema v2 uses [the frame contract](../../docs/contracts/frame.md).
+Update the old input key to `frame` and convert RGB to grayscale first.
+The threshold mask `binary` is a legacy product output pending a
+subscription-gated UI path.
+
 ## Keys — one source of truth
 
 Every pack key this plugin reads or writes is declared **once** in
@@ -23,7 +28,7 @@ reader and writer compile from those constants, so a key rename can't drift.
 
 | Direction | Key | Type | Notes |
 |-----------|-----|------|-------|
-| input  | `gray`      | `xi/image` blob, 1-channel `u8` | **required** |
+| input  | `frame`      | `xi/image` blob, 1-channel `u8` | **required** |
 | input  | `threshold` | i64  | optional; falls back to the instance def (default 128) |
 | input  | `min_area`  | i64  | optional; falls back to the instance def (default 10) |
 | input  | `max_area`  | i64  | optional; falls back to the instance def (default 999999) |
@@ -53,13 +58,13 @@ Build the input with `xi::ScriptPackBuilder`, call the instance through
 XI_INSPECT_ENTRY(t, frame) {
     // ... a single-channel u8 image: w, h, pixels ...
     xi::ScriptPackBuilder b;
-    b.add_image_blob("gray", w, h, 1, "u8", pixels, (int64_t)w * h);
+    b.add_image_blob("frame", w, h, 1, "u8", pixels, (int64_t)w * h);
     b.add_i64("threshold", 90);    // per-pack: wins over the instance def
     b.add_i64("min_area", 25);
 
     xi::ScriptPack out = xi::use("det0").process(b.seal());
 
-    // Fail-loud: a missing/mis-typed `gray` comes back as a NORMAL sealed pack
+    // Fail-loud: a missing/mis-typed `frame` comes back as a NORMAL sealed pack
     // carrying $fault — check it before reading results, never a silent 0.
     if (!out.valid() || out.is_fault()) {
         xi::ng(1, std::string(out.fault_reason().value_or("no result")).c_str());
@@ -79,11 +84,11 @@ A contract failure is a normal sealed pack (`PackOut::fault`) carrying:
 | key | value |
 |-----|-------|
 | `$fault`        | reason code |
-| `$fault_key`    | offending key (`gray` / `binary`) |
+| `$fault_key`    | offending key (`frame` / `binary`) |
 | `$fault_detail` | human-readable detail |
 
-Codes the door emits: `missing_input` (no `xi/image` `gray`), `wrong_type`
-(`gray` not single-channel `u8`), `no_blob_plane` (host lacks the `xi.pack@4`
+Codes the door emits: `missing_input` (no `xi/image` `frame`), `wrong_type`
+(`frame` not single-channel `u8`), `no_blob_plane` (host lacks the `xi.pack@4`
 blob plane, so `binary` cannot be minted). Unknown extra input keys are ignored.
 
 ## Exchange commands

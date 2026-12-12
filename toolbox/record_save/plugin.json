@@ -3,5 +3,20 @@
   "description": "Saves each sealed pack to disk as one canonical XEX1-v3 .xex1 file (the same bytes expose pushes on the wire), with a configurable naming rule",
   "dll": "xi-record_save.dll",
   "factory": "xi_plugin_create",
-  "has_ui": true
+  "has_ui": true,
+  "manifest": {
+    "inputs": [
+      {"key": "$channel", "type": "string"},
+      {"key": "$seq", "type": "int"}
+    ],
+    "outputs": [
+      {"key": "saved", "type": "bool"},
+      {"key": "reason", "type": "string"},
+      {"key": "output_dir", "type": "string"},
+      {"key": "bytes", "type": "int"},
+      {"key": "count", "type": "int"},
+      {"key": "base_name", "type": "string"},
+      {"key": "format", "type": "string"}
+    ]
+  }
 }

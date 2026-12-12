@@ -41,5 +41,6 @@
       { "command": "stats",       "doc": "-> {builds, dedup_hits, queries, dumps, recycles, stale_faults, wrong_type_faults, live, ring_slots, registered} — builds vs dedup_hits is the zero-rebuild proof counter" },
       { "command": "recycle_all", "doc": "forced recycle of every live slot (generation bump; all outstanding handles go stale) -> {ok:true, recycled:N}" }
     ]
-  }
+  },
+  "contracts": {"produces": ["xi.fault/1"], "consumes": []}
 }
