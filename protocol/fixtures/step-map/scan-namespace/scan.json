@@ -1,0 +1,33 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "a",
+      "tpl": "a",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 7,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "b",
+      "tpl": "b",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 9,
+      "endLine": 9,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 1
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": []
+}

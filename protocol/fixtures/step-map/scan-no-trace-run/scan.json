@@ -1,0 +1,32 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "a",
+      "tpl": "a",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 4,
+      "endLine": 5,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "no-trace-run",
+      "file": "inspect.cpp",
+      "line": 4
+    },
+    {
+      "code": "unbalanced-braces",
+      "file": "inspect.cpp",
+      "line": 7
+    }
+  ]
+}

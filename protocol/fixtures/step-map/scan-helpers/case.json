@@ -1,0 +1,7 @@
+{
+  "name": "scan-helpers",
+  "about": "A helper function marker (joined by site, scope null), xi::step(name, lambda) uses the lambda's braces, xi::step_end() ends the range on its line, a marker inside a lambda is a branch, a show before the first step goes to <root>.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

@@ -1,0 +1,7 @@
+{
+  "name": "scan-switch",
+  "about": "switch with case labels without braces: a range ends before the next case/default label.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

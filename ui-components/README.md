@@ -15,8 +15,13 @@ src/
   components/        APP-owned Svelte custom elements (<svelte:options customElement=…/>)
     xi-button / xi-badge     generic buttons + status badge
     xi-trace.svelte          watch an output key across runs (update(items); latest/history; sparkline)
+    xi-step-map.mjs          Step Map (vanilla element): live green/red/grey step nodes from the expose "xi.steps" channel
+  xex1.mjs           the expose plugin's XEX1 decoder, verbatim copy of toolbox/expose/ui/index.html's (drift-tested); the VS Code extension imports it too
+  step-map.mjs       the Step Map model, shared by <xi-step-map> and the VS Code Step Map panel (types: step-map.d.mts)
+  step-i18n.mjs      the Step Map's UI strings, one table per locale (zh-TW, en): panel, CodeLens, scan warnings, <xi-step-map>, steps card
   dashboard/         the HMI dashboard, importable (one source, used by hmi/ + external apps)
-    cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats)
+    cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats;
+                     steps — hosts <xi-step-map>, handed the dashboard's client)
     layout.mjs       N-ary split/tabs layout engine (pure)
     dashboard.mjs    mountDashboard(host,{client,dashboard}) — render cards from a config + feed from WS
   demo/              TeachPanel reference app-custom widget (registerTeachPanelDemo)
@@ -50,7 +55,7 @@ everything from `@xinsp2/components`.
 
 `npm test` runs the node suite: the pluginlet viewport/tools/options unit tests,
 the jsdom widget smokes, renderers + canonical-msgpack + XEX1 golden checks, and
-the WS-shim smokes against a real backend.
+the WS-shim smokes against a real backend. `test/xi-step-map.dom.mjs` runs the `<xi-step-map>` suite on the source modules.
 Open `demo/poc.html` against a running backend to exercise the browser-interactive
 parts (canvas render, drag/zoom, pixel probe, live preview) by hand.
 
@@ -189,6 +194,65 @@ renderer splits a **pure compute core** (`imageRGBA`, `heatmapRGBA`,
 `profilePoints`, `overlayOps`, `tableRows`, `readScalars`, `normalize`,
 `COLORMAPS` — all exported and unit-tested) from a thin canvas/DOM draw, so the
 geometry/color math is testable and reusable outside the canvas.
+
+## Step Map — `<xi-step-map>`
+
+The web/HMI view of the Step Map (phase 1,
+[`../docs/roadmap/step-map-and-hmi.md`](../docs/roadmap/step-map-and-hmi.md)). A
+script with `XI_TRACE_RUN()` + `XI_STEP("…")` markers pushes one `xi.steps` trace
+per run to its `expose` instance. This element shows one node per step site:
+**green** = ran ok, **red** = the NG verdict's step or an exception, **grey** =
+not run in the latest run. Each status also has a glyph (✓ ✕ –) and a status word
+in the tooltip / `aria-label`, so colour is never the only cue.
+
+```js
+import "@xinsp2/components";                       // registers <xi-step-map>
+const map = document.querySelector("xi-step-map");  // <xi-step-map sink="expose">
+map.client = client;                                // a (connecting or open) XiClient
+map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, file, line}
+```
+
+- **Transport.** On every `open` the element sends
+  `exchange_instance(sink, {command:"subscribe", channels:["xi.steps"], owner, session})`
+  and decodes the XEX1 frames on that channel with `src/xex1.mjs`. `owner` is
+  unique per element. `session` is one id per WebSocket, shared by every element
+  on that client. When the element is removed from the DOM, or handed another
+  client, it sends the matching `unsubscribe`. expose ref-counts per owner, so
+  other viewers keep their subscription, and a new session drops a dead
+  connection's owners. A host with its own transport calls `feedFrame(bytes)` or
+  `feedTrace(trace)` instead.
+- **Nodes.** One node per **step path** (`p`, the identity; `f`/`l` are only
+  the click target, `f` relative to the script folder). A page has no source to
+  scan, so the nodes are every path seen in a trace since `reset()`, plus any
+  seeded with `map.markers = [{p, f, l}]`. A step that never ran in this session
+  is not shown unless seeded. Order is code order (file first seen, then line).
+  Nodes are flat (no name-based groups). The same path at two sites is
+  one node: red if either site is, and its click target is the first site in
+  code order (`StepModel.dupes()` lists such paths).
+  Sites learned from traces are dropped (seeds stay) on a successful
+  `compile_finished` event and when the first trace after a reconnect has a
+  lower run id (the backend restarted), so an edited script's old line numbers
+  never linger as phantom grey nodes.
+- **States.** `state` is `empty` (no trace yet; the element says what the script
+  needs), `live`, or `stale`: after a `close` the last map stays, dimmed and
+  dashed, until a trace arrives on the new connection. The newest trace is the
+  one drawn; a crashed run's trace is drawn as itself (the throwing step red with
+  `⚠`, header "threw in …"). When a newer run arrives the `⚠` clears and the
+  crash stays as a one-line "Last crash: run N threw in step …" notice. A
+  subscribe that no instance answers is shown as a note. The model
+  (`src/step-map.mjs`) is the same one the VS Code panel imports.
+- **Click.** A node click emits `xi-step-select` `{path, file, line}` (bubbles,
+  composed). A web page has no editor; the host decides what a click means.
+- **Language.** Attribute `lang` = `zh-TW` | `en` (any BCP-47 tag: `zh-*` →
+  zh-TW, else en); default `navigator.language`. Changing it re-renders at once.
+  Strings come from `src/step-i18n.mjs` (shared with the VS Code panel and
+  CodeLens); step names are shown as written. `el.locale` reads the resolved
+  locale.
+- **HMI.** Card type `steps` (`{ "card": { "type": "steps", "config": { "title", "sink"?, "lang"? } } }`)
+  wraps the element; `mountDashboard` and `hmi/app.mjs` hand it their client.
+  `config.lang` (or the card's own `lang` attribute; the HMI sets it from
+  `?lang=`) goes to the element; the default title (`Steps` / `步驟`) follows it,
+  a configured `title` is shown as written.
 
 ## Import the whole HMI dashboard — `mountDashboard`
 

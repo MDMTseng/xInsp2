@@ -363,6 +363,153 @@ a `run_result` event per run (and one
 per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 [`../roadmap/run-result.md`](../roadmap/run-result.md).
 
+## Step markers (`XI_STEP`)
+
+> **Experimental — API may change.** Branch `feat/step-map` (Step Map P0 → P3);
+> `xi_step.hpp` carries the same `EXPERIMENTAL` banner. This section describes
+> the P0 header. The trace it sends, `xi.trace/1`, is frozen in
+> [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md) §2;
+> the design is [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md).
+> The VS Code panel that draws it is being rebuilt (P2). Its UI language
+> (panel, CodeLens, step-scan warnings in Problems) is the setting
+> `xinsp2.stepMap.language` (`auto` follows VS Code: Chinese → 繁體中文, else
+> English); your step, scope and check names are always shown as written.
+> While the line runs, the panel jumps to each NG run's failing step and
+> iteration (`跟隨 NG` / `Follow NG` toolbar toggle, setting
+> `xinsp2.stepMap.followNg`, default on); it waits 5 s after you click the map
+> or move the editor cursor, and never jumps during replay.
+
+Mark regions of the script as named **steps**, loops as **iteration scopes**, and
+attach values and pass/fail **checks** to the step that is running. Each run
+produces a trace: which steps ran, in what order, for how long, with what values,
+and which check decided the verdict.
+
+```cpp
+#include <xi/xi_step.hpp>
+
+XI_INSPECT_ENTRY(t, frame) {
+    XI_TRACE_RUN();                                   // FIRST statement: owns trace + verdict
+    XI_STEP("取像");
+    auto img = load(t);
+    xi::show("img", img);                             // image: an index entry, no pixel copy
+    xi::show("exposure_us", 1200);
+
+    if (!img) {
+        XI_STEP("補光重拍");                           // runs only on a missing frame
+        img = retake(t);
+    }
+
+    for (auto& slot : xi::each("slot", slotRois)) {   // scope: slot[0], slot[1], ...
+        XI_STEP("找零件");
+        auto parts = findParts(img, slot);
+        for (auto& part : xi::each("part", parts)) {  // nested: slot[i]/part[j]
+            XI_STEP("量測");
+            double w = caliper(img, part);
+            xi::show("w", w);
+            XI_STEP("判定零件");
+            xi::check("寬度", w, xi::in_range(wMin, wMax), {.code = 2, .unit = "mm"});
+        }
+    }
+    XI_STEP("回報");
+}   // the guard closes the open step, writes the verdict (auto), sends the trace
+```
+
+**API**
+
+| Call | Meaning |
+|---|---|
+| `XI_TRACE_RUN(opts?)` | RAII guard, first statement of the entry. Options below. `XI_STEP_RUN()` is an alias for one release. |
+| `XI_STEP("name")` | Close the open step of the current scope, open `name`. Plain `"…"` UTF-8 literal only (`u8"…"` does not compile). |
+| `xi::step_end()` | Close the open step; time after it belongs to the scope. |
+| `auto v = xi::step("name", [&]{ …; return x; })` | A step that ends exactly when the lambda returns (or throws: `error`). |
+| `for (auto& x : xi::each("name", range))` | Iteration scope `name[i]`. An rvalue range is owned by the adaptor. |
+| `xi::each_index()` / `xi::iter_label("A1")` | Index of the innermost iteration (-1 outside); a label for the current iteration. |
+| `xi::each_parallel("name", range, fn)` | Like `xi::parallel_for` over a random-access range; each task runs inside its `name[i]` scope. |
+| `xi::step_context()` + `xi::StepScope s(ctx)` | Carry the current scope into an `xi::async` task. |
+| `xi::show("key", v)` | Number, bool, string (≤ 63 bytes), small number array (≤ 8), or `xi::Image`. |
+| `xi::check("name", v, rule, {.code, .unit})` | Rules `xi::le/ge/lt/gt/eq(x)`, `xi::in_range(lo, hi)`; a bare `bool` needs no rule. Returns pass. `xi::Param` limits convert implicitly. |
+
+`XI_TRACE_RUN({...})` options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `.auto_verdict` | `true` | write the verdict when the script wrote none (below) |
+| `.level` | `xi::trace::summary` | `off` / `summary` / `full` for an OK run on the product path (`summary` = tables, iterations and verdict without the step entries of an OK run). A live viewer (the step map panel, CodeLens) always gets `full`. `off` is truly off: nothing is sent, not even for NG or a crash; the verdict is still written. |
+| `.full_on_fail` | `true` | an NG or error run (a failing check counts, even when the script wrote OK) is sent `full` |
+| `.ok_max_hz` | `10` | OK runs are sent at most this often per destination (`<= 0`: every run); NG and error runs always |
+| `.product_sink` | none | an instance name that receives the trace pack every run (for `record_save`, the HMI NG log), subscribed or not |
+| `.max_steps` | 0 | cap on step entries (0 = 2048) |
+
+**Rules**
+
+- **Boundaries.** A step runs from its marker to the next marker that *executes*
+  in the same scope, `xi::step_end()`, or the end of the scope. C++ blocks do not
+  matter: a marker inside an `if` stays open after the block. Entering an
+  `xi::each` closes the parent scope's open step, so `找零件`'s time never includes
+  the `part` loop; the time before the first inner marker belongs to the scope.
+- **Flat.** Only `xi::each` / `xi::each_parallel` create a level. An iteration
+  opens when its element is fetched (no phantom `slot[3]` after the last
+  element) and closes on the next element, on `break`, or on an exception.
+- **Identity is the site** (file + line). Two markers with the same name are two
+  sites (the panel numbers them `name#2` in source order). A site that runs again
+  inside one iteration (a retry loop, a helper called twice) gets occurrence
+  `~2`, `~3`… A helper called from two scopes is one site line in two scopes.
+- **Names** must not contain `/ [ ] # : ~ |`; the runtime escapes them (and `%`)
+  as `%XX` and never fails. Chinese names are fine.
+- **Status** per step: `error` (an exception left it) > `ng` (a check in it
+  failed, or an NG verdict was written while it was open) > `ok` (it has checks
+  and all passed) > `ran`. An iteration takes the worst status under it.
+- **Verdict.** Every `xi::ok/ng/result` write of the run is counted (worker
+  threads too). With `.auto_verdict` on and **no** script write, the guard writes
+  `xi::ng(code, "<path>:<check> <value> <failed rule>")` from the first failing
+  check in execution order (e.g. `slot[1]/part[1]/判定零件:寬度 6.31 ∉ [5.80, 6.20]`,
+  run_result code `-2`), else `xi::ok(1, "OK")`. A check without `.code` uses 1
+  and warns once. If the script wrote anything, the guard writes nothing; a
+  script OK with a failing check is marked `check_failed_but_ok` in the trace and
+  logged (WARN, at most once per 2 s per check), a script NG with every check
+  passing is logged too. A crashed run gets no verdict from the guard (the host
+  records `XI_SYS_CRASHED`).
+- **Workers.** A marker, check or show on a worker with no installed scope (an
+  unscoped `xi::async`, a raw `xi::parallel_for` body, an OpenMP region) goes to
+  the `<async>` scope. A late write from a task that outlives the run is dropped.
+
+**Output and cost**
+
+- **Who receives it.** While some client subscribes `xi.steps` on the sink
+  (`expose` by default; `#define XI_STEP_SINK "name"` identically in every file,
+  before the first include), the guard pushes one pack per sent run: `$channel` =
+  `xi.steps`, `$seq` = `xi::run_id()`, str `trace` (the `xi.trace/1` JSON), str
+  `level`, str `run_uid`, i64 `verdict`. Nobody subscribed → nothing is built.
+  `.product_sink` receives the same pack, subscribed or not. The transport
+  (levels, rate, gating, images, the crash command) is
+  [`xi_step_transport.hpp`](../../backend/include/xi/xi_step_transport.hpp).
+- **Demand gating.** expose hands out, once, the address of its gate word
+  (`{"command":"gate"}`); each run reads its generation (one load) and re-asks
+  the subscribed set only when a client subscribed or unsubscribed. A sink
+  without a gate word: `xi.steps` is treated as subscribed, asked again at most
+  once per second.
+- **Images.** `xi::show("img", image)` records `[step, key, "image", w, h]`.
+  Pixels are copied only while the concrete channel `xi.show:<step path>` (for
+  example `xi.show:slot[1]/量測`) is subscribed: one pack to `xi.ui.egress`
+  (`$channel`, `$key`, `$seq` = run, `run_uid`, `site` = the step's marker
+  `file:line`, the image), which encodes it and hands it to expose. A `#n` in
+  the subscription is ignored (the runtime cannot know it); `site` tells the
+  sites apart.
+- **Exceptions.** The host drops a crashed run's staged pushes, so the guard sends
+  the partial trace (`crashed: 1`, `verdict: null`, the throwing step `error`) at
+  once through expose's `publish_diag`, encoded into a buffer preallocated with
+  the arena (no allocation on unwind), and logs one short WARN line,
+  `xi.steps: run N threw in step "slot[0]/量測" (inspect.cpp:29)`, throttled to one
+  per 2 s per step.
+- **Cost** (ctest `xi_step`, Release): `XI_STEP` 31–46 ns, `xi::check` 22–31 ns,
+  `xi::show` 17–19 ns, an unsubscribed image show 13–20 ns, a whole unsubscribed
+  run with 3 markers under 0.5 µs, encoding + pushing 150 step entries 25–39 µs.
+  No allocation on the steady-state path; per-run state lives in an arena from a
+  pool of 16 (a 17th concurrent run is not traced, with one warning).
+- **Misuse fails loud.** `XI_STEP` outside a traced run is ignored and warned
+  once per marker; a nested `XI_TRACE_RUN()` (a helper, a worker of a traced run,
+  parallel code) is ignored with a warning.
+
 ## Reading a frame from disk
 
 The host still hands the script a `frame_path` per `cmd:run` (the Python

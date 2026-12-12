@@ -104,10 +104,9 @@ Three primitives do all the heavy lifting:
 Parallelism is `xi::async(fn, args...)` + `Future<T>` with implicit
 await. The trigger arrives explicitly as `t` (`t.pack()`, `t.id_string()`,
 `t.sources()`); multi-camera correlation is a **gathering plugin** (e.g.
-`synced_stereo`) that emits one combined pack. **Script-first authoring.** A read-only
-pipeline graph view (`xinsp2.openPipelineGraph`) is available, but the
-script is the source of truth — there is no graph-based authoring
-editor.
+`synced_stereo`) that emits one combined pack. **Script-first authoring.** The
+script is the source of truth — there is no graph-based authoring editor. (The
+read-only Pipeline Graph view was removed; the step map's code map replaces it.)
 
 ---
 

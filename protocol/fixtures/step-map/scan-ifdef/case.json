@@ -1,0 +1,7 @@
+{
+  "name": "scan-ifdef",
+  "about": "Preprocessor: an unknown #ifdef counts markers in every branch but braces only in the first (cond on the others); #if 1 drops #else; differing brace counts between branches warn.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

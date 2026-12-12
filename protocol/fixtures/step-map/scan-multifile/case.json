@@ -1,0 +1,7 @@
+{
+  "name": "scan-multifile",
+  "about": "Entry + a quoted #include in a subfolder: #n by file path (code units) then line, so the header's site is 量測 and the entry's is 量測#2; xi::use in the header is a badge on its step.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

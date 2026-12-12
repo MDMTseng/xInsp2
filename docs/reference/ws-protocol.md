@@ -352,13 +352,46 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   "args": { "name":"expose", "cmd": { "command":"list_channels" } } }
 ```
 
-- `subscribe` / `unsubscribe` — add/remove channel ids from the push set.
+- `subscribe` / `unsubscribe` — `{ channels:[...], owner?, session? }` add/remove
+  channel ids from the push set, **ref-counted per `owner`**. A channel is pushed
+  while any owner holds it, so one viewer leaving never cuts another. Give each
+  viewer its own `owner` string and unsubscribe it when the viewer goes away.
+  `unsubscribe` with an `owner` and no `channels` drops every channel that owner
+  holds. A call without an `owner` uses the legacy anonymous owner `""`, which is
+  idempotent and matches the old single-set behaviour. `session` names the client
+  connection (any id the client picks, one per WebSocket). The core is
+  single-client and tells plugins nothing about disconnects. So the first
+  subscribe/unsubscribe from a **new** session drops every owner of an older one,
+  and a viewer that died without unsubscribing can't hold the gate open. Known
+  gap, accepted for core minimization: until the next client subscribes, a dead
+  viewer's ref is still held, so producers keep building frames nobody receives
+  (`xi.steps` costs about 1.2 µs per run instead of 49 ns). The reply
+  is `{ ok, subscribed:[...], owners:{channel:n} }`.
 - `get` (pull latest) — returns `{ found, channel, seq, frame_b64 }`, where
   `frame_b64` is base64 of the **same `XEX1` frame**; decode it with the same
   decoder. `expose` keeps exactly one latest frame per channel (plugin state, not
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
+- `subscribed` — `{ channel? , prefix? }` → `{ ok, gen, channel, subscribed:<bool>, owners:n }` (no
+  `channel`: `subscribed` is the list, filtered by `prefix` when given). `gen`
+  bumps whenever the subscribed set changes. Lets a producer skip building a pack
+  nobody watches.
+- `gate` — `{}` → `{ ok, word:"<hex address>", magic, gen }`: the in-process
+  address of expose's never-freed generation word (`xi_expose_gate.hpp`), so a
+  script reads `gen` with one atomic load per run and calls `subscribed` only
+  when it moved (Step Map D5). `gate_stats` → `{ gen, queries, gate_handouts,
+  retained_show }`.
+- Channels `xi.show:<step path>` (Step Map step images, via ui-egress) are
+  retained for `get` only while subscribed and evicted when the last owner
+  unsubscribes.
+- `publish_diag` — `{ channel, seq, values:{key: str|number|bool} }` → `{ ok,
+  channel, pushed }`. Builds one pack from `values` and pushes it as a normal
+  `XEX1` frame on `channel` **at once**, only if the channel is subscribed; it is
+  not stored for `get`. Meant for diagnostics sent from a script while a run
+  unwinds: `xi::use(name).exchange()` runs inline, so it is not dropped with the
+  crashed run's staged pushes. `xi_step.hpp` uses it for the `xi.steps` trace
+  of a crashed run.
 
 ### The `XEX1` binary frame (one record = one atomic frame)
 
@@ -451,7 +484,7 @@ XINSP2_FIXTURES=protocol/fixtures ./toolbox/build/Release/xex1_fixtures_test --r
 
 ## Commands
 
-The backend implements 50 commands (the `doc_coverage` gate extracts the exact
+The backend implements 48 commands (the `doc_coverage` gate extracts the exact
 set from the `g_cmd_table` dispatch table in `service_main.cpp` and fails if any
 is undocumented — see `docs/testing.md`). The core commands are documented in
 detail below; additional commands are listed at the end of this section.
@@ -1336,6 +1369,12 @@ The following commands are dispatched from `g_cmd_table` in `service_main.cpp`
 in full detail above. One-line purpose per entry; args follow the same
 `cmd`/`rsp` envelope.
 
+> **REMOVED (2026-12-12, step-map P2c, decision D9):** `graph_capture` and
+> `graph_snapshot` (Pipeline Graph dataflow capture). Their recorder had no call
+> site since v12, so `graph_snapshot` was always empty; the Pipeline Graph view
+> that used them was replaced by the step map. An old client sending them gets the
+> unknown-command error.
+
 #### Crash diagnostics
 
 | Command | Purpose |
@@ -1355,13 +1394,6 @@ in full detail above. One-line purpose per entry; args follow the same
 |---|---|
 | `set_process_priority` `args: { "class": "high" }` | Set the live OS process priority class: `high` \| `above` \| `normal` \| `below` \| `realtime`. Mirrors the `--priority` flag / `project.json` `runtime.process_priority`. Reply: `{ "process_priority": "<class>" }`. |
 | `set_timer_fps` `args: { "fps": N }` | Set the live synthetic-tick rate for continuous mode (`fps <= 0` = trigger-only, no ticks). Takes effect on the next timer loop while running; the UI persists it to `project.json` `runtime.timer_fps`. |
-
-#### Pipeline graph capture
-
-| Command | Purpose |
-|---|---|
-| `graph_capture` `args: { "enable": bool }` | Toggle dataflow edge recording (default off — no hot-path cost). Clears any prior recording on enable. Reply: `{ "capturing": bool }`. |
-| `graph_snapshot` | Reconstruct dataflow edges from the recorded calls by image-handle identity (instance A produced handle H; instance B consumed H → A→B edge). Reply: `{ "capturing": bool, "ran": ["inst", ...], "edges": [{ "from": "A", "to": "B", "keys": ["mask"] }, ...] }`. The `ran` list is in call order; `keys` lists the output-image names that crossed the edge. |
 
 #### Params (out-of-band operations)
 

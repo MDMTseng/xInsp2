@@ -9,7 +9,7 @@
 
 | Item | Verdict | Where |
 |---|---|---|
-| GraphCapture recorder orphaned (`graph_snapshot` always empty) | **open** — decision pending | `xi_graph_capture.hpp`; no `GraphCapture::record()` call site; `ws_graph_capture.test.mjs:110` skipped |
+| ~~GraphCapture recorder orphaned (`graph_snapshot` always empty)~~ | **resolved — retired** (step-map D9, 2026-12-12) | `graph_capture`/`graph_snapshot` + `xi_graph_capture.hpp` deleted with the Pipeline Graph |
 | Shared input image still reachable as a mutable pointer | **open (narrowed)** | `xi_abi.h` `image_data`; `xi_image.hpp:176` `data()` |
 | Non-finite numbers on the JSON control plane | **unverified** (data plane resolved) | def / exchange / WS text JSON |
 | Frame hint `int` wraps at 2^31 | **open** | `xi_script.hpp` entry signatures; `xi_crash_dump.hpp:87` |
@@ -160,6 +160,15 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Design — DO-LATER (real impact, needs design / has a cost)
 
+- **Step map: a crashed run's trace never reaches the product sink** (v1 gap,
+  accepted 2026-12-12). `XI_TRACE_RUN` sends a crashed run's partial trace only
+  through expose `publish_diag` (live viewers). The host drops a crashed run's
+  staged pushes, so `.product_sink` (`record_save`, the HMI NG log) gets no
+  trace for a crash. Fix options: a `publish_diag`-style exchange into the
+  product sink during unwind, or a core hook that keeps a crashed run's staged
+  pushes. See [the design doc](./step-map-and-hmi.md#channels-over-the-existing-expose-plugin)
+  and [contract §2.5](./step-map-ui/contract.md#25-levels-rate-product-path-d3).
+
 - **Input image is a writable shared pool buffer, read-only only by convention**
   (theme B, pixel level) — **still open, narrowed.** After dedup, multiple consumers
   alias the *same* handle; a plugin doing an in-place op on its input (e.g.
@@ -189,26 +198,16 @@ load-bearing contract that lives only in a comment/convention.
   a JSON *control-plane* payload (plugin `get_def` / `exchange` replies, WS text
   events) is still emitted as a bare token. Cheap guard if it is: a debug-build
   assert in the yyjson write path.
-- **GraphCapture recorder orphaned at THE CUT (v12) — `graph_snapshot` always
-  empty** (theme D) — **still open, decision pending.** Re-verified at `cad2572`:
-  the `graph_capture`/`graph_snapshot` commands (`backend/src/service_cmd_observability.cpp:133,141`),
-  the `xi::GraphCapture` singleton and its edge-reconstruction algorithm
-  (`backend/include/xi/xi_graph_capture.hpp`) are intact, but
-  `GraphCapture::record()` has **no call site** anywhere in `backend/`: it used to be
-  invoked on the Record `use()->process()` path, which was deleted at v12
-  (pack-door only). The funnel is now `use_pack_process_cb`
-  (`backend/src/service_sinks.cpp`). Re-wiring is NOT a simple call-site add — edge
-  reconstruction keys on **image-handle identity** (A's output handle later reused
-  as B's input → A→B), but `ScriptPackBuilder::add_image` is copy-only
-  (`backend/include/xi/xi_script_pack.hpp:181-190`; no zero-copy pool-handle
-  adoption), so a script-side re-add mints a fresh handle and the lineage is lost.
-  Even a wired recorder would populate `ran` but produce **zero edges** for any
-  script-chained pipeline. Making it real needs zero-copy pack-handle adoption — a
-  data-plane feature. Test `vscode-extension/test/ws_graph_capture.test.mjs:110` is
-  cleanly `skip`ped with this reason. (The extension's VAR-chip half of the graph
-  view was deleted in `cad2572`; the instance-node half remains.) **DECISION
-  PENDING:** re-hook the recorder + add zero-copy pack adoption, or formally retire
-  graph-capture.
+- ~~**GraphCapture recorder orphaned at THE CUT (v12) — `graph_snapshot` always
+  empty**~~ **RESOLVED 2026-12-12: retired.** `GraphCapture::record()` had no call
+  site since v12 (it hung off the deleted Record `use()->process()` path), and
+  making edges real would have needed zero-copy pack-handle adoption. CT chose the
+  step map over the Pipeline Graph (decision D9), so `graph_capture` /
+  `graph_snapshot`, `backend/include/xi/xi_graph_capture.hpp`, the extension's
+  Pipeline Graph view and `ws_graph_capture.test.mjs` were deleted (step-map P2c,
+  core-minimization commit). Dataflow edges are not replaced; the step map shows
+  `xi::use` instances as node badges, or as an instance overview for a script
+  without markers.
 
 ## Minor / residual
 
@@ -247,8 +246,8 @@ load-bearing contract that lives only in a comment/convention.
   `evict_stale()` was removed. Within one session it is bounded by the stable source
   set; only a plugin churning *distinct* source names per frame would grow it, and
   plugins are trusted.
-- **Per-run hot path audited clean**: graph_capture is not on the run path at all
-  (see the orphaned-recorder item); result()/status() fire only when the script uses
+- **Per-run hot path audited clean**: graph_capture was not on the run path at all
+  (since deleted, see the orphaned-recorder item); result()/status() fire only when the script uses
   them; EmitTurn/watchdog gated; crash breadcrumbs ~100-200ns and necessary. No
   tax-when-unused worth gating. (The headless-run snapshot/emit idea is moot: the
   `vars`/preview emit path was removed from core; script data-out is the `expose`

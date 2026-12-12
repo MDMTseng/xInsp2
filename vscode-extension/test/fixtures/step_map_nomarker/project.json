@@ -1,0 +1,12 @@
+{
+  "name": "step_map_nomarker",
+  "script": "inspect.cpp",
+  "params": [],
+  "instances": [
+    { "name": "expose", "plugin": "expose" },
+    { "name": "rec",    "plugin": "record_save" },
+    { "name": "egress", "plugin": "ui_egress" },
+    { "name": "codec",  "plugin": "imgcodec" }
+  ],
+  "parallelism": { "dispatch_threads": 1, "queue_depth": 50, "overflow": "drop_oldest", "result_order": "arrival" }
+}

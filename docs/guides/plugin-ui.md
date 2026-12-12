@@ -49,6 +49,7 @@ Edit the HTML, refresh, see the change. These are your sandbox.
 | `xi-image-editor` | teach editor: draw point / rect / polygon (`live-view` pluginlet; tools pluggable via `registerTool`) | `.setFrame(src)` / `.setTool(id)` / `.getResult()`; emits `commit` `{tool,result}`, `cancel` |
 | `xi-trace` | watch an output key across runs | `.update(items)`; `.latest` / `.history`; emits `sample` `{value}` |
 | `xi-button` / `xi-badge` | app-owned button / status badge | — |
+| `xi-step-map` | Step Map: one node per `XI_STEP` site, green/red/grey from the expose `xi.steps` channel | `.client = XiClient` (subscribes itself) or `.feedFrame(bytes)` / `.feedTrace(t)`; `.markers` seed; `.nodes` / `.state`; emits `xi-step-select` `{path,file,line}` |
 | `xi-card-*` | dashboard cards (value/image/verdict/spc/…) | fed by `mountDashboard` |
 
 Higher-level helpers (also exported from `ui-components/src/index.js`):
@@ -88,10 +89,12 @@ of the UI tab. From `toolbox/expose/plugin.json` + `src/expose.cpp`:
 
 | Command | Args | Returns |
 |---|---|---|
-| `subscribe` | `{ channels: [...] }` | `ok` — start pushing frames for these channels |
-| `unsubscribe` | `{ channels: [...] }` | `ok` — stop pushing them |
+| `subscribe` | `{ channels: [...], owner?, session? }` | `{ ok, subscribed, owners }` — start pushing frames for these channels. Ref-counted per `owner` (one per viewer); `session` = the client's per-connection id (a new session drops older sessions' owners). No `owner` = the legacy anonymous owner |
+| `unsubscribe` | `{ channels?: [...], owner?, session? }` | `ok` — release this owner's ref; a channel stops when its last owner leaves (`owner` without `channels`: release all of it) |
 | `get` (alias `get_latest`) | `{ channel }` | `{ found, channel, seq, frame_b64 }` — base64 of the latest `XEX1` frame, byte-identical to what was pushed (pull) |
 | `list_channels` | — | `{ count, channels: [...] }` — per-channel metadata (incl. `seen`, `subscribed`) for the UI tabs |
+| `subscribed` | `{ channel? }` | `{ ok, gen, channel, subscribed: <bool>, owners: n }` (no channel: the subscribed list). `gen` bumps on every subscribe-set change. A cheap query for a producer that wants to skip building a pack nobody watches (`xi_step.hpp` caches it) |
+| `publish_diag` | `{ channel, seq, values: { key: str\|number\|bool } }` | `{ ok, channel, pushed }` — push one diagnostics frame NOW, if `channel` is subscribed (not stored for pull). Used by `xi_step.hpp` for a crashed run's step trace (an exchange is not staged, so it survives the crashed-run drop) |
 
 Per run, for each **subscribed** channel, the plugin pushes one self-contained
 `XEX1` binary frame via the host `emit_binary` call (ABI v8). The default wire

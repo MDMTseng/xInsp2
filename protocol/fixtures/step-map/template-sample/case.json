@@ -1,0 +1,14 @@
+{
+  "name": "template-sample",
+  "about": "The template sample: slot × part nested xi::each, 補光重拍 not run, NG -2 on slot[1]/part[1].",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json",
+  "trace": "trace.json",
+  "layout": "layout.json",
+  "expect": {
+    "notRun": ["補光重拍"],
+    "verdictPath": "slot[1]/part[1]/判定零件",
+    "sequence": 21
+  }
+}

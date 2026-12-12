@@ -25,7 +25,7 @@ restate it.
 | `xi-*` web-component library, auto-webui from control descriptors, teach tools | [`../guides/plugin-ui.md`](../guides/plugin-ui.md), [`webui-and-ui-export.md`](webui-and-ui-export.md) |
 | **Health contract** (`xi.health/1`: `get_health` + `health_changed`, mirrored to the FE) | [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md), [`../internals/fe-be.md`](../internals/fe-be.md) |
 | FE/BE supervisor + crash history; PLC line-safe as a comms plugin's sidecar | [`../internals/fe-be.md`](../internals/fe-be.md), [`../internals/comms-sidecar.md`](../internals/comms-sidecar.md) |
-| WS API — **50** commands (incl. `get_instance_def`, `cmd:run` frame/meta injection, `commit_group`) | [`../reference/ws-protocol.md`](../reference/ws-protocol.md), generated table in [`../../backend/src/MAP.md`](../../backend/src/MAP.md) |
+| WS API — **48** commands (incl. `get_instance_def`, `cmd:run` frame/meta injection, `commit_group`) | [`../reference/ws-protocol.md`](../reference/ws-protocol.md), generated table in [`../../backend/src/MAP.md`](../../backend/src/MAP.md) |
 | Per-run result (`xi::result` + `run_result` event) | [`run-result.md`](run-result.md), [`../guides/write-a-script.md`](../guides/write-a-script.md) |
 | Script surface: `XI_INSPECT_ENTRY`, `xi::kv` cross-frame state, `xi::async` / `parallel_for` with explicit `RunContext`, hot reload, DLL versioning | [`../guides/write-a-script.md`](../guides/write-a-script.md), [`../reference/c-abi.md`](../reference/c-abi.md) §6.3 |
 | Sharded refcounted ImagePool (+ size-class pixel recycling), SEH crash isolation, one-phase watchdog, auto-respawn, atomic JSON writes, skip-bad-instance, compile diagnostics | [`../internals/fe-be.md`](../internals/fe-be.md), [`../guides/debug.md`](../guides/debug.md), [`hotpath-perf.md`](hotpath-perf.md) (C-1) |
@@ -103,8 +103,9 @@ test surface: [`../testing.md`](../testing.md).
 ## Decision log (locked-in)
 
 - **Everything over WS framing** (no BPG). Backend is a standalone exe (no N-API).
-- **No graph-authoring editor.** The script is the source of truth; a read-only
-  pipeline graph view exists for visualization only.
+- **No graph-authoring editor.** The script is the source of truth. (The
+  read-only Pipeline Graph view was removed with step-map P2c; the step map's
+  code map is read-only for structure, decision D6.)
 - **C++ via MSVC `cl.exe`**, versioned DLL naming for Windows lock survival. No
   Cling/ClangREPL.
 - **Stable C ABI; no C++ types cross the boundary.**
@@ -157,6 +158,15 @@ sealed pack; FR-7 mostly via the instance docs).
   branch-graph view are not scheduled.
 - [`hotpath-perf.md`](./hotpath-perf.md) — C-1 shipped, B-1/B-2 moot; the rest
   findings-only.
+
+**In progress**
+
+- [`step-map-and-hmi.md`](./step-map-and-hmi.md) — **in progress on
+  `feat/step-map` (P0 → P3)**. `XI_STEP` markers + `xi::each` scopes give the script
+  named steps; a VS Code code map (replaces Pipeline Graph) and HMI cards bound to
+  step paths, both from one per-run trace over `expose`. Panel UI spec, runnable
+  template and the work-package contract: [`step-map-ui/`](./step-map-ui/spec.md),
+  [`contract.md`](./step-map-ui/contract.md).
 
 **Not scheduled (design settled, need-driven)**
 

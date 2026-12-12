@@ -1,7 +1,5 @@
 {
   "name": "hmi_demo",
   "script": "inspect.cpp",
-  "instances": [
-    { "name": "expose", "plugin": "expose" }
-  ]
+  "instances": [ { "name": "expose", "plugin": "expose" } ]
 }

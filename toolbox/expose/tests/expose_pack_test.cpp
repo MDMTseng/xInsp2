@@ -15,6 +15,7 @@
 //   * v1 default — without the opt-in, the same walk produces the legacy XEX1-v1
 //     display frame (v:1), so existing clients keep working by default.
 //   * SUBSCRIPTION GATING — an unsubscribed channel emits nothing.
+//   * OWNERS — subscriptions ref-counted per owner; a new session drops the old one's.
 //
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for the loader below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
@@ -25,9 +26,12 @@
 #include <xi/xi_pack_abi.hpp>      // install_pack_abi + pack_v1_iface + PackRegistry
 #include <xi/xi_binary_sink.hpp>    // capture emit_binary (the plugin -> WS byte pipe)
 #include <xi/xi_mp.hpp>             // decode the emitted XEX1 body
+#include <xi/xi_expose_gate.hpp>    // the gate word (Step Map D5)
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -259,10 +263,140 @@ int main() {
         CHECK(g_emitted.empty());
     }
 
+    // ---------------------------------------------------------------------
+    // (E) Owner ref-count + session drop: one viewer leaving never cuts another;
+    //     a new client connection (session) drops the old connection's owners.
+    // ---------------------------------------------------------------------
+    SECTION("owners: ref-counted per owner; new session drops the old one's");
+    auto subq = [&](const char* ch) {
+        return expose->exchange(std::string("{\"command\":\"subscribed\",\"channel\":\"") + ch + "\"}");
+    };
+    auto is_on = [&](const char* ch) { return subq(ch).find("\"subscribed\":true") != std::string::npos; };
+    auto ex = [&](const std::string& j) { return expose->exchange(j); };
+    // two viewers on connection s1
+    ex("{\"command\":\"subscribe\",\"channels\":[\"steps\"],\"owner\":\"panel\",\"session\":\"s1\"}");
+    std::string r = ex("{\"command\":\"subscribe\",\"channels\":[\"steps\"],\"owner\":\"hmi\",\"session\":\"s1\"}");
+    CHECK(r.find("\"owners\":{\"steps\":2}") != std::string::npos);
+    ex("{\"command\":\"subscribe\",\"channels\":[\"steps\"],\"owner\":\"hmi\",\"session\":\"s1\"}");  // idempotent
+    CHECK(subq("steps").find("\"owners\":2") != std::string::npos);
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"steps\"],\"owner\":\"panel\",\"session\":\"s1\"}");
+    CHECK(is_on("steps"));                                   // hmi still holds it
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"steps\"]}"); // anonymous leave: not hmi's ref
+    CHECK(is_on("steps"));
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"steps\"],\"owner\":\"hmi\",\"session\":\"s1\"}");
+    CHECK(!is_on("steps"));                                  // last owner gone
+    // owner-wide unsubscribe (no channels): drops every channel it holds
+    ex("{\"command\":\"subscribe\",\"channels\":[\"a\",\"b\"],\"owner\":\"w\",\"session\":\"s1\"}");
+    ex("{\"command\":\"unsubscribe\",\"owner\":\"w\",\"session\":\"s1\"}");
+    CHECK(!is_on("a") && !is_on("b"));
+    // a viewer dies without unsubscribing; the NEXT connection drops it
+    ex("{\"command\":\"subscribe\",\"channels\":[\"steps\",\"cam0\"],\"owner\":\"panel\",\"session\":\"s1\"}");
+    ex("{\"command\":\"subscribe\",\"channels\":[\"legacy\"]}");          // anonymous: survives
+    ex("{\"command\":\"subscribe\",\"channels\":[\"cam0\"],\"owner\":\"hmi\",\"session\":\"s2\"}");
+    CHECK(!is_on("steps"));                                  // s1's panel dropped
+    CHECK(subq("cam0").find("\"owners\":1") != std::string::npos);
+    CHECK(is_on("legacy"));
+    // gating follows the ref-count on the hot path too
+    g_emitted.clear();
+    {
+        xi_pack_handle in = build_input();                   // channel cam0 (held by hmi)
+        xi_pack_handle ack = expose->run_pack_door(in);
+        if (ack) fi->release(ack);
+        fi->release(in);
+        CHECK(g_emitted.size() == 1);
+    }
+    ex("{\"command\":\"unsubscribe\",\"owner\":\"hmi\",\"session\":\"s2\"}");
+    ex("{\"command\":\"unsubscribe\",\"channels\":[\"legacy\"]}");
+    g_emitted.clear();
+    {
+        xi_pack_handle in = build_input();
+        xi_pack_handle ack = expose->run_pack_door(in);
+        if (ack) fi->release(ack);
+        fi->release(in);
+        CHECK(g_emitted.empty());
+    }
+    CHECK(ex("{\"command\":\"subscribed\"}").find("\"subscribed\":[]") != std::string::npos);
+
+    // ---------------------------------------------------------------------
+    // (F) Gate word (Step Map D5): the address of a never-freed generation
+    //     word; gen moves on every subscribed-set change and only then.
+    // ---------------------------------------------------------------------
+    SECTION("gate word: gen bumps exactly on subscribed-set changes; dead on destroy");
+    const xi::ExposeGateWord* word = nullptr;
+    {
+        std::string g = ex("{\"command\":\"gate\"}");
+        auto p = g.find("\"word\":\"");
+        CHECK(p != std::string::npos);
+        if (p != std::string::npos)
+            word = reinterpret_cast<const xi::ExposeGateWord*>(
+                (uintptr_t)std::strtoull(g.c_str() + p + 8, nullptr, 16));
+        CHECK(word && word->magic == xi::kExposeGateMagic && word->dead.load() == 0);
+        CHECK(g.find("\"magic\":" + std::to_string(xi::kExposeGateMagic)) != std::string::npos);
+    }
+    if (word) {
+        const uint64_t g0 = word->gen.load();
+        ex("{\"command\":\"subscribe\",\"channels\":[\"xi.steps\"],\"owner\":\"a\",\"session\":\"s3\"}");
+        CHECK(word->gen.load() == g0 + 1);
+        ex("{\"command\":\"subscribe\",\"channels\":[\"xi.steps\"],\"owner\":\"b\",\"session\":\"s3\"}");
+        CHECK(word->gen.load() == g0 + 1);                 // 2nd owner: set unchanged
+        ex("{\"command\":\"unsubscribe\",\"channels\":[\"xi.steps\"],\"owner\":\"a\",\"session\":\"s3\"}");
+        CHECK(word->gen.load() == g0 + 1);                 // b still holds it
+        // the subscribed answer carries the same gen; prefix filters
+        ex("{\"command\":\"subscribe\",\"channels\":[\"xi.show:slot[1]/量測\",\"cam9\"],\"owner\":\"b\",\"session\":\"s3\"}");
+        CHECK(word->gen.load() == g0 + 3);
+        std::string q = ex("{\"command\":\"subscribed\",\"prefix\":\"xi.\"}");
+        CHECK(q.find("\"gen\":" + std::to_string(g0 + 3)) != std::string::npos);
+        CHECK(q.find("xi.show:slot[1]/量測") != std::string::npos && q.find("cam9") == std::string::npos);
+        CHECK(q.find("xi.steps") != std::string::npos);
+        std::string st = ex("{\"command\":\"gate_stats\"}");
+        CHECK(st.find("\"gate_handouts\":1") != std::string::npos);
+
+        // ---------------------------------------------------------------
+        // (G) Show channels (D6): retained only while subscribed, EVICTED on
+        //     unsubscribe; an unsubscribed show frame is never stored.
+        // ---------------------------------------------------------------
+        SECTION("show channels: retained while watched, evicted on unsubscribe");
+        auto push_show = [&](const char* chan) {
+            xi_pack_builder b = fi->builder_new();
+            fi->builder_add_str(b, "$channel", chan, (int32_t)std::strlen(chan));
+            fi->builder_add_i64(b, "$seq", 9);
+            fi->builder_add_image(b, "roi", 2, 2, 1, pixels.data());
+            xi_pack_handle in = fi->builder_seal(b);
+            xi_pack_handle ack = expose->run_pack_door(in);
+            if (ack) fi->release(ack);
+            fi->release(in);
+        };
+        auto found = [&](const char* chan) {
+            return ex(std::string("{\"command\":\"get\",\"channel\":\"") + chan + "\"}")
+                       .find("\"found\":true") != std::string::npos;
+        };
+        g_emitted.clear();
+        push_show("xi.show:slot[1]/量測");
+        CHECK(g_emitted.size() == 1 && found("xi.show:slot[1]/量測"));
+        push_show("xi.show:slot[2]/量測");                 // nobody watches: not stored
+        CHECK(g_emitted.size() == 1 && !found("xi.show:slot[2]/量測"));
+        push_show("plain_unwatched");                      // ordinary channels keep "latest"
+        CHECK(found("plain_unwatched"));
+        CHECK(ex("{\"command\":\"gate_stats\"}").find("\"retained_show\":1") != std::string::npos);
+        ex("{\"command\":\"unsubscribe\",\"owner\":\"b\",\"session\":\"s3\"}");
+        CHECK(!found("xi.show:slot[1]/量測"));             // evicted with its last owner
+        CHECK(found("plain_unwatched") && found("cam0"));  // others untouched
+        CHECK(ex("{\"command\":\"gate_stats\"}").find("\"retained_show\":0") != std::string::npos);
+        CHECK(word->gen.load() == g0 + 6);
+    }
+
     // ---- teardown + pool balance ----
     xi::binary_sink() = nullptr;
+    const uint64_t gen_before = word ? word->gen.load() : 0;
     expose.reset();          // ~CAbiInstanceAdapter -> xi_plugin_destroy + leak sweep
     FreeLibrary(dll);
+    // The gate word outlives the instance AND the DLL (process heap, never
+    // freed): a script that cached it reads dead=1 and a moved gen.
+    if (word) {
+        CHECK(word->magic == xi::kExposeGateMagic);
+        CHECK(word->dead.load() == 1);
+        CHECK(word->gen.load() == gen_before + 1);
+    }
 
     CHECK(xi::ImagePool::instance().cumulative().live_now == base_live);
     CHECK(xi::PackRegistry::instance().live_frames() == 0);

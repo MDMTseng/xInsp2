@@ -130,17 +130,14 @@ module.exports = {
         if (suite === 'webui_screenshot') {
             return require('./webui_screenshot.cjs').run();
         }
-        if (suite === 'pipeline_graph') {
-            return require('./pipeline_graph.cjs').run();
+        if (suite === 'step_map_editor') {
+            return require('./step_map_editor.cjs').run();
         }
-        if (suite === 'graph_capture') {
-            return require('./graph_capture.cjs').run();
+        if (suite === 'step_map_panel') {
+            return require('./step_map_panel.cjs').run();
         }
-        if (suite === 'graph_multi') {
-            return require('./graph_multi.cjs').run();
-        }
-        if (suite === 'show_icon') {
-            return require('./show_icon.cjs').run();
+        if (suite === 'step_map_live') {
+            return require('./step_map_live.cjs').run();
         }
         return run();
     }

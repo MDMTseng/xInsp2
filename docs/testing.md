@@ -79,6 +79,31 @@ vscode-extension/test/
   ├── *.test.mjs        ← Node integration suites (`node --test`)
   ├── run*.mjs          ← E2E launchers (drive a real backend)
   └── e2e/              ← VS Code Extension Host suites (@vscode/test-electron)
+ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm test`;
+                         list in package.json). e.g. xi-step-map.dom.mjs: XEX1
+                         decoder copy == expose webUI's, a real xi.steps frame →
+                         rendered statuses, reconnect/stale, click event, HMI card,
+                         subscription lifetime (owner per element, session per
+                         socket, unsubscribe on removal / client swap)
+                         step-trace.mjs: the xi.trace/1 decoder against the shared
+                         step-map fixtures (protocol/fixtures/step-map/: nested
+                         each, crash, trunc key entries, #n per site, ~k, escaping)
+                         + the transport helpers on REAL backend frames
+                         (test/fixtures/step-{trace,show}.xex1 from qa_steps:
+                         pack tags, show image tags, same-run pairing rule)
+                         step-scan.mjs: the static step scanner (contract §3)
+                         against every fixture case's scan.json (template-sample =
+                         the spec §2.2 table; scan-* = the edge cases: Allman,
+                         lexer, each forms, helpers, switch, one-line bodies,
+                         macros, multi-file #n, loops/duplicates, #ifdef,
+                         namespace, no XI_TRACE_RUN), CRLF = LF, qa_steps, 20k
+                         lines in budget. Regenerate scan-* goldens after a
+                         reviewed change: UPDATE_SCAN_FIXTURES=1
+ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
+                         (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
+                         verdict/yield/throughput/steps cards, live OK/NG, the
+                         Steps map coloured from xi.steps (ok / NG / not run),
+                         click → xi-step-select
 ```
 
 ---
@@ -182,6 +207,10 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `health_state.test.mjs` / `run_outcome.test.mjs` / `version_compat.test.mjs` | pure TS models (`healthState.ts`, `runOutcome.ts`, `versionCompat.ts`) vs the shared `protocol/fixtures/*.json` goldens |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
+| `step_map_sources.test.mjs` | Step map host side, P2a (`src/stepMapSources.ts` + `src/stepMapDiagnostics.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order and scanned by site with the shared scanner (`ui-components/src/step-scan.mjs`); lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes → UTF-8, `u8`, concatenation); include resolution (quoted / `<…>` / `include_dirs`, root-bounded, `#if 0`); stale check (edited / unsaved / added / removed file since the last compile); Problems diagnostics (`xinsp2.steps`, per file, cleared on rescan). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
+| `step_map_editor.test.mjs` | Step map editor side, pure half (`src/stepMapLens.ts`, `npm run test:stepmap`), on the shared fixtures: CodeLens texts (status, ms, focused iteration, first failing check), default focus = verdict chain, §5.1 reconcile, `xi::each` lens counts, idle / stale / truncated / crashed, replay current + future, line → step, the D9 `instanceOverview` and `useBadges`. |
+| `step_map_model.test.mjs` | Step map model (`ui-components/src/step-model.mjs`, P2b) against the shared fixtures (`protocol/fixtures/step-map/`) and the generated cases in `test/helpers/step_map_scenarios.mjs`: join by site, not run per site, unknown on crash / trunc / summary, stale on a stale scan (tpl fallback keeps values), helper + `#include`d header markers, `<async>`, the amber `check_failed_but_ok` verdict, focus reconcile, edges (one loop-back per scope, stubs), the §8.4 replay keys incl. the nested fall-back example, capped grids / chips / time bar on a 52-step × 30-slot run, the layout formatter (sorted keys, integers, raw UTF-8, orphans kept), auto layout (if / else / switch fan out, tall columns wrap) and the D9 instance overview |
+| `step_map_panel.test.mjs` | Step map panel (P2b): the webview shell's CSP, the layout sidecar writer (`src/stepMapLayout.ts`: canonical, atomic, no BOM, orphans kept, lenient read), and the webview side of the contract §4 protocol in jsdom with the real esbuild bundle (ready → init, verdict focus + select, arrows → playhead, Esc → null, cursor vs CodeLens select during replay, chip focus, reveal, Alt+arrow → debounced `saveLayout`, live trace held during replay, `show` dropped for another run, reset, subscribe, stale / crash / amber, D9 overview) |
 | `ws_client_reconnect.test.mjs` | `WsClient` (`src/wsClient.ts`) against an in-process single-client WS stand-in: an explicit `connect()` racing the reconnect loop converges to ONE connection; a superseding `connect()` fails the old connection's in-flight cmds fast (hard close — also against a half-dead peer that never answers the close frame, each cmd rejected exactly once); superseding an OPEN connection emits `close` synchronously, so consumers see close → open (never open → open) and the old socket's late close stays swallowed; `dispose()` hard-closes too (in-flight cmds reject at once, no `close` after dispose); supersede / `dispose()` clear the pending reconnect timer; a malformed URL (constructor throw) still surfaces as `close`, so the loop keeps retrying until `setUrl()` fixes it; a `503 single-client-busy` reject surfaces as `close` (no wedged CONNECTING socket) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: a buffer plugin captures packs fed via `xi::use("buffer").process(pack)` and re-emits them on an exchange command (host no longer owns record/replay) |
@@ -209,7 +238,6 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `ws_drop_lifetime.test.mjs` | `dispatch_stats` lifetime drop counters survive `cmd:start` |
 | `ws_openmp.test.mjs` | `"openmp": true` compiles the script with `/openmp` |
 | `ws_multi_file_script.test.mjs` | multi-file scripts via `#include`d headers |
-| `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |
 | `ws_adversarial.test.mjs` | malformed JSON, huge payload, rapid-fire, path injection, double-start |
 | `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc.; the `create_project` starter `inspect.cpp` uses `XI_INSPECT_ENTRY` and compiles + runs as written |
 | `ws_comprehensive.test.mjs` | compile fail, value verification, project open *(vars/JPEG-preview parts legacy)* |
@@ -239,7 +267,7 @@ cd vscode-extension && node test/runUserJourney.mjs
 | `runImageViewerJourney` | plugin + interactive image viewer pan/zoom/fit/1:1/tool ops (18 screenshots, scripted via `xinsp2.imageViewer.applyOp`) |
 | `runUxStates` | UX state transitions (welcome → project → instance) |
 | `runCrashDump` | backend crash → minidump + crash report survive with correct breadcrumbs |
-| `runE2E` / `runJsonSourceUI` / `runHoverContract` / `runWebuiScreenshot` / `runPipelineGraph` / `runGraphCapture` / `runGraphMulti` / `runTryExample` | launchers for the matching Extension Host suites below |
+| `runE2E` / `runJsonSourceUI` / `runHoverContract` / `runWebuiScreenshot` / `runStepMapEditor` / `runStepMapPanel` / `runStepMapLive` / `runTryExample` | launchers for the matching Extension Host suites below |
 | `runPipeline` | launches `e2e/full_pipeline.cjs` directly (step-by-step screenshots) |
 
 ---
@@ -262,11 +290,10 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `ux_states.cjs` | `runUxStates.mjs` |
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
-| `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
-| `graph_capture.cjs` | `runGraphCapture.mjs` |
-| `graph_multi.cjs` | `runGraphMulti.mjs` |
 | `try_example.cjs` | `runTryExample.mjs` |
-| `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
+| `step_map_editor.cjs` | `runStepMapEditor.mjs` |
+| `step_map_panel.cjs` | `runStepMapPanel.mjs` |
+| `step_map_live.cjs` | `runStepMapLive.mjs` |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
 
 `hover_contract.cjs` opens `qa/blob_tracker`, lets the managed
@@ -283,26 +310,77 @@ for the `det` instance, asserts the webview panel tab actually opened (via
 `vscode.window.tabGroups`), and PrintWindow's the dev-host into
 `screenshot/webui_*.png` for a human spot-check. Also read-only.
 
-`pipeline_graph.cjs` covers the stage-1 pipeline graph: asserts
-`extractPipelineNodes()` finds the script's `xi::use("…")` instances (with
-plugin + manifest I/O counts), opens the `xinsp2.openPipelineGraph` webview,
-and screenshots it. Nodes only — clicking a node opens its webui.
+`step_map_editor.cjs` covers the step map's editor side (P2c) without a
+backend: the launcher makes a throwaway workspace with the template sample
+(`protocol/fixtures/step-map/template-sample/scenario.cpp` as `inspect.cpp`) and a
+`remoteUrl` on a dead port, so nothing is spawned or attached. Through
+`__test__.stepMapHost()` it feeds the fixture scan (until the P2a scanner finds
+steps) and the fixture traces, and asserts: a CodeLens per `XI_STEP` and
+`xi::each` with the spec §6 texts (idle, NG, not run, focus, replay, crash,
+stale after an edit); CodeLens click → `select {reveal: true}`; cursor → select
+while the panel holds a viewer, and no change on a line outside every range;
+the panel `reveal` path. It screenshots six states × Dark Modern / Light Modern /
+High Contrast at 1400 px, plus NG and replay at 960 px, into
+`docs/screenshots/step_map/editor_<state>_<theme>_<width>.png`
+(`STEP_MAP_SHOTS_DIR` overrides, `STEP_MAP_NO_SHOTS=1` skips).
 
-`pipeline_graph.cjs` also covers the capture button's sample-frame auto-pick
-(`<project>/frames`) so a frame-driven project's capture actually runs. (The VAR
-"script-glue" chips it used to assert were removed with the extension's VAR-chip
-parser, 2026-07-31.)
+The Pipeline Graph suites (`pipeline_graph.cjs`, `graph_capture.cjs`,
+`graph_multi.cjs`, `show_icon.cjs`) were deleted with the Pipeline Graph
+(step-map P2c, decision D9).
 
-`graph_capture.cjs` covers the stage-2 dataflow edges: builds a temp project
-with two chained pack-door image-plugin instances, captures one run with
-dataflow recording on (`captureGraphEdges`), and asserts the reconstructed
-a→b edge (via the `cleaned` image) plus that `renderPipelineGraphHtml` emits
-the SVG connector. The backend half is also covered headless by
-`ws_graph_capture.test.mjs`. Capture is OFF by default (no hot-path cost).
+`step_map_panel.cjs` covers the step map panel host side (P2b) in a real VS
+Code on `qa/qa_steps`: `xinsp2.openStepMap` opens one `Step Map` tab, the
+webview's `ready` gets `init`, `reveal` scrolls `inspect.cpp` without taking
+focus, `saveLayout` writes `inspect.layout.json` canonically (the host's own
+write is ignored, an external edit is forwarded as `layout`), `focus` /
+`select` / `playhead` land in `host.view`, and closing the panel clears the
+playhead. The webview cannot be driven from the extension host, so the panel's
+messages are injected through the hidden `xinsp2.stepMap.__test` command; the
+webview side is `step_map_panel.test.mjs`. Screenshots in dark, light and high
+contrast: `screenshot/step_map_panel_*.png`.
 
-`graph_multi.cjs` is a 3-node connected pipeline (a→b→c, chained by the
-`cleaned` image): it captures, repaints the open graph panel with edges
-(`captureAndRenderGraph`), and screenshots the connection lines.
+`step_map_live.cjs` is the whole step map against a real Release backend (the
+integration test of wave 1): `runStepMapLive.mjs` copies
+`test/fixtures/step_map_live` (the template sample as a real script, param `mode`
+0 OK · 1 NG · 2 amber · 3 crash, images on 取像 / 定位口袋, a marker in a header)
+and `step_map_nomarker` (no `XI_STEP`) to a fresh `%TEMP%\xi_stepmap_live_iso`
+(removed afterwards; `STEP_MAP_KEEP_ISO=1` keeps it), compiles, opens the panel
+and asserts: a live viewer gets `full` although `.level` is `summary`; NG, amber
+(`verdict.warn`) and crash (`publish_diag`) traces reach host + panel; the
+panel's `subscribe` reaches expose and step images come back as `show` with
+`run_uid` + `site`; stale = `host.stale` (an unsaved edit, cleared by undo); the
+D9 overview and `openInstance`; follow NG (spec §5.3): OK, OK, NG moves
+`host.view.sel` / `focus` to the failing step, a keyboard cursor move pauses it,
+and it resumes after 5 s (`follow_{before,after,paused}_<lang>_<theme>.png`:
+zh-TW dark, en light; `STEP_MAP_FOLLOW_COPY=<dir>` copies them). Screenshots (panel + CodeLens + gutter, the whole
+window) for ok / ng / replay / amber / crash / stale / overview × dark / light /
+high contrast → `docs/screenshots/step_map/live_<state>_<theme>.png`
+(`STEP_MAP_SHOTS_DIR` overrides, `STEP_MAP_NO_SHOTS=1` skips). The HMI half:
+`HMI_SHOTS_DIR=<dir> npx playwright test e2e/hmi.spec.mjs` in `ui-components/`
+writes `live_hmi_{dark,hc}.png` (the HMI is dark-only).
+
+**Step map UI language (D14).** `runStepMapPanel.mjs`, `runStepMapEditor.mjs`,
+`runStepMapLive.mjs` and `hmi.spec.mjs` run once per language (zh-TW, then en;
+`STEP_MAP_LANG=zh-TW|en` or `HMI_LANG` picks one). Each run sets
+`xinsp2.stepMap.language` (the HMI: `?lang=`), asserts the panel, CodeLens and
+Problems texts through `ui-components/src/step-i18n.mjs`, and flips the setting
+once to prove the live switch. Their dark + light shots are also saved as
+`docs/screenshots/step_map/i18n_<state>_<lang>_<theme>.png` (editor:
+`i18n_editor-<state>_…`, HMI: `i18n_hmi_<lang>_{dark,hc}.png`); the en runs shoot
+dark + light only. `test/step_map_shots.mjs --lang=en` renders the panel states
+in English (`p2b_*_en.png`) for an overflow check. `ui-components/test/step-i18n.mjs`
+(in `npm test`) fails on a key missing from either locale.
+
+**Step map screenshots** (`test/step_map_shots.mjs`, not an E2E): the real
+webview bundle in Chromium (Playwright from `ui-components/node_modules`) with
+VS Code theme variables, fed host messages for 22 states (empty, no markers,
+D9 overview, scanned, OK, NG, amber, aborted, trunc, stale, disconnected,
+helper markers, `<async>`, if/else/switch fan-out, 52 steps × 30 slots,
+zoom, route, replay, held trace, keyboard) × dark / light / high contrast, plus
+720 px and 1500 px widths for three of them →
+`docs/screenshots/step_map/p2b_*.png`. It also audits every status ink on
+screen (WCAG ≥ 4.5:1 against the composited background), page overflow and
+page errors, and exits 1 on any finding (`p2b_audit.json`).
 
 ---
 
@@ -462,6 +540,46 @@ Precise wording so the baselines aren't over-read:
   `project.json` `runtime` block applied on open).
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
+- **Step map transport (P1)** — `qa/qa_steps/` is the end-to-end test of the
+  Step Map transport against a live backend (contract §2.5/§2.6/§2.9): an
+  `xi.trace/1` trace on `xi.steps` (`$seq` = run = `run_id`, `run_uid`, pack tags
+  `level`/`run_uid`/`verdict`, Chinese names, a marker in an `#include`d header,
+  decoded by `ui-components/src/step-trace.mjs` through node); auto verdict from
+  the first failing check (`run_result` -2, full on NG) and a script-written
+  verdict; a crashed run's trace through expose `publish_diag` before the next run
+  starts, exactly once; the gate word (20 subscribed runs make zero `subscribed`
+  re-queries, an unsubscribe exactly one, the next run after a resubscribe is
+  traced); level off/summary/full and the OK-run rate limit (NG always sent);
+  the product path (every trace reaches `record_save` with nobody watching); and
+  step images on `xi.show:<path>` through ui-egress (no egress push = no pixel
+  copy without a subscriber; exactly the subscribed step's image, tagged with the
+  run's `seq`/`run_uid`/site; evicted from expose on unsubscribe). `XI_STEPS_DUMP_FRAMES=1` re-captures the real
+  frames in `ui-components/test/fixtures/step-{trace,show}.xex1`. Unit level:
+  ctest `xi_step_transport` (`backend/tests/test_xi_step_transport.cpp`: show-path
+  parse/match, the gate with zero exchanges and zero allocations in steady state,
+  dead-word re-acquire, fail-open/closed without a gate, `plan_run` levels + rate,
+  `format_diag` round-trip without allocation, ns per probe); `expose_pack_test`
+  (F) gate word + (G) show-channel retention/eviction; `cap_ui_egress_test` RUN
+  TAGS.
+- **Step library, unit level (Step Map P0)** — ctest `xi_step`
+  (`backend/tests/test_xi_step.cpp`, built `/openmp`) for `xi_step.hpp` and its
+  `xi.trace/1` encoder: the **shared fixtures** (every `compile: true` case in
+  `protocol/fixtures/step-map/` is compiled in, run with its `input` and compared
+  to its `trace.json` after normalization; the template twin reproduces the lead's
+  `template-sample` / `trunc` / `crash` traces; `XI_FIXTURE_WRITE=1` rewrites a
+  case's own `trace.json`), the design's Test plan 1–8 (flat boundaries + `dt`,
+  `step_end`, scoped `xi::step`; not-run branch; nested `xi::each`, `break`,
+  empty / owned rvalue range, no phantom iteration; duplicate sites, helper in two
+  scopes, `~k`; C++ and SEH exception → `error` + `publish_diag` with zero
+  allocations on unwind; auto verdict D4/D13 incl. `check_failed_but_ok`;
+  `each_parallel` / `StepScope` / `<async>`, late async writes dropped), spec §17
+  boundaries, name escaping, 8 dispatch threads + the 16-arena pool cap, demand
+  gating through the P1 transport's gate word (no exchange while `gen` is still;
+  a dead word / no word fails open), levels (default `summary` for an OK run) /
+  rate limit / product sink, subscribed `xi.show:<path>` image packs to a fake
+  `xi.ui.egress` provider (incl. a short SSO channel name), zero allocations
+  over 200 steady-state runs, and a microbench printed against the design's Hot
+  path cost table. The same fixtures are decoded by `ui-components/test/step-trace.mjs`.
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`

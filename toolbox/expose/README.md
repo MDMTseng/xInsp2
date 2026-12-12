@@ -30,6 +30,66 @@ and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
   and record_save's on-disk `.xex1` file are BYTE-IDENTICAL for the same pack
   (the memory ≈ wire ≈ disk surface).
 
+## Subscriptions: ref-counted per owner
+
+`{command:"subscribe"|"unsubscribe", channels:[...], owner?, session?}`. A channel
+is subscribed while **any** owner holds it. Each viewer passes its own `owner` and
+unsubscribes it when it goes away; another viewer's subscription is untouched.
+`unsubscribe {owner}` without `channels` releases everything that owner holds. A
+call with no `owner` is the legacy anonymous owner `""` (idempotent, the old
+behaviour). `session` is the client's per-connection id. The core is
+single-client and gives plugins no disconnect signal, so the first call from a
+new session drops every owner of older sessions. That way a viewer that died
+without unsubscribing doesn't keep the gate open for the next client. Known
+gap: with no next client, the dead viewer's ref stays held until one connects
+(for `xi.steps`, about 1.2 µs per run instead of 49 ns). That is accepted rather
+than adding a core disconnect signal. The reply
+is `{ok, subscribed:[...], owners:{channel:n}}`.
+
+## Subscription query (`subscribed`) and the gate word (`gate`)
+
+`{command:"subscribed", channel}` → `{ok, gen, channel, subscribed:<bool>, owners:n}`.
+Without `channel` it returns the whole list, or with `prefix` only the channels
+that start with it: `{command:"subscribed", prefix:"xi."}` → `{ok, gen, subscribed:[...]}`.
+`gen` bumps on every change to the subscribed set.
+
+A script-side producer must know whether anyone watches *before* it builds a
+pack (building copies pixels). Asking through an exchange every run would be
+serialized with `process()` (CallScope), so expose also hands out the address of
+its **gate word** (Step Map D5, `backend/include/xi/xi_expose_gate.hpp`):
+
+`{command:"gate"}` → `{ok, word:"<hex address>", magic, gen}`
+
+The word holds `gen` (atomic) and `dead`. A script fetches it once, reads `gen`
+with one atomic load per run, and calls `subscribed` only when `gen` moved — no
+exchange per probe (`xi_step_transport.hpp`, `xi::step_tx::Gate`). The word is
+allocated from the process heap and never freed, so it stays readable after the
+instance is destroyed (then `dead` = 1 and `gen` moves, and the script asks the
+new instance) and after the DLL is unloaded. `{command:"gate_stats"}` →
+`{gen, queries, gate_handouts, retained_show}` counts the re-queries (tests).
+
+## Step images (`xi.show:<path>`)
+
+A channel named `xi.show:<step path>` carries one step's images (Step Map D6;
+the script pushes them through `xi.ui.egress`, which hands them here through
+`xi.ui.sink`). Such a frame is **retained only while the channel is
+subscribed**, and the retained frame is **evicted when the channel loses its last
+owner**, so a viewer that walks many iterations leaves nothing behind. Other
+channels keep their latest frame as before.
+
+## Diagnostics push (`publish_diag`)
+
+`{command:"publish_diag", channel, seq, values:{key: str|number|bool}}` builds one
+pack from `values` and pushes it as a normal frame on `channel` right away, only
+when that channel is subscribed (otherwise `pushed:false`, nothing encoded). It is
+NOT stored for pull: `get` keeps serving the last frame that came through the pack
+door. It exists for the Step Map's crash path: a script's staged `push()`es are
+dropped when its run throws, but `xi::use("expose").exchange(...)` runs inline,
+so `xi_step.hpp` delivers a crashed run's `xi.steps` trace this way, at once
+(the command is preformatted into a preallocated buffer:
+`xi::step_tx::format_diag` / `publish_diag`). Plugin layer only; no core or ABI
+change.
+
 ## Pull semantics (F-C ruling, 2026-07-15)
 
 **A pull ("get") serves the same wire artifact the channel shipped** — expose

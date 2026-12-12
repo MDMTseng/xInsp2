@@ -1,0 +1,27 @@
+{
+  "schema": "xi.trace/1",
+  "level": "full",
+  "run": 0,
+  "run_uid": "",
+  "ts": 0,
+  "ref": null,
+  "phash": "",
+  "file": 0,
+  "files": ["scenario.cpp"],
+  "scopes": [],
+  "sites": [[0,8,"量測",-1],[0,11,"判定",-1],[0,13,"回報",-1]],
+  "csites": [[0,12,"間隙",4,"mm"]],
+  "iters": [],
+  "steps": [[0,[],1,0,0,0],[1,[],1,0,0,2],[2,[],1,0,0,0]],
+  "checks": [[0,1,0.31,"le",0.2,0]],
+  "vals": [[0,"gap",0.31]],
+  "shows": [],
+  "verdict": {
+    "code": 1,
+    "msg": "script: OK",
+    "src": "script",
+    "step": 2,
+    "check": 0,
+    "warn": "check_failed_but_ok"
+  }
+}

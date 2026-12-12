@@ -22,7 +22,9 @@
 > event. Treat the `VAR`/`vars`/preview/`gid` references in this doc as the
 > *pre-refactor* design. **Re-verified at `cad2572` (2026-12):** the shared
 > dashboard ships only the generic cards `verdict` / `throughput` / `yield` /
-> `groups` (`ui-components/src/dashboard/cards.mjs`); the `image` / `value` / `spc`
+> `groups` (`ui-components/src/dashboard/cards.mjs`), plus, on
+> `exp/step-map-webcomp`, `steps` (an `<xi-step-map>` that reads the expose
+> `xi.steps` channel through the host's client); the `image` / `value` / `spc`
 > cards listed under v1 below were deleted in `738830d` (2026-06-30) and `hmi/`
 > does not decode `XEX1` frames.
 

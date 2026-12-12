@@ -545,6 +545,33 @@ if(NOT MSVC)
 endif()
 add_test(NAME script_pack COMMAND test_script_pack)
 
+# Step Map P0 — script-side step library (xi_step.hpp → xi.trace/1): the
+# design's Test plan 1–8, spec §17 boundaries, verdict rules D4/D13, crash path,
+# demand gating, levels, zero-alloc steady state, microbench; plus the shared
+# fixture runner: every `compile: true` case in protocol/fixtures/step-map/ is
+# compiled in (its scenario.cpp is #included by path) and must reproduce its
+# trace.json. Host-role TU like test_script_pack.
+add_executable(test_xi_step tests/test_xi_step.cpp)
+target_link_libraries(test_xi_step PRIVATE xi_core)
+target_include_directories(test_xi_step PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../protocol/fixtures/step-map)
+target_compile_definitions(test_xi_step PRIVATE
+    XI_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../protocol/fixtures/step-map")
+if(MSVC)
+    target_compile_options(test_xi_step PRIVATE /openmp)   # real multi-threaded parallel_for
+else()
+    target_compile_options(test_xi_step PRIVATE -fopenmp)
+    target_link_options(test_xi_step PRIVATE -fopenmp)
+    target_link_libraries(test_xi_step PRIVATE pthread)
+endif()
+add_test(NAME xi_step COMMAND test_xi_step)
+
+# Step Map P1 — the script side of the transport (xi_step_transport.hpp): the
+# expose gate word (no exchange per probe), show-path parse/match, levels + the
+# OK-run rate, the preformatted crash command. Contract §2.5/§2.6/§2.9.
+add_executable(test_xi_step_transport tests/test_xi_step_transport.cpp)
+target_link_libraries(test_xi_step_transport PRIVATE xi_core)
+add_test(NAME xi_step_transport COMMAND test_xi_step_transport)
+
 add_executable(test_yyjson tests/test_yyjson.cpp)
 target_link_libraries(test_yyjson PRIVATE yyjson)
 target_include_directories(test_yyjson PRIVATE

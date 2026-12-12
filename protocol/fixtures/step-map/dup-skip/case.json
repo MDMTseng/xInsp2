@@ -1,0 +1,18 @@
+{
+  "name": "dup-skip",
+  "about": "Nested xi::each; two 量測 sites in the slot scope and the first never runs. The trace lists only the executed site (line 13); a consumer with the scan names it slot/量測#2 (scan order), the decoder alone (no scan) calls it 量測. slot[1] has no parts (empty inner range: no part iterations). Auto verdict OK.",
+  "source": "scenario.cpp",
+  "compile": true,
+  "input": {
+    "slots": [
+      {"label": "S1", "score": 0.9, "parts": [6.0, 6.1]},
+      {"label": "S2", "score": 0.8, "parts": []}
+    ]
+  },
+  "trace": "trace.json",
+  "expect": {
+    "notRun": ["slot/量測"],
+    "executedSite": "scenario.cpp:13",
+    "verdict": "auto OK"
+  }
+}

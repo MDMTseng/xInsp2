@@ -1,0 +1,68 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "a",
+      "tpl": "a",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 5,
+      "endLine": 11,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "判定",
+      "tpl": "判定",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 16,
+      "endLine": 16,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "abcd",
+      "tpl": "abcd",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 17,
+      "endLine": 19,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 2
+    },
+    {
+      "name": "multi",
+      "tpl": "multi",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 20,
+      "endLine": 21,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 3
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "name-not-literal",
+      "file": "inspect.cpp",
+      "line": 18
+    },
+    {
+      "code": "name-not-literal",
+      "file": "inspect.cpp",
+      "line": 19
+    }
+  ]
+}

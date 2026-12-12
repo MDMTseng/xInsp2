@@ -71,7 +71,7 @@ Existing examples to mimic:
   `verdictStatus`, `compileStatus`, `healthChip`, `skewStatus`).
 - The Instances title overflow groups `1_plugins` / `2_project` —
   non-`navigation` groups collapse into the view's `⋯` menu, keeping only
-  the high-frequency icons (add instance, run/stop, pipeline graph) inline.
+  the high-frequency icons (add instance, run/stop, step map) inline.
 
 ---
 
@@ -105,7 +105,7 @@ Two flavours:
   ships **none** (the old `viewerProvider.ts` Viewer view is gone).
 - **`WebviewPanel`** — opens as a tab (`createWebviewPanel`). See
   `imageViewerPanel.ts`, the Plugin Browser (`pluginBrowser.ts`), and the
-  project-settings / pipeline-graph panels in `extension.ts`.
+  project-settings panel in `extension.ts`, and the Step Map panel (`stepMapPanel.ts`).
 
 Inside the webview HTML, talk back to the extension with
 `acquireVsCodeApi().postMessage({ type, ... })`. The extension hooks
@@ -184,6 +184,175 @@ without real mouse events:
   Used by `vscode-extension/test/e2e/image_viewer_journey.cjs` to screenshot each step.
 
 ---
+
+## The step map (`stepMapHost.ts`)
+
+> **Experimental — branch `feat/step-map` only, being built (P2/P3).** The
+> phase-1 rail panel was deleted (step-map decision D12); the new code map
+> panel replaces it and the Pipeline Graph (deleted in P2c, decision D9).
+> Interfaces and file ownership:
+> [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md).
+> Script side: [`write-a-script.md` → Step markers](./write-a-script.md#step-markers-xi_step).
+
+All step-map code talks to the rest of the extension through one object,
+`StepMapHost` (`vscode-extension/src/stepMapHost.ts`). `extension.ts` creates it
+(`createStepMapHost`) and forwards only five things to it: project open/close
+(`onProject`), connection up/down (`onConnection`), `compile_finished`
+(`onCompiled`), every binary WS frame (`onBinary`), and nothing else. The host:
+
+- gathers the script's sources (`stepMapSources.ts`: entry + project `#include`
+  closure, unsaved editor text wins) and runs the one scanner
+  (`ui-components/src/step-scan.mjs`) on edit (debounced 300 ms), save,
+  recompile and project change → `onDidScan`; the scan warnings go to the
+  Problems panel (`stepMapDiagnostics.ts`, collection `xinsp2.steps`), and
+  `host.stale` says whether a scanned file changed since the last compile
+  (`StaleTracker`: text hash at `compile_finished`, or an unsaved editor) —
+  the panel then shows unknown/stale instead of "not run";
+- subscribes `xi.steps` on the `expose` instance while any viewer holds it
+  (`acquire` / `release`, owner `vscode.stepMap` + a per-connection session),
+  decodes `xi.trace/1` frames (`ui-components/src/step-trace.mjs`) →
+  `onDidTrace`; a disconnect keeps the trace and reports `stale`, a reconnect /
+  recompile / project switch drops it (`onDidReset`);
+- holds the shared view state (`sel`, `focus`, `playhead`) that the panel writes
+  and CodeLens/decorations read (`setView`, `onDidChangeView`), and forwards
+  editor-side selections to the panel (`requestSelect`, `onDidRequestSelect`).
+
+The panel (`stepMapPanel.ts`) and the editor side (`stepMapDecorations.ts`) are
+registered from `host.start()`, so their work packages never edit
+`extension.ts`. The webview message protocol is contract §4.
+
+### The step map panel (`stepMapPanel.ts`, P2b)
+
+`xInsp2: Open Step Map` (`xinsp2.openStepMap`) opens one webview beside the
+editor (view type `xinsp2.stepMap`; a serializer restores it after a window
+reload). It is the template (`docs/roadmap/step-map-ui/template.html`) without
+the code pane: VS Code's editor is the code view.
+
+| Piece | File | What it does |
+|---|---|---|
+| Host side | `src/stepMapPanel.ts` | creates the panel, holds `host.acquire('panel')` while open, forwards host events as `init` / `scan` / `trace` / `conn` / `reset` / `select` / `layout` messages, and turns `focus` / `select` / `playhead` into `host.setView(…, 'panel')`. `reveal` goes to `host.requestReveal` (the editor side reveals and bars the range), `subscribe` to `host.setShowChannels` (expose `xi.show:<path>`; the images that arrive come back as `show`), `openInstance` to `xinsp2.openInstanceUI`. `scan.stale` / `init.stale` = `host.stale` (P2a's `StaleTracker`). Follow NG: `init.followNg` = setting `xinsp2.stepMap.followNg`, a `followNg` message on every change; the toolbar toggle's `followNg` writes the setting back; `host.onDidUserActivity` (keyboard / mouse cursor moves, from `stepMapDecorations.ts`) → `activity`. |
+| Layout sidecar | `src/stepMapLayout.ts` | `<script stem>.layout.json` next to the script: read on `init` and on a script change, written on `saveLayout` (re-canonicalised, atomic tmp + rename), and watched; an external change (git checkout, hand edit) is sent as `layout`, the host's own write is ignored. |
+| Webview | `media/step-map/shell.mjs` (HTML + CSP), `panel.css`, `panel.mjs` | bundled by `esbuild.mjs` into `out/step-map/panel.js` (run `npm run build`). |
+| Model | `ui-components/src/step-model.mjs` | pure, shared with the HMI later: joins trace → scan by site, the sequence, iterations, focus, grids, chips, edges, replay navigation, the clamped time bar, auto layout and the layout formatter. |
+| Strings | `ui-components/src/step-i18n.mjs` | every step-map UI string, one table per locale (zh-TW, en); see [UI language](#ui-language-d14) below. |
+
+#### Follow NG
+
+The toolbar's `跟隨 NG` / `Follow NG` toggle (default on, setting
+`xinsp2.stepMap.followNg`) makes a failing **live** run (NG, amber, crashed)
+move the panel to its failing site: select the node, focus the failing
+iteration, show its checks in the details, scroll it into view, and `reveal` it
+in the editor. Never on OK runs, never in replay or on a recorded run, and not
+for 5 s (`FOLLOW_PAUSE_MS` in `panel.mjs`, deliberately not a setting) after a
+pointer press or key in the panel, a CodeLens click, or a keyboard / mouse
+cursor move in the script; a `已暫停跟隨` / `Follow paused` pill shows the pause.
+Off = spec §5.3's keep-focus behaviour. Rules: spec §5.3; messages: contract §4.
+
+#### UI language (D14)
+
+Every step-map string — the panel (shell + webview), CodeLens and its
+tooltips, the Problems-panel scan warnings, the host's messages and the
+`<xi-step-map>` / HMI steps card — comes from **one table per locale** in
+`ui-components/src/step-i18n.mjs` (`t(lang, key, args)`); no view hard-codes
+text. Users' step, scope, check and instance names are arguments and are never
+translated.
+
+- **Setting.** `xinsp2.stepMap.language`: `auto` (default) | `zh-TW` | `en`.
+  `auto` follows `vscode.env.language`: `zh-*` → zh-TW, anything else → en
+  (`resolveLang`). A change applies at once: `StepMapHost.setLang` re-emits the
+  Problems warnings, then `onDidChangeLang` makes the panel re-render (host →
+  webview `lang` message; the tab title follows) and the CodeLens refresh.
+- **Panel.** `init` carries `lang`; `shell.mjs` marks each static string with
+  its key (`data-i18n`, `data-i18n-title`, `data-i18n-aria`), so `panel.mjs`
+  re-words the shell without reloading; dynamic text goes through `T(key)`.
+  The webview answers `init` / `lang` with a `lang` message (what it rendered,
+  for the E2E). The connection note is kept as a key and rendered per language.
+- **Scan warnings** carry `key` + `args` next to `msg` (`msg` = the host's
+  language at scan time), so any view re-renders them (`warningText(w, lang)`).
+- **Adding a string:** add the key to both tables (same `{placeholders}`), use
+  it through `t` / `T`. `ui-components/test/step-i18n.mjs` fails when a key is
+  missing from either locale, when the placeholders differ, when code uses a key
+  neither table has, or when Chinese text appears in the UI code itself.
+- **Wording.** zh-TW keeps the designer's mockup wording; en is short, sentence
+  case, VS Code style. English labels are longer than Chinese ones: the replay
+  bar's hint was shortened (`{n} steps · press → to replay`) so it does not
+  truncate at 720 px; check `step_map_shots.mjs --lang=en` (narrow widths) after
+  adding a label.
+
+Behaviour worth knowing when you change it:
+
+- **Not run vs unknown.** A scanned step with no trace entry shows `本次未執行`
+  (en: `Not run`) only when the trace is complete. A crashed, truncated or
+  `summary` trace makes it `未知` (`Unknown`); a stale scan makes it `掃描過期`
+  (`Outdated`) (decision D7).
+- **Status is never colour alone.** Each status has a per-theme fill and ink
+  token in `panel.css` (dark, light, high contrast), a glyph (✓ ✗ ! • ○ – ? ≈)
+  and a word; NG and error cells and bars are hatched. Text inks are checked
+  at ≥ 4.5:1 by the screenshot audit (`test/step_map_shots.mjs`).
+- **Keys.** ← → replay (Shift = same step, Ctrl = iteration, N / Shift+N = NG,
+  Home / End, Space = play, Esc = leave). Alt+arrows move the focused node
+  (Shift = 32 px). Tab walks the toolbar, then every node in code order;
+  Enter selects. `+` / `-` zoom, `0` fits.
+- **Big runs.** Iteration grids cap at 6 rows × 12 cells (24 compact), with
+  `+N`; toolbar and frame chips show first / last / focus ±1 / NG with a picker
+  for the rest; the time bar collapses whole iterations (innermost first, never
+  the playhead's) until it fits the panel width.
+- **Replay holds live traces.** A trace that arrives during replay is kept
+  (`新的執行結果 #N`) and shown when you leave replay. A cursor move never moves
+  the playhead; a CodeLens click does.
+- **No markers.** A script with no `XI_STEP` shows its `xi::use` instances as
+  plain nodes (decision D9), from `instanceOverview(scan)` in `stepMapLens.ts`
+  (the node badges use `useBadges(scan)` from the same file). Click a node to
+  open the instance's webUI (`openInstance`); Alt+click jumps to its `xi::use`.
+- **Images.** The panel asks for the `xi.show:<path>` channels at the focus
+  (`subscribe`); the host forwards them to expose (debounced 120 ms, owner
+  `vscode.stepMap`). A `show` message is drawn only when its `runUid` matches the
+  trace on screen and its `site` is the node's site.
+- **Live traces are `full`.** A live viewer always gets the whole trace; the
+  script's `.level` only shapes the product path.
+
+### Editor side (`stepMapDecorations.ts` + `stepMapLens.ts`)
+
+What the editor shows for a script with `XI_STEP` markers (spec §6), on by
+default, off with the setting `xinsp2.stepMap.codeLens`. The texts below are
+zh-TW; with `xinsp2.stepMap.language` = en the same lenses read
+`◉ 0.65 ms · NG (寬度) · slot[1] › part[1]`, `○ Not run`,
+`↻ part ×2 (under slot[1]) · NG: 1` and so on (`lens.*` in `step-i18n.mjs`):
+
+| Element | What |
+|---|---|
+| CodeLens above `XI_STEP` | the instance at focus: `◉ 0.65 ms · OK · slot[1] › part[0]`; `NG（寬度）` names the first failing check; `○ 本次未執行`, `– 此輪無（slot[2] › part[1]）`, `? 未知 · …` (truncated trace / crashed run), `~ 程式已修改 · 重新編譯後更新` (stale scan), `◌ 步驟 · 尚無執行結果` (no trace yet); replay: `▶` on the playhead's instance, `◌ 重播：尚未執行到此` after it |
+| CodeLens above `xi::each` | `↻ part ×2（slot[1] 之下）· NG：1` (iterations under the focused parent, NG / 例外 counts) |
+| CodeLens click | `xinsp2.stepMap.selectStep(tpl)`: opens the panel if it is closed, sets `view.sel`, sends `select {reveal: true, from: 'codelens'}` |
+| Gutter | a status mark per marker line, shape + colour (● ok / ran, ◆ NG, ▲ 例外, ○ not run or not yet in replay, – none, dashed ○ unknown / stale); not-run marker lines dimmed |
+| Selected step | whole-line `#4c9dff1f` + 3 px left bar over its static range |
+| Replay playhead | whole-line `#ffad3b26` + amber bar; the editor scrolls only when the range is outside the viewport |
+| Cursor | while the panel is open, the step whose range holds the cursor line becomes the selection (debounced 100 ms, `select {from: 'cursor'}`); a line outside every range changes nothing |
+| Panel `reveal` | `host.requestReveal(file, line, endLine, preserveFocus)` → the editor reveals and bars the range |
+
+The CodeLens is a viewer too: while a scanned script with markers is visible
+the editor holds the `xi.steps` subscription (viewer id `editor`), so lenses
+update without the panel. Focus = the panel's `view.focus`, else the verdict
+step's chain (spec §5.3), reconciled per §5.1; while stale (a scanned file
+changed since the last compile) the trace is joined through the compile-time
+scan, so steps that ran keep their status (`· ~ 已修改`).
+
+`InstanceCodeLensProvider` (`instanceCodeLens.ts`) renders these through its
+lens-source registry (`registerLensSource`), so the instance / param lenses and
+the step lenses share one provider. The pure half (`stepMapLens.ts`: texts,
+focus, line → step, the D9 `instanceOverview(scan)` node list and
+`useBadges(scan)` for the panel) is unit-tested by
+`test/step_map_editor.test.mjs`; `test/e2e/step_map_editor.cjs` covers the live
+editor and writes `docs/screenshots/step_map/editor_*.png`. The three step-map
+E2E launchers (`runStepMap{Panel,Editor,Live}.mjs`) run their suite once per
+language (`STEP_MAP_LANG=zh-TW|en` picks one); each run asserts the texts through
+`step-i18n.mjs` and flips the setting once to prove the live switch.
+
+**Pipeline Graph → instance overview (D9).** The old Pipeline Graph
+(`xinsp2.openPipelineGraph`) and its dataflow capture are gone. A script with no
+markers gets the panel's instance overview instead: `instanceOverview(scan)`
+lists its `xi::use("…")` instances (first appearance, no wires); with markers
+the instances are badges on the owning step nodes (`scan.steps[].uses`).
 
 ## Sending diagnostics (squiggles)
 

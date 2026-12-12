@@ -1,0 +1,91 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "量測",
+      "tpl": "量測",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 4,
+      "endLine": 5,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "取像",
+      "tpl": "取像",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 11,
+      "endLine": 12,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "計算",
+      "tpl": "計算",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 13,
+      "endLine": 15,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 2
+    },
+    {
+      "name": "判定",
+      "tpl": "判定",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 16,
+      "endLine": 18,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 3
+    },
+    {
+      "name": "延後",
+      "tpl": "延後",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 22,
+      "endLine": 22,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 4
+    }
+  ],
+  "scopes": [],
+  "items": [
+    {
+      "step": "<root>",
+      "kind": "show",
+      "name": "raw",
+      "file": "inspect.cpp",
+      "line": 10
+    },
+    {
+      "step": "判定",
+      "kind": "check",
+      "name": "寬度",
+      "file": "inspect.cpp",
+      "line": 17,
+      "code": 2
+    }
+  ],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "item-before-step",
+      "file": "inspect.cpp",
+      "line": 10
+    }
+  ]
+}

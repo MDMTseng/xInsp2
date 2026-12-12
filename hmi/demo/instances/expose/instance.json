@@ -1,1 +1,1 @@
-{ "plugin": "expose", "config": {} }
+{ "plugin": "expose", "isolation": "in_process", "config": {} }

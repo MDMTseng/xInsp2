@@ -18,6 +18,7 @@
 //   (fixed shape, no dependency) but is valid msgpack wire format.
 #include <xi/xi_abi.hpp>
 #include <xi/xi_b64.hpp>            // the shared base64 leaf (pull-path frame_b64)
+#include <xi/xi_expose_gate.hpp>    // the subscription generation word (Step Map D5)
 #include <xi/xi_json.hpp>
 #include <xi/xi_pack_contract.hpp>  // reserved keys: xi::pack_contract::kChannel/kSeq
 
@@ -27,19 +28,60 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
 #include <utility>
 #include <memory>
+#include <new>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // HeapAlloc(GetProcessHeap()): the gate word outlives this DLL
+#else
+#include <cstdlib>
+#endif
 
 namespace {
 
 // One-line forwarder to the shared SDK base64 leaf (xi/xi_b64.hpp) — the
 // local name is kept for the frame_b64 call site.
 inline std::string b64(const uint8_t* p, size_t n) { return xi::b64_encode(p, n); }
+
+// Step Map show channels ("xi.show:<path>"): per-step image previews a viewer
+// subscribes while it looks at that step. They are never retained without a
+// subscriber, and their retained frame is EVICTED on unsubscribe (D6) — a
+// viewer that walks 70 iterations must not leave 70 MB-sized frames behind.
+constexpr const char kShowPrefix[] = "xi.show:";
+inline bool is_show_channel(const std::string& ch) {
+    return ch.compare(0, sizeof(kShowPrefix) - 1, kShowPrefix) == 0;
+}
+
+// The gate word is allocated from the PROCESS heap and never freed, so a
+// script that cached its address can always read it — after this instance is
+// destroyed and after this DLL is unloaded (xi_expose_gate.hpp LIFETIME).
+inline xi::ExposeGateWord* alloc_gate_word() {
+#ifdef _WIN32
+    void* mem = ::HeapAlloc(::GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(xi::ExposeGateWord));
+#else
+    // TODO(linux): glibc malloc is process-wide, so the word survives dlclose.
+    void* mem = std::calloc(1, sizeof(xi::ExposeGateWord));
+#endif
+    if (!mem) return nullptr;
+    auto* w = new (mem) xi::ExposeGateWord{};
+    w->dead.store(0, std::memory_order_relaxed);
+    w->gen.store(1, std::memory_order_relaxed);
+    w->magic = xi::kExposeGateMagic;
+    return w;
+}
 
 }  // namespace
 
@@ -60,11 +102,18 @@ public:
         if (provider_)   // spec 31: the live-UI transport ingestion (byte-blind)
             ui_sink_registered_ =
                 (provider_->register_capability("xi.ui.sink", &h_ui_sink, this) == XI_CAP_REG_OK);
+        gate_ = alloc_gate_word();
     }
 
     ~ExposeSink() override {
         if (provider_ && ui_sink_registered_)
             provider_->unregister_capability("xi.ui.sink", this);
+        // Tell every script that cached the gate word: this instance is gone,
+        // re-acquire (the word itself stays readable forever).
+        if (gate_) {
+            gate_->dead.store(1, std::memory_order_release);
+            gate_->gen.fetch_add(1, std::memory_order_release);
+        }
     }
 
     // polaris2 wave-2 (docs/new_gen/08 Wave 2 step 3): the xi.pack@1 pack-in/
@@ -106,14 +155,16 @@ public:
         // a full extra memcpy per frame on the hot path, bench5mp). The shared_ptr
         // lets the broadcast run OUTSIDE the lock while eviction stays safe.
         auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(frame));
-        long long seen; bool subscribed;
+        long long seen = 0; bool subscribed;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            Channel& ch = store_channel_(channel);
-            ch.seq         = seq;
-            ch.frame_bytes = shared;   // keep the latest encoded frame for pull
-            seen = ++ch.seen;
             subscribed = subscribed_.count(channel) != 0;
+            if (subscribed || !is_show_channel(channel)) {   // show frames: only while watched
+                Channel& ch = store_channel_(channel);
+                ch.seq         = seq;
+                ch.frame_bytes = shared;   // keep the latest encoded frame for pull
+                seen = ++ch.seen;
+            }
         }
         // Zero-copy broadcast (xi.emit@2 / perf/ws-lean): hand the host a SHARE of
         // the encoded frame instead of a copy — the host sends straight from these
@@ -152,7 +203,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             subscribed = subscribed_.count(channel) != 0;
             if (subscribed) { auto v = controls_.find(channel); if (v != controls_.end()) controls = v->second; }
-            if (has_frame) {
+            if (has_frame && (subscribed || !is_show_channel(channel))) {
                 Channel& ch = store_channel_(channel);
                 ch.frame_bytes = std::make_shared<const std::vector<uint8_t>>(
                     (const uint8_t*)fp, (const uint8_t*)fp + fn);
@@ -184,17 +235,61 @@ public:
         const std::string c = p["command"].as_string();
         std::lock_guard<std::mutex> lk(mu_);
 
+        // Subscriptions are REF-COUNTED by owner (one viewer = one owner key):
+        //   {command:"subscribe"|"unsubscribe", channels:[...], owner?, session?}
+        //   {command:"unsubscribe", owner, session?}   (no channels) -> every
+        //                                               channel that owner holds
+        // A channel is subscribed while ANY owner holds it, so one viewer leaving
+        // never cuts another. Owner-less calls are the legacy anonymous owner ""
+        // (idempotent, exactly the old single-set behaviour for old clients).
+        // `session` names the client CONNECTION the owner lives on (any string the
+        // client picks per connection). The core is single-client and tells
+        // plugins nothing about disconnects, so the first subscribe/unsubscribe
+        // from a NEW session drops every owner of an older session: that
+        // connection is gone, and a viewer that died without unsubscribing must
+        // not hold the gate open for the next client. (Anonymous / session-less
+        // owners are untouched.) Reply: {ok, subscribed:[channels], owners:{ch:n}}.
         if (c == "subscribe" || c == "unsubscribe") {
             const bool sub = (c == "subscribe");
+            const std::string owner   = p["owner"].as_string();
+            const std::string session = p["session"].as_string();
+            if (!session.empty() && session != session_) {
+                for (auto it = owners_.begin(); it != owners_.end(); ) {
+                    for (auto o = it->second.begin(); o != it->second.end(); )
+                        o = (!o->second.empty() && o->second != session) ? it->second.erase(o) : std::next(o);
+                    it = it->second.empty() ? (unsub_channel_(it->first), owners_.erase(it)) : std::next(it);
+                }
+                session_ = session;
+            }
+            auto drop = [&](const std::string& name) {
+                auto it = owners_.find(name);
+                if (it == owners_.end() || !it->second.erase(owner)) return;
+                if (it->second.empty()) { unsub_channel_(name); owners_.erase(it); }
+            };
+            if (!sub && !owner.empty() && !p["channels"].is_array()) {
+                std::vector<std::string> held;
+                for (auto& [name, os] : owners_) if (os.count(owner)) held.push_back(name);
+                for (auto& name : held) drop(name);
+            }
             p["channels"].for_each([&](const char*, const xi::Json& v) {
                 const std::string name = v.as_string();
                 if (name.empty()) return;
-                if (sub) { subscribed_.insert(name); }
-                else     { subscribed_.erase(name); controls_.erase(name); }  // drop stale controls
+                if (sub) {
+                    owners_[name][owner] = session;
+                    if (subscribed_.insert(name).second) bump_gen_();
+                } else {
+                    drop(name);
+                }
             });
             auto arr = xi::Json::array();
-            for (auto& s : subscribed_) arr.push(s);
-            return xi::Json::object().set("ok", true).set("subscribed", arr).dump();
+            auto refs = xi::Json::object();
+            for (auto& s : subscribed_) {
+                arr.push(s);
+                auto it = owners_.find(s);
+                refs.set(s.c_str(), (int64_t)(it == owners_.end() ? 0 : it->second.size()));
+            }
+            return xi::Json::object().set("ok", true).set("subscribed", arr)
+                .set("owners", refs).dump();
         }
         // GENERIC upstream control relay (doc 37): a UI widget reports some control
         // state for a channel; we store the latest per (channel, key) and hand it
@@ -237,6 +332,105 @@ public:
             }
             return xi::Json::object().set("ok", false).set("channel", channel)
                 .set("reason", "not subscribed").dump();
+        }
+        // Subscription QUERY for script-side producers that want to skip
+        // BUILDING a pack nobody watches. `gen` = the gate word's generation at
+        // the time of this answer (bumps on every subscribe-set change). A
+        // script asks this only when the gate word's gen moved (see "gate").
+        //   {command:"subscribed", channel?}  → {ok, gen, channel, subscribed:<bool>, owners}
+        //   {command:"subscribed", prefix?}   → {ok, gen, subscribed:[...]} (all, or
+        //                                        only the channels starting with prefix)
+        if (c == "subscribed") {
+            ++queries_;
+            const std::string channel = p["channel"].as_string();
+            auto o = xi::Json::object();
+            o.set("ok", true).set("gen", (int64_t)gen_());
+            if (!channel.empty()) {
+                auto it = owners_.find(channel);
+                return o.set("channel", channel).set("subscribed", subscribed_.count(channel) != 0)
+                    .set("owners", (int64_t)(it == owners_.end() ? 0 : it->second.size())).dump();
+            }
+            const std::string prefix = p["prefix"].as_string();
+            auto arr = xi::Json::array();
+            for (auto& s : subscribed_)
+                if (prefix.empty() || s.compare(0, prefix.size(), prefix) == 0) arr.push(s);
+            return o.set("subscribed", arr).dump();
+        }
+        // The GATE WORD handout (Step Map D5, xi_expose_gate.hpp): the address
+        // of this instance's never-freed generation word. A script asks once,
+        // then reads `gen` (one atomic load) per run and calls "subscribed"
+        // only when it changed — no exchange per probe.
+        //   {command:"gate"} → {ok, word:"<hex address>", magic, gen}
+        if (c == "gate") {
+            if (!gate_)
+                return xi::Json::object().set("ok", false).set("reason", "no gate word").dump();
+            ++gate_handouts_;
+            char addr[32];
+            std::snprintf(addr, sizeof(addr), "%llx",
+                          (unsigned long long)reinterpret_cast<uintptr_t>(gate_));
+            return xi::Json::object().set("ok", true).set("word", std::string(addr))
+                .set("magic", (int64_t)xi::kExposeGateMagic).set("gen", (int64_t)gen_()).dump();
+        }
+        // Counters for tests / diagnostics: how often scripts re-queried the
+        // subscribed set and fetched the gate word.
+        //   {command:"gate_stats"} → {gen, queries, gate_handouts, retained_show}
+        if (c == "gate_stats") {
+            int64_t show = 0;
+            for (auto& [name, ch] : channels_) if (is_show_channel(name) && ch.frame_bytes) ++show;
+            return xi::Json::object().set("gen", (int64_t)gen_()).set("queries", queries_)
+                .set("gate_handouts", gate_handouts_).set("retained_show", show).dump();
+        }
+        // DIAGNOSTICS push (Step Map crash path, xi_step.hpp): a script that is
+        // unwinding a crashed run sends its step trace here through
+        // xi::use(sink).exchange(). Its staged push()es are dropped with the
+        // crashed run (the host's crashed-run invariant), but exchange() runs
+        // INLINE, so this frame reaches subscribers at once — crash loops
+        // included — without any core or ABI change. Subscription-gated (no
+        // subscriber → no encode, no push) and NOT stored for pull: the pull
+        // "latest" stays the last good run's frame.
+        //   {command:"publish_diag", channel, seq, values:{key: str|number|bool}}
+        //   → {ok:true, channel, pushed:<bool>}
+        if (c == "publish_diag") {
+            const std::string channel = p["channel"].as_string();
+            if (channel.empty())
+                return xi::Json::object().set("ok", false).set("reason", "missing channel").dump();
+            if (!subscribed_.count(channel))
+                return xi::Json::object().set("ok", true).set("channel", channel)
+                    .set("pushed", false).dump();
+            const xi_pack_v1* pk = pack_iface();
+            if (!pk) return xi::Json::object().set("ok", false).set("reason", "no pack door").dump();
+            xi_pack_builder b = pk->builder_new();
+            pk->builder_add_str(b, xi::pack_contract::kChannel, channel.c_str(), (int32_t)channel.size());
+            const int64_t seq = (int64_t)p["seq"].as_double(0);
+            pk->builder_add_i64(b, xi::pack_contract::kSeq, seq);
+            p["values"].for_each([&](const char* k, const xi::Json& v) {
+                if (!k || !*k || k[0] == '$') return;           // reserved keys stay ours
+                if (v.is_string()) {
+                    const std::string sv = v.as_string();
+                    pk->builder_add_str(b, k, sv.c_str(), (int32_t)sv.size());
+                } else if (v.is_number()) {
+                    pk->builder_add_f64(b, k, v.as_double());
+                } else if (v.is_bool() && pk->builder_add_bool) {
+                    pk->builder_add_bool(b, k, v.as_bool() ? 1 : 0);
+                }
+            });
+            xi_pack_handle h = pk->builder_seal(b);
+            if (h == XI_PACK_NULL)
+                return xi::Json::object().set("ok", false).set("reason", "seal failed").dump();
+            // Encode via the SAME v1/v3 wire choice as the pack door (no images
+            // here, so the preview path never runs). mu_ is held: the builders
+            // below only take mu_ themselves on the v3 preview path, which an
+            // image-free pack never reaches — call the raw dumps directly.
+            std::vector<uint8_t> frame;
+            {
+                xi::PackIn in(pk, h);
+                frame = wire_v3_ ? build_v3_from_pack_(in, channel, (uint64_t)seq)
+                                 : build_v1_from_pack_(in, channel, (uint64_t)seq);
+            }
+            pk->release(h);
+            emit_binary(frame);
+            return xi::Json::object().set("ok", true).set("channel", channel)
+                .set("pushed", true).dump();
         }
         if (c == "list_channels") {
             auto chans = xi::Json::object();
@@ -533,7 +727,26 @@ private:
     std::map<std::string, Channel>  channels_;
     uint64_t                        touch_ctr_ = 0;      // monotonic write order for bounded eviction
     static constexpr size_t         kMaxChannels = 256;  // cap on retained channels (F-B)
-    std::set<std::string>           subscribed_;
+    std::set<std::string>           subscribed_;    // channels with >= 1 owner (hot-path lookup)
+    // The subscription generation lives in the never-freed gate word (scripts
+    // read it lock-free, xi_expose_gate.hpp). Bumped AFTER subscribed_ changed
+    // (caller holds mu_). A null word (process heap exhausted) keeps 0.
+    xi::ExposeGateWord*             gate_ = nullptr;
+    int64_t                         queries_ = 0;         // "subscribed" queries answered
+    int64_t                         gate_handouts_ = 0;   // "gate" replies
+    void     bump_gen_() { if (gate_) gate_->gen.fetch_add(1, std::memory_order_release); }
+    uint64_t gen_() const { return gate_ ? gate_->gen.load(std::memory_order_acquire) : 0; }
+    // channel -> {owner -> session}: the ref-count behind subscribed_ (see the
+    // subscribe exchange). Owner "" = legacy anonymous subscriber.
+    std::map<std::string, std::map<std::string, std::string>> owners_;
+    std::string                     session_;       // newest client connection seen
+    // A channel lost its last owner: leave the subscribed set, drop its controls,
+    // and EVICT a show channel's retained frame (D6: nobody watches that step).
+    void unsub_channel_(const std::string& name) {
+        if (subscribed_.erase(name)) bump_gen_();
+        controls_.erase(name);
+        if (is_show_channel(name)) channels_.erase(name);
+    }
     // Upstream CONTROL relay (doc 37): channel -> {key -> value}, the browser's
     // latest control state for that channel, handed back verbatim in the
     // xi.ui.sink probe reply so the PRODUCER can react (crop to a viewport, change

@@ -1,5 +1,24 @@
 import * as vscode from 'vscode';
 
+// Other CodeLens sources shown by the same provider (one provider = one lens
+// row order). The step map's editor side (stepMapDecorations.ts) registers the
+// XI_STEP / xi::each run-summary lenses here (spec §6, contract §6 P2c). A
+// module-level registry, so a source can register before the provider exists.
+export interface LensSource {
+    provide(document: vscode.TextDocument): vscode.CodeLens[];
+    readonly onDidChange: vscode.Event<void>;
+}
+const lensSources = new Set<LensSource>();
+const lensSourcesChanged = new vscode.EventEmitter<void>();
+
+/** Add a lens source; dispose to remove it. Its onDidChange refreshes every provider. */
+export function registerLensSource(src: LensSource): vscode.Disposable {
+    lensSources.add(src);
+    const sub = src.onDidChange(() => lensSourcesChanged.fire());
+    lensSourcesChanged.fire();
+    return new vscode.Disposable(() => { sub.dispose(); lensSources.delete(src); lensSourcesChanged.fire(); });
+}
+
 // --- Declaration patterns (file scope) ---
 const INSTANCE_RE = /xi::Instance<([^>]+)>\s+(\w+)\s*\{\s*"([^"]+)"/g;
 const PARAM_RE    = /xi::Param<([^>]+)>\s+(\w+)\s*\{\s*"([^"]+)"/g;
@@ -8,16 +27,23 @@ const PARAM_RE    = /xi::Param<([^>]+)>\s+(\w+)\s*\{\s*"([^"]+)"/g;
 export class InstanceCodeLensProvider implements vscode.CodeLensProvider {
     private _onDidChange = new vscode.EventEmitter<void>();
     readonly onDidChangeCodeLenses = this._onDidChange.event;
+    private readonly _sourcesSub = lensSourcesChanged.event(() => this._onDidChange.fire());
+
+    dispose(): void { this._sourcesSub.dispose(); this._onDidChange.dispose(); }
 
     refresh(): void {
         this._onDidChange.fire();
     }
 
     provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
-        if (!document.fileName.endsWith('.cpp')) return [];
+        // Registered sources first (step lenses also live in #included headers).
+        const lenses: vscode.CodeLens[] = [];
+        for (const src of lensSources) {
+            try { lenses.push(...src.provide(document)); } catch { /* a broken source never hides the others */ }
+        }
+        if (!document.fileName.endsWith('.cpp')) return lenses;
 
         const text = document.getText();
-        const lenses: vscode.CodeLens[] = [];
 
         // First pass: collect declared instance and param names
         const instances = new Map<string, { varName: string; pluginType: string; instanceName: string }>();

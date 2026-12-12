@@ -1,0 +1,70 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "量測#2",
+      "tpl": "量測#2",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 6,
+      "endLine": 6,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "判定",
+      "tpl": "slot/判定",
+      "scope": "slot",
+      "file": "inspect.cpp",
+      "line": 9,
+      "endLine": 9,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "量測",
+      "tpl": "量測",
+      "scope": null,
+      "file": "inc/steps.hpp",
+      "line": 5,
+      "endLine": 6,
+      "uses": [
+        "caliper"
+      ],
+      "branch": false,
+      "loop": false,
+      "ord": 2
+    }
+  ],
+  "scopes": [
+    {
+      "name": "slot",
+      "tpl": "slot",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 10,
+      "parallel": false
+    }
+  ],
+  "items": [],
+  "uses": [
+    {
+      "instance": "caliper",
+      "step": "量測",
+      "file": "inc/steps.hpp",
+      "line": 6
+    }
+  ],
+  "warnings": [
+    {
+      "code": "duplicate-name",
+      "file": "inspect.cpp",
+      "line": 6
+    }
+  ]
+}

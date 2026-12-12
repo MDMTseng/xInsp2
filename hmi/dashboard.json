@@ -4,15 +4,14 @@
     "active": 0,
     "tabs": [
       { "name": "Overview", "child": {
-        "dir": "col", "weights": [2, 1],
+        "dir": "col", "weights": [1, 1.3],
         "children": [
-          { "dir": "row", "weights": [1, 1], "children": [
+          { "dir": "row", "weights": [1, 1, 1], "children": [
             { "card": { "type": "verdict", "bind": { "result": true }, "config": { "title": "Result" } } },
-            { "card": { "type": "yield", "bind": { "result": true }, "config": { "title": "Yield", "warn": 90 } } }
-          ] },
-          { "dir": "row", "weights": [1], "children": [
+            { "card": { "type": "yield", "bind": { "result": true }, "config": { "title": "Yield", "warn": 90 } } },
             { "card": { "type": "throughput", "config": { "title": "Throughput" } } }
-          ] }
+          ] },
+          { "card": { "type": "steps", "config": { "title": "Steps (xi.steps from the expose instance)" } } }
         ]
       } },
       { "name": "Groups", "child": {

@@ -31,6 +31,14 @@ while expose stays byte-blind).
 - **Pack in:** str `$channel` (the UI channel; default `ui/<instance>`), blob
   `image` (an `xi/image` or `xi/jpeg` self-describing blob), or bool `$probe`
   (→ `$versions`).
+- **Run tags (optional, Step Map D6):** str `$key` (the image's key in its
+  channel), i64 `$seq` (the run), str `run_uid`, str `site`. With `$key` the slot
+  is per (channel, key), so two images of one step do not supersede each other.
+  The flushed frame then has `seq` = `$seq` (not egress's own counter), its image
+  entry is named after the key, and str entries `key`, `run_uid` and `site` ride
+  beside it, so a viewer pairs the image with the trace of the same run
+  (`step-trace.mjs` `showFromFrame` / `showBelongsTo`). Untagged pushes are
+  unchanged (entry `img`, own seq). `stats.tagged` counts tagged flushes.
 - **Pack out:** i64 `ok`=1 — written and returned IMMEDIATELY. push RETAINS the
   input pack (`xi.pack@1` retain) into the channel's LATEST-WINS slot (the prior
   unflushed frame is superseded + released) and wakes the flusher. It never

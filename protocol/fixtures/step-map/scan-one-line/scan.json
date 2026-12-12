@@ -1,0 +1,92 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "m",
+      "tpl": "m",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 5,
+      "endLine": 5,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "p",
+      "tpl": "p",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 6,
+      "endLine": 6,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "q",
+      "tpl": "q",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 6,
+      "endLine": 6,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 2
+    },
+    {
+      "name": "r",
+      "tpl": "r",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 7,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 3
+    },
+    {
+      "name": "s",
+      "tpl": "s",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 7,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 4
+    },
+    {
+      "name": "t",
+      "tpl": "t",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 8,
+      "endLine": 8,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 5
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "unsupported-syntax",
+      "file": "inspect.cpp",
+      "line": 6
+    },
+    {
+      "code": "unsupported-syntax",
+      "file": "inspect.cpp",
+      "line": 7
+    }
+  ]
+}

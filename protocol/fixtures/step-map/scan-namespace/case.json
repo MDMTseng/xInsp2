@@ -1,0 +1,7 @@
+{
+  "name": "scan-namespace",
+  "about": "An entry wrapped in namespace / extern \"C\" blocks: branch is relative to the function body, not the absolute depth.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

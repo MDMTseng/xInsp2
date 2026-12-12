@@ -131,13 +131,12 @@ Engine g_eng;
 
 #include <xi/xi_use.hpp>
 #include <xi/xi_seh.hpp>
-#include <xi/xi_graph_capture.hpp>
 #include <xi/xi_crash_dump.hpp>   // xi::crash:: minidump + breadcrumb forensics (extracted leaf)
 
 using xi::seh_exception;
 // (seh translation installed via xi::install_seh_translator() — portable shim)
 
-// ---- host_api callback surface (graph/sinks/trigger/owner/watchdog-slot)
+// ---- host_api callback surface (sinks/trigger/owner/watchdog-slot)
 //      extracted to service_sinks.cpp -----------------------------------------
 
 // ---- status registry + per-run result extracted to service_result.cpp -------
@@ -294,8 +293,6 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"set_watchdog_ms", cmd_set_watchdog_ms_},
     {"set_process_priority", cmd_set_process_priority_},
     {"set_timer_fps", cmd_set_timer_fps_},
-    {"graph_capture", cmd_graph_capture_},
-    {"graph_snapshot", cmd_graph_snapshot_},
     {"shutdown", cmd_shutdown_},
     {"compile_and_load", cmd_compile_and_load_},
     {"run", cmd_run_},
