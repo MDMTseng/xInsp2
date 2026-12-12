@@ -630,7 +630,7 @@ script lacks them and the host degrades as noted (canonical list:
 | `xi_script_kv_get` / `xi_script_kv_set` | The kv channel (U2) — the script's sole cross-frame state store: the store crosses as **canonical-msgpack bytes with explicit lengths** — never NUL-terminated (msgpack contains NULs). `get` uses the grow-and-retry convention (bytes written, or `-needed`); `0` = the store is empty. | the script has no kv state store |
 | `xi_script_kv_schema_version` | The kv schema stamp (`XI_KV_SCHEMA(N)`). | schema treated as 0 |
 | `xi_script_kv_change` | Typed migration hook across a hot-reload (old bytes + schemas in, migrated bytes out, same `-needed` convention); declining (≤ 0) drops the prior store. | prior kv store dropped on schema mismatch |
-| `xi_script_omp_warmup` | OpenMP pool warmup (B2) — exported only by `/openmp` builds; the host calls it right after `LoadLibraryExA` returns (never from static init: a parallel region in `DllMain` deadlocks on the loader lock). Pre-spawns the team and installs the SEH translator on each worker. | no warmup; first parallel region spawns the team |
+| `xi_script_omp_warmup(void (*install)(void))` | OpenMP pool warmup (B2) — exported only by `/openmp` builds; the host calls it right after `LoadLibraryExA` returns (never from static init: a parallel region in `DllMain` deadlocks on the loader lock). Pre-spawns the team and runs the host-supplied `install` (the host's SEH translator, which outlives the script DLL) on each pool worker, skipping thread 0. | no warmup; first parallel region spawns the team |
 
 ---
 

@@ -896,6 +896,8 @@ if(MSVC)
     target_compile_options(omp_load_probe PRIVATE /openmp /FIxi/xi_script_support.hpp)
     add_executable(test_omp_script_load tests/test_omp_script_load.cpp)
     target_link_libraries(test_omp_script_load PRIVATE xi_core)
+    # /openmp: the post-unload check runs its own region on the shared vcomp pool.
+    target_compile_options(test_omp_script_load PRIVATE /openmp)
     target_compile_definitions(test_omp_script_load PRIVATE
         OMP_LOAD_PROBE_DLL="$<TARGET_FILE:omp_load_probe>")
     add_dependencies(test_omp_script_load omp_load_probe)

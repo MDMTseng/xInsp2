@@ -7,6 +7,7 @@
 #include "xi_dynlib.hpp"   // HMODULE/LoadLibrary/GetProcAddress/FreeLibrary (win32 or dlopen shim)
 
 #include "xi_image_pool.hpp"
+#include "xi_seh.hpp"        // xi::install_seh_translator (handed to the OpenMP warmup)
 
 #include <cstdint>
 #include <cstdio>
@@ -175,9 +176,12 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
     // DLL_THREAD_ATTACH while the master waits for them at the join barrier).
     // Absent (non-OpenMP build / older DLL) = skip. Every script load (first
     // load, hot-reload swap, runner) funnels through here, so all are covered.
-    using OmpWarmupFn = void (*)(void);
+    // We hand it the HOST's translator installer: the pool workers outlive the
+    // script DLL (vcomp is pinned below), so their per-thread SEH translator must
+    // live in a module that is never unloaded.
+    using OmpWarmupFn = void (*)(void (*)(void));
     if (auto warm = reinterpret_cast<OmpWarmupFn>(GetProcAddress(h, "xi_script_omp_warmup")))
-        warm();
+        warm(&xi::install_seh_translator);
 #ifdef _WIN32
     // Pin the OpenMP runtime for the life of the process once any script has
     // pulled it in. The backend itself does not link vcomp, so the script DLL

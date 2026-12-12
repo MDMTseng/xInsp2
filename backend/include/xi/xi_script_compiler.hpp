@@ -436,9 +436,9 @@ inline void augment_var_redefinitions(std::vector<Diagnostic>& diags,
 // it is not converted to a catchable xi::seh_exception — it terminates the whole
 // backend — and pool images the region creates are tagged owner=0 and escape the
 // per-script leak sweep. The blessed xi::parallel_for / xi::async wrappers install
-// the translator + owner on every worker; nothing else guarantees it (the DLL-load
-// warmup in xi_script_support.hpp is a best-effort floor, not airtight for nested /
-// dynamic / grown teams). We can't simply drop /openmp to neutralize the raw form:
+// the translator + owner on every worker; nothing else guarantees it (the
+// script-load warmup — xi_script_omp_warmup, host-called after LoadLibrary — is a
+// best-effort floor, not airtight for nested / dynamic / grown teams). We can't simply drop /openmp to neutralize the raw form:
 // those same wrappers are header-only and expand `#pragma omp parallel` INTO the
 // script TU, so they REQUIRE /openmp to actually parallelize. The precise boundary
 // is therefore a scan of the AUTHOR's own source (never the xi headers, which carry

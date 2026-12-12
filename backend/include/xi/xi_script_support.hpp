@@ -75,10 +75,21 @@ inline int g_omp_cap_applied_ = apply_omp_thread_cap_();  // runs at DLL load
 // calls right after LoadLibraryExA returns (xi::script::load_script); an older
 // DLL without it simply skips the warmup. Same thread as the load, so the team is
 // sized by the cap applied above. Load-time only — zero per-frame cost.
-XI_SCRIPT_EXPORT void xi_script_omp_warmup() {
+//
+// The translator installed on the workers is the HOST's (`install`, passed by
+// load_script), not this DLL's inline xi::seh_translator: vcomp is pinned, so its
+// pool workers outlive this DLL, and a translator pointing into it would dangle
+// after unload (a later fault on that worker would call unmapped code). Only
+// pool workers are touched — thread 0 is the host's loading thread, which is not
+// the script's to configure. `install` == nullptr (not expected from the host)
+// falls back to this DLL's own translator.
+XI_SCRIPT_EXPORT void xi_script_omp_warmup(void (*install)(void)) {
     #pragma omp parallel
     {
-        xi::install_seh_translator();
+        if (omp_get_thread_num() != 0) {
+            if (install) install();
+            else         xi::install_seh_translator();
+        }
     }
 }
 #endif
