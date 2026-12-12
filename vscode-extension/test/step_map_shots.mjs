@@ -11,7 +11,9 @@
 // Also audits every status ink on screen: WCAG contrast against the composited
 // background must be ≥ 4.5:1 (D11). Failures are printed and fail the run.
 //
-//   node --experimental-strip-types test/step_map_shots.mjs [outDir] [--only=<state>]
+//   node --experimental-strip-types test/step_map_shots.mjs [outDir] [--only=<state>] [--lang=zh-TW|en]
+// --lang (D14) renders the panel in that UI language; a non-default language
+// names the files p2b_<state>_<theme>[_<width>]_<lang>.png.
 // Needs ui-components/node_modules (Playwright + its Chromium).
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -27,6 +29,8 @@ const REPO = path.resolve(EXT, '..');
 const args = process.argv.slice(2);
 const OUT = path.resolve(args.find((a) => !a.startsWith('--')) || path.join(REPO, 'docs', 'screenshots', 'step_map'));
 const ONLY = (args.find((a) => a.startsWith('--only=')) || '').slice(7);
+const LANG = (args.find((a) => a.startsWith('--lang=')) || '--lang=zh-TW').slice(7) === 'en' ? 'en' : 'zh-TW';
+const SUFFIX = LANG === 'zh-TW' ? '' : `_${LANG}`;
 mkdirSync(OUT, { recursive: true });
 const require = createRequire(path.join(REPO, 'ui-components', 'package.json'));
 const { chromium } = require('playwright');
@@ -57,10 +61,10 @@ export const THEMES = {
 };
 
 // ---- states: scenario + what the "host" and the "user" do -------------------
-const init = (s, extra = {}) => ({ type: 'init', file: s.scan.file, scan: s.scan, trace: s.trace || undefined, layout: s.layout || undefined, conn: 'live', ...extra });
+const init = (s, extra = {}) => ({ type: 'init', file: s.scan.file, scan: s.scan, trace: s.trace || undefined, layout: s.layout || undefined, conn: 'live', lang: LANG, ...extra });
 const STATES = {
-    'no-script':   { msgs: () => [{ type: 'init', file: '', scan: { v: 1, file: '', files: [], steps: [], scopes: [], items: [], uses: [], warnings: [] }, conn: 'idle' }] },
-    'no-markers':  { msgs: () => [{ type: 'init', file: 'inspect.cpp', scan: SC.fullScan({ steps: [] }), conn: 'live' }] },
+    'no-script':   { msgs: () => [{ type: 'init', file: '', scan: { v: 1, file: '', files: [], steps: [], scopes: [], items: [], uses: [], warnings: [] }, conn: 'idle', lang: LANG }] },
+    'no-markers':  { msgs: () => [{ type: 'init', file: 'inspect.cpp', scan: SC.fullScan({ steps: [] }), conn: 'live', lang: LANG }] },
     'overview':    { msgs: () => [init(SC.overview())] },
     'scanned':     { msgs: () => { const s = SC.sample(); return [init({ ...s, trace: null })]; } },
     'ok':          { msgs: () => [init(SC.sampleOk())] },
@@ -91,7 +95,7 @@ const SIZED = ['ng', 'big', 'replay'];
 function page(theme) {
     const th = THEMES[theme];
     const vars = Object.entries(th.vars).map(([k, v]) => `${k}:${v}`).join(';');
-    const html = renderStepMapHtml({ cspSource: 'http://shots.local', nonce: 'SHOT', cssUri: 'http://shots.local/panel.css', jsUri: 'http://shots.local/panel.js' });
+    const html = renderStepMapHtml({ cspSource: 'http://shots.local', nonce: 'SHOT', cssUri: 'http://shots.local/panel.css', jsUri: 'http://shots.local/panel.js', lang: LANG });
     const boot = `<script nonce="SHOT">window.__posted=[];window.acquireVsCodeApi=()=>({postMessage(m){window.__posted.push(m)},setState(){},getState(){return undefined}});
       document.documentElement.setAttribute('style', ${JSON.stringify(vars)});
       addEventListener('DOMContentLoaded',()=>document.body.classList.add(${JSON.stringify(th.cls)}));</script>`;
@@ -163,10 +167,10 @@ try {
     for (const theme of Object.keys(THEMES))
         for (const state of Object.keys(STATES)) {
             if (ONLY && state !== ONLY) continue;
-            await shot(state, theme, WIDTHS.default, `p2b_${state}_${theme}.png`);
+            await shot(state, theme, WIDTHS.default, `p2b_${state}_${theme}${SUFFIX}.png`);
             if (SIZED.includes(state)) {
-                await shot(state, theme, WIDTHS.narrow, `p2b_${state}_${theme}_narrow.png`);
-                await shot(state, theme, WIDTHS.wide, `p2b_${state}_${theme}_wide.png`);
+                await shot(state, theme, WIDTHS.narrow, `p2b_${state}_${theme}_narrow${SUFFIX}.png`);
+                await shot(state, theme, WIDTHS.wide, `p2b_${state}_${theme}_wide${SUFFIX}.png`);
             }
         }
 } finally { await browser.close(); }
@@ -176,6 +180,6 @@ for (const a of audits) {
     const flags = [a.bad.length ? `contrast<4.5 ×${a.bad.length}` : '', a.overflow ? 'PAGE-OVERFLOW' : '', a.errors.length ? `errors ×${a.errors.length}` : ''].filter(Boolean);
     if (flags.length) { fail++; console.log(`✗ ${a.file}: ${flags.join(', ')}`); for (const b of a.bad) console.log('    ', b); for (const e of a.errors) console.log('    ', e); }
 }
-writeFileSync(path.join(OUT, 'p2b_audit.json'), JSON.stringify(audits, null, 1));
+writeFileSync(path.join(OUT, `p2b_audit${SUFFIX}.json`), JSON.stringify(audits, null, 1));
 console.log(`${made.length} screenshots → ${OUT}; min contrast ${Math.min(...audits.map((a) => a.min))}; ${fail} with findings`);
 process.exitCode = fail ? 1 : 0;

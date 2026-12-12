@@ -129,7 +129,13 @@ export type ScanWarningCode =
     | 'check-no-code' | 'no-trace-run' | 'item-before-step' | 'each-form'
     | 'marker-in-loop' | 'unsupported-syntax' | 'unbalanced-braces';
 
-export interface ScanWarning { code: ScanWarningCode; file: string; line: number; msg: string; }
+export interface ScanWarning {
+    code: ScanWarningCode; file: string; line: number;
+    /** the text in the host's step map language when scanned */
+    msg: string;
+    /** ui-components/src/step-i18n.mjs key + args (D14): views re-render it with warningText(w, lang) */
+    key?: string; args?: Record<string, unknown>;
+}
 
 export interface ScanModel {
     v: 1;
@@ -167,13 +173,17 @@ export type HostToPanel =
         /** a scanned file changed since the last compile (as in `scan`) */
         stale: boolean;
         /** host.view.sel — a CodeLens click that opened the panel is not lost */
-        sel: string | null }
+        sel: string | null;
+        /** UI language (D14): `xinsp2.stepMap.language`, auto → VS Code's display language */
+        lang: 'zh-TW' | 'en' }
     | { type: 'scan'; file: string; scan: ScanModel; stale: boolean }
     | { type: 'trace'; trace: TraceWire; origin: 'live' | 'recorded'; label?: string }
     | { type: 'layout'; layout: LayoutV1 }
     | { type: 'select'; tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }
     | { type: 'conn'; conn: ConnState; note?: string }
     | { type: 'reset'; why: string }
+    /** D14: the UI language changed; the panel re-renders every string (user names untouched) */
+    | { type: 'lang'; lang: 'zh-TW' | 'en' }
     | { type: 'show'; runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string;
         /** `file:line` of the step site that produced it ("" if unknown): the runtime cannot tell `#n`,
          *  so a viewer drops an image whose site is not the node's */
@@ -190,4 +200,6 @@ export type PanelToHost =
     | { type: 'select'; tpl: string | null }
     | { type: 'playhead'; playhead: Playhead | null }
     /** D9 instance overview: open that instance's webUI (xinsp2.openInstanceUI) */
-    | { type: 'openInstance'; instance: string };
+    | { type: 'openInstance'; instance: string }
+    /** D14: answer to `init` / `lang`: the language the webview rendered + a few rendered labels (E2E probe) */
+    | { type: 'lang'; lang: 'zh-TW' | 'en'; probe: Record<string, string> };

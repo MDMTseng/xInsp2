@@ -12,6 +12,11 @@
 //   - the D9 overview for a script with no markers.
 // Screenshots (whole VS Code window: panel + CodeLens + gutter):
 //   docs/screenshots/step_map/live_<state>_<theme>.png  (STEP_MAP_SHOTS_DIR overrides)
+// Language (D14): STEP_MAP_LANG (zh-TW | en, from the launcher) sets
+// `xinsp2.stepMap.language`; panel + CodeLens texts are asserted in it and the
+// suite flips to the other language once (live switch). Dark + light shots are
+// also saved as i18n_<state>_<lang>_<theme>.png; the zh-TW run keeps the
+// live_* set (all three themes), the en run shoots dark + light only.
 
 const vscode = require('vscode');
 const path   = require('path');
@@ -19,6 +24,7 @@ const fs     = require('fs');
 const os     = require('os');
 const assert = require('assert');
 const { execSync } = require('child_process');
+const L = require('./step_map_lang.cjs');
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const REPO = path.resolve(__dirname, '..', '..', '..');
@@ -60,8 +66,16 @@ function resize(w, h) {
     ps(WIN + `[void][W]::ShowWindow($hwnd, 9); [void][W]::MoveWindow($hwnd, 20, 20, ${w}, ${h}, $true); Write-Host OK`);
 }
 const shotsTaken = [];
+/** live_<state>_<theme> → (zh-TW) itself + i18n_<state>_zh-TW_<theme>; (en) i18n_<state>_en_<theme> only. */
 async function shot(name) {
     if (!SHOOT) return;
+    const m = /^live_(.+)_(dark|light|hc)$/.exec(name);
+    const i18n = m && m[2] !== 'hc' ? `i18n_${m[1]}_${L.LANG}_${m[2]}` : null;
+    if (L.LANG === 'en') { if (i18n) await shotAs(i18n); return; }
+    await shotAs(name);
+    if (i18n && fs.existsSync(path.join(OUT, name + '.png'))) fs.copyFileSync(path.join(OUT, name + '.png'), path.join(OUT, i18n + '.png'));
+}
+async function shotAs(name) {
     await vscode.commands.executeCommand('notifications.clearAll');
     await sleep(700);
     fs.mkdirSync(OUT, { recursive: true });
@@ -125,10 +139,23 @@ async function run() {
     await waitFor(() => host.scan && host.scan.steps.length === 8, 20000, 'scan of the live script (8 steps)');
     console.log('  ✓ project open + compiled; scan:', host.scan.steps.map(s => s.tpl).join(', '));
 
+    // D14: the suite's language (the setting; the host applies it at once)
+    await L.setLang(L.LANG, host);
+    const T = await L.translator(L.LANG);
     await vscode.commands.executeCommand('xinsp2.openStepMap');
     await waitFor(async () => { const s = await hook(); return s.open && s.ready && s.out.includes('init'); }, 15000, 'panel ready → init');
     await waitFor(() => host.conn === 'live', 10000, 'xi.steps subscribed (conn live)');
-    console.log('  ✓ panel open, conn live');
+    await waitFor(async () => (await hook()).panelLang === L.LANG, 5000, 'webview rendered in ' + L.LANG);
+    { const s = await hook();
+      assert.strictEqual(s.probe.route, T('bar.route'));
+      assert.strictEqual(s.title, T('panel.title'));
+      assert.ok(vscode.window.tabGroups.all.flatMap(g => g.tabs).some(t => t.label === T('panel.title')), 'tab title in ' + L.LANG); }
+    console.log(`  ✓ panel open, conn live, UI in ${L.LANG} (${T('bar.route')} / ${T('panel.title')})`);
+    const lensTitles = async () => {
+        await sleep(300);
+        const ls = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', doc.uri);
+        return (ls || []).filter(l => l.command).map(l => l.command.title);
+    };
 
     const runMode = async (mode, { twice = true } = {}) => {
         await api.sendCmd('set_param', { name: 'mode', value: mode });
@@ -162,6 +189,13 @@ async function run() {
     console.log('  ✓ NG run:', r.wire.verdict.msg, '| subscribe', st.subscribe.join(' '), '| images', shows.length,
         shows.slice(-2).map(s => `${s.path}:${s.key} ${s.w}x${s.h} site ${s.site}`).join(', '));
     assert.ok(shows.every(s => s.runUid && s.site), 'images carry run_uid + site');
+
+    { // CodeLens in the suite's language (the NG run: a failing check and a step not run)
+      const titles = (await lensTitles()).join(' | ');
+      // (the focus stays where the OK run left it, spec §5.3: the NG shows in the scope lens)
+      for (const w of [T('lens.ran'), T('lens.notrun'), T('lens.ngCount', { n: 1 })])
+          assert.ok(titles.includes(w), `"${w}" in the ${L.LANG} lenses: ${titles}`);
+      console.log('  ✓ CodeLens in', L.LANG + ':', titles.split(' | ').slice(0, 3).join(' | ')); }
 
     r = await runMode(2);
     assert.strictEqual(r.wire.verdict.code, 1);
@@ -209,7 +243,8 @@ async function run() {
             await sleep(500); top(36);
         }],
     ];
-    const THEMES = [['dark', 'Default Dark Modern'], ['light', 'Default Light Modern'], ['hc', 'Default High Contrast']];
+    const THEMES = [['dark', 'Default Dark Modern'], ['light', 'Default Light Modern'], ['hc', 'Default High Contrast']]
+        .filter(([tn]) => L.LANG !== 'en' || tn !== 'hc');
     await toPanel('applyZoom', 0.8);          // the 75 % floor of the first fit, as a user would zoom out
     for (const [tn, theme] of THEMES) {
         await setTheme(theme);
@@ -227,6 +262,26 @@ async function run() {
         }
     }
     console.log('  ✓ stale follows host.stale (unsaved edit → stale, undo → fresh)');
+
+    // ---- D14: switch the language live, then back ---------------------------------
+    {
+        const O = await L.translator(L.other(L.LANG));
+        await runMode(1, { twice: false });
+        const before = (await lensTitles()).join(' | ');
+        await L.setLang(L.other(L.LANG), host);
+        await waitFor(async () => (await hook()).panelLang === L.other(L.LANG), 5000, 'panel re-rendered in the other language');
+        const s = await hook();
+        assert.strictEqual(s.probe.route, O('bar.route'));
+        assert.strictEqual(s.probe.verdict, O('verdict.ng', { code: -2 }));
+        assert.strictEqual(s.title, O('panel.title'));
+        await waitFor(async () => { const x = (await lensTitles()).join(' | '); return x.includes(O('lens.ran')) && x.includes(O('lens.ngCount', { n: 1 })); },
+            4000, 'CodeLens in the other language');
+        const after = (await lensTitles()).join(' | ');
+        assert.notStrictEqual(after, before);
+        console.log(`  ✓ live switch ${L.LANG} → ${L.other(L.LANG)}: panel (${s.probe.route}), tab (${s.title}), CodeLens re-rendered`);
+        await L.setLang(L.LANG, host);
+        await waitFor(async () => (await hook()).panelLang === L.LANG, 5000, 'panel back in the suite language');
+    }
 
     // ---- D9: a script with no markers -------------------------------------------
     await setTheme('Default Dark Modern');

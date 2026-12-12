@@ -16,6 +16,9 @@
 //   - `subscribe` → host.setShowChannels (expose `xi.show:<path>`), and the
 //     images that arrive → `show` messages.
 //   - `openInstance` (D9 overview node) → xinsp2.openInstanceUI.
+//   - the UI language (D14): `init.lang`, then `lang` on every change of
+//     `xinsp2.stepMap.language` (the tab title follows); the webview answers
+//     `lang` with what it rendered (E2E checks it).
 //
 // Owner: P2b.
 
@@ -25,6 +28,7 @@ import type { StepMapHost } from './stepMapHost';
 import type { HostToPanel, PanelToHost, ScanModel } from './stepMapContract';
 import { LayoutStore } from './stepMapLayout';
 import { renderStepMapHtml } from '../media/step-map/shell.mjs';
+import { t } from '../../ui-components/src/step-i18n.mjs';
 
 export { renderStepMapHtml };
 
@@ -37,7 +41,7 @@ class StepMapPanel {
     private readonly store: LayoutStore;
     private ready = false;
     /** for the test hook */
-    readonly log: { out: string[]; in: string[]; subscribe: string[] } = { out: [], in: [], subscribe: [] };
+    readonly log: { out: string[]; in: string[]; subscribe: string[]; lang?: string; probe?: Record<string, string> } = { out: [], in: [], subscribe: [] };
 
     static show(host: StepMapHost, context: VS.ExtensionContext): StepMapPanel {
         const vscode = vs();
@@ -45,7 +49,7 @@ class StepMapPanel {
             StepMapPanel.current.panel.reveal(StepMapPanel.current.panel.viewColumn ?? vscode.ViewColumn.Beside, true);
             return StepMapPanel.current;
         }
-        const panel = vscode.window.createWebviewPanel(STEP_MAP_VIEW_TYPE, 'Step Map',
+        const panel = vscode.window.createWebviewPanel(STEP_MAP_VIEW_TYPE, t(host.lang, 'panel.title'),
             { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
             { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: StepMapPanel.roots(context) });
         return new StepMapPanel(panel, host, context);
@@ -65,8 +69,10 @@ class StepMapPanel {
     private constructor(readonly panel: VS.WebviewPanel, private readonly host: StepMapHost, context: VS.ExtensionContext) {
         const vscode = vs();
         StepMapPanel.current = this;
+        panel.title = t(host.lang, 'panel.title');
         const w = panel.webview;
         w.html = renderStepMapHtml({
+            lang: host.lang,
             cspSource: w.cspSource,
             nonce: crypto.randomBytes(16).toString('base64').replace(/[^A-Za-z0-9]/g, ''),
             cssUri: w.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'media', 'step-map', 'panel.css')).toString(),
@@ -81,6 +87,11 @@ class StepMapPanel {
             host.onDidReset((why) => this.post({ type: 'reset', why })),
             host.onDidRequestSelect((r) => this.post({ type: 'select', tpl: r.tpl, reveal: r.reveal, from: r.from })),
             host.onDidShow((s) => this.post({ type: 'show', ...s })),
+            host.onDidChangeLang((lang) => {
+                this.panel.title = t(lang, 'panel.title');
+                this.post({ type: 'lang', lang });
+                if (host.note) this.post({ type: 'conn', conn: host.conn, note: host.note });
+            }),
             panel.onDidDispose(() => this.dispose()),
         );
         host.acquire('panel').catch(() => { /* conn message reports it */ });
@@ -110,7 +121,7 @@ class StepMapPanel {
         this.store.bind(this.scriptOf(scan));
         const layout = this.store.read();
         this.post({ type: 'init', file: scan.file || file, scan, trace: this.host.trace?.wire, layout, conn: this.host.conn,
-            stale: this.host.stale, sel: this.host.view.sel });
+            stale: this.host.stale, sel: this.host.view.sel, lang: this.host.lang });
         if (this.host.note) this.post({ type: 'conn', conn: this.host.conn, note: this.host.note });
     }
 
@@ -123,7 +134,7 @@ class StepMapPanel {
             case 'reveal': this.host.requestReveal(m.file, m.line, m.endLine, m.preserveFocus); break;
             case 'saveLayout':
                 try { this.store.write(m.text); }
-                catch (e: any) { vs().window.showWarningMessage(`Step map: could not write the layout file: ${e?.message || e}`); }
+                catch (e: any) { vs().window.showWarningMessage(t(this.host.lang, 'host.layoutWriteFailed', { err: e?.message || e })); }
                 break;
             case 'subscribe':
                 this.log.subscribe = m.channels.slice();
@@ -137,8 +148,9 @@ class StepMapPanel {
             case 'select': this.host.setView({ sel: m.tpl }, 'panel'); break;
             case 'playhead': this.host.setView({ playhead: m.playhead }, 'panel'); break;
             case 'openRecorded': case 'rerun':
-                vs().window.showInformationMessage('Step map: recorded runs and re-run come with the product path (P3).');
+                vs().window.showInformationMessage(t(this.host.lang, 'host.recordedLater'));
                 break;
+            case 'lang': this.log.lang = m.lang; this.log.probe = m.probe; break;
         }
     }
 
@@ -146,7 +158,8 @@ class StepMapPanel {
 
     testState() {
         return { open: true, ready: this.ready, stale: this.host.stale, out: this.log.out.slice(), in: this.log.in.slice(),
-            subscribe: this.log.subscribe.slice(), layoutFile: this.store.boundTo, shows: this.log.out.filter((t) => t === 'show').length };
+            subscribe: this.log.subscribe.slice(), layoutFile: this.store.boundTo, shows: this.log.out.filter((x) => x === 'show').length,
+            lang: this.host.lang, panelLang: this.log.lang, probe: this.log.probe, title: this.panel.title };
     }
 
     dispose(): void {

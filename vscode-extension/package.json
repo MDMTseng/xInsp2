@@ -395,6 +395,17 @@
           "type": "boolean",
           "default": true,
           "description": "Step map in the editor: a run-summary CodeLens above every XI_STEP / xi::each, gutter status marks and the selected-step bar. While a script with step markers is visible this subscribes to the step trace (xi.steps)."
+        },
+        "xinsp2.stepMap.language": {
+          "type": "string",
+          "enum": ["auto", "zh-TW", "en"],
+          "enumDescriptions": [
+            "Follow the VS Code display language (Chinese → Traditional Chinese, anything else → English)",
+            "Traditional Chinese (繁體中文)",
+            "English"
+          ],
+          "default": "auto",
+          "description": "Language of the step map UI: the Step Map panel, its CodeLens and hovers, and the step-scan warnings in the Problems panel. Changes apply at once. Step, scope and check names are shown as written."
         }
       }
     }

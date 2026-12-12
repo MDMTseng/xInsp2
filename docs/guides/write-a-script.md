@@ -365,7 +365,10 @@ per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 > the P0 header. The trace it sends, `xi.trace/1`, is frozen in
 > [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md) §2;
 > the design is [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md).
-> The VS Code panel that draws it is being rebuilt (P2).
+> The VS Code panel that draws it is being rebuilt (P2). Its UI language
+> (panel, CodeLens, step-scan warnings in Problems) is the setting
+> `xinsp2.stepMap.language` (`auto` follows VS Code: Chinese → 繁體中文, else
+> English); your step, scope and check names are always shown as written.
 
 Mark regions of the script as named **steps**, loops as **iteration scopes**, and
 attach values and pass/fail **checks** to the step that is running. Each run

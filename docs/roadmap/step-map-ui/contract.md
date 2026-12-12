@@ -317,9 +317,15 @@ interface ScanModel {
   scopes: { name; tpl; parent: string | null; file; line; endLine; parallel: boolean }[];
   items:  { step: string /* tpl or "<root>" */; kind: 'check' | 'show'; name; code?: number; file; line }[];
   uses:   { instance; step: string | null; file; line }[];
-  warnings: { code: ScanWarningCode; file; line; msg }[];
+  warnings: { code: ScanWarningCode; file; line; msg; key?; args? }[];
 }
 ```
+
+- **Warning text (D14):** `key` + `args` name the message in
+  `ui-components/src/step-i18n.mjs` (`args` may nest `{key, args}`); `msg` is
+  that text in the scanner's `opts.lang` (default zh-TW; the host passes its UI
+  language). Views render `warningText(w, lang)`, so a language switch never
+  needs a rescan. User names inside `args` are never translated.
 
 - **Lexer:** based on phase-1 `maskSource` (comments and string contents blanked),
   aware of parentheses and the preprocessor; `#if 0` regions are ignored.
@@ -388,13 +394,14 @@ Host → panel:
 
 | `type` | Payload | When |
 |---|---|---|
-| `init` | `{file, scan, trace?, layout?, conn, stale, sel}` | after `ready`; `stale` as in `scan`; `sel` = `host.view.sel` (a CodeLens click that opened the panel is not lost) |
+| `init` | `{file, scan, trace?, layout?, conn, stale, sel, lang}` | after `ready`; `stale` as in `scan`; `sel` = `host.view.sel` (a CodeLens click that opened the panel is not lost); `lang` = `zh-TW｜en` (D14) |
 | `scan` | `{file, scan, stale}` | edit (debounced 300 ms), save, recompile; `stale` = a scanned file changed since the last compile |
 | `trace` | `{trace: TraceWire, origin: live｜recorded, label?}` | new run (the panel coalesces to ≤ 10 Hz), recorded run opened; the panel decodes with `step-trace.mjs` |
 | `layout` | `{layout}` | sidecar changed outside the panel |
 | `select` | `{tpl｜null, reveal, from: codelens｜cursor}` | CodeLens click (`reveal` true: scroll the node into view) or editor cursor move (the host maps the line to a site through the scan, debounced 100 ms) |
 | `conn` | `{conn: idle｜live｜nosink｜stale, note?}` | connection / subscription state; `stale` keeps the map, dimmed |
 | `reset` | `{why}` | recompile, project switch, backend reconnect: drop trace state |
+| `lang` | `{lang: zh-TW｜en}` | `xinsp2.stepMap.language` changed (D14): re-word every string; a `conn` with the note in the new language follows |
 | `show` | `{runUid, seq, path, key, w, h, image, site}` | subscribed image arrived; `image` is a data URL; dropped unless `runUid` matches the shown trace, and (when `site` is set) unless `site` is the node's `siteKey` (§2.9 `#n`) |
 
 Panel → host:
@@ -411,6 +418,7 @@ Panel → host:
 | `select` | `{tpl｜null}` | `host.setView({sel})`: selection decoration |
 | `playhead` | `{playhead: {pos, path, tpl, siteKey}｜null}` | `host.setView({playhead})`: replay decoration + CodeLens; `null` leaves replay |
 | `openInstance` | `{instance}` | D9 overview node clicked: `xinsp2.openInstanceUI(instance)` opens that instance's webUI (Alt+click reveals its `xi::use` line instead) |
+| `lang` | `{lang, probe}` | answer to `init` / `lang` (D14): the language rendered + a few rendered labels; logged for the E2E (`xinsp2.stepMap.__test`) |
 
 Panel → host view messages are throttled to 10 Hz during playback. The
 `xi.steps` subscription is the host's (owner `vscode.stepMap`), acquired while any

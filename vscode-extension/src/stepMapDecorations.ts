@@ -24,7 +24,7 @@ import type { ScanStep } from './stepMapContract';
 import { registerLensSource } from './instanceCodeLens';
 import {
     LensContext, LensKind, StepState, resolveFocus, stepState, stepLensText, stepLensTooltip,
-    scopeLensText, stepAtLine, inFile,
+    scopeLensText, scopeLensTooltip, stepAtLine, inFile,
 } from './stepMapLens';
 
 export const SELECT_STEP_CMD = 'xinsp2.stepMap.selectStep';
@@ -128,6 +128,7 @@ export class StepMapEditor implements vscode.Disposable {
             host.onDidTrace(() => this.refreshSoon()),
             host.onDidChangeConn(() => this.refreshSoon()),
             host.onDidReset(() => { this.stale = false; this.compiled = this.host.scan; this.refreshSoon(); }),
+            host.onDidChangeLang(() => this.refreshNow()),     // D14: lenses re-render in the new language
             host.onDidChangeView(({ view }) => {
                 if (this.revealed && view.sel) this.revealed = undefined;
                 this.refreshSoon();
@@ -181,14 +182,15 @@ export class StepMapEditor implements vscode.Disposable {
         const { steps, scopes } = inFile(ctx.scan, this.host.rel(doc.uri.fsPath));
         if (!steps.length && !scopes.length) return [];
         const focus = resolveFocus(ctx);
+        const lang = this.host.lang;
         const out: vscode.CodeLens[] = [];
         const at = (line: number) => new vscode.Range(line - 1, 0, line - 1, 0);
         for (const sc of scopes) {
             if (sc.line > doc.lineCount) continue;
             const first = ctx.scan.steps.find(s => s.scope === sc.tpl || s.scope?.startsWith(sc.tpl + '/'));
             out.push(new vscode.CodeLens(at(sc.line), {
-                title: scopeLensText(ctx, sc, focus),
-                tooltip: `迴圈 ${sc.tpl}（L${sc.line}–${sc.endLine}）— 點擊在步驟圖中顯示`,
+                title: scopeLensText(ctx, sc, focus, lang),
+                tooltip: scopeLensTooltip(sc, lang),
                 command: first ? SELECT_STEP_CMD : '',
                 arguments: first ? [first.tpl, true] : [],
             }));
@@ -197,7 +199,7 @@ export class StepMapEditor implements vscode.Disposable {
             if (s.line > doc.lineCount) continue;
             const st = stepState(ctx, s, focus);
             out.push(new vscode.CodeLens(at(s.line), {
-                title: stepLensText(st), tooltip: stepLensTooltip(s, st),
+                title: stepLensText(st, lang), tooltip: stepLensTooltip(s, st, lang),
                 command: SELECT_STEP_CMD, arguments: [s.tpl, true],
             }));
         }

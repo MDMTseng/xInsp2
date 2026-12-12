@@ -28,7 +28,7 @@ export interface StepModel {
     seq: SeqEntry[]; byPath: Map<string, SeqEntry>; inst: Map<string, SeqEntry[]>;
     iters: Map<string, number[]>; iterInfo: Map<string, { s: StepStatus; label: string | null }>;
     firstOrd: Map<string, number>; edges: Edge[]; unknown: string[]; moved: Set<string>;
-    missState: 'notrun' | 'unknown' | 'stale' | 'idle'; missWhy?: string;
+    missState: 'notrun' | 'unknown' | 'stale' | 'idle'; missWhy?: string; missWhyKey?: string;
     verdict: VerdictInfo; focusScopes: FocusScope[]; scopeOfTpl: Map<string, FocusScope>;
 }
 export type Focus = Record<string, number | null>;
@@ -39,13 +39,13 @@ export const STATUS_TEXT: Record<string, string>;
 export const STATUS_GLYPH: Record<string, string>;
 export const PAD: number; export const HEAD: number; export const NODE_W: number;
 export function fmt(v: unknown): string;
-export function ruleText(op: string, lim: unknown, ok: boolean): string;
-export function shortFail(c: { op: string; lim?: unknown; v: unknown }): string;
+export function ruleText(op: string, lim: unknown, ok: boolean, lang?: string): string;
+export function shortFail(c: { op: string; lim?: unknown; v: unknown }, lang?: string): string;
 export function ms(us: number): string;
 export function focusLabel(chain: ChainItem[]): string;
 export function normalizeScan(scan: any): NScan;
-export function buildModel(scan: any, trace: DecodedTrace | null, opts?: { stale?: boolean }): StepModel;
-export function verdictInfo(trace: DecodedTrace | null): VerdictInfo;
+export function buildModel(scan: any, trace: DecodedTrace | null, opts?: { stale?: boolean; lang?: string }): StepModel;
+export function verdictInfo(trace: DecodedTrace | null, lang?: string): VerdictInfo;
 export function itersOf(M: StepModel, parentPrefix: string, scopeTpl: string): number[];
 export function iterStatus(M: StepModel, prefix: string): StepStatus | null;
 export function iterLabel(M: StepModel, prefix: string): string | null;

@@ -230,12 +230,45 @@ the code pane: VS Code's editor is the code view.
 | Layout sidecar | `src/stepMapLayout.ts` | `<script stem>.layout.json` next to the script: read on `init` and on a script change, written on `saveLayout` (re-canonicalised, atomic tmp + rename), and watched; an external change (git checkout, hand edit) is sent as `layout`, the host's own write is ignored. |
 | Webview | `media/step-map/shell.mjs` (HTML + CSP), `panel.css`, `panel.mjs` | bundled by `esbuild.mjs` into `out/step-map/panel.js` (run `npm run build`). |
 | Model | `ui-components/src/step-model.mjs` | pure, shared with the HMI later: joins trace → scan by site, the sequence, iterations, focus, grids, chips, edges, replay navigation, the clamped time bar, auto layout and the layout formatter. |
+| Strings | `ui-components/src/step-i18n.mjs` | every step-map UI string, one table per locale (zh-TW, en); see [UI language](#ui-language-d14) below. |
+
+#### UI language (D14)
+
+Every step-map string — the panel (shell + webview), CodeLens and its
+tooltips, the Problems-panel scan warnings, the host's messages and the
+`<xi-step-map>` / HMI steps card — comes from **one table per locale** in
+`ui-components/src/step-i18n.mjs` (`t(lang, key, args)`); no view hard-codes
+text. Users' step, scope, check and instance names are arguments and are never
+translated.
+
+- **Setting.** `xinsp2.stepMap.language`: `auto` (default) | `zh-TW` | `en`.
+  `auto` follows `vscode.env.language`: `zh-*` → zh-TW, anything else → en
+  (`resolveLang`). A change applies at once: `StepMapHost.setLang` re-emits the
+  Problems warnings, then `onDidChangeLang` makes the panel re-render (host →
+  webview `lang` message; the tab title follows) and the CodeLens refresh.
+- **Panel.** `init` carries `lang`; `shell.mjs` marks each static string with
+  its key (`data-i18n`, `data-i18n-title`, `data-i18n-aria`), so `panel.mjs`
+  re-words the shell without reloading; dynamic text goes through `T(key)`.
+  The webview answers `init` / `lang` with a `lang` message (what it rendered,
+  for the E2E). The connection note is kept as a key and rendered per language.
+- **Scan warnings** carry `key` + `args` next to `msg` (`msg` = the host's
+  language at scan time), so any view re-renders them (`warningText(w, lang)`).
+- **Adding a string:** add the key to both tables (same `{placeholders}`), use
+  it through `t` / `T`. `ui-components/test/step-i18n.mjs` fails when a key is
+  missing from either locale, when the placeholders differ, when code uses a key
+  neither table has, or when Chinese text appears in the UI code itself.
+- **Wording.** zh-TW keeps the designer's mockup wording; en is short, sentence
+  case, VS Code style. English labels are longer than Chinese ones: the replay
+  bar's hint was shortened (`{n} steps · press → to replay`) so it does not
+  truncate at 720 px; check `step_map_shots.mjs --lang=en` (narrow widths) after
+  adding a label.
 
 Behaviour worth knowing when you change it:
 
 - **Not run vs unknown.** A scanned step with no trace entry shows `本次未執行`
-  only when the trace is complete. A crashed, truncated or `summary` trace makes
-  it `未知`; a stale scan makes it `掃描過期` (decision D7).
+  (en: `Not run`) only when the trace is complete. A crashed, truncated or
+  `summary` trace makes it `未知` (`Unknown`); a stale scan makes it `掃描過期`
+  (`Outdated`) (decision D7).
 - **Status is never colour alone.** Each status has a per-theme fill and ink
   token in `panel.css` (dark, light, high contrast), a glyph (✓ ✗ ! • ○ – ? ≈)
   and a word; NG and error cells and bars are hatched. Text inks are checked
@@ -265,7 +298,10 @@ Behaviour worth knowing when you change it:
 ### Editor side (`stepMapDecorations.ts` + `stepMapLens.ts`)
 
 What the editor shows for a script with `XI_STEP` markers (spec §6), on by
-default, off with the setting `xinsp2.stepMap.codeLens`:
+default, off with the setting `xinsp2.stepMap.codeLens`. The texts below are
+zh-TW; with `xinsp2.stepMap.language` = en the same lenses read
+`◉ 0.65 ms · NG (寬度) · slot[1] › part[1]`, `○ Not run`,
+`↻ part ×2 (under slot[1]) · NG: 1` and so on (`lens.*` in `step-i18n.mjs`):
 
 | Element | What |
 |---|---|
@@ -291,7 +327,10 @@ the step lenses share one provider. The pure half (`stepMapLens.ts`: texts,
 focus, line → step, the D9 `instanceOverview(scan)` node list and
 `useBadges(scan)` for the panel) is unit-tested by
 `test/step_map_editor.test.mjs`; `test/e2e/step_map_editor.cjs` covers the live
-editor and writes `docs/screenshots/step_map/editor_*.png`.
+editor and writes `docs/screenshots/step_map/editor_*.png`. The three step-map
+E2E launchers (`runStepMap{Panel,Editor,Live}.mjs`) run their suite once per
+language (`STEP_MAP_LANG=zh-TW|en` picks one); each run asserts the texts through
+`step-i18n.mjs` and flips the setting once to prove the live switch.
 
 **Pipeline Graph → instance overview (D9).** The old Pipeline Graph
 (`xinsp2.openPipelineGraph`) and its dataflow capture are gone. A script with no

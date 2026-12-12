@@ -10,6 +10,7 @@
 
 import type * as vscodeT from 'vscode';
 import type { ScanModel, ScanWarning } from './stepMapContract';
+import { warningText, DEFAULT_LANG } from '../../ui-components/src/step-i18n.mjs';
 
 export const STEP_DIAG_COLLECTION = 'xinsp2.steps';
 export const STEP_DIAG_SOURCE = 'xInsp2 step map';
@@ -41,8 +42,9 @@ export class StepMapDiagnostics {
         this.coll = vs.languages.createDiagnosticCollection(STEP_DIAG_COLLECTION);
     }
 
-    /** Replace every step-scan diagnostic with the warnings of `scan` (undefined clears). */
-    update(scan: ScanModel | undefined, abs: (file: string) => string): void {
+    /** Replace every step-scan diagnostic with the warnings of `scan` (undefined clears),
+     *  worded in `lang` (D14: a language switch re-emits them). */
+    update(scan: ScanModel | undefined, abs: (file: string) => string, lang: string = DEFAULT_LANG): void {
         const by = warningsByFile(scan, abs);
         for (const f of this.files) if (!by.has(f)) this.coll.delete(this.vs.Uri.file(f));
         this.count = 0;
@@ -50,7 +52,7 @@ export class StepMapDiagnostics {
             this.coll.set(this.vs.Uri.file(f), ws.map((w) => {
                 const line = Math.max(0, w.line - 1);
                 const d = new this.vs.Diagnostic(new this.vs.Range(line, 0, line, Number.MAX_SAFE_INTEGER),
-                    w.msg, this.vs.DiagnosticSeverity.Warning);
+                    warningText(w, lang), this.vs.DiagnosticSeverity.Warning);
                 d.source = STEP_DIAG_SOURCE;
                 d.code = w.code;
                 return d;

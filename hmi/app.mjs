@@ -120,6 +120,9 @@ function renderCard(card) {
   const el = document.createElement(C ? `xi-card-${card.type}` : "div");
   if (!C) { el.textContent = `unknown card: ${card.type}`; el.style.cssText = "background:#3a1e1e;color:#f88;padding:8px;border-radius:6px"; }
   el.binding = card.bind || {}; el.config = card.config || {};
+  // ?lang=zh-TW|en: the UI language of cards that have one (the steps card's
+  // <xi-step-map>, D14); without it they follow navigator.language.
+  if (qs.get("lang")) el.setAttribute("lang", qs.get("lang"));
   // A card with a `client` property (the `steps` card) reads its own expose
   // channel through the shared client (it opens no WS of its own).
   if (C && "client" in el) el.client = client;

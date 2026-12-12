@@ -34,7 +34,13 @@ export interface ScanItem {
     step: string; kind: 'check' | 'show'; name: string; code?: number; file: string; line: number;
 }
 export interface ScanUse { instance: string; step: string | null; file: string; line: number; }
-export interface ScanWarning { code: ScanWarningCode; file: string; line: number; msg: string; }
+export interface ScanWarning {
+    code: ScanWarningCode; file: string; line: number;
+    /** the text in the scan's language (scanSources opts.lang, default zh-TW) */
+    msg: string;
+    /** step-i18n.mjs key + args: re-render in another language with warningText(w, lang) */
+    key?: string; args?: Record<string, unknown>;
+}
 
 export interface ScanModel {
     v: 1; file: string; files: string[];
@@ -42,7 +48,7 @@ export interface ScanModel {
 }
 
 export const RESERVED_CHARS: string;
-export function scanSources(sources: { file: string; text: string }[]): ScanModel;
+export function scanSources(sources: { file: string; text: string }[], opts?: { lang?: string }): ScanModel;
 export function scanIncludes(text: string): { target: string; angled: boolean }[];
 export function maskSource(text: string): {
     code: string;

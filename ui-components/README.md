@@ -21,6 +21,7 @@ src/
   step-map.mjs       pure Step Map model: decode an xi.steps frame, fold traces, code order (flat)
   xex1.mjs           the expose plugin's XEX1 decoder, verbatim copy of toolbox/expose/ui/index.html's (drift-tested); the VS Code extension imports it too
   step-map.mjs       the Step Map model, shared by <xi-step-map> and the VS Code Step Map panel (types: step-map.d.mts)
+  step-i18n.mjs      the Step Map's UI strings, one table per locale (zh-TW, en): panel, CodeLens, scan warnings, <xi-step-map>, steps card
   dashboard/         the HMI dashboard, importable (one source, used by hmi/ + external apps)
     cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats;
                      steps — hosts <xi-step-map>, handed the dashboard's client)
@@ -231,8 +232,16 @@ map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, 
   (`src/step-map.mjs`) is the same one the VS Code panel imports.
 - **Click.** A node click emits `xi-step-select` `{path, file, line}` (bubbles,
   composed). A web page has no editor; the host decides what a click means.
-- **HMI.** Card type `steps` (`{ "card": { "type": "steps", "config": { "title", "sink"? } } }`)
+- **Language.** Attribute `lang` = `zh-TW` | `en` (any BCP-47 tag: `zh-*` →
+  zh-TW, else en); default `navigator.language`. Changing it re-renders at once.
+  Strings come from `src/step-i18n.mjs` (shared with the VS Code panel and
+  CodeLens); step names are shown as written. `el.locale` reads the resolved
+  locale.
+- **HMI.** Card type `steps` (`{ "card": { "type": "steps", "config": { "title", "sink"?, "lang"? } } }`)
   wraps the element; `mountDashboard` and `hmi/app.mjs` hand it their client.
+  `config.lang` (or the card's own `lang` attribute; the HMI sets it from
+  `?lang=`) goes to the element; the default title (`Steps` / `步驟`) follows it,
+  a configured `title` is shown as written.
 
 ## Import the whole HMI dashboard — `mountDashboard`
 

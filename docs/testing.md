@@ -324,6 +324,18 @@ high contrast → `docs/screenshots/step_map/live_<state>_<theme>.png`
 `HMI_SHOTS_DIR=<dir> npx playwright test e2e/hmi.spec.mjs` in `ui-components/`
 writes `live_hmi_{dark,hc}.png` (the HMI is dark-only).
 
+**Step map UI language (D14).** `runStepMapPanel.mjs`, `runStepMapEditor.mjs`,
+`runStepMapLive.mjs` and `hmi.spec.mjs` run once per language (zh-TW, then en;
+`STEP_MAP_LANG=zh-TW|en` or `HMI_LANG` picks one). Each run sets
+`xinsp2.stepMap.language` (the HMI: `?lang=`), asserts the panel, CodeLens and
+Problems texts through `ui-components/src/step-i18n.mjs`, and flips the setting
+once to prove the live switch. Their dark + light shots are also saved as
+`docs/screenshots/step_map/i18n_<state>_<lang>_<theme>.png` (editor:
+`i18n_editor-<state>_…`, HMI: `i18n_hmi_<lang>_{dark,hc}.png`); the en runs shoot
+dark + light only. `test/step_map_shots.mjs --lang=en` renders the panel states
+in English (`p2b_*_en.png`) for an overflow check. `ui-components/test/step-i18n.mjs`
+(in `npm test`) fails on a key missing from either locale.
+
 **Step map screenshots** (`test/step_map_shots.mjs`, not an E2E): the real
 webview bundle in Chromium (Playwright from `ui-components/node_modules`) with
 VS Code theme variables, fed host messages for 22 states (empty, no markers,

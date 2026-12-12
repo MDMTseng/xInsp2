@@ -21,11 +21,11 @@
 // Status precedence wherever statuses merge: error > ng > ok > ran.
 //
 
+import { t, statusWords, DEFAULT_LANG } from "./step-i18n.mjs";
+
 export const STATUS_RANK = { ran: 1, ok: 2, ng: 3, error: 4 };
-export const STATUS_TEXT = {
-  ok: "OK", ng: "NG", ran: "已執行", error: "錯誤", notrun: "本次未執行", none: "此輪無",
-  unknown: "未知", stale: "掃描過期", idle: "尚無執行", future: "尚未到達",
-};
+/** Status words in the default locale; views use statusWords(lang) (step-i18n.mjs, D14). */
+export const STATUS_TEXT = statusWords(DEFAULT_LANG);
 /** One glyph per status, so status is never shown by colour alone (D11). */
 export const STATUS_GLYPH = {
   ok: "✓", ng: "✗", error: "!", ran: "•", notrun: "○", none: "–", unknown: "?", stale: "≈", idle: "·", future: "·",
@@ -48,7 +48,7 @@ export function fmt(v) {
 
 /** The rule as text: `ok` true → the rule that passes (`∈ [5.80, 6.20]`),
  *  false → the violated form (`∉ [5.80, 6.20]`). contract §2.4. */
-export function ruleText(op, lim, ok) {
+export function ruleText(op, lim, ok, lang = DEFAULT_LANG) {
   switch (op) {
     case "le": return `${ok ? "≤" : ">"} ${fmt(lim)}`;
     case "ge": return `${ok ? "≥" : "<"} ${fmt(lim)}`;
@@ -56,15 +56,15 @@ export function ruleText(op, lim, ok) {
     case "gt": return `${ok ? ">" : "≤"} ${fmt(lim)}`;
     case "eq": return `${ok ? "=" : "≠"} ${fmt(lim)}`;
     case "in_range": return Array.isArray(lim) ? `${ok ? "∈" : "∉"} [${fmt(lim[0])}, ${fmt(lim[1])}]` : ok ? "∈" : "∉";
-    default: return ok ? "成立" : "不成立";
+    default: return t(lang, ok ? "rule.holds" : "rule.fails");
   }
 }
 
 /** Node rows keep only the violated bound (spec §3.1). */
-export function shortFail(c) {
+export function shortFail(c, lang = DEFAULT_LANG) {
   if (c.op === "in_range" && Array.isArray(c.lim) && typeof c.v === "number")
     return c.v > c.lim[1] ? `> ${fmt(c.lim[1])}` : `< ${fmt(c.lim[0])}`;
-  return ruleText(c.op, c.lim, false);
+  return ruleText(c.op, c.lim, false, lang);
 }
 
 export const ms = (us) => `${((us || 0) / 1000).toFixed(2)} ms`;
@@ -110,7 +110,7 @@ export function normalizeScan(scan) {
 /**
  * @param scan    ScanModel (raw or normalizeScan'd)
  * @param trace   DecodedTrace | null
- * @param opts    { stale?: boolean }  — the scan is stale (a scanned file changed since the last compile)
+ * @param opts    { stale?: boolean, lang?: string }  — stale: a scanned file changed since the last compile; lang: verdict / why texts (step-i18n.mjs, default zh-TW)
  */
 export function buildModel(scan, trace, opts = {}) {
   const SC = scan && scan.byTpl ? scan : normalizeScan(scan);
@@ -118,7 +118,7 @@ export function buildModel(scan, trace, opts = {}) {
     scan: SC, trace: trace || null, scanStale: !!opts.stale,
     seq: [], byPath: new Map(), inst: new Map(), iters: new Map(), iterInfo: new Map(),
     firstOrd: new Map(), edges: [], unknown: [], moved: new Set(), missState: "idle",
-    verdict: verdictInfo(trace), focusScopes: [], scopeOfTpl: new Map(),
+    verdict: verdictInfo(trace, opts.lang), focusScopes: [], scopeOfTpl: new Map(),
   };
   // Focusable scopes: scan scopes + runtime scopes (parents first).
   const addScope = (tpl, name, parent) => {
@@ -212,10 +212,11 @@ export function buildModel(scan, trace, opts = {}) {
     : trace.crashed ? "unknown"
     : (trace.trunc && (trace.trunc.steps || 0) > 0) ? "unknown"
     : trace.level === "summary" ? "unknown" : "notrun";
-  M.missWhy = M.scanStale ? "掃描已過期：程式在上次編譯後改過"
-    : trace.crashed ? "執行中止：之後的步驟沒有紀錄"
-    : M.missState === "unknown" && trace.level === "summary" ? "摘要紀錄：只含 NG / 錯誤步驟"
-    : M.missState === "unknown" ? "執行紀錄被截斷" : "";
+  M.missWhyKey = M.scanStale ? "why.stale"
+    : trace.crashed ? "why.crashed"
+    : M.missState === "unknown" && trace.level === "summary" ? "why.summary"
+    : M.missState === "unknown" ? "why.trunc" : "";
+  M.missWhy = M.missWhyKey ? t(opts.lang || DEFAULT_LANG, M.missWhyKey) : "";
 
   M.edges = buildEdges(M);
   return M;
@@ -230,19 +231,20 @@ function finishScopes(M) {
 
 /** Verdict summary for the toolbar. kind: ok | ng | amber | crashed | none | idle.
  *  amber = D13 `check_failed_but_ok`: the script wrote OK while a check failed. */
-export function verdictInfo(trace) {
-  if (!trace) return { kind: "idle", text: "尚無執行紀錄", code: null, msg: "" };
+export function verdictInfo(trace, lang = DEFAULT_LANG) {
+  const T = (k, a) => t(lang, k, a);
+  if (!trace) return { kind: "idle", text: T("verdict.idle"), code: null, msg: "" };
   const v = trace.verdict;
   if (trace.crashed || !v) {
-    if (trace.crashed) return { kind: "crashed", text: "執行中止（例外）", code: null, msg: "腳本丟出例外；這次沒有判定" };
-    return { kind: "none", text: "無判定", code: null, msg: "" };
+    if (trace.crashed) return { kind: "crashed", text: T("verdict.crashed"), code: null, msg: T("verdict.crashedMsg") };
+    return { kind: "none", text: T("verdict.none"), code: null, msg: "" };
   }
   const failed = (trace.checks || []).some((c) => !c.ok);
   if (v.code > 0 && failed && v.src === "script")
-    return { kind: "amber", text: "check 失敗但判定 OK", code: v.code, msg: v.msg, src: v.src };
-  if (v.src === "none") return { kind: "none", text: "無判定", code: v.code, msg: v.msg, src: v.src };
-  if (v.code > 0) return { kind: "ok", text: "OK", code: v.code, msg: v.msg, src: v.src };
-  return { kind: "ng", text: `NG ${v.code}`, code: v.code, msg: v.msg, src: v.src };
+    return { kind: "amber", text: T("verdict.amber"), code: v.code, msg: v.msg, src: v.src };
+  if (v.src === "none") return { kind: "none", text: T("verdict.none"), code: v.code, msg: v.msg, src: v.src };
+  if (v.code > 0) return { kind: "ok", text: T("verdict.ok"), code: v.code, msg: v.msg, src: v.src };
+  return { kind: "ng", text: T("verdict.ng", { code: v.code }), code: v.code, msg: v.msg, src: v.src };
 }
 
 // ---------------------------------------------------------------------------

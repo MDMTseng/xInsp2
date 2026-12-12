@@ -208,3 +208,45 @@ test('D9 fallback: no markers → instance overview nodes', async () => {
     const ov = [...p.w.document.querySelectorAll('#nodes .ov .nm')].map((n) => n.textContent);
     assert.deepEqual(ov, ['cam0', 'locator', 'caliper', 'ocr', 'comm']);
 });
+
+test('D14: init.lang=en renders English; a `lang` message re-words everything live; names untouched; ack posted', async () => {
+    const p = boot();
+    const d = p.w.document, $ = (s) => d.querySelector(s);
+    await p.send(init(SC.sample(), { lang: 'en' }));
+    await tick(150);
+    assert.equal($('#btnRoute').textContent, 'Route');
+    assert.equal($('#exit').textContent, 'Exit');
+    assert.equal($('[data-nav="next"]').getAttribute('aria-label'), 'Next step');
+    assert.equal(d.documentElement.lang, 'en');
+    assert.match($('#bar .vd').textContent, /NG -2/);
+    const ng = $('.node[data-tpl="slot/part/判定零件"]');
+    assert.match(ng.getAttribute('aria-label'), /^判定零件, NG, [\d.]+ ms, slot\[1\]\/part\[1\]\/判定零件, line \d+$/);
+    assert.match($('.node[data-tpl="補光重拍"] .sub').textContent, /^Not run$/);
+    assert.match($('#details').textContent, /Values \(slot\[1\] › part\[1\]\)/);
+    // the UI chrome carries no Chinese (user names, notes and verdict messages are data and stay as written)
+    const chrome = [...d.querySelectorAll('#bar button, #bar .muted, #replay .ctl, #details h4, #details th, #details button, #banner b, #mapctl, .node .sub .ink')]
+        .map((e) => e.textContent).join(' | ').replace(/slot\[\d\]|part\[\d\]/g, '');
+    assert.doesNotMatch(chrome, /[一-鿿]/, chrome);
+    let ack = p.of('lang').at(-1);
+    assert.deepEqual([ack.lang, ack.probe.route, ack.probe.exit], ['en', 'Route', 'Exit']);
+    // live switch
+    await p.send({ type: 'lang', lang: 'zh-TW' });
+    assert.equal($('#btnRoute').textContent, '執行路徑');
+    assert.equal($('#exit').textContent, '結束重播');
+    assert.equal($('[data-nav="next"]').getAttribute('aria-label'), '下一步');
+    assert.equal(d.documentElement.lang, 'zh-Hant');
+    assert.match($('.node[data-tpl="補光重拍"] .sub').textContent, /^本次未執行$/);
+    assert.equal($('.node[data-tpl="slot/part/判定零件"] .nm').textContent, '判定零件');
+    ack = p.of('lang').at(-1);
+    assert.deepEqual([ack.lang, ack.probe.route], ['zh-TW', '執行路徑']);
+    // banners + scan warnings follow too (warnings re-render from key + args)
+    const q = boot();
+    const st = SC.stale();
+    st.scan.warnings = [{ code: 'marker-in-loop', file: 'inspect.cpp', line: 12, key: 'scan.markerInLoop', args: { name: '量測' }, msg: 'x' }];
+    await q.send(init(st, { lang: 'en' }));
+    await q.send({ type: 'scan', file: st.scan.file, scan: st.scan, stale: true });
+    assert.match(q.w.document.querySelector('#banner').textContent, /Scan outdated/);
+    assert.match(q.w.document.querySelector('#banner').textContent, /L12 Step “量測” is in a plain loop/);
+    await q.send({ type: 'lang', lang: 'zh-TW' });
+    assert.match(q.w.document.querySelector('#banner').textContent, /掃描已過期.*L12 步驟「量測」在一般迴圈裡/s);
+});

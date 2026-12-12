@@ -23,6 +23,8 @@ import * as path from 'path';
 import { collectStepSources, SourceText, StaleTracker } from './stepMapSources';
 import { StepMapDiagnostics } from './stepMapDiagnostics';
 import { scanSources } from '../../ui-components/src/step-scan.mjs';
+import { t, resolveLang } from '../../ui-components/src/step-i18n.mjs';
+import type { Lang } from '../../ui-components/src/step-i18n.mjs';
 import { rawTraceFromFrame, decodeTrace, showFromFrame, showDataUrl, STEPS_CHANNEL } from '../../ui-components/src/step-trace.mjs';
 import type { DecodedTrace } from '../../ui-components/src/step-trace.mjs';
 import type { ScanModel, TraceWire, ConnState, Focus, Playhead } from './stepMapContract';
@@ -43,6 +45,12 @@ export interface StepView { sel: string | null; focus: Focus; playhead: Playhead
 /** A step image that arrived on a subscribed `xi.show:<path>` channel (contract §2.6, §4 `show`). */
 export interface StepShow { runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string; site: string; }
 
+/** Setting `xinsp2.stepMap.language` (auto | zh-TW | en) → the step map's UI language (D14):
+ *  auto follows VS Code's display language, zh-* → zh-TW, anything else → en. */
+export function stepMapLang(): Lang {
+    return resolveLang(vscode.workspace.getConfiguration('xinsp2.stepMap').get<string>('language', 'auto'), vscode.env.language);
+}
+
 export class StepMapHost implements vscode.Disposable {
     static readonly SINK = 'expose';
     static readonly OWNER = 'vscode.stepMap';
@@ -56,6 +64,8 @@ export class StepMapHost implements vscode.Disposable {
     /** Latest live trace, raw (what the panel receives) and decoded (for CodeLens). */
     trace: { wire: TraceWire; decoded: DecodedTrace } | undefined;
     view: StepView = { sel: null, focus: {}, playhead: null };
+    /** UI language of every step map view (D14); changes fire onDidChangeLang. */
+    lang: Lang = stepMapLang();
 
     private session = StepMapHost.newSession();
     private viewers = new Set<string>();
@@ -70,6 +80,7 @@ export class StepMapHost implements vscode.Disposable {
     private readonly _onSelectRequest = new vscode.EventEmitter<{ tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }>();
     private readonly _onRevealRequest = new vscode.EventEmitter<{ file: string; line: number; endLine: number; preserveFocus: boolean }>();
     private readonly _onShow = new vscode.EventEmitter<StepShow>();
+    private readonly _onLang = new vscode.EventEmitter<Lang>();
     /** `xi.show:<path>` channels the backend currently has for us (owner OWNER, this session). */
     private showSubs = new Set<string>();
     private showWanted: string[] = [];
@@ -89,6 +100,9 @@ export class StepMapHost implements vscode.Disposable {
     readonly onDidRequestReveal = this._onRevealRequest.event;
     /** A subscribed step image arrived (JPEG preview, as a data URL). */
     readonly onDidShow = this._onShow.event;
+    /** `xinsp2.stepMap.language` changed: the panel re-renders, CodeLens refreshes
+     *  (diagnostics are already re-emitted in the new language when this fires). */
+    readonly onDidChangeLang = this._onLang.event;
 
     constructor(private readonly deps: StepMapHostDeps) {}
 
@@ -121,9 +135,9 @@ export class StepMapHost implements vscode.Disposable {
                 cmd: { command: 'subscribe', channels: [STEPS_CHANNEL], owner: StepMapHost.OWNER, session: this.session } });
             if (!this.deps.isConnected()) return;
             this.setConn(r?.ok ? 'live' : 'nosink',
-                r?.ok ? undefined : `No “${StepMapHost.SINK}” instance answered (${r?.error || 'error'}).`);
+                r?.ok ? undefined : { key: 'host.noSink', args: { sink: StepMapHost.SINK, err: r?.error || 'error' } });
         } catch (e: any) {
-            this.setConn('nosink', `subscribe failed: ${e?.message || e}`);
+            this.setConn('nosink', { key: 'host.subscribeFailed', args: { err: e?.message || e } });
         }
     }
     /** Replace the `xi.show:<path>` image subscriptions (the panel's `subscribe`
@@ -148,9 +162,10 @@ export class StepMapHost implements vscode.Disposable {
         await send('unsubscribe', drop);
         await send('subscribe', add);
     }
-    private connNote: string | undefined;
-    get note(): string | undefined { return this.connNote; }
-    private setConn(c: ConnState, note?: string) {
+    /** Why the subscription failed, as an i18n message (rendered in the current language). */
+    private connNote: { key: string; args?: Record<string, unknown> } | undefined;
+    get note(): string | undefined { return this.connNote && t(this.lang, this.connNote.key, this.connNote.args); }
+    private setConn(c: ConnState, note?: { key: string; args?: Record<string, unknown> }) {
         this.conn = c; this.connNote = note;
         this._onConn.fire(c);
     }
@@ -197,9 +212,9 @@ export class StepMapHost implements vscode.Disposable {
     rescan(): ScanModel {
         const raw = this.sources();
         const src = raw.map(s => ({ file: this.rel(s.file), text: s.text }));
-        this.scan = scanSources(src) as unknown as ScanModel;
+        this.scan = scanSources(src, { lang: this.lang }) as unknown as ScanModel;
         this.stale = this.staleTracker.isStale(raw, f => this.isDirty(f));
-        this.diagnostics.update(this.scan, f => this.abs(f));
+        this.diagnostics.update(this.scan, f => this.abs(f), this.lang);
         this._onScan.fire(this.scan);
         return this.scan;
     }
@@ -280,9 +295,21 @@ export class StepMapHost implements vscode.Disposable {
         this.subs.push(
             vscode.workspace.onDidChangeTextDocument((e) => { if (this.isScanned(e.document.uri.fsPath)) this.scheduleScan(); }),
             vscode.workspace.onDidSaveTextDocument((d) => { if (this.isScanned(d.uri.fsPath)) this.rescan(); }),
+            vscode.workspace.onDidChangeConfiguration((e) => {
+                if (e.affectsConfiguration('xinsp2.stepMap.language')) this.setLang(stepMapLang());
+            }),
         );
         registerStepMapPanel(this, context);
         registerStepMapEditor(this, context);
+    }
+
+    /** Switch the UI language live (D14): Problems warnings are re-emitted, then
+     *  onDidChangeLang tells the panel (re-render) and the editor (CodeLens refresh). */
+    setLang(lang: Lang): void {
+        if (lang === this.lang) return;
+        this.lang = lang;
+        this.diagnostics.update(this.scan, f => this.abs(f), lang);
+        this._onLang.fire(lang);
     }
 
     dispose(): void {
@@ -290,7 +317,7 @@ export class StepMapHost implements vscode.Disposable {
         clearTimeout(this.showTimer);
         this.diagnostics.dispose();
         for (const d of this.subs) d.dispose();
-        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest, this._onShow]) e.dispose();
+        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest, this._onShow, this._onLang]) e.dispose();
     }
 }
 

@@ -15,6 +15,12 @@
 //   5. Focus / replay playhead / crash / stale states.
 // Screenshots: docs/screenshots/step_map/editor_<state>_<theme>_<width>.png
 // (STEP_MAP_SHOTS_DIR overrides), Dark Modern / Light Modern / High Contrast.
+// Language (D14): the launcher writes `xinsp2.stepMap.language` = STEP_MAP_LANG
+// into the workspace settings; every lens text is asserted through the shared
+// table, and the suite flips the language once (CodeLens + Problems re-emitted).
+// The en run shoots i18n_editor-<state>_en_<theme>.png (dark + light, 1400 px);
+// the zh-TW run keeps the editor_* set and copies its 1400 px dark + light
+// shots to i18n_editor-<state>_zh-TW_<theme>.png.
 
 const vscode = require('vscode');
 const path   = require('path');
@@ -23,6 +29,7 @@ const os     = require('os');
 const assert = require('assert');
 const { execSync } = require('child_process');
 const { pathToFileURL } = require('url');
+const L = require('./step_map_lang.cjs');
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const REPO = path.resolve(__dirname, '..', '..', '..');
@@ -66,6 +73,13 @@ function resize(w, h) {
 let shots = 0;
 async function shot(name) {
     if (!SHOOT) return;
+    const m = /^editor_(.+)_(dark|light|hc)_1400$/.exec(name);
+    const i18n = m && m[2] !== 'hc' ? `i18n_editor-${m[1]}_${L.LANG}_${m[2]}` : null;
+    if (L.LANG === 'en') { if (i18n) await shotAs(i18n); return; }
+    await shotAs(name);
+    if (i18n && fs.existsSync(path.join(OUT, name + '.png'))) fs.copyFileSync(path.join(OUT, name + '.png'), path.join(OUT, i18n + '.png'));
+}
+async function shotAs(name) {
     await vscode.commands.executeCommand('notifications.clearAll');
     await sleep(600);
     fs.mkdirSync(OUT, { recursive: true });
@@ -107,6 +121,9 @@ async function run() {
     const host = api && api.stepMapHost && api.stepMapHost();
     assert.ok(host, '__test__.stepMapHost() must return the host');
     const { decodeTrace } = await import(pathToFileURL(path.join(REPO, 'ui-components', 'src', 'step-trace.mjs')).href);
+    // D14: the workspace setting picked the language before activation
+    assert.strictEqual(host.lang, L.LANG, 'host.lang from xinsp2.stepMap.language');
+    const T = await L.translator(L.LANG), E = L.reEsc;
 
     const ws = vscode.workspace.workspaceFolders[0].uri.fsPath;
     const SCRIPT = path.join(ws, 'inspect.cpp');
@@ -174,17 +191,17 @@ async function run() {
 
     // ---- 1. lenses without a trace ------------------------------------------------
     let by = await lenses();
-    for (const s of scan.steps) assert.match(lensAt(by, s.line), /◌ 步驟 · 尚無執行結果/, 'idle lens at L' + s.line);
+    for (const s of scan.steps) assert.match(lensAt(by, s.line), new RegExp(E(T('lens.idle'))), 'idle lens at L' + s.line);
     assert.match(lensAt(by, 19), /↻ slot/, 'scope lens at the slot each');
     console.log('  ✓ idle lenses on all', scan.steps.length, 'markers + scopes');
 
     // ---- 2. NG trace: default focus = verdict chain --------------------------------
     feed(readTrace('template-sample'));
     by = await lenses();
-    assert.match(lensAt(by, 33), /◉ [\d.]+ ms · NG（寬度） · slot\[1\] › part\[1\]/);
-    assert.match(lensAt(by, 15), /○ 本次未執行/);
-    assert.match(lensAt(by, 28), /↻ part ×2（slot\[1\] 之下）· NG：1/);
-    assert.match(lensAt(by, 10), /◉ [\d.]+ ms · 已執行$/);
+    assert.match(lensAt(by, 33), new RegExp(String.raw`◉ [\d.]+ ms · ${E(T('lens.ngFailed', { check: '寬度' }))} · slot\[1\] › part\[1\]`));
+    assert.match(lensAt(by, 15), new RegExp(E(T('lens.notrun'))));
+    assert.ok(lensAt(by, 28).includes(`↻ part ×2${T('lens.under', { where: 'slot[1]' })}${T('lens.underGap')}· ${T('lens.ngCount', { n: 1 })}`), lensAt(by, 28));
+    assert.match(lensAt(by, 10), new RegExp(String.raw`◉ [\d.]+ ms · ${E(T('lens.ran'))}$`));
     console.log('  ✓ NG trace lenses:', lensAt(by, 33));
 
     // ---- 3. CodeLens click → select (reveal) -------------------------------------
@@ -212,8 +229,9 @@ async function run() {
     console.log('  ✓ reveal handled');
 
     // ---- states × themes × widths -------------------------------------------------
-    const THEMES = [['dark', 'Default Dark Modern'], ['light', 'Default Light Modern'], ['hc', 'Default High Contrast']];
-    const WIDTHS = [[1400, 1000], [960, 1000]];
+    const THEMES = [['dark', 'Default Dark Modern'], ['light', 'Default Light Modern'], ['hc', 'Default High Contrast']]
+        .filter(([tn]) => L.LANG !== 'en' || tn !== 'hc');
+    const WIDTHS = [[1400, 1000], [960, 1000]].filter(([w]) => L.LANG !== 'en' || w === 1400);
     const setTheme = (t) => vscode.workspace.getConfiguration('workbench').update('colorTheme', t, vscode.ConfigurationTarget.Global);
     const ng = readTrace('template-sample');
     const states = [
@@ -239,15 +257,33 @@ async function run() {
         by = await lenses();
         if (name === 'replay') {
             assert.match(lensAt(by, 29), /^▶ /, 'replay current lens on 量測');
-            assert.match(lensAt(by, 41), /◌ 重播：尚未執行到此/, 'future lens on 回報');
+            assert.ok(lensAt(by, 41).includes(T('lens.future')), 'future lens on 回報');
         }
-        if (name === 'crash') assert.match(lensAt(by, 29), /例外 · slot\[0\] › part\[0\]/);
+        if (name === 'crash') assert.ok(lensAt(by, 29).includes(`${T('lens.error')} · slot[0] › part[0]`), lensAt(by, 29));
         if (name === 'stale') {
-            assert.match(lensAt(by, 16), /~ 程式已修改/, 'stale lens on the moved 補光重拍');
+            assert.ok(lensAt(by, 16).includes(T('lens.stale')), 'stale lens on the moved 補光重拍');
             await vscode.commands.executeCommand('undo'); await sleep(600);
         }
     }
     console.log('  ✓ replay / crash / stale lenses');
+
+    // ---- D14: flip the language live — CodeLens + Problems re-emitted ----------------
+    {
+        resetTrace(); feed(ng);
+        await ed.edit(b => b.insert(new vscode.Position(12, 0), '  XI_STEP(not_a_literal);' + String.fromCharCode(10)));
+        const diag = () => vscode.languages.getDiagnostics(doc.uri).filter(d => d.source === 'xInsp2 step map' && d.code === 'name-not-literal');
+        await waitFor(() => diag().length === 1, 3000, 'name-not-literal warning in Problems');
+        assert.strictEqual(diag()[0].message, T('scan.notLiteral', { what: 'XI_STEP' }));
+        const O = await L.translator(L.other(L.LANG));
+        const WS = vscode.ConfigurationTarget.Workspace;      // the launcher's workspace setting wins over user settings
+        await L.setLang(L.other(L.LANG), host, 5000, WS);
+        await waitFor(() => diag().length === 1 && diag()[0].message === O('scan.notLiteral', { what: 'XI_STEP' }), 3000, 'Problems re-emitted in the other language');
+        by = await lenses();
+        assert.ok(lensAt(by, 16).includes(O('lens.notrun')) || lensAt(by, 16).includes(O('lens.stale')), 'lens in the other language: ' + lensAt(by, 16));
+        console.log(`  ✓ live switch ${L.LANG} → ${L.other(L.LANG)}: Problems "${diag()[0].message}", lens "${lensAt(by, 16)}"`);
+        await vscode.commands.executeCommand('undo'); await sleep(600);
+        await L.setLang(L.LANG, host, 5000, WS);
+    }
 
     for (const [tn, theme] of THEMES) {
         await setTheme(theme);

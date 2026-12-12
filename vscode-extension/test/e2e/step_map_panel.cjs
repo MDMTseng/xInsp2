@@ -11,7 +11,10 @@
 //      `layout`.
 //   4. `focus` / `select` / `playhead` from the panel land in host.view (what
 //      CodeLens and decorations read, D8); closing the panel clears the playhead.
-//   Screenshots: screenshot/step_map_panel_*.png (dark, light, high contrast).
+//   5. D14 language: STEP_MAP_LANG (from the launcher) → `xinsp2.stepMap.language`;
+//      the tab title and the webview's rendered labels (its `lang` answer) are in
+//      that language, and a setting change re-renders the open panel live.
+//   Screenshots: screenshot/step_map_panel_*_<lang>.png (dark, light, high contrast).
 // The webview itself cannot be driven from the extension host, so the panel's
 // messages are injected through the hidden `xinsp2.stepMap.__test` command; the
 // webview side of the protocol is tested in test/step_map_panel.test.mjs.
@@ -21,6 +24,7 @@ const path   = require('path');
 const fs     = require('fs');
 const assert = require('assert');
 const { sleep, makeShooter, clearOldShots } = require('./journey_helpers.cjs');
+const L = require('./step_map_lang.cjs');
 
 const REPO    = path.resolve(__dirname, '..', '..', '..');
 const PROJECT = path.join(REPO, 'qa', 'qa_steps');
@@ -35,7 +39,8 @@ async function waitFor(pred, ms, what) {
     throw new Error('timed out waiting for ' + what);
 }
 const hook = (m) => vscode.commands.executeCommand('xinsp2.stepMap.__test', m);
-const tab = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => t.label === 'Step Map');
+const TITLES = ['Step Map', '步驟地圖'];      // panel.title in en / zh-TW
+const tab = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => TITLES.includes(t.label));
 
 async function run() {
     console.log('\n=== STEP MAP PANEL E2E (P2b) ===\n');
@@ -43,7 +48,10 @@ async function run() {
     if (!ext.isActive) await ext.activate();
     const api = ext.exports && ext.exports.__test__;
     assert.ok(await api.waitConnected(30000), 'backend must connect');
-    clearOldShots(screenshotDir, 'step_map_panel');
+    if (L.LANG === 'zh-TW') clearOldShots(screenshotDir, 'step_map_panel');
+    const host = api.stepMapHost();
+    await L.setLang(L.LANG, host);
+    const T = await L.translator(L.LANG), O = await L.translator(L.other(L.LANG));
     try { fs.unlinkSync(LAYOUT); } catch { /* none */ }
     const setTheme = (t) => vscode.workspace.getConfiguration('workbench').update('colorTheme', t, vscode.ConfigurationTarget.Global);
     await setTheme('Default Dark Modern');
@@ -59,10 +67,18 @@ async function run() {
     let st = await hook();
     assert.ok(st.layoutFile && st.layoutFile.toLowerCase() === SCRIPT.toLowerCase(), 'layout bound to the script: ' + st.layoutFile);
     console.log('  ✓ panel open; ready → init; layout bound to', path.basename(st.layoutFile));
+    // 1b) D14: rendered in the setting's language
+    await waitFor(async () => (await hook()).panelLang === L.LANG, 5000, 'webview answered lang ' + L.LANG);
+    st = await hook();
+    assert.strictEqual(tab().label, T('panel.title'), 'tab title');
+    assert.strictEqual(st.probe.route, T('bar.route'));
+    assert.strictEqual(st.probe.exit, T('shell.exit'));
+    assert.strictEqual(st.probe.title, T('panel.title'));
+    console.log(`  ✓ ${L.LANG}: tab "${tab().label}", toolbar "${st.probe.route}", replay "${st.probe.exit}"`);
     // the command is idempotent: a second call reveals the same panel
     await vscode.commands.executeCommand('xinsp2.openStepMap');
     await sleep(300);
-    assert.strictEqual(vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.label === 'Step Map').length, 1, 'one panel');
+    assert.strictEqual(vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => TITLES.includes(t.label)).length, 1, 'one panel');
 
     // 2) reveal without stealing focus
     await hook({ type: 'reveal', file: 'inspect.cpp', line: 55, endLine: 59, preserveFocus: true });
@@ -98,9 +114,21 @@ async function run() {
         await setTheme(theme);
         await sleep(1200);
         await vscode.commands.executeCommand('notifications.clearAll');
-        shoot(label);
+        shoot(`${label}_${L.LANG}`);
     }
     await setTheme('Default Dark Modern');
+
+    // 5) D14: the setting switches the open panel live, and back
+    await L.setLang(L.other(L.LANG), host);
+    await waitFor(async () => (await hook()).panelLang === L.other(L.LANG), 5000, 'webview re-rendered in the other language');
+    st = await hook();
+    assert.strictEqual(st.probe.route, O('bar.route'));
+    assert.strictEqual(st.probe.exit, O('shell.exit'));
+    assert.strictEqual(tab().label, O('panel.title'), 'tab title follows');
+    console.log(`  ✓ live switch → ${L.other(L.LANG)}: tab "${tab().label}", toolbar "${st.probe.route}"`);
+    await L.setLang(L.LANG, host);
+    await waitFor(async () => (await hook()).panelLang === L.LANG, 5000, 'back to ' + L.LANG);
+    assert.strictEqual(tab().label, T('panel.title'));
 
     // close → playhead cleared, hook reports closed
     await vscode.window.tabGroups.close(tab());

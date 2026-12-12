@@ -33,6 +33,8 @@
 // Owner: P2a.
 //
 
+import { t, DEFAULT_LANG } from "./step-i18n.mjs";
+
 /** Characters a step, scope or check name must not contain (contract §1). */
 export const RESERVED_CHARS = "/[]#:~|";
 const RESERVED_RE = /[/[\]#:~|]/;
@@ -204,7 +206,7 @@ function preprocess(code, literals, starts) {
         const f = stack.pop();
         const live = f.deltas.filter((x) => !Number.isNaN(x));
         if (live.length > 1 && live.some((x) => x !== live[0]))
-          warnings.push({ code: "unbalanced-braces", line: f.line, msg: "#if 的各分支大括號數不同；掃描只依第一個分支" });
+          warnings.push({ code: "unbalanced-braces", line: f.line, key: "scan.ifBraces" });
         if (stack.length && !Number.isNaN(live[0] ?? 0)) {
           const p = stack.at(-1); p.deltas[p.deltas.length - 1] += live[0] ?? 0;
         }
@@ -402,23 +404,32 @@ function lambdaBody(T, match, a, b) {
   return -1;
 }
 
+/** What is wrong with a name, as a nested i18n message (step-i18n.mjs), or null. */
 const nameProblem = (name) => {
-  if (!name.trim()) return "名稱是空的";
-  if (RESERVED_RE.test(name)) return `名稱含保留字元（${RESERVED_CHARS.split("").join(" ")}）`;
-  if (name !== name.trim()) return "名稱前後有空白";
-  if (name.normalize("NFC") !== name) return "名稱不是 NFC 正規化";
+  if (!name.trim()) return { key: "scan.name.empty" };
+  if (RESERVED_RE.test(name)) return { key: "scan.name.reserved", args: { chars: RESERVED_CHARS.split("").join(" ") } };
+  if (name !== name.trim()) return { key: "scan.name.spaces" };
+  if (name.normalize("NFC") !== name) return { key: "scan.name.nfc" };
   return null;
 };
 
 /**
  * Scan one script (entry + #include closure) → ScanModel (contract §3).
+ * Each warning carries `key` + `args` (step-i18n.mjs) so a view can re-render
+ * it in another language, and `msg`: that text in `opts.lang` (default zh-TW).
  * @param {{file: string, text: string}[]} sources
+ * @param {{lang?: string}} [opts]
  * @returns {import('./step-scan.d.mts').ScanModel}
  */
-export function scanSources(sources) {
+export function scanSources(sources, opts = {}) {
+  const lang = opts.lang || DEFAULT_LANG;
   const files = sources.map((s) => s.file);
   const warnings = [];
-  const warn = (code, file, line, msg) => warnings.push({ code, file, line, msg });
+  const warn = (code, file, line, key, args) => {
+    const w = { code, file, line, key, msg: t(lang, key, args) };
+    if (args) w.args = args;
+    warnings.push(w);
+  };
   const steps = [], scopes = [], items = [], uses = [];
   let hasTraceRun = false;
   const parsed = [];
@@ -429,12 +440,12 @@ export function scanSources(sources) {
     const lineOf = (off) => lineAt(starts, off);
     const { code: masked, literals } = maskSource(text);
     const pp = preprocess(masked, literals, starts);
-    for (const w of pp.warnings) warn(w.code, file, w.line, w.msg);
+    for (const w of pp.warnings) warn(w.code, file, w.line, w.key, w.args);
     const T = tokenize(pp.code, literals);
     for (const t of T) t.line = lineOf(t.off);
     const S = structure(T);
-    for (const i of S.extra) warn("unbalanced-braces", file, T[i].line, "多出的 }");
-    for (const i of S.unclosed) warn("unbalanced-braces", file, T[i].line, "這個 { 沒有對應的 }");
+    for (const i of S.extra) warn("unbalanced-braces", file, T[i].line, "scan.extraBrace");
+    for (const i of S.unclosed) warn("unbalanced-braces", file, T[i].line, "scan.unclosedBrace");
     const B = S.blocks;
     const kw = B.map((b) => headerKw(T, S, b));
     const isAlt = (off) => pp.altRanges.some(([a, b]) => off >= a && off < b);
@@ -464,11 +475,11 @@ export function scanSources(sources) {
       if (t.k !== "id") continue;
       const v = t.v;
       if (v === "XI_TRACE_RUN" || v === "XI_STEP_RUN") { hasTraceRun = true; traceRunBlocks.add(funcBody(t.blk)); continue; }
-      if (pp.macros.has(v)) { warn("unsupported-syntax", file, t.line, `巨集 ${v} 產生的步驟標記掃描不到，地圖上不會有這個節點`); continue; }
+      if (pp.macros.has(v)) { warn("unsupported-syntax", file, t.line, "scan.macro", { name: v }); continue; }
       const call = T[i + 1]?.v === "(";
       if (!call) continue;
       if (pp.usingXi && !prevIsMember(i) && (v === "each" || v === "each_parallel" || v === "step")) {
-        warn("unsupported-syntax", file, t.line, `請寫成 xi::${v}(…)；不加 xi:: 的呼叫掃描不到`);
+        warn("unsupported-syntax", file, t.line, "scan.noPrefix", { fn: v });
         continue;
       }
       if (prevIsMember(i)) continue;
@@ -477,8 +488,9 @@ export function scanSources(sources) {
       const arg0 = A.args[0] ? literalArg(T, A.args[0][0], A.args[0][1]) : { err: "not-literal" };
       const alt = isAlt(t.off);
       const litProblem = (what) => {
-        if (arg0.err === "prefix") warn("name-not-literal", file, t.line, `${what} 名稱不能用 ${arg0.prefix}"…"（C++20 的 ${arg0.prefix === "u8" ? "char8_t" : "寬字元"} 字串不能編譯），請用一般 "…"`);
-        else warn("name-not-literal", file, t.line, `${what} 的名稱必須是字串常值`);
+        if (arg0.err === "prefix") warn("name-not-literal", file, t.line, "scan.prefixLiteral",
+          { what, prefix: arg0.prefix, kind: arg0.prefix === "u8" ? "char8_t" : { key: "scan.wide" } });
+        else warn("name-not-literal", file, t.line, "scan.notLiteral", { what });
       };
       if (v === "XI_STEP" || v === "xi::step") {
         if (arg0.err) { litProblem(v); continue; }
@@ -509,9 +521,7 @@ export function scanSources(sources) {
           startTok = t.stmt;
         }
         if (body < 0) {
-          warn("each-form", file, t.line, parallel
-            ? "xi::each_parallel 的第三個參數要直接寫 lambda（[…](…) { … }）；這裡不會產生範圍"
-            : "xi::each 只能寫成 for (… : xi::each(\"名稱\", …)) { … }；這裡不會產生範圍");
+          warn("each-form", file, t.line, parallel ? "scan.eachParallelForm" : "scan.eachForm");
           continue;
         }
         if (arg0.err) { litProblem(v); continue; }
@@ -542,7 +552,7 @@ export function scanSources(sources) {
             }
           }
           if (code !== undefined) it.code = code;
-          if (!declared) warn("check-no-code", file, t.line, `xi::check 沒有 .code（NG 代碼預設為 1）`);
+          if (!declared) warn("check-no-code", file, t.line, "scan.checkNoCode");
         }
         fileItems.push(it);
         continue;
@@ -603,7 +613,7 @@ export function scanSources(sources) {
       st.arm = -1;                        // the case / default label this marker follows in its block
       for (const li of S.labels) if (T[li].blk === st.blk && li < st.tok && li > st.arm) st.arm = li;
       st.loop = loop;
-      if (loop) warn("marker-in-loop", file, st.line, `步驟「${st.name}」在一般迴圈裡：同一輪會重複執行（路徑加 ~k）。要分輪請用 xi::each`);
+      if (loop) warn("marker-in-loop", file, st.line, "scan.markerInLoop", { name: st.name });
     }
 
     // ---- items: the step whose range holds the call, else the step before it ------
@@ -620,7 +630,7 @@ export function scanSources(sources) {
       }
       it.st = st;
       if (!st && traceRunBlocks.has(funcBody(it.blk)))
-        warn("item-before-step", file, it.line, `第一個步驟之前的 xi::${it.kind}（歸到 <root>）`);
+        warn("item-before-step", file, it.line, "scan.itemBeforeStep", { kind: it.kind });
     }
     for (const u of fileUses) u.st = stepFor(u);
     parsed.push({ fileSteps, fileItems, fileUses });
@@ -630,26 +640,26 @@ export function scanSources(sources) {
   // ---- names: reserved characters, #n per site (contract §1) -----------------------
   for (const sc of scopes) {
     const p = nameProblem(sc.name);
-    if (p) warn("name-chars", sc.file, sc.line, `範圍「${sc.name}」${p}`);
+    if (p) warn("name-chars", sc.file, sc.line, "scan.nameScope", { name: sc.name, problem: p });
   }
   const seenScope = new Map();
   for (const sc of [...scopes].sort(siteOrder)) {
-    if (seenScope.has(sc.tpl)) warn("duplicate-scope", sc.file, sc.line, `同一層有兩個同名的範圍「${sc.name}」（${seenScope.get(sc.tpl)}），執行時路徑會相同`);
+    if (seenScope.has(sc.tpl)) warn("duplicate-scope", sc.file, sc.line, "scan.dupScope", { name: sc.name, at: seenScope.get(sc.tpl) });
     else seenScope.set(sc.tpl, `${sc.file}:${sc.line}`);
   }
   const siteSeen = new Map();
   for (const st of steps) {
     const key = `${st.file}:${st.line}`;
-    if (siteSeen.has(key)) warn("unsupported-syntax", st.file, st.line, `「${siteSeen.get(key)}」和「${st.name}」在同一行：執行紀錄以「檔案:行」對應步驟，請分成兩行`);
+    if (siteSeen.has(key)) warn("unsupported-syntax", st.file, st.line, "scan.sameLine", { a: siteSeen.get(key), b: st.name });
     else siteSeen.set(key, st.name);
   }
   for (const st of steps) {
     const p = nameProblem(st.name);
-    if (p) warn("name-chars", st.file, st.line, `步驟「${st.name}」${p}`);
+    if (p) warn("name-chars", st.file, st.line, "scan.nameStep", { name: st.name, problem: p });
   }
   for (const it of items) if (it.kind === "check" && it.name !== null) {
     const p = nameProblem(it.name);
-    if (p) warn("name-chars", it.file, it.line, `檢查「${it.name}」${p}`);
+    if (p) warn("name-chars", it.file, it.line, "scan.nameCheck", { name: it.name, problem: p });
   }
   const groups = new Map();
   for (const st of [...steps].sort(siteOrder)) {
@@ -659,7 +669,7 @@ export function scanSources(sources) {
     st.base = st.name;
     if (n >= 2) {
       st.dupOf = n;
-      warn("duplicate-name", st.file, st.line, `同一範圍內步驟名稱重複「${st.base}」→ ${st.base}#${n}`);
+      warn("duplicate-name", st.file, st.line, "scan.dupName", { name: st.base, n });
     }
   }
   for (const st of steps) {
@@ -668,7 +678,7 @@ export function scanSources(sources) {
     st.tpl = (st.scope ? st.scope.tpl + "/" : "") + name;
   }
   if (!hasTraceRun && steps.length)
-    warn("no-trace-run", steps[0].file, steps[0].line, "有步驟標記但沒有 XI_TRACE_RUN()：不會產生執行紀錄，也不會自動判定");
+    warn("no-trace-run", steps[0].file, steps[0].line, "scan.noTraceRun");
 
   // `block` (branch steps only): one id per C++ block a marker sits in (an
   // unbraced `if (x) XI_STEP("a");` body is its own block, and so is each

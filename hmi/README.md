@@ -52,7 +52,9 @@ and decodes those frames itself. Green = step ran ok, red = the NG verdict's ste
 or an exception, grey = not run in the latest run (glyphs ✓ ✕ – as well). In the
 demo an in-band frame runs `pass` and skips `diagnose`; an
 out-of-band frame does the reverse. A node click emits `xi-step-select`
-`{path,file,line}`; the HMI does nothing with it. Details:
+`{path,file,line}`; the HMI does nothing with it. The card's language follows
+`?lang=zh-TW|en` on the HMI URL, else the browser's language (`zh-*` →
+繁體中文, else English); the `title` from `dashboard.json` is shown as written. Details:
 [`../ui-components/README.md`](../ui-components/README.md#step-map--xi-step-map).
 
 The cards, layout engine, and `XiClient` now live in the shared

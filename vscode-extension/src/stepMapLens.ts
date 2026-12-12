@@ -11,6 +11,7 @@
 
 import type { ScanModel, ScanStep, ScanScope, Focus, Playhead } from './stepMapContract';
 import type { DecodedTrace, DStep, StepStatus } from '../../ui-components/src/step-trace.mjs';
+import { t, DEFAULT_LANG } from '../../ui-components/src/step-i18n.mjs';
 
 /** What one step shows in the editor. Status words follow spec §3.2. */
 export type LensKind =
@@ -231,44 +232,50 @@ export function fmtMs(us: number): string {
     return ms < 10 ? `${ms.toFixed(2)} ms` : ms < 100 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`;
 }
 
-const WORD: Record<StepStatus, string> = { ok: 'OK', ng: 'NG', ran: '已執行', error: '例外' };
-
-/** The CodeLens title above an XI_STEP (spec §6); never colour-only. */
-export function stepLensText(st: StepState): string {
+/** The CodeLens title above an XI_STEP (spec §6); never colour-only. Texts:
+ *  ui-components/src/step-i18n.mjs `lens.*` (D14); `lang` defaults to zh-TW. */
+export function stepLensText(st: StepState, lang: string = DEFAULT_LANG): string {
+    const T = (k: string, a?: Record<string, unknown>) => t(lang, k, a);
     const at = st.where ? ` · ${st.where}` : '';
     switch (st.kind) {
-        case 'idle':    return '◌ 步驟 · 尚無執行結果';
-        case 'notrun':  return '○ 本次未執行';
-        case 'unknown': return st.why === 'crashed' ? '? 未知 · 執行在例外處中斷' : '? 未知 · 追蹤已截斷';
-        case 'stale':   return '~ 程式已修改 · 重新編譯後更新';
-        case 'none':    return st.future ? `◌ 重播：此輪無${st.where ? `（${st.where}）` : ''}` : `– 此輪無（${st.where}）`;
+        case 'idle':    return T('lens.idle');
+        case 'notrun':  return T('lens.notrun');
+        case 'unknown': return T(st.why === 'crashed' ? 'lens.unknownCrashed' : 'lens.unknownTrunc');
+        case 'stale':   return T('lens.stale');
+        case 'none':    return st.future ? T('lens.noneFuture') + (st.where ? T('lens.where', { where: st.where }) : '')
+                                         : T('lens.none') + T('lens.where', { where: st.where });
     }
-    if (st.future) return `◌ 重播：尚未執行到此${at}`;
+    if (st.future) return T('lens.future') + at;
     const n = st.entries.length > 1 ? ` ×${st.entries.length}` : '';
-    const word = st.kind === 'ng' && st.failed ? `NG（${st.failed}）` : WORD[st.kind];
-    return `${st.current ? '▶' : '◉'} ${fmtMs(st.us)}${n} · ${word}${at}${st.stale ? ' · ~ 已修改' : ''}`;
+    const word = st.kind === 'ng' && st.failed ? T('lens.ngFailed', { check: st.failed }) : T(`lens.${st.kind}`);
+    return `${st.current ? '▶' : '◉'} ${fmtMs(st.us)}${n} · ${word}${at}${st.stale ? T('lens.staleTail') : ''}`;
 }
 
 /** Tooltip: full path + what clicking does. */
-export function stepLensTooltip(step: ScanStep, st: StepState): string {
+export function stepLensTooltip(step: ScanStep, st: StepState, lang: string = DEFAULT_LANG): string {
     const e = st.entries[st.entries.length - 1];
     const path = e ? e.path : step.tpl;
-    return `步驟 ${path}（L${step.line}–${step.endLine}）— 點擊在步驟圖中選取`;
+    return t(lang, 'lens.stepTip', { path, line: step.line, end: step.endLine });
+}
+
+/** Tooltip of the CodeLens above `xi::each`. */
+export function scopeLensTooltip(scope: ScanScope, lang: string = DEFAULT_LANG): string {
+    return t(lang, 'lens.scopeTip', { tpl: scope.tpl, line: scope.line, end: scope.endLine });
 }
 
 /** CodeLens above `xi::each` (spec §6): `↻ part ×2（slot[1] 之下）· NG：1`. */
-export function scopeLensText(ctx: LensContext, scope: ScanScope, focus = resolveFocus(ctx)): string {
+export function scopeLensText(ctx: LensContext, scope: ScanScope, focus = resolveFocus(ctx), lang: string = DEFAULT_LANG): string {
     if (!ctx.trace) return `↻ ${scope.name}`;
     const parents = scopeChain(ctx.scan, scope.parent);
     const chain = parents.map(p => focus[p.tpl] ?? null);
-    const under = parents.length ? `（${whereText(parents, chain)} 之下）` : '';
+    const under = parents.length ? t(lang, 'lens.under', { where: whereText(parents, chain) }) : '';
     if (chain.some(c => c == null)) return `↻ ${scope.name} ×0${under}`;
     const key = `${scope.tpl}|${chain.join(',')}`;
     const ix = traceIndex(ctx.trace);
     const n = ix.iters.get(key)?.length ?? 0;
     const bad = ix.bad.get(key);
-    const tail = [bad?.ng ? `NG：${bad.ng}` : '', bad?.error ? `例外：${bad.error}` : ''].filter(Boolean)
-        .map((x, i) => `${i || under ? '' : ' '}· ${x}`).join(' ');
+    const tail = [bad?.ng ? t(lang, 'lens.ngCount', { n: bad.ng }) : '', bad?.error ? t(lang, 'lens.errCount', { n: bad.error }) : ''].filter(Boolean)
+        .map((x, i) => `${i ? '' : under ? t(lang, 'lens.underGap') : ' '}· ${x}`).join(' ');
     return `↻ ${scope.name} ×${n}${under}${tail}`;
 }
 

@@ -144,6 +144,14 @@ test('diagnostics: one Warning per scan warning, grouped per file, replaced on r
     assert.ok(main.some(x => x.code === 'no-trace-run'));
     assert.deepEqual(sets.get('/p/inc/h.hpp').map(x => x.code), ['name-not-literal']);
     assert.equal(d.count, scan.warnings.length);
+    // D14: the same warnings re-emitted in the other language (a setting change), names untouched
+    assert.match(main.find(x => x.code === 'name-chars').message, /^步驟「a\/b」名稱含保留字元/);
+    d.update(scan, abs, 'en');
+    const en = sets.get('/p/inspect.cpp');
+    assert.equal(en.length, main.length);
+    assert.match(en.find(x => x.code === 'name-chars').message, /^Step “a\/b”: the name has reserved characters/);
+    assert.match(en.find(x => x.code === 'each-form').message, /^xi::each must be written as for/);
+    assert.match(sets.get('/p/inc/h.hpp')[0].message, /^XI_STEP name must be a string literal$/);
     d.update(scanSources([{ file: 'inspect.cpp', text: 'void e() { XI_TRACE_RUN(); XI_STEP("ok"); }' }]), abs);
     assert.equal(sets.size, 0, 'files without warnings are cleared');
     assert.equal(d.count, 0);

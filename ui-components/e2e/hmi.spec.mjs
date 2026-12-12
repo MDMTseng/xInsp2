@@ -7,11 +7,19 @@
 // from the live xi.steps trace (green ok, red for the NG step of an out-of-band
 // frame, grey for the branch not taken); the card gets real height (the tab
 // body keeps its display:flex); a node click emits `xi-step-select`.
+// D14: runs once per UI language (?lang=zh-TW | en; HMI_LANG picks one): the
+// steps card's run line, pill and status words are in that language, step names
+// as written. Shots (HMI_SHOTS_DIR): i18n_hmi_<lang>_<theme>.png, plus the
+// live_hmi_<theme>.png set from the zh-TW run. The HMI is dark-only: dark + forced colours.
 // Needs backend/build/Release/xinsp-backend.exe and toolbox/expose built.
 import { test, expect } from "@playwright/test";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveStatic, startBackend, REPO } from "./_serve.mjs";
+import { t } from "../src/step-i18n.mjs";
+
+const LANGS = process.env.HMI_LANG ? [process.env.HMI_LANG] : ["zh-TW", "en"];
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const HMI = resolve(dirname(fileURLToPath(import.meta.url)), "../../hmi");
 
@@ -22,8 +30,10 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { backend?.stop(); await site?.close(); });
 
-test("HMI connects, renders the demo dashboard, streams live verdicts and step status", async ({ page }) => {
-  await page.goto(`${site.url}/?ws=ws://127.0.0.1:${backend.port}/`);
+for (const lang of LANGS)
+test(`HMI connects, renders the demo dashboard, streams live verdicts and step status (${lang})`, async ({ page }) => {
+  const T = (k, a) => t(lang, k, a);
+  await page.goto(`${site.url}/?ws=ws://127.0.0.1:${backend.port}/&lang=${lang}`);
 
   // Connected (the indicator stops saying "connecting…").
   await expect(page.locator("#conn")).not.toHaveText(/connecting/i, { timeout: 25_000 });
@@ -48,6 +58,12 @@ test("HMI connects, renders the demo dashboard, streams live verdicts and step s
   await expect(node("report")).toHaveClass(/\bok\b/, { timeout: 25_000 });
   await expect(node("synth")).toHaveClass(/\bok\b/);
   expect(await map.evaluate((el) => el.state)).toBe("live");
+  // D14: the card speaks ?lang= (run line, live pill, status words); step names stay as written
+  expect(await map.evaluate((el) => el.locale)).toBe(lang);
+  const runRe = new RegExp("^" + reEsc(T("hmi.run", { run: "#N#", n: "#N#" })).replace(/#N#/g, "\\d+"));
+  await expect(map.locator(".run")).toHaveText(runRe);
+  await expect(map.locator(".pill")).toHaveText(T("hmi.pill.live"));
+  expect(await node("report").getAttribute("aria-label")).toBe(`report: ${T("hmi.ok")}`);
   // The sine drifts out of band within one period (~8 s at 6 fps): the
   // out-of-band frame's "diagnose" step is red and the skipped "pass" is grey.
   await expect.poll(async () => [await node("diagnose").getAttribute("class"), await node("pass").getAttribute("class")],
@@ -73,7 +89,8 @@ test("HMI connects, renders the demo dashboard, streams live verdicts and step s
       await page.emulateMedia(media);
       await expect.poll(async () => await node("diagnose").getAttribute("class"), { timeout: 30_000, intervals: [100] })
         .toMatch(/\bng\b/);
-      await page.screenshot({ path: join(process.env.HMI_SHOTS_DIR, `live_hmi_${name}.png`) });
+      await page.screenshot({ path: join(process.env.HMI_SHOTS_DIR, `i18n_hmi_${lang}_${name}.png`) });
+      if (lang === "zh-TW") await page.screenshot({ path: join(process.env.HMI_SHOTS_DIR, `live_hmi_${name}.png`) });
     }
   }
 });

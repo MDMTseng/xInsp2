@@ -24,7 +24,10 @@
 //     says so) until a trace arrives on the new connection.
 // Hosts with their own transport call `feedFrame(bytes)` or `feedTrace(trace)`.
 //
-// Attributes: sink (expose instance, default "expose"), channel (default "xi.steps").
+// Attributes: sink (expose instance, default "expose"), channel (default "xi.steps"),
+//   lang (zh-TW | en | any BCP-47 tag: zh-* → zh-TW, else en; default
+//   navigator.language; live — changing it re-renders). Strings: ../step-i18n.mjs
+//   (D14); step names are never translated.
 // Properties: client (set), markers (set: seed sites [{p,f,l}] so never-run steps
 //   show grey), nodes / run / state (read).
 // Methods: feedFrame(bytes) → bool, feedTrace(trace), reset() (also drops seeds).
@@ -32,6 +35,7 @@
 //   A web page has no editor; the host decides what a click means.
 //
 import { StepModel, STEPS_CHANNEL, traceFromFrame, threwStep, baseName } from "../step-map.mjs";
+import { t, langOf } from "../step-i18n.mjs";
 
 // expose subscription identity: owner = this element, session = the client's
 // current WebSocket (all elements on one connection share it; a reconnect gets
@@ -83,9 +87,16 @@ const CSS = `
 `;
 
 const GLYPH = { ok: "✓", ng: "✕", none: "–" };
-const WORD = { ok: "ran ok", ng: "NG", none: "not run" };
 
 class XiStepMap extends HTMLElement {
+  static get observedAttributes() { return ["lang"]; }
+  attributeChangedCallback(name, oldV, newV) {
+    if (name === "lang" && oldV !== newV) { this._builtVersion = -1; this._schedule(); }
+  }
+  /** The UI language: the `lang` attribute, else navigator.language (zh-* → zh-TW, else en). */
+  get locale() { return langOf(this.getAttribute("lang") || (globalThis.navigator && globalThis.navigator.language) || "en"); }
+  _t(key, args) { return t(this.locale, key, args); }
+
   constructor() {
     super();
     this._model = new StepModel();
@@ -95,7 +106,7 @@ class XiStepMap extends HTMLElement {
     this._subscribedOn = null;   // client our subscribe went out on (unsubscribe target)
     this._conn = "none";     // none | open | closed
     this._stale = false;     // last map is from a previous connection
-    this._note = "";
+    this._note = null;       // {key, args}: rendered in the current language
     this._builtVersion = -1;
     this._btns = new Map();  // site key → button
     this._raf = 0;
@@ -163,10 +174,10 @@ class XiStepMap extends HTMLElement {
       const r = await c.exchange(this.sink, { command: "subscribe", channels: [this.channel],
                                               owner: this._owner, session: sessionOf(c) });
       if (c !== this._client) return;              // client swapped while awaiting
-      this._note = r && r.ok === false ? `subscribe refused by “${this.sink}”` : "";
+      this._note = r && r.ok === false ? { key: "hmi.refused", args: { sink: this.sink } } : null;
     } catch (e) {
       if (c !== this._client) return;
-      this._note = `no “${this.sink}” instance answered (${(e && e.message) || e}) — add an expose instance named “${this.sink}”`;
+      this._note = { key: "hmi.noSink", args: { sink: this.sink, err: (e && e.message) || e } };
     }
     this._schedule();
   }
@@ -230,29 +241,31 @@ class XiStepMap extends HTMLElement {
       if (!b) continue;
       b.className = `node ${n.status}` + (n.threw ? " threw" : "");
       b.querySelector(".ic").textContent = GLYPH[n.status];
-      const word = WORD[n.status] + (n.threw ? ", threw" : "");
+      const word = this._t(`hmi.${n.status}`) + (n.threw ? this._t("hmi.threw") : "");
       b.title = `${n.path} — ${word}\n${n.file}:${n.line}`;
       b.setAttribute("aria-label", `${n.path}: ${word}`);
     }
 
     const ng = t ? t.steps.filter((s) => s.s === "ng" && s.x !== 1).length : 0;
     const xt = threwStep(t);
-    this._runEl.textContent = !t ? "No run yet"
-      : `Run ${t.run} · ${t.steps.length} step(s) ran · ` +
-        (t.x === 1 ? (xt ? `threw in “${xt.p}”` : "threw before any step") : ng ? ng + " NG" : "all ok");
-    const pill = this._stale ? (this._conn === "open" ? ["stale", "stale — waiting for a run"] : ["down", "disconnected — stale"])
-               : this._conn === "closed" ? ["down", "disconnected"]
-               : this._conn === "open" ? (t ? ["live", "live"] : ["waiting", "waiting for a run"])
-               : t ? ["live", "fed"] : ["waiting", this._client ? "connecting" : "no data source"];
+    const T = (k, a) => this._t(k, a);
+    this._runEl.textContent = !t ? T("hmi.noRun")
+      : T("hmi.run", { run: t.run, n: t.steps.length }) +
+        (t.x === 1 ? (xt ? T("hmi.threwIn", { step: xt.p }) : T("hmi.threwBefore")) : ng ? T("hmi.ngCount", { n: ng }) : T("hmi.allOk"));
+    const pill = this._stale ? (this._conn === "open" ? ["stale", "staleWaiting"] : ["down", "downStale"])
+               : this._conn === "closed" ? ["down", "down"]
+               : this._conn === "open" ? (t ? ["live", "live"] : ["waiting", "waiting"])
+               : t ? ["live", "fed"] : ["waiting", this._client ? "connecting" : "noSource"];
     this._pill.className = `pill ${pill[0]}`;
-    this._pill.textContent = pill[1];
+    this._pill.textContent = T(`hmi.pill.${pill[1]}`);
     this._wrap.classList.toggle("stale", this._stale);
-    this._noteEl.textContent = this._note + (t && t.trunc ? (this._note ? " · " : "") + "trace truncated (too many sites)" : "");
+    const note = this._note ? T(this._note.key, this._note.args) : "";
+    this._noteEl.textContent = note + (t && t.trunc ? (note ? " · " : "") + T("hmi.trunc") : "");
 
     const bc = m.bannerCrash(), xs = threwStep(bc);
     this._crashEl.classList.toggle("on", !!bc);
     this._crashEl.textContent = !bc ? ""
-      : `Last crash: run ${bc.run} threw` + (xs ? ` in step “${xs.p}” (${baseName(xs.f)}:${xs.l})` : " before any step") + ".";
+      : T("hmi.crash", { run: bc.run, where: xs ? T("hmi.crashIn", { step: xs.p, file: baseName(xs.f), line: xs.l }) : T("hmi.threwBefore") });
   }
 
   _build(nodes) {
@@ -263,8 +276,7 @@ class XiStepMap extends HTMLElement {
     if (!nodes.length) {
       const e = doc.createElement("div");
       e.className = "empty";
-      e.innerHTML = `No steps yet. They appear with the first <code>${esc(this.channel)}</code> trace from the
-        <code>${esc(this.sink)}</code> instance — the script needs <code>XI_STEP_RUN()</code> + <code>XI_STEP("…")</code> markers.`;
+      e.innerHTML = this._t("hmi.empty", { channel: esc(this.channel), sink: esc(this.sink) });
       this._body.appendChild(e);
       return;
     }

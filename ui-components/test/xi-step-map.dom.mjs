@@ -47,8 +47,9 @@ const F = "C:/proj/inspect.cpp";
 const trace = (run, steps, extra = {}) => ({ v: 1, run, steps, ...extra });
 const st = (p, l, s = "ok", f = F, x) => (x ? { p, f, l, s, x } : { p, f, l, s });
 
+// English unless a test says otherwise: the element's default is navigator.language (D14).
 function mount(attrs = "") {
-  w.document.body.innerHTML = `<xi-step-map ${attrs}></xi-step-map>`;
+  w.document.body.innerHTML = `<xi-step-map ${/\blang=/.test(attrs) ? "" : 'lang="en" '}${attrs}></xi-step-map>`;
   return w.document.body.firstElementChild;
 }
 const btns = (el) => [...el.shadowRoot.querySelectorAll(".node")];
@@ -145,6 +146,33 @@ test("a crashed run is drawn as itself (threw mark); the next good run clears th
   assert.ok(crash.classList.contains("on"));
   assert.match(crash.textContent, /Last crash: run 3 threw in step “explode” \(inspect\.cpp:9\)/);
   assert.equal(el.run, 4, "colours come from the newer run, not the crashed one");
+});
+
+test("lang (D14): zh-TW and en word the same run; switching the attribute re-renders live; step names never translated", async () => {
+  const el = mount('lang="zh-TW"');
+  el.feedTrace(trace(3, [st("取像", 5), st("explode", 9, "ng", F, 1)], { x: 1 }));
+  el.feedTrace(trace(4, [st("取像", 5), st("judge", 12)]));
+  await settle();
+  const $ = (s) => el.shadowRoot.querySelector(s).textContent;
+  assert.equal(el.locale, "zh-TW");
+  assert.equal($(".run"), "執行 #4 · 已執行 2 步 · 全部 OK");
+  assert.equal($(".crash"), "上次中止：執行 #3 在步驟「explode」（inspect.cpp:9）丟出例外。");
+  assert.match(btns(el)[1].getAttribute("aria-label"), /^explode: 本次未執行$/);
+  assert.equal(btns(el)[0].querySelector(".nm").textContent, "取像");
+  el.setAttribute("lang", "en-GB");                    // any BCP-47 tag: zh-* → zh-TW, else en
+  await settle();
+  assert.equal(el.locale, "en");
+  assert.equal($(".run"), "Run 4 · 2 step(s) ran · all ok");
+  assert.equal($(".crash"), "Last crash: run 3 threw in step “explode” (inspect.cpp:9).");
+  assert.match(btns(el)[1].getAttribute("aria-label"), /^explode: not run$/);
+  assert.equal(btns(el)[0].querySelector(".nm").textContent, "取像", "user step names are data");
+  // empty state is rebuilt in the new language too
+  const e2 = mount('lang="zh-TW"');
+  await settle();
+  assert.match(e2.shadowRoot.querySelector(".empty").innerHTML, /還沒有步驟.*<code>expose<\/code>.*<code>xi\.steps<\/code>/s);
+  e2.setAttribute("lang", "en");
+  await settle();
+  assert.match(e2.shadowRoot.querySelector(".empty").textContent, /^No steps yet/);
 });
 
 test("path is the identity: a moved line keeps the node; one path at two sites is one node (ng wins, first site is the target)", () => {

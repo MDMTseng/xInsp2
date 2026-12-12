@@ -14,6 +14,7 @@
 // per-VAR value/image/SPC tiles renders those itself from frames it decodes.
 //
 import "../components/xi-step-map.mjs";
+import { t, langOf } from "../step-i18n.mjs";
 
 const css = `
   :host { display:block; height:100%; box-sizing:border-box; background:#1e1e1e;
@@ -167,15 +168,21 @@ class GroupsCard extends HTMLElement {
 // <xi-step-map>, which subscribes + decodes the expose plugin's "xi.steps"
 // binary channel itself. The dashboard host hands it the shared client
 // (`el.client = client`, see mountDashboard / hmi/app.mjs) — the card opens no
-// WS of its own. config: { title, sink? (default "expose") }. A node click
-// re-emits as the element's `xi-step-select` {path,file,line} (bubbles).
+// WS of its own. config: { title, sink? (default "expose"), lang? (zh-TW | en;
+// default: the card's own `lang` attribute, else navigator.language) }. The
+// default title is translated (D14); a configured title is the user's, shown as
+// written. A node click re-emits as the element's `xi-step-select`
+// {path,file,line} (bubbles).
 class StepsCard extends HTMLElement {
   connectedCallback() {
     if (this.map) return;
-    this.body = shell(this, this.config?.title || "Steps");
+    const lang = this.config?.lang || this.getAttribute("lang") || "";
+    const loc = langOf(lang || (globalThis.navigator && navigator.language));
+    this.body = shell(this, this.config?.title || t(loc, "hmi.card"));
     this.body.style.padding = "0";
     this.map = document.createElement("xi-step-map");
     if (this.config?.sink) this.map.setAttribute("sink", this.config.sink);
+    if (lang) this.map.setAttribute("lang", lang);
     this.body.appendChild(this.map);
     if (this._client) this.map.client = this._client;
   }

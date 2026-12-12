@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { decodeTrace } from '../../ui-components/src/step-trace.mjs';
 import {
-    resolveFocus, stepState, stepLensText, scopeLensText, stepAtLine, instanceOverview, useBadges,
+    resolveFocus, stepState, stepLensText, stepLensTooltip, scopeLensText, scopeLensTooltip, stepAtLine, instanceOverview, useBadges,
     defaultFocus, fmtMs, worst,
 } from '../src/stepMapLens.ts';
 
@@ -134,4 +134,24 @@ test('helpers', () => {
     assert.equal(fmtMs(135_000), '135 ms');
     assert.equal(worst('ok', 'ng'), 'ng');
     assert.equal(worst('error', 'ng'), 'error');
+});
+
+test('D14: CodeLens texts in English (same states, user names untouched)', () => {
+    const en = (ctx, tpl) => stepLensText(stepState(ctx, step(tpl)), 'en');
+    const ctx = { scan: S, trace: T };
+    assert.match(en(ctx, '取像'), /^◉ 0\.01 ms · ran$/);
+    assert.match(en(ctx, 'slot/part/判定零件'), /^◉ [\d.]+ ms · NG \(寬度\) · slot\[1\] › part\[1\]$/);
+    assert.equal(en(ctx, '補光重拍'), '○ Not run');
+    assert.equal(en({ scan: S }, '取像'), '◌ Step · no run yet');
+    assert.equal(en({ scan: S, trace: T, stale: true }, '補光重拍'), '~ Code changed · recompile to update');
+    assert.equal(en({ scan: S, trace: decodeTrace(json('trunc', 'trace.json')) }, '補光重拍'), '? Unknown · trace truncated');
+    const crash = decodeTrace(json('crash', 'trace.json'));
+    assert.equal(en({ scan: S, trace: crash }, '回報'), '? Unknown · run stopped at an exception');
+    const slot = S.scopes.find(s => s.tpl === 'slot'), part = S.scopes.find(s => s.tpl === 'slot/part');
+    assert.equal(scopeLensText(ctx, part, undefined, 'en'), '↻ part ×2 (under slot[1]) · NG: 1');
+    assert.equal(scopeLensText({ scan: S, trace: crash }, slot, undefined, 'en'), '↻ slot ×1 · exceptions: 1');
+    const st = stepState(ctx, step('slot/part/判定零件'));
+    assert.match(stepLensTooltip(step('slot/part/判定零件'), st, 'en'), /^Step slot\[1\]\/part\[1\]\/判定零件 \(L\d+–\d+\) — click to select it in the step map$/);
+    assert.match(stepLensTooltip(step('slot/part/判定零件'), st), /^步驟 slot\[1\]\/part\[1\]\/判定零件（L\d+–\d+）— 點擊在步驟圖中選取$/);
+    assert.match(scopeLensTooltip(part, 'en'), /^Loop slot\/part \(L\d+–\d+\) — click to show it in the step map$/);
 });
