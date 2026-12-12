@@ -56,10 +56,12 @@ async function withBackend(fn) {
     finally { c.close(); if (child.exitCode === null) { child.kill(); await sleep(100); } }
 }
 
+// Trivial inspect: the test only needs "an inspect ran", which run_finished
+// signals (VAR was removed in ABI v12; nothing has to be published).
 const SCRIPT =
-    '#include <xi/xi.hpp>\n' +
+    '#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n' +
     'static int g_n = 0;\n' +
-    'XI_SCRIPT_EXPORT void xi_inspect_entry(int){ VAR(tick, g_n++); }\n';
+    'XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; ++g_n; }\n';
 
 test('continuous streaming survives a working-copy commit (DispatchPoolGuard resume)', async () => {
     const proj = tmpProject('xi_resume_');
