@@ -10,9 +10,9 @@ import sys
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "sdk" / "plugin.schema.json"
 JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool}
 SCHEMA_KEYWORDS = {
-    "$schema", "$defs", "title", "default", "$ref", "type", "oneOf", "anyOf",
-    "enum", "const", "minimum", "minLength", "pattern", "required",
-    "properties", "additionalProperties", "items",
+    "$schema", "$defs", "title", "description", "default", "$ref", "type",
+    "oneOf", "anyOf", "enum", "const", "minimum", "minLength", "pattern",
+    "required", "properties", "additionalProperties", "items", "uniqueItems",
 }
 NATIVE = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".c", ".hh", ".inl"}
 WEB = {".js", ".mjs", ".ts", ".html", ".svelte", ".tsx", ".jsx"}
@@ -76,6 +76,13 @@ def validate(value, rule, definitions, path="$"):
                 yield from validate(item, properties[key], definitions, f"{path}.{key}")
             elif rule.get("additionalProperties") is False:
                 yield f"{path}.{key}", "is not allowed"
+    if isinstance(value, list) and rule.get("uniqueItems"):
+        seen = set()
+        for index, item in enumerate(value):
+            marker = json.dumps(item, sort_keys=True)
+            if marker in seen:
+                yield f"{path}[{index}]", "duplicates an earlier item"
+            seen.add(marker)
     if isinstance(value, list) and "items" in rule:
         for index, item in enumerate(value):
             yield from validate(item, rule["items"], definitions, f"{path}[{index}]")
