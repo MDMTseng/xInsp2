@@ -55,4 +55,6 @@ export class XiClient {
   onBinary(cb: (data: ArrayBuffer | Buffer) => void): () => void;
 
   close(): void;
+  /** Hard close (node `ws` terminate(); close() in a browser): rejects every in-flight cmd now, once. */
+  terminate(reason?: string): void;
 }
