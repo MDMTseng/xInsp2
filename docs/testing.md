@@ -193,7 +193,6 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 | `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc. |
 | `ws_comprehensive.test.mjs` | compile fail, value verification, JPEG preview, project open |
 | `ws_fixturing.test.mjs` | test-fixture helpers and backend-lifecycle helpers |
-| `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |
 | `ws_io_field.test.mjs` | typed I/O field extraction and NA propagation per-field |
 | `ws_io_mutate.test.mjs` | typed I/O mutation: `set_param` + `exchange_instance` wiring |
 | `ws_io_stress.test.mjs` | high-volume typed I/O round-trips under concurrency |
