@@ -21,6 +21,7 @@ three are true at once:
 Run:  python toolbox/lut_owner/example/driver.py
 """
 from __future__ import annotations
+import atexit
 import json, os, re, shutil, sys, tempfile, time
 from pathlib import Path
 
@@ -55,6 +56,7 @@ def project_without_owner() -> Path:
     dst = Path(tempfile.gettempdir()) / f"xi_lut_ex_noowner_{PORT}"
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True)
+    atexit.register(shutil.rmtree, dst, True)   # throwaway copy: don't leave it in %TEMP%
     shutil.copyfile(ROOT / "inspect.cpp", dst / "inspect.cpp")
     shutil.copytree(ROOT / "instances" / "grader", dst / "instances" / "grader")
     shutil.copytree(ROOT / "plugins", dst / "plugins")

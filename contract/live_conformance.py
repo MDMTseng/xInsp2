@@ -201,8 +201,11 @@ def spawn_backend():
     # with cwd=ROOT. It only ever worked because a stray <repo>/Temp/ happened to
     # exist; delete that and the backend aborts on the missing dir. Absolute, and
     # TMPDIR too, since that is the POSIX knob (TEMP/TMP are the Windows ones).
-    iso = Path(tempfile.gettempdir()) / "xi_contract_live"
-    iso.mkdir(parents=True, exist_ok=True)
+    # Stable name (not per port): the backend reaps dead-pid build dirs under it
+    # on start, and iso_tempdir() sweeps them at exit — see qa/lib/backends.py.
+    sys.path.insert(0, str(ROOT / "qa" / "lib"))
+    from backends import iso_tempdir  # noqa: E402
+    iso = iso_tempdir("xi_contract_live")
     env = dict(os.environ)
     env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(iso)
     proc = subprocess.Popen(

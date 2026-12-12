@@ -466,6 +466,20 @@ share project-plugin DLL paths). Windows-first; drivers SKIP on non-`nt`. It is
 the **qa** stage of `tools/gate.py`; run it standalone when iterating on one
 example, run the gate before merging.
 
+**Private TEMP dirs — use `iso_tempdir()`.** A driver that points its backend's
+`TEMP`/`TMP`/`TMPDIR` at a private dir must get it from
+`qa/lib/backends.py: iso_tempdir("<fixed name>")` (`spawn_backend(tag=…)` does
+this for you as `<tag>_iso`). The backend builds scripts in
+`<dir>/xinsp2/<pid>/` — a ~210 MB `.pch` per backend — and only reaps the
+`<pid>` dirs of dead backends **under the same dir** on startup. So the name
+must be stable per driver/role, never per port or pid: `<tag>_iso_<port>` once
+leaked ~230 MB per run (27 GB in one night). `iso_tempdir()` also sweeps dead
+backends' build dirs at driver exit, so a normal run leaves nothing behind and a
+hard-killed one leaves at most one build dir per name. Two concurrent runs of the
+same driver can share the dir safely (each backend owns only its `<pid>` subdir;
+both reapers skip live pids). Throwaway project copies under `%TEMP%` should be
+removed at exit too (`atexit.register(shutil.rmtree, dst, True)`).
+
 ## How to add a new test
 
 1. **C++ unit** → `backend/tests/test_<name>.cpp` + add to

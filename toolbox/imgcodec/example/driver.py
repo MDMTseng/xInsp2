@@ -27,6 +27,7 @@ all. The claim is the pair.
 Run:  python toolbox/imgcodec/example/driver.py
 """
 from __future__ import annotations
+import atexit
 import json, os, shutil, sys, tempfile, time
 from pathlib import Path
 
@@ -64,6 +65,7 @@ def project_without_codec() -> Path:
     dst = Path(tempfile.gettempdir()) / f"xi_imgcodec_ex_nocodec_{PORT}"
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True)
+    atexit.register(shutil.rmtree, dst, True)   # throwaway copy: don't leave it in %TEMP%
     shutil.copyfile(ROOT / "inspect.cpp", dst / "inspect.cpp")
     shutil.copytree(ROOT / "instances" / "view", dst / "instances" / "view")
     proj = json.loads((ROOT / "project.json").read_text())
