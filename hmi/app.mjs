@@ -423,8 +423,9 @@ function connect() {
   setConn("connecting…", "#7a6a1e");
   dlog(`WS connect -> ${WS_URL}`);
   // The shim rejects on any pre-open failure; onClose (above) already handles the
-  // badge + reconnect for a socket that reached the network, so this catch only
-  // needs to cover the no-close cases (bad URL, version mismatch) and log them.
+  // badge + reconnect (a bad URL also emits `close`, so it keeps retrying), so
+  // this catch only logs and refines the badge for the non-network cases (bad
+  // URL, version mismatch).
   client.connect().catch((e) => {
     dlog(`WS connect rejected: ${e && e.message ? e.message : e}`);
     if (!e || !("busy" in e)) { setConn("● bad url", "#6a1e1e"); }  // no socket ever opened/closed

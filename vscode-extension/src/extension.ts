@@ -3320,7 +3320,11 @@ export function activate(context: vscode.ExtensionContext) {
                 setTimeout(() => {
                     if (!intendedRunning) return;
                     _spawnAndWatch();
-                    setTimeout(() => client?.connect(), 500);
+                    // kick(), not connect(): WsClient's own close-loop retries on
+                    // the same ~2 s cadence; if its attempt already opened (or is
+                    // mid-handshake) a connect() here would supersede it and kill
+                    // the open handler's project replay + any cmd sent on it.
+                    setTimeout(() => client?.kick(), 500);
                 }, 1500);
             });
         };

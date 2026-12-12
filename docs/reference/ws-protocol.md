@@ -1308,6 +1308,35 @@ then closes the socket. Callers should treat 503 from the upgrade
 endpoint as "another client owns the backend; retry after they
 disconnect" rather than a backend health problem.
 
+Node clients on the `ws` package: listening to `unexpected-response` (the
+only way to read the 503 + `X-Xi-Reason`) disables the library's own
+handshake abort, so the listener must abort it (`ws.terminate()`) or the
+socket stays CONNECTING forever with no `close`. The shared `XiClient`
+(`ui-components/src/ws-client.mjs`) does this. To drop a connection it is
+replacing (e.g. a reconnect superseding a half-dead one), use
+`XiClient.terminate()` rather than `close()`: it destroys the socket without
+the close handshake and rejects every in-flight `cmd` immediately (once),
+instead of waiting up to the `ws` lib's 30 s close timeout for the peer.
+
+An `XiClient` holds one connection at a time: its socket handlers share one
+pending-cmd map, so a second `connect()` on the same instance while the first
+socket is live lets the old socket's close reject the new one's cmds. To
+replace a connection, wait for `close` or use a new `XiClient` (the extension's
+`WsClient` does the latter, and emits `close` for a superseded connection that
+had opened, so its consumers always see close → open). Every `connect()`
+attempt produces exactly one `close` if it doesn't stay open, including a
+synchronous `WebSocket` constructor throw (malformed URL), so a reconnect loop
+driven off `close` doesn't stop.
+
+Supersede is for callers that *know* the current connection is dead (e.g. a
+manual restart that just killed the process). A caller that only wants
+"reconnect soon" while a close-driven loop is also running (the extension's
+auto-respawn, ~2 s after the drop, the same moment the loop retries) uses
+`WsClient.kick()`: a no-op while a connection is OPEN or its handshake is in
+flight, otherwise it skips the pending backoff and connects now. Calling
+`connect()` there superseded a connection that had opened ~30 ms earlier,
+rejecting the open handler's project replay and any cmd sent on it.
+
 Prior to FL r7 this case was not handled — a 2nd connection's SYN
 would sit in the kernel queue until Windows timed it out (~21 s),
 which surfaced to the caller as a long stall. The `accept()`-and-

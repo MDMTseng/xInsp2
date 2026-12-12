@@ -115,7 +115,18 @@ export class XiClient {
   _connectOnce(opts = {}) {
     return new Promise((resolve, reject) => {
       let ws, opened = false;
-      try { ws = new this._WS(this.url); } catch (e) { reject(e); return; }
+      // A synchronous constructor throw (malformed URL, e.g. after a caller
+      // changed it) never reaches a socket handler, so emit the one `close`
+      // here too: a consumer's reconnect loop is driven off `close` and would
+      // otherwise stop silently. Not tagged `beforeOpen` — opts.retry does not
+      // re-attempt it (retrying the same bad URL can't succeed); a caller that
+      // can fix the URL reconnects from `close`.
+      try { ws = new this._WS(this.url); }
+      catch (e) {
+        this._emit("close", { busy: false, code: null, reason: (e && e.message) || "connect failed" });
+        reject(e);
+        return;
+      }
       ws.binaryType = "arraybuffer";
       this.ws = ws;
       // The node `ws` lib exposes the failed HTTP upgrade response (statusCode +
@@ -127,6 +138,14 @@ export class XiClient {
           const reason = res && res.headers && res.headers["x-xi-reason"];
           upgradeReject = { statusCode: res && res.statusCode, reason,
                             busy: res && res.statusCode === 503 && reason === "single-client-busy" };
+          // The `ws` lib aborts a failed handshake ONLY when nobody listens to
+          // `unexpected-response`; by listening we took that job over. Without
+          // this abort the socket sits in CONNECTING forever — no error, no
+          // close — so connect() never settles and a reconnect loop driven off
+          // `close` (vscode-extension wsClient.ts) wedges on a busy backend.
+          // Aborting fires error + close (next tick), classified busy above.
+          try { if (typeof ws.terminate === "function") ws.terminate(); else ws.close(); }
+          catch { /* already closing */ }
         });
       }
       ws.onmessage = (ev) => this._onMessage(ev);
@@ -260,4 +279,22 @@ export class XiClient {
   _emit(type, payload) { for (const cb of this._listeners[type]) { try { cb(payload); } catch { /* listener threw */ } } }
 
   close() { try { this.ws && this.ws.close(); } catch { /* already closed */ } }
+
+  // Hard close: destroy the socket now (node `ws`: terminate(), no close
+  // handshake; a browser WebSocket has no terminate and falls back to close())
+  // and reject every in-flight cmd immediately. A graceful close() leaves them
+  // pending until the peer answers the close frame — up to the `ws` lib's 30 s
+  // close timeout against a half-dead peer. Each pending cmd is rejected exactly
+  // once: the map is emptied here, so the socket's later error/close handlers
+  // find nothing left to reject. The `close` lifecycle event still fires from
+  // the socket's own close handler.
+  terminate(reason = "socket terminated") {
+    const pending = [...this._pending.values()];
+    this._pending.clear();
+    const ws = this.ws;
+    try {
+      if (ws) { if (typeof ws.terminate === "function") ws.terminate(); else ws.close(); }
+    } catch { /* already closed */ }
+    for (const { reject } of pending) reject(new Error(reason));
+  }
 }
