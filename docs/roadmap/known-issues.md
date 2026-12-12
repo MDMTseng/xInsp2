@@ -169,6 +169,21 @@ load-bearing contract that lives only in a comment/convention.
   pushes. See [the design doc](./step-map-and-hmi.md#channels-over-the-existing-expose-plugin)
   and [contract §2.5](./step-map-ui/contract.md#25-levels-rate-product-path-d3).
 
+- **Step map: other v1 gaps** (accepted 2026-12-12, merged with `feat/step-map`;
+  details in [the design doc](./step-map-and-hmi.md#phase-1-as-built--review-follow-ups-and-phase-2-backlog)):
+  - *Dead viewer holds its subscription.* If a viewer's connection dies and nobody
+    reconnects, expose keeps its owner ref until the next client subscribes, so
+    each run builds and pushes an unread trace (~1.2 µs/run instead of the gated
+    49 ns). Later option: a passive core connection-generation query.
+  - *Static scan only.* Step sites come from the static source scanner
+    (`ui-components/src/step-scan.mjs`, D7), not from the DLL: across `#if` /
+    `#ifdef` the scan follows the first branch, so a marker in the branch that was
+    actually compiled can show as unmatched. The web `<xi-step-map>` has no scan
+    and shows a step only after it has run once (or was seeded via `markers`).
+  - *Deferred by D10:* `each_parallel` time-bar lanes, geometry overlays, orphan
+    re-attach UI, P3 route line / scrubber / recorded replay, P4 HMI flow cards
+    and export lint, `xi::step_summary`.
+
 - **Input image is a writable shared pool buffer, read-only only by convention**
   (theme B, pixel level) — **still open, narrowed.** After dedup, multiple consumers
   alias the *same* handle; a plugin doing an in-place op on its input (e.g.

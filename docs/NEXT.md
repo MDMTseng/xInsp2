@@ -9,25 +9,25 @@
 
 | Fact | Value (how verified) |
 |---|---|
-| Branch model | `master` == `polaris2_main` == `origin/master` == `origin/polaris2_main` @ `cad2572` (`git rev-parse`). The old "polaris never merges to master" rule ended when `polaris2_main` began merging into master (first `6cbb626`, 2026-07-22; last `c91b142`, 2026-07-31); `master` is the only line now. |
+| Branch model | `master` == `polaris2_main` == `origin/master` == `origin/polaris2_main` @ the 2026-12-12 merges (see "Merged 2026-12-12"; was `cad2572`). The old "polaris never merges to master" rule ended when `polaris2_main` began merging into master (first `6cbb626`, 2026-07-22; last `c91b142`, 2026-07-31); `master` is the only line now. |
 | C ABI | `XI_ABI_VERSION 12` (`backend/include/xi/xi_abi.h:164`) — v12 = THE CUT: Record path deleted, plugin data plane = the `xi.pack@1` door only. Contract: [`reference/c-abi.md`](./reference/c-abi.md). |
 | WS command surface | **48** commands in `g_cmd_table` (`backend/src/service_main.cpp:288`). Per-command handler/file map: [`backend/src/MAP.md`](../backend/src/MAP.md). |
 | The gate | `python tools/gate.py` — 8 stages in order: `docs` → `build` → `sdk` → `ctest` → `fixtures` → `live` → `qa` → `fuzz` (`STAGE_ORDER`, `tools/gate.py:103`). CI runs the same script. Node/extension suites are **outside** the gate (see [`testing.md`](./testing.md)). |
 | Downstream consumer | The measurement app lives in `../integration_test` (sibling of this repo): a calibrate → shape-match → measure lane that builds against the **main checkout** `../xInsp2` and plugins from `../plugins`. It does not edit xInsp2 — its friction arrives as bug reports/requests. Start at its `README.md`. Don't break the main checkout under it: work in a pool worktree (§5). |
 
-## Pending branches (2026-12-12)
+## Merged 2026-12-12
 
-Unmerged work from the 2026-12-11/12 overnight session. Nothing is pushed; `master` is still `cad2572`. CT decides merges (see §3 items 8-12).
+The overnight 2026-12-11/12 work was merged into `master` with `--no-ff` (CT-approved) and pushed; `polaris2_main` was moved to the same commit. In merge order:
 
-| Branch | Head | Purpose | Merge-readiness |
-|---|---|---|---|
-| `docs/pickup-2026-12` | (this branch) | All pickup doc work: links, roadmap truth-up, this page, two claim sweeps, review fixups. | Ready. Merge first. |
-| `fix/omp-loader-lock-deadlock` | `28629e9` | `openmp_max_threads` >= 2 or -1 deadlocked `compile_and_load` (OpenMP warmup in `DllMain` under the loader lock) + vcomp unload crash; regression since `1041578`. Home: its `known-issues.md` entry. | Reviewed, merge-ready. `docs/testing.md` conflicts with this branch (keep both rows). |
-| `fix/wsclient-reconnect-race` | `a2928d9` | Extension reconnect race (newest `connect()` supersedes), `XiClient` busy-reject hang, `terminate()` on supersede; restaged bundles. | Reviewed, merge-ready. |
-| `fix/small-batch-2026-12` | `29c994c` | 6 small fixes: track `data_output` example `instances/out/`, `qa_bad_tempdir` `geteuid`, `run_qa` UTF-8, new-project template emits `XI_INSPECT_ENTRY` (§4 item 1), HMI demo port, `ws_compile_degraded` self-contained. | Ready. Conflicts with this branch in `docs/testing.md` + `hmi/README.md`: take the fix side, then drop the now-fixed entries from `known-issues.md`. |
-| `exp/step-map-p1` | `6d8835b` | Step-map phase-1 experiment (`XI_STEP` markers, `xi.steps` trace, VS Code Step Map panel) + review fixes. Design: `docs/roadmap/step-map-and-hmi.md` (exists only on that branch). | Experiment; CT call (§3 item 8-9). Its `wsClient.ts` overlaps `fix/wsclient-reconnect-race` (conflict; keep the fix branch's version). |
+| Merge | Branch | What it brought |
+|---|---|---|
+| `5a72295` | `docs/pickup-2026-12` | All pickup doc work: links, roadmap truth-up, this page, two claim sweeps, review fixups. |
+| `fe22b56` | `fix/omp-loader-lock-deadlock` | `openmp_max_threads` >= 2 or -1 no longer deadlocks `compile_and_load` (OpenMP warmup under the loader lock) + vcomp unload crash; `ws_openmp.test.mjs`. |
+| `444941d` | `fix/wsclient-reconnect-race` | Extension reconnect race (newest `connect()` supersedes), `XiClient` busy-reject hang, `terminate()` on supersede. |
+| `12f269c` | `fix/small-batch-2026-12` | `data_output` example `instances/out/` tracked, `qa_bad_tempdir` `geteuid`, `run_qa` UTF-8, new-project template emits `XI_INSPECT_ENTRY`, HMI demo ported off `VAR`, `ws_compile_degraded` self-contained, `iso_tempdir()` temp-leak fix. |
+| `cd69326` | `feat/step-map` | Step map P0–P2 (`xi_step.hpp`, `xi.steps` transport via expose, VS Code Step Map panel + CodeLens, `<xi-step-map>` + HMI `steps` card, zh-TW/en UI); includes `exp/step-map-p1` and the webcomp work. Retires the Pipeline Graph (D9). Design: [`roadmap/step-map-and-hmi.md`](./roadmap/step-map-and-hmi.md); v1 gaps: [`roadmap/known-issues.md`](./roadmap/known-issues.md). |
 
-Subsumed (every commit already in a branch above or in `master`), deletable once CT agrees: `docs/pickup-links`, `docs/pickup-roadmap`, `docs/pickup-next`, `docs/sweep2-components`, `docs/sweep2-internals`, `verify/pickup-2026-12`, `diag/omp-hang`, `review/fixes`.
+The side branches (`exp/*`, `feat/step-map-p*`, `docs/pickup-*`, `fix/*` above, and the subsumed `docs/pickup-links`, `docs/pickup-roadmap`, `docs/pickup-next`, `docs/sweep2-components`, `docs/sweep2-internals`, `verify/pickup-2026-12`, `diag/omp-hang`, `review/fixes`) are local only and fully merged; deleting them is §3 item 10.
 
 ## 2. How to start a session
 
@@ -54,11 +54,11 @@ Product calls — **don't decide them**; bring options. Each was checked as stil
 5. **Machine-autoload default.** Lib-plugin autoload is still deployment-gated (`--autoload-lib` / `XINSP2_AUTOLOAD_LIB`, default OFF; `service_main.cpp:661`). Since v12 deleted the core stb decode fallback, the open question is whether to promote it to declared config / default-on. Home: [`new_gen/14`](./new_gen/14-lib-plugin-capability-plane.md) "v12 formalization".
 6. **Param search** ([`new_gen/38`](./new_gen/38-param-search.md)): design only, never scheduled. Build or park?
 7. *(unverified — memory note only)* Two landed-but-revertable hardening choices were awaiting CT's ratification: the reinit-gate hot-path `shared_lock` and a stop-suppress wire-behaviour change. Confirm with CT whether they stand.
-8. **Step-map crash-trace delivery.** The host drops a crashed run's staged sink pushes, so the step trace arrives one run late (a script that crashes every frame never shows its crashing step). A proper fix needs core: a diagnostics-only sink flush on crash, or a "deliver even on crash" push flag; or log the trace through the host log at guard time. Home: `roadmap/step-map-and-hmi.md` "Phase 1 as built" on `exp/step-map-p1`.
-9. **Merge `exp/step-map-p1` as an experiment?** It adds a public header (`xi_step.hpp`), a `qa_steps` suite and a VS Code panel. Options: merge as experimental, keep on the branch, or drop.
-10. **Delete the subsumed overnight branches** listed in "Pending branches" above.
-11. **Stale untracked `plugins/` / `examples/` dirs in pool worktrees** (pre-rename leftovers; they shadow `toolbox/`, so a backend started there logs "scanned 0 plugins"): present in `xr-01`, `xr-03`, `xr-05`, `xr-09` (both dirs) and `xr-04`, `xr-06` (`examples/` only, regenerated by qa runs). `xr-10` is detached at an old commit where they are tracked. Delete them?
-12. **Re-measure the `perf_hotpath` baseline on this machine.** The gate's only red stage on 2026-12-12 was `perf_hotpath` (same commit measures ~6 µs vs the 2 µs baseline): environmental, not a regression. Re-baseline here, or keep the baseline and treat this box as noisy?
+8. ~~**Step-map crash-trace delivery.**~~ **Resolved for live viewers** without a core change: a crashed run's trace goes out through expose `publish_diag`. The product-sink half (`record_save` / HMI NG log get no trace for a crash) is an accepted v1 gap in [`roadmap/known-issues.md`](./roadmap/known-issues.md).
+9. ~~**Merge `exp/step-map-p1` as an experiment?**~~ **Decided: merged**, via `feat/step-map` (2026-12-12).
+10. **Delete the merged overnight side branches** listed in "Merged 2026-12-12" above (none were pushed).
+11. **Stale untracked `plugins/` / `examples/` dirs in pool worktrees** (pre-rename leftovers; they shadow `toolbox/`, so a backend started there logs "scanned 0 plugins"): present in `xr-01`, `xr-03`, `xr-05` (both dirs; `xr-09`'s were moved out on 2026-12-12) and `xr-04`, `xr-06` (`examples/` only, regenerated by qa runs). `xr-10` is detached at an old commit where they are tracked. Delete them?
+12. **Re-measure the `perf_hotpath` baseline on this machine.** The gate's only red stage on 2026-12-12 was `perf_hotpath` (same commit measures ~6 µs vs the 2 µs baseline): environmental, not a regression. Re-confirmed at merge time: `cad2572` itself measured 6 µs in 3 of 4 runs. Re-baseline here, or keep the baseline and treat this box as noisy?
 
 ## 4. Engineering backlog (prioritized)
 
@@ -88,6 +88,6 @@ git branch -r --no-merged master
 - **Branches:** as of 2026-12-12 (before this pickup batch opened its `docs/*` / `verify/*` / `exp/*` branches) `git branch --no-merged master` and `git branch -r --no-merged master` were both **empty**: every older local and remote topic branch is merged debris. Tag: `v0.2.0`. CT's old `ct/deburr` branch (flagged in July as unmerged) no longer exists. Master carries deburr work (`1bdc092` and the merge `062b759` of `feat/backend-hardening-from-deburr`), but whether *all* of `ct/deburr` landed can't be checked now *(unverified)*.
 - **Only commit not on master** (as of 2026-12-12): pool slot `xr-08`'s detached HEAD `0fd71f0` (2026-07-06, red-team N2/N3/N4 fix). Its content landed by an equivalent path: the `xi_mp.hpp` reserve clamp is on master at `:571`, and so is doc-14 rule 6. It is debris.
 - **Worktree pool convention:** a fixed pool of 10 standing worktrees `.claude/worktrees/xr-01..xr-10`. Don't `git worktree add`/`remove` per task. Pick a free slot (one whose branch is merged or whose HEAD is detached at a merged commit; check with `git worktree list`) and run `git checkout -B <task-branch> master` there. Each slot keeps its own `build/` cache.
-- **Pre-rename leftovers:** several slots carry untracked pre-rename `examples/` + `plugins/` dirs (the tree is now `toolbox/` + `qa/`; `xr-09` alone ~220 MB). Which slots: §3 item 11.
+- **Pre-rename leftovers:** several slots carry untracked pre-rename `examples/` + `plugins/` dirs (the tree is now `toolbox/` + `qa/`). Which slots: §3 item 11.
 - The **main checkout** sits on `polaris2_main` and is the downstream app's build source: don't work in it.
 
