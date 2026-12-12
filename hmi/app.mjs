@@ -1,14 +1,5 @@
-//
-// app.mjs — HMI host (v1, RUN mode): connect WS, decode the stream, lay out the
-// dashboard grid, and feed each card. Compose/drag-drop + save_dashboard = v1.1.
-//
-// Cards and the layout engine now live in the shared ui-components library
-// (vendored bundle) — one source, used by the standalone HMI here and by external
-// apps via `import { mountDashboard } from "@xinsp2/components"`. This page keeps
-// its own compose-mode editor below. The HMI is a GENERIC dashboard host: it
-// consumes only the run_result / run_finished / status events + dispatch_stats —
-// no preview/vars/gid decoding (a plugin's own webUI owns those frames).
-import { CARDS, XiClient,
+// Standalone HMI. Shared cards own channel decoding and use one XiClient.
+import { exposeSink, projectCards, appendedCards, CARDS, XiClient,
          isLeaf, isSplit, isTabs, weightsOf, validate,
          getNode, addSibling, setCard, setWeights, removePane,
          wrapInTabs, addTab, removeTab, renameTab, setActive } from "./lib/xi-components.esm.js";
@@ -19,6 +10,7 @@ const qs = new URLSearchParams(location.search);
 // direct backend connection to a separately-started backend).
 const WS_URL = qs.get("ws") ||
   `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+document.documentElement.dataset.theme = qs.get("theme") || "dark";
 const DASH = qs.get("dashboard") || "./dashboard.json";
 
 const state = { run_id: -1, compute_ms: null, status: null, result: null, groups: [] };
@@ -116,23 +108,27 @@ function scheduleRender() {
 
 // Render a card leaf into an element (collected into `cards` for feed()).
 function renderCard(card) {
-  const C = CARDS[card.type];
+  const C = Object.hasOwn(CARDS, card.type) && CARDS[card.type];
   const el = document.createElement(C ? `xi-card-${card.type}` : "div");
   if (!C) { el.textContent = `unknown card: ${card.type}`; el.style.cssText = "background:#3a1e1e;color:#f88;padding:8px;border-radius:6px"; }
-  el.binding = card.bind || {}; el.config = card.config || {};
-  // ?lang=zh-TW|en: the UI language of cards that have one (the steps card's
-  // <xi-step-map>, D14); without it they follow navigator.language.
+  el.binding = card.bind || {};
+  el.config = card.type === "steps" ? { sink: exposeSink(instances), ...card.config } : card.config || {};
+  // Without an explicit language, localized cards follow navigator.language.
   if (qs.get("lang")) el.setAttribute("lang", qs.get("lang"));
-  // A card with a `client` property (the `steps` card) reads its own expose
-  // channel through the shared client (it opens no WS of its own).
-  if (C && "client" in el) el.client = client;
   el.style.minWidth = "0"; el.style.minHeight = "0"; el.style.overflow = "hidden";
   if (C) cards.push(el);
   return el;
 }
 
 // ---- the live layout tree + mode (run | compose) ---------------------------
-let layout = null;
+let layout = null, contributions;
+let catalog = new Map();
+function resolveCard(card) {
+  if (!card.contribution) return card;
+  const found = catalog.get(card.contribution);
+  return found ? { ...found, config: { ...found.config, ...card.config }, contribution: card.contribution }
+    : { ...card, type: card.contribution };
+}
 let mode = qs.get("mode") === "compose" ? "compose" : "run";
 
 // Compose overlay for a leaf: the live card behind a toolbar (type / var / title
@@ -149,14 +145,31 @@ function renderLeafCompose(card, path) {
     "align-items:center;padding:4px;background:#000a;font:11px system-ui,sans-serif";
   const sel = document.createElement("select");
   for (const k of Object.keys(CARDS)) { const o = document.createElement("option"); o.value = o.textContent = k; if (k === card.type) o.selected = true; sel.appendChild(o); }
-  sel.onchange = () => editCard(path, { type: sel.value });
+  for (const [id, spec] of catalog) {
+    const option = document.createElement("option");
+    option.value = id;
+    option.textContent = spec.config.title + " · " + spec.bind.instance;
+    option.selected = id === card.contribution;
+    sel.append(option);
+  }
+  sel.onchange = () => {
+    const next = catalog.has(sel.value) ? { contribution: sel.value } : { type: sel.value };
+    layout = setCard(layout, path, next);
+    reRender();
+  };
   const inp = (ph, val, w) => { const i = document.createElement("input"); i.placeholder = ph; i.value = val || ""; i.size = w; i.style.cssText = "background:#222;color:#ddd;border:1px solid #444;border-radius:3px;padding:1px 4px;font:11px system-ui"; return i; };
-  const varIn = inp("var", card.bind && card.bind.var, 6);
-  varIn.onchange = () => editCard(path, { bind: { ...card.bind, var: varIn.value || undefined } });
+  const sourceInputs = [];
+  if (!card.contribution && ["value", "image", "table"].includes(card.type)) {
+    for (const field of ["channel", "key"]) {
+      const input = inp(field, card.bind?.[field], 7);
+      input.onchange = () => editCard(path, { bind: { ...card.bind, [field]: input.value || undefined } });
+      sourceInputs.push(input);
+    }
+  }
   const titleIn = inp("title", card.config && card.config.title, 7);
   titleIn.onchange = () => editCard(path, { config: { ...card.config, title: titleIn.value } });
   const btn = (t, fn, tip) => { const b = document.createElement("button"); b.textContent = t; b.title = tip || ""; b.style.cssText = "padding:1px 7px;cursor:pointer"; b.onclick = fn; return b; };
-  bar.append(sel, varIn, titleIn,
+  bar.append(sel, ...sourceInputs, titleIn,
     btn("+⬌", () => { layout = addSibling(layout, path, "row"); reRender(); }, "add pane to the right"),
     btn("+⬍", () => { layout = addSibling(layout, path, "col"); reRender(); }, "add pane below"),
     btn("⊞", () => { layout = wrapInTabs(layout, path); reRender(); }, "wrap this pane in tabs"),
@@ -174,7 +187,7 @@ function editCard(path, patch) {
 // the boundary between just those two panes (their combined size is preserved).
 function makeDivider(path, i, col, box, els, fr) {
   const div = document.createElement("div");
-  div.style.cssText = `flex:0 0 ${mode === "compose" ? 9 : 8}px;background:${mode === "compose" ? "#3a6ea5" : "#222"};` +
+  div.style.cssText = `flex:0 0 ${mode === "compose" ? 9 : 8}px;background:${mode === "compose" ? "#3a6ea5" : "transparent"};` +
     (mode === "compose" ? `touch-action:none;cursor:${col ? "row-resize" : "col-resize"}` : "pointer-events:none");
   if (mode !== "compose") return div;
   // Pointer events cover mouse + touch + pen (so divider-drag works on a phone).
@@ -213,15 +226,15 @@ function renderTabs(node, path) {
   const tabEls = [], bodies = [];
   const restyle = () => {
     tabEls.forEach((t, k) => { const on = k === active;
-      t.style.background = on ? "#1e1e1e" : "#121212"; t.style.color = on ? "#ddd" : "#888"; });
+      t.style.background = on ? "var(--xi-bg)" : "transparent"; t.style.color = on ? "var(--xi-fg)" : "var(--xi-muted)"; });
     bodies.forEach((b, k) => { b.style.display = k === active ? (b.dataset.disp || "") : "none"; });
   };
-  const show = (i) => { if (i === active) return; active = i; layout = setActive(layout, path, i); restyle(); };
+  const show = (i) => { if (i === active) return; active = i; layout = setActive(layout, path, i); restyle(); syncVisible(); };
 
   node.tabs.forEach((tb, i) => {
     const tab = document.createElement("div");
     tab.style.cssText = "display:flex;align-items:center;gap:5px;padding:4px 11px;cursor:pointer;border-radius:6px 6px 0 0;" +
-      "border:1px solid #333;border-bottom:none;font:12px system-ui,sans-serif";
+      "border:1px solid var(--xi-border);border-bottom:none;font:12px system-ui,sans-serif";
     const label = document.createElement("span"); label.textContent = tb.name || `Page ${i + 1}`;
     tab.appendChild(label);
     tab.onclick = () => show(i);
@@ -237,7 +250,7 @@ function renderTabs(node, path) {
     tabEls.push(tab); strip.appendChild(tab);
 
     const body = renderNode(tb.child, [...path, i]);  // all bodies rendered + fed
-    body.style.cssText += ";position:absolute;inset:0;min-width:0;min-height:0;border:1px solid #333;border-radius:0 6px 6px 6px;overflow:hidden";
+    body.style.cssText += ";position:absolute;inset:0;min-width:0;min-height:0;border:1px solid var(--xi-border);border-radius:0 6px 6px 6px;overflow:hidden";
     body.dataset.disp = body.style.display;   // a split body is display:flex — restore it, not ""
     bodies.push(body); bodyHost.appendChild(body);
   });
@@ -257,12 +270,16 @@ function renderTabs(node, path) {
 // sized by weights, with a divider between each adjacent pair. In compose mode
 // leaves get a toolbar and dividers are draggable; in run mode dividers are fixed.
 function renderNode(node, path = []) {
-  if (isLeaf(node)) return mode === "compose" ? renderLeafCompose(node.card, path) : renderCard(node.card);
+  if (isLeaf(node)) {
+    const card = resolveCard(node.card);
+    return mode === "compose" ? renderLeafCompose(card, path) : renderCard(card);
+  }
   if (isTabs(node)) return renderTabs(node, path);
   if (!isSplit(node)) { const e = document.createElement("div"); e.textContent = "bad layout node"; e.style.color = "#f88"; return e; }
   const col = node.dir === "col";
   const box = document.createElement("div");
   box.style.cssText = `display:flex;flex-direction:${col ? "column" : "row"};min-width:0;min-height:0;width:100%;height:100%`;
+  box.className = col ? "split-col" : "split-row";
   const fr = weightsOf(node);
   const els = node.children.map((c, i) => {
     const el = renderNode(c, [...path, i]);
@@ -278,7 +295,6 @@ function renderNode(node, path = []) {
 
 function reRender() {
   const root = document.getElementById("grid");
-  root.style.cssText += ";display:flex;min-width:0;min-height:0";
   cards = [];
   root.replaceChildren();
   if (!layout) return;
@@ -286,6 +302,14 @@ function reRender() {
   document.getElementById("err").textContent = problems.length ? problems.join("; ") : "";
   const el = renderNode(layout, []); el.style.flex = "1 1 0"; el.style.minWidth = "0"; el.style.minHeight = "0";
   root.appendChild(el);
+  const extra = appendedCards({ layout, contributions }, catalog);
+  if (extra.length) {
+    const section = document.createElement("section");
+    section.id = "contributions";
+    for (const card of extra) section.append(renderCard(card));
+    root.append(section);
+  }
+  syncVisible();
   if (modeBtn) modeBtn.textContent = mode === "compose" ? "▶ Run" : "✎ Compose";
   if (exportWrap) exportWrap.style.display = mode === "compose" ? "flex" : "none";
   scheduleRender();
@@ -297,10 +321,11 @@ function applyDash(dash) {
   if (!dash || !dash.layout) return;
   document.title = (dash.title || "xInsp2 HMI");
   layout = dash.layout;
+  contributions = dash.contributions;
   reRender();
 }
 async function buildLayout() {
-  try { applyDash(await (await fetch(DASH, { cache: "no-store" })).json()); }
+  try { return await (await fetch(DASH, { cache: "no-store" })).json(); }
   catch (e) { document.getElementById("err").textContent = `Could not load ${DASH}: ${e}`; }
 }
 // Optional ?board=<name> selects the project's dashboard.<name>.json (BE-served).
@@ -316,7 +341,7 @@ function buildControls() {
   modeBtn.onclick = () => { mode = mode === "run" ? "compose" : "run"; reRender(); };
   exportWrap = document.createElement("span");
   exportWrap.style.cssText = "display:none;gap:6px";
-  const dump = () => JSON.stringify({ title: document.title, layout }, null, 2);
+  const dump = () => JSON.stringify({ title: document.title, layout, contributions }, null, 2);
   const copyBtn = mkBtn("Copy JSON");
   copyBtn.onclick = async () => { try { await navigator.clipboard.writeText(dump()); copyBtn.textContent = "Copied ✓"; setTimeout(() => copyBtn.textContent = "Copy JSON", 1200); } catch { dlog("clipboard blocked — use Download"); } };
   const dlBtn = mkBtn("Download");
@@ -328,21 +353,28 @@ function buildControls() {
 }
 buildControls();
 
-// One transport for the whole HMI: the shared, generic XiClient shim (from the
-// vendored ui-components bundle) owns envelope parsing, request/response
-// correlation, and connection lifecycle — so this page no longer hand-rolls a
-// second envelope parser. The shim doesn't auto-reconnect (by design); the HMI
-// keeps its own 1.5 s reconnect loop and wires the shim's lifecycle events to the
-// on-page diagnostics. This host ignores binary frames: a plugin's own webUI
-// owns preview/vars/gid decode. The one exception is the `steps` card, whose
-// <xi-step-map> subscribes + decodes the expose "xi.steps" channel itself
-// through this client (renderCard hands it over).
+// Keep event counters mounted across tab switches. Only visible viewers
+// receive the client, so hidden tabs have no expose owners or stats polling.
+function syncVisible() {
+  let groups = false;
+  for (const el of cards) {
+    const visible = ready && el.getClientRects().length > 0;
+    const transport = visible ? client : null;
+    if ("client" in el && el.client !== transport) el.client = transport;
+    if (visible && el.localName === "xi-card-groups") groups = true;
+  }
+  if (groups && client.ws?.readyState === 1) startStatsPoll();
+  else stopStatsPoll();
+}
+document.getElementById("grid").addEventListener("xi-nonlive", e => {
+  for (const card of cards) card.excludeRun?.(e.detail);
+});
 const client = new XiClient(WS_URL);
 let statsTimer = 0, reconnectPending = false;
 
 const stopStatsPoll = () => { if (statsTimer) { clearInterval(statsTimer); statsTimer = 0; } };
 // Poll dispatch_stats so the groups card can show live per-group concurrency.
-// Cheap, so just poll whenever connected (the reply is ignored if no groups card).
+// Only while visible.
 const startStatsPoll = () => {
   if (statsTimer) return;
   statsTimer = setInterval(() => {
@@ -365,16 +397,32 @@ const requestHealth = () => {
       } // any other error: a reply racing a disconnect — the reconnect re-pulls
     });
 };
-// Ask the BE for the PROJECT's dashboard so the HMI only needs the WS URL (no
-// filesystem coupling). If the project has one it overrides the static fetch.
-const requestDashboard = () => {
-  client.cmd("get_dashboard", BOARD ? { name: BOARD } : {})
-    .then((d) => {
-      if (d && d.found && d.dashboard) { dlog("dashboard from BE (project)"); applyDash(d.dashboard); }
-      else dlog("BE has no project dashboard — keeping static");
-    })
-    .catch((e) => dlog(`get_dashboard failed: ${e && e.message ? e.message : e}`));
-};
+// Wait for both halves of discovery before attaching viewers. A project
+// dashboard can hide a declaration even if the static fallback shows it.
+const fallback = buildLayout();
+let instances = [], plugins = [], ready = false;
+client.onInstances(m => {
+  instances = m.instances || [];
+  if (!ready) return;
+  const next = projectCards(instances, plugins);
+  if (JSON.stringify([...next]) === JSON.stringify([...catalog])) return;
+  catalog = next;
+  reRender();
+});
+async function requestDashboard() {
+  const ws = client.ws;
+  const safely = (name, args) => client.cmd(name, args).catch(e => dlog(name + ": " + e.message));
+  const [project, list] = await Promise.all([
+    safely("get_dashboard", BOARD ? { name: BOARD } : {}),
+    safely("list_plugins"), safely("list_instances")
+  ]);
+  const dash = project?.found && project.dashboard?.layout ? project.dashboard : await fallback;
+  if (client.ws !== ws || ws.readyState !== 1) return;
+  plugins = Array.isArray(list) ? list : [];
+  catalog = projectCards(instances, plugins);
+  ready = true;
+  applyDash(dash);
+}
 
 client.onEvent((m) => {
   if (m.name === "run_finished" && m.data) {
@@ -397,8 +445,12 @@ client.onEvent((m) => {
   else if (m.name === "health_changed" && healthSupported) { setHealth(m.data); }
 });
 
-client.onOpen(() => { dlog("WS OPEN ✓"); setConn("● live", "#1e6a3a"); startStatsPoll(); requestDashboard(); requestHealth(); });
+client.onOpen(() => { dlog("WS OPEN ✓"); setConn("● live", "#1e6a3a"); requestDashboard(); requestHealth(); });
 client.onClose((info) => {
+  ready = false;
+  state.result = null;
+  instances = [];
+  for (const el of cards) if ("client" in el) el.client = null;
   stopStatsPoll();
   // Health is per-connection; drop the pill + re-pull on reconnect (a stale
   // "running" from a dead backend would mislead).
@@ -435,11 +487,5 @@ function connect() {
   });
 }
 
-// Run layout + connect independently so a layout error can't block the WS, and
-// every step is visible on-page.
-dlog("starting buildLayout()…");
-buildLayout()
-  .then(() => dlog(`buildLayout() done (${cards.length} cards)`))
-  .catch((e) => dlog(`buildLayout() FAILED: ${e && e.stack ? e.stack : e}`));
-dlog("starting connect()…");
+fallback.then(dash => { if (!ready && !layout) applyDash(dash); });
 connect();

@@ -3,10 +3,9 @@
 A standalone browser SPA operator dashboard. It is the **single WS client** of a
 (FE-supervised) backend: it consumes the backend's live **event stream**
 (`run_result` / `run_finished` / `status` events + `dispatch_stats`) and renders a
-grid of cards described by `dashboard.json`. It carries **no** vars/image-preview
-decoding — surfacing per-run values and images is a plugin's own job (the shipped
-`expose` plugin's subscribe-gated XEX1 transport, rendered by that plugin's webUI),
-not the HMI's. No build step — plain ES modules. Design:
+grid of cards described by `dashboard.json`. It discovers plugin declarations and renders
+[linked value, image and table cards](../docs/reference/hmi-cards.md)
+from expose channels. The app uses plain ES modules. Design:
 [`../docs/roadmap/production-hmi.md`](../docs/roadmap/production-hmi.md).
 
 > **Version:** there is no version constant in this folder (no `hmi/package.json`).
@@ -60,16 +59,10 @@ out-of-band frame does the reverse. A node click emits `xi-step-select`
 The cards, layout engine, and `XiClient` now live in the shared
 [`ui-components`](../ui-components/) library; the HMI vendors the built bundle.
 
-**Data model:** the HMI is a **generic dashboard host** — it consumes only the
-`run_result` / `run_finished` / `status` events and `dispatch_stats`, and feeds
-the built-in `verdict` / `yield` / `throughput` / `groups` cards. It carries
-**no** preview/vars/gid decoding — that path was **removed from the HMI**. Per-run
-values and images are surfaced by the shipped `expose` plugin over its own
-subscribe-gated **XEX1** binary transport (a consumer subscribes by *channel*; the
-plugin pushes only subscribed channels, raw XEX1-v3 frames by default, JPEG
-optional), decoded and rendered by
-**that plugin's own webUI**, not here. See
-[`../docs/roadmap/expose-plugin-and-output-transport.md`](../docs/roadmap/expose-plugin-and-output-transport.md).
+**Data model** — Verdict, yield and throughput use run events. Groups polls
+dispatch statistics when visible. Steps and declared cards use the same
+client for expose subscriptions. See the [card reference](../docs/reference/hmi-cards.md)
+for layout examples, origin filtering, themes and language selection.
 
 **Health/state:** on connect the HMI also pulls the canonical health/state
 contract (`cmd:get_health`, schema `xi.health/1`) once and subscribes the
@@ -98,18 +91,16 @@ test:  cd ui-components && npm test      # cards/layout/client tests live with t
 ## Scope
 
 - **Shipped — RUN mode:** render a split-pane `dashboard.json` against a live
-  backend; the built-in generic cards (`verdict` / `yield` / `throughput` / `groups`).
+  backend; the event cards, Steps and declared value, image and table cards.
 - **Shipped — Compose mode:** toggle **✎ Compose** in the header, then per
   pane: **+⬌ / +⬍** add a pane (an N-pane row/column, each weight set by dragging
   the blue dividers), **⊞** wrap the pane in **tabs/pages** (add `+` / remove `✕` /
-  rename by double-click, switch by clicking), pick card type, set its `bind.var` +
-  title, **✕** remove. **Copy JSON** / **Download** exports the edited
+  rename by double-click, switch by clicking), pick card type, set its title and edit direct channel bindings, **✕** remove. **Copy JSON** / **Download** exports the edited
   `dashboard.json` (`?mode=compose` starts in edit mode). Cards stay live while
   editing. The layout tree has three node kinds: `{card}`, `{dir,children,weights}`,
   `{tabs:[{name,child}],active}` — all nest freely.
 - **Not yet:** persist via a backend `save_dashboard` (today you Copy/Download
-  the JSON and drop it in the project), vector overlay layers, plugin-shipped
-  cards/overlays, single-file build + the AOT production package. See the design doc.
+  the JSON and drop it in the project), vector overlay layers, single-file build + the AOT production package. See the design doc.
 
 ## Serving over a tunnel
 

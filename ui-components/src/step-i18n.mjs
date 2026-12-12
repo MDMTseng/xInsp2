@@ -269,6 +269,8 @@ const ZH = {
 
   // ---- web / HMI: <xi-step-map> and the `steps` card ----
   "hmi.card": "步驟",
+  "card.measure": "量測項目", "card.value": "數值", "card.limits": "規格範圍",
+  "card.status": "狀態", "card.empty": "無資料", "card.error": "無法顯示影像",
   "hmi.ok": "OK",
   "hmi.ng": "NG",
   "hmi.none": "本次未執行",
@@ -517,6 +519,8 @@ const EN = {
   "scan.noTraceRun": "Step markers without XI_TRACE_RUN(): no trace and no automatic verdict",
 
   "hmi.card": "Steps",
+  "card.measure": "Measurement", "card.value": "Value", "card.limits": "Limits",
+  "card.status": "Status", "card.empty": "No data", "card.error": "Frame unavailable",
   "hmi.ok": "ran ok",
   "hmi.ng": "NG",
   "hmi.none": "not run",

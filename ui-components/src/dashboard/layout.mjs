@@ -131,8 +131,45 @@ export function setActive(root, path, i) {
 
 // Validate a tree; returns an array of human-readable problems ([] = ok).
 export function validate(node, path = "root") {
-  if (isLeaf(node)) return node.card.type ? [] : [`${path}: leaf has no card.type`];
+  if (isLeaf(node)) return node.card.type || node.card.contribution ? [] : [`${path}: leaf has no card.type`];
   if (isSplit(node)) return node.children.flatMap((c, i) => validate(c, `${path}.${i}`));
   if (isTabs(node)) return node.tabs.flatMap((t, i) => validate(t.child, `${path}.${t.name || i}`));
   return [`${path}: node is not a leaf {card}, split {dir,children}, or tabs {tabs}`];
+}
+
+// Resolve only the closed set of built-in declarations, once per project.
+export function exposeSink(instances) {
+  const sinks = instances.filter(i => i.plugin === "expose");
+  return sinks.find(i => i.name === "expose")?.name ?? sinks[0]?.name ?? "expose";
+}
+
+export function projectCards(instances, plugins) {
+  const catalog = new Map();
+  const byPlugin = new Map(plugins.map(p => [p.name, p.contributes?.cards]));
+  const sink = exposeSink(instances);
+  for (const { name, plugin } of instances) {
+    const declarations = byPlugin.get(plugin);
+    if (!Array.isArray(declarations)) continue;
+    for (const item of declarations) {
+      const source = item?.source;
+      if (!["value", "image", "table"].includes(item?.kind) ||
+          typeof item.id !== "string" || !item.id || typeof item.title !== "string" ||
+          !(typeof source?.channel === "string" && source.channel || typeof source?.key === "string" && source.key)) continue;
+      const channel = typeof source.channel === "string" && source.channel
+        ? source.channel.replaceAll("{instance}", () => name) : name;
+      catalog.set(name + "/" + item.id, {
+        type: item.kind, config: { title: item.title },
+        bind: { ...source, channel, instance: name, sink: source.sink || sink }
+      });
+    }
+  }
+  return catalog;
+}
+
+// An explicit list is ordered and exhaustive. Inline references take precedence.
+export function appendedCards(dashboard, catalog) {
+  const placed = new Set();
+  eachLeaf(dashboard.layout, card => placed.add(card.contribution));
+  const ids = Array.isArray(dashboard.contributions) ? dashboard.contributions : catalog.keys();
+  return [...new Set(ids)].filter(id => catalog.has(id) && !placed.has(id)).map(id => catalog.get(id));
 }
