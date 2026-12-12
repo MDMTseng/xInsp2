@@ -224,60 +224,31 @@ export function parseStepCrashLog(msg: unknown): StepTrace | undefined {
 export type NodeStatus = 'ok' | 'ng' | 'none';
 export interface NodeState { status: NodeStatus; threw: boolean; }
 
-// Map a trace onto scanned markers. "f" is the marker's __FILE__ as the compiler
-// saw it (normally the full path at compile time — which may be another
-// location than the scan: a working copy, a moved / re-cloned project, or a
-// relative path). Each tier requires an UNAMBIGUOUS match:
-//   1. file: same full path; else the scanned file sharing the LONGEST trailing
-//      run of path segments with "f" (≥ 1, i.e. at least the basename), when
-//      exactly one file has that best score — so a moved project still maps, and
-//      a/util.hpp vs b/util.hpp are told apart by their folder;
-//   2. line: same line in that file;
-//   3. name: the line moved (stale scan after an edit) → the one untaken marker
-//      of that name in that file.
-// Anything else is reported as unmatched, never guessed. Markers absent from the
-// trace are "none" (not run / no data → grey).
+// Map a trace onto scanned markers. The step PATH ("p") is the identity: every
+// scanned marker whose name equals a trace step's path takes that step's status
+// ("ng" / threw win when the path is listed at two sites). "f" / "l" are not
+// used to match: "f" is script-relative and only says where a site is, and a
+// line that moved (edit without recompile) must not unbind the node. A trace
+// path no marker carries is reported as unmatched. Markers absent from the
+// trace are "none" (not run / no data -> grey).
 export function applyTrace(markers: StepMarker[], trace: StepTrace | undefined):
         { states: NodeState[]; unmatched: TraceStep[] } {
     const states: NodeState[] = markers.map(() => ({ status: 'none', threw: false }));
     const unmatched: TraceStep[] = [];
     if (!trace) return { states, unmatched };
-    const norm = (f: string) => path.resolve(f.replace(/\\/g, '/')).replace(/\\/g, '/').toLowerCase();
-    const segs = (f: string) => f.replace(/\\/g, '/').toLowerCase().split('/').filter(s => s && s !== '.');
-    const files = new Map<string, string[]>();               // norm path → segments
-    for (const m of markers) { const n = norm(m.file); if (!files.has(n)) files.set(n, segs(m.file)); }
-    const fileFor = (f: string): string | undefined => {
-        if (!f) return undefined;
-        const n = norm(f);
-        if (files.has(n)) return n;
-        const fs = segs(f);
-        let best = 0, hit: string | undefined, tie = false;
-        for (const [k, ss] of files) {
-            let c = 0;
-            while (c < fs.length && c < ss.length && fs[fs.length - 1 - c] === ss[ss.length - 1 - c]) c++;
-            if (c > best) { best = c; hit = k; tie = false; }
-            else if (c === best && c > 0) tie = true;
-        }
-        return best > 0 && !tie ? hit : undefined;
-    };
-    const taken = new Set<number>();
-    const set = (i: number, st: TraceStep) => {
-        taken.add(i);
-        states[i] = { status: st.s === 'ng' ? 'ng' : 'ok', threw: st.x === 1 };
-    };
-    const pending: { st: TraceStep; file: string }[] = [];
+    const byPath = new Map<string, { ng: boolean; threw: boolean }>();
     for (const st of trace.steps) {
-        const file = fileFor(st.f);
-        if (!file) { unmatched.push(st); continue; }
-        const i = markers.findIndex((m, k) => !taken.has(k) && m.line === st.l && norm(m.file) === file);
-        if (i < 0) { pending.push({ st, file }); continue; }
-        set(i, st);
+        const p = String(st.p ?? '');
+        const e = byPath.get(p) || { ng: false, threw: false };
+        e.ng ||= st.s === 'ng'; e.threw ||= st.x === 1;
+        byPath.set(p, e);
     }
-    for (const { st, file } of pending) {
-        const c = markers.map((_m, k) => k).filter(k =>
-            !taken.has(k) && markers[k].name === st.p && norm(markers[k].file) === file);
-        if (c.length === 1) set(c[0], st); else unmatched.push(st);
-    }
+    const names = new Set(markers.map(m => m.name));
+    for (const st of trace.steps) if (!names.has(String(st.p ?? ''))) unmatched.push(st);
+    markers.forEach((m, i) => {
+        const e = byPath.get(m.name);
+        if (e) states[i] = { status: e.ng ? 'ng' : 'ok', threw: e.threw };
+    });
     return { states, unmatched };
 }
 

@@ -225,11 +225,28 @@ static void test_basic() {
     CHECK(status_of(j, "loop_a", &na) == "ok");
     CHECK(status_of(j, "loop_b", &nb) == "ok");
     CHECK(na == 1 && nb == 1);                         // 3 iterations -> one entry each
-    CHECK(j.find("test_xi_step.cpp\",\"l\":") != std::string::npos);   // full __FILE__
+    CHECK(j.find("\"f\":\"test_xi_step.cpp\",\"l\":") != std::string::npos);   // script-relative
+    CHECK(j.find(":/") == std::string::npos && j.find("\\\\") == std::string::npos);  // no build path
     CHECK(j.find("acquire") < j.find("measure"));
     CHECK(j.find("judge") < j.find("loop_a"));
     j = run1(102, [] { run_basic(true); });
     CHECK(status_of(j, "fallback") == "ok");
+}
+
+static void test_rel_file() {
+    SECTION("\"f\" is script-relative ('/'), outside the script folder -> basename only");
+    using xi::step_detail::rel_offset_;
+    auto rel = [](const char* f, const char* e) { return std::string(f + rel_offset_(f, e)); };
+    CHECK(rel("C:\\proj\\inspect.cpp", "C:\\proj\\inspect.cpp") == "inspect.cpp");
+    CHECK(rel("C:\\proj\\steps\\edge.hpp", "C:\\proj\\inspect.cpp") == "steps\\edge.hpp");
+    CHECK(rel("c:/PROJ/steps/edge.hpp", "C:\\proj\\inspect.cpp") == "steps/edge.hpp");  // case + sep
+    CHECK(rel("C:\\other\\util.hpp", "C:\\proj\\inspect.cpp") == "util.hpp");          // outside
+    CHECK(rel("C:\\pro\\x.hpp", "C:\\proj\\inspect.cpp") == "x.hpp");                  // prefix, not folder
+    CHECK(rel("/home/u/p/a.hpp", "/home/u/p/inspect.cpp") == "a.hpp");
+    CHECK(rel("sub/a.hpp", "inspect.cpp") == "sub/a.hpp");                            // relative entry
+    CHECK(rel("C:\\abs\\a.hpp", "inspect.cpp") == "a.hpp");
+    CHECK(rel("/abs/a.hpp", "inspect.cpp") == "a.hpp");
+    CHECK(rel("C:\\x\\a.hpp", nullptr) == "a.hpp");
 }
 
 static void test_verdict_semantics() {
@@ -583,6 +600,7 @@ int main() {
 
     warm_cost_sites();
     test_basic();
+    test_rel_file();
     test_verdict_semantics();
     test_exception_carry_over();
     test_parallel_for();

@@ -406,9 +406,20 @@ XI_INSPECT_ENTRY(t, frame) {
   To pick another instance, `#define XI_STEP_SINK "name"` identically in every
   file, before the first include. The pack has `$channel` = `xi.steps`, `$seq` =
   `xi::run_id()`, and a str entry `trace`:
-  `{"v":1,"run":N,"steps":[{"p":"measure","f":"C:/…/inspect.cpp","l":17,"s":"ng"}]}`
+  `{"v":1,"run":N,"steps":[{"p":"measure","f":"inspect.cpp","l":17,"s":"ng"}]}`
   - each executed site appears once, in first-execution order;
-  - `f` is the marker's `__FILE__`, the full path for a script compiled in place;
+  - **`p` (the step path, i.e. the name) is the node's identity.** Both Step Map
+    views key nodes by it, so a node, and anything bound to it, survives a line
+    move. `f` and `l` are only where a click jumps to;
+  - `f` is the marker's file relative to the script's folder (the folder of the
+    file that holds `XI_STEP_RUN()`), `/`-separated: `inspect.cpp`,
+    `steps/edge.hpp`. A file outside that folder is sent as its basename only. No
+    absolute build path ever leaves the machine;
+  - **the same name at two sites** (two `XI_STEP("check")` markers) is one node.
+    Both sites are listed in the trace; the node is red if either is, and a click
+    opens the first site in code order. Give the steps distinct names if you want
+    two nodes (the
+    design's automatic `check#2` suffix needs the phase-2 site table);
   - `"x":1` marks the step an exception escaped from (and, at the top level, a
     crashed run's trace);
   - `"trunc":1` means a site beyond the first 1024 distinct `XI_STEP` sites of

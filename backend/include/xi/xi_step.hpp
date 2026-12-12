@@ -38,10 +38,18 @@
 //   * At run end XI_STEP_RUN's destructor pushes ONE small pack to the expose
 //     instance (XI_STEP_SINK, default "expose"): $channel "xi.steps",
 //     $seq = xi::run_id(), and str "trace" =
-//       {"v":1,"run":N,"steps":[{"p":"name","f":"<__FILE__>","l":17,"s":"ok"}]}
-//     Each executed site appears once, in first-execution order. "f" is the
-//     marker's __FILE__ as the compiler saw it (the full path for a script
-//     compiled in place), "l" its line. Extras: "x":1 (see above, also at top
+//       {"v":1,"run":N,"steps":[{"p":"name","f":"inspect.cpp","l":17,"s":"ok"}]}
+//     Each executed site appears once, in first-execution order.
+//     IDENTITY: "p" (the step path = the XI_STEP name) IS the node identity;
+//     consumers key nodes by it. "f"/"l" are only the jump target: "f" is the
+//     marker's file RELATIVE to the script's folder (the folder of the file that
+//     holds XI_STEP_RUN()), '/'-separated ("inspect.cpp", "steps/edge.hpp"); a
+//     file outside that folder is sent as its basename only, never as an
+//     absolute build path. "l" is the line. The SAME path at two sites (two
+//     XI_STEP("x") markers) is ONE node: both sites are listed, consumers merge
+//     them (ng / threw win) and jump to the first in code order; the static scan
+//     warns. (The design's "x#2" suffix needs the phase-2 DLL site table.)
+//     Extras: "x":1 (see above, also at top
 //     level of a crashed run's trace); "trunc":1 when a site beyond the first
 //     kMaxSites distinct sites of this script ran (it is then not listed — unless
 //     it is the NG / exception step, which is always listed).
@@ -117,6 +125,7 @@ struct Site {
     int                       line;
     std::atomic<int>          idx{-1};      // script-wide slot, assigned on first execution
     std::atomic<bool>         warned{false};// unattributed-marker warning already logged
+    std::atomic<int>          rel{-1};      // offset of the script-relative part of `file` (lazy)
     constexpr Site(const char* n, const char* f, int l) noexcept : name(n), file(f), line(l) {}
 };
 
@@ -172,6 +181,43 @@ inline const char* basename_(const char* f) {
     for (const char* p = f; *p; ++p)
         if (*p == '/' || *p == '\\') b = p + 1;
     return b;
+}
+
+// __FILE__ of the XI_STEP_RUN() site (the inspect entry): "f" is sent relative
+// to its folder. Set on the first armed run (one script DLL = one entry file).
+inline std::atomic<const char*> g_entry_file{nullptr};
+
+inline bool is_sep_(char c) { return c == '/' || c == '\\'; }
+inline char fold_(char c) { return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c; }
+
+// Offset of the part of `file` to send as "f": past the script folder when the
+// file is under it (separator- and case-insensitive: drive-letter case may
+// differ between translation units), else the basename. Never an absolute path.
+inline int rel_offset_(const char* file, const char* entry) {
+    const int base = (int)(basename_(file) - file);
+    if (!entry) return base;
+    const int dir = (int)(basename_(entry) - entry);   // folder length incl. the separator
+    if (dir == 0)                                     // relative entry: only a relative file passes
+        return (is_sep_(file[0]) || (file[0] && file[1] == ':')) ? base : 0;
+    for (int i = 0; i < dir; ++i) {
+        const char a = file[i], b = entry[i];
+        if (!a) return base;
+        if (is_sep_(a) ? !is_sep_(b) : fold_(a) != fold_(b)) return base;
+    }
+    return dir;
+}
+
+// The site's "f" value: script-relative, '/'-separated. Offset cached per site.
+inline std::string rel_file_(const Site* cs) {
+    Site* s = const_cast<Site*>(cs);
+    int off = s->rel.load(std::memory_order_relaxed);
+    if (off < 0) {
+        off = rel_offset_(s->file, g_entry_file.load(std::memory_order_relaxed));
+        s->rel.store(off, std::memory_order_relaxed);
+    }
+    std::string f(s->file + off);
+    for (char& c : f) if (c == '\\') c = '/';
+    return f;
 }
 
 // Inside parallel code? Armed-path form: the parallel_for depth is read through
@@ -293,7 +339,7 @@ inline std::string build_json(const RunState& st, long long run, bool threw) {
         j += "{\"p\":";
         json_escape_into(j, s->name);
         j += ",\"f\":";
-        json_escape_into(j, s->file);
+        json_escape_into(j, rel_file_(s));
         j += ",\"l\":";
         j += std::to_string(s->line);
         j += (s == ng || s == st.exc_site) ? ",\"s\":\"ng\"" : ",\"s\":\"ok\"";
@@ -362,7 +408,7 @@ inline void log_crash_(const RunState& st, long long run, const std::string& jso
             m += "{\"p\":";
             json_escape_into(m, x->name);
             m += ",\"f\":";
-            json_escape_into(m, x->file);
+            json_escape_into(m, rel_file_(x));
             m += ",\"l\":" + std::to_string(x->line) + ",\"s\":\"ng\",\"x\":1}";
         }
         m += "]}";
@@ -398,7 +444,7 @@ inline void finish_(const RunState& st, bool threw) {
 
 class RunGuard {
 public:
-    RunGuard() noexcept : exc_(std::uncaught_exceptions()) {
+    explicit RunGuard(const char* entry_file) noexcept : exc_(std::uncaught_exceptions()) {
         (void)hook_installed_;
         RunState& st = t_state;
         if (st.armed || ::xi::in_parallel_region()) {   // nested / parallel: inert
@@ -425,6 +471,8 @@ public:
         st.n = 0;
         st.has_result = st.trunc = false;
         st.armed = true;
+        if (!g_entry_file.load(std::memory_order_relaxed))
+            g_entry_file.store(entry_file, std::memory_order_relaxed);
     }
     ~RunGuard() {
         if (inert_) return;
@@ -446,7 +494,7 @@ private:
 
 // XI_STEP_RUN(); — first statement of the inspect entry. Arms the run's step
 // trace and flushes it to expose when the entry returns (or throws).
-#define XI_STEP_RUN() ::xi::step_detail::RunGuard xi_step_run_guard_
+#define XI_STEP_RUN() ::xi::step_detail::RunGuard xi_step_run_guard_{__FILE__}
 
 // XI_STEP("name"); — close the current step, open "name". `"" name` makes a
 // non-literal (or a u8"" literal) a compile error.

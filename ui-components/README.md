@@ -206,10 +206,14 @@ map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, 
   subscription set, so an unsubscribe would cut other viewers (same rule as the
   VS Code panel). A host with its own transport calls `feedFrame(bytes)` or
   `feedTrace(trace)` instead.
-- **Nodes.** A page has no source to scan, so the nodes are every site seen in a
-  trace since `reset()`, plus any seeded with `map.markers = [{p, f, l}]`. A step
-  that never ran in this session is not shown unless seeded. Order is code order
-  (file first seen, then line). A path `a/b` is shown as `b` under heading `a`.
+- **Nodes.** One node per **step path** (`p`, the identity; `f`/`l` are only
+  the click target, `f` relative to the script folder). A page has no source to
+  scan, so the nodes are every path seen in a trace since `reset()`, plus any
+  seeded with `map.markers = [{p, f, l}]`. A step that never ran in this session
+  is not shown unless seeded. Order is code order (file first seen, then line).
+  A path `a/b` is shown as `b` under heading `a`. The same path at two sites is
+  one node: red if either site is, and its click target is the first site in
+  code order (`StepModel.dupes()` lists such paths).
   Sites learned from traces are dropped (seeds stay) on a successful
   `compile_finished` event and when the first trace after a reconnect has a
   lower run id (the backend restarted), so an edited script's old line numbers

@@ -142,56 +142,36 @@ test('real xi.steps frame (from qa_steps) decodes and maps onto the scan', () =>
         'parallel/first': 'none', 'parallel/body': 'none', 'parallel/second': 'none', 'parallel/third': 'none',
         acquire: 'ok', bench: 'none', fallback: 'none', measure: 'ok', explode: 'none',
         judge: 'ok', helper: 'ok' });
-    // "f" is the full compile-time path; it maps by exact path in the tree that
-    // produced it, and by unique basename anywhere else (another checkout).
-    assert.ok(trace.steps.every(s2 => /[\\/]qa_steps[\\/]inspect(_steps)?\.(cpp|hpp)$/.test(s2.f)));
+    // "f" is relative to the script folder, never an absolute build path.
+    assert.deepEqual(trace.steps.map(s2 => s2.f), ['inspect.cpp', 'inspect.cpp', 'inspect_steps.hpp', 'inspect.cpp']);
 });
 
-test('applyTrace: full-path match, unique-basename fallback, stale-line name fallback, never guesses', () => {
+test('applyTrace: the step path is the identity; f/l never bind; one path at two sites merges', () => {
     const ms = [
         { name: 'a', file: '/p/inspect.cpp', line: 10 },
         { name: 'b', file: '/p/inspect.cpp', line: 20 },
         { name: 'c', file: '/p/lane.hpp',    line: 5 },
-        { name: 'u', file: '/p/x/util.hpp',  line: 3 },
-        { name: 'u', file: '/p/y/util.hpp',  line: 3 },
         { name: 'd', file: '/p/inspect.cpp', line: 40 },
         { name: 'd', file: '/p/inspect.cpp', line: 50 },
     ];
     const trace = { v: 1, run: 7, steps: [
-        { p: 'a', f: '/p/inspect.cpp', l: 10, s: 'ok' },                 // exact path
-        { p: 'b', f: 'D:/elsewhere/inspect.cpp', l: 20, s: 'ng', x: 1 }, // unique basename
-        { p: 'u', f: '/p/y/util.hpp', l: 3, s: 'ng' },                  // exact path, not x/util
-        { p: 'u', f: '/q/util.hpp', l: 3, s: 'ok' },                    // ambiguous basename
-        { p: 'c', f: '/p/lane.hpp', l: 7, s: 'ok' },                    // line moved: name fallback
-        { p: 'd', f: '/p/inspect.cpp', l: 44, s: 'ok' },                // two "d": no guess
-        { p: 'gone', f: '/p/inspect.cpp', l: 30, s: 'ok' },
+        { p: 'a', f: 'inspect.cpp', l: 10, s: 'ok' },
+        { p: 'b', f: 'elsewhere.cpp', l: 99, s: 'ng', x: 1 },   // file/line differ: path still binds
+        { p: 'c', f: 'lane.hpp', l: 7, s: 'ok' },               // line moved
+        { p: 'd', f: 'inspect.cpp', l: 40, s: 'ok' },
+        { p: 'd', f: 'inspect.cpp', l: 50, s: 'ng' },           // same path, 2nd site: ng wins
+        { p: 'gone', f: 'inspect.cpp', l: 30, s: 'ok' },
     ] };
     const { states, unmatched } = applyTrace(ms, trace);
-    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ng', 'ok', 'none', 'ng', 'none', 'none']);
+    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ng', 'ok', 'ng', 'ng']);
     assert.equal(states[1].threw, true);
-    assert.deepEqual(unmatched.map(s2 => s2.p + '@' + s2.l), ['u@3', 'd@44', 'gone@30']);
+    assert.deepEqual(unmatched.map(s2 => s2.p + '@' + s2.l), ['gone@30']);
     assert.equal(parseStepTrace({ trace: '{"v":2,"steps":[]}' }), undefined);
     assert.equal(parseStepTrace({ trace: 'not json' }), undefined);
     assert.equal(parseStepTrace({}), undefined);
     const html = renderStepMapHtml(ms, '/p', { script: '/p/inspect.cpp' });
     assert.equal((html.match(/class="node none"/g) || []).length, ms.length);
     assert.ok(html.includes('lane.hpp:5'));
-});
-
-test('applyTrace: moved project / relative __FILE__ map by the longest path suffix', () => {
-    const ms = [
-        { name: 'a', file: '/new/proj/inspect.cpp', line: 10 },
-        { name: 'u', file: '/new/proj/x/util.hpp',  line: 3 },
-        { name: 'u', file: '/new/proj/y/util.hpp',  line: 3 },
-    ];
-    const trace = { v: 1, run: 1, steps: [
-        { p: 'a', f: 'C:\\old\\proj\\inspect.cpp', l: 10, s: 'ok' },   // project moved
-        { p: 'u', f: 'D:/old/proj/y/util.hpp', l: 3, s: 'ng' },        // folder disambiguates
-        { p: 'u', f: 'x/util.hpp', l: 3, s: 'ok' },                    // relative __FILE__
-    ] };
-    const { states, unmatched } = applyTrace(ms, trace);
-    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ok', 'ng']);
-    assert.deepEqual(unmatched, []);
 });
 
 test('crash log line (immediate copy of a crashed run) parses; anything else does not', () => {

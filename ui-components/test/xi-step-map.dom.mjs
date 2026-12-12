@@ -139,6 +139,21 @@ test("a carried crash trace marks the step that threw; the next run's trace colo
   assert.equal(el.run, 4, "colours come from the newer run, not the crashed one");
 });
 
+test("path is the identity: a moved line keeps the node; one path at two sites is one node (ng wins, first site is the target)", () => {
+  const m = new StepModel();
+  m.apply(trace(1, [st("measure", 10), st("judge", 20)]));
+  m.apply(trace(2, [st("measure", 14), st("judge", 24)]));          // lines moved (edit, no recompile reset)
+  assert.deepEqual(m.nodes().map((n) => `${n.key}@${n.line}:${n.status}`), ["measure@10:ok", "judge@20:ok"],
+    "no phantom duplicate node for the moved line");
+  const d = new StepModel();
+  d.apply(trace(5, [st("check", 30, "ok"), st("check", 12, "ng"), st("tail", 40)]));
+  const n = d.nodes();
+  assert.equal(n.length, 2, "two XI_STEP(\"check\") sites → one node");
+  assert.deepEqual([n[0].path, n[0].line, n[0].status, n[0].sites], ["check", 12, "ng", 2],
+    "ng from either site wins; the jump target is the first site in code order");
+  assert.deepEqual(d.dupes(), [{ path: "check", sites: 2 }]);
+});
+
 test("click emits xi-step-select {path,file,line} (bubbles out of the shadow root)", async () => {
   const el = mount();
   el.feedTrace(trace(1, [st("measure/edge", 10)]));

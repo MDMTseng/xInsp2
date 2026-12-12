@@ -210,15 +210,11 @@ scan** with a **live `expose` channel**:
     includer's folder, then project.json `include_dirs`; `<x>` →
     `include_dirs`. Only files under the project folder are followed.
   - `scanStepMarkers()` lexes out comments / strings / raw strings first.
-  - `applyTrace()` maps a trace step to a node, and only when the match is
-    unambiguous. It tries the full `__FILE__` path + line first. If the script was
-    compiled from elsewhere (a working copy, a moved or re-cloned project, a
-    relative `__FILE__`), it picks the scanned file sharing the **longest trailing
-    run of path segments** with `f`, but only when exactly one file has that best
-    score, so `a/util.hpp` and `b/util.hpp` are told apart by their folder. If the
-    scan is stale after an edit, it falls back to the name within that file, but
-    only when one marker has it. Anything else is listed as unmatched, never
-    guessed.
+  - `applyTrace()` maps a trace step to a node by its **step path `p`**, the
+    node identity. `f` (script-relative) and `l` are never used to match, so a
+    line that moved, a working copy or a moved project all still map. A path no
+    scanned marker carries is listed as unmatched. A path at two sites takes
+    `ng` / threw from either.
   - `groupMarkers()` / `cursorStepIndex()` give the group boxes and the cursor
     node. `buildStepView()` builds the header, summary, banner and node states
     that are posted to the webview (`stepMapState().view` in the `__test__` API).

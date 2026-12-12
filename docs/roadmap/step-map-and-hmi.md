@@ -491,7 +491,7 @@ and 10 LOW issues.
 - **Truncation slot clobber.** Fixed.
 - **Phantom sibling sources.** Fixed.
 - **Includes.** `include_dirs` and `<…>` includes are now followed.
-- **Matching.** It uses the full path and never guesses.
+- **Matching.** It never guesses (now by step path, see the architecture round).
 - **Nested guard inside OpenMP.** It is now inert.
 - **Unsubscribe on close.** Removed.
 - **Prefilter window.** Widened.
@@ -521,12 +521,22 @@ and 10 LOW issues.
   connection pill. The cursor node is outlined. There is an empty state with a
   how-to.
 - **Robustness.** A disconnect keeps the last map, greyed and labelled stale. A
-  `WebviewPanelSerializer` restores the panel after a reload. Trace files map by
-  the longest unique path suffix, so a moved project or a relative `__FILE__`
-  still maps. Project-relative `script` paths are resolved with `path.resolve`.
+  `WebviewPanelSerializer` restores the panel after a reload. Traces map by
+  step path (see the architecture round below), so a moved project or a moved
+  line still maps. Project-relative `script` paths are resolved with `path.resolve`.
 - **Combined view (was L10).** Resolved: the panel no longer lays a carried
   crash's "threw" mark over a newer run. The crashed run is shown as itself, then
   only as a banner.
+
+**Architecture round (review `rv-arch`, 2026-12-12):**
+- **Path is the identity.** Trace schema `v:1` is now defined as: `"p"` (the
+  step path) is the node identity; `"f"`/`"l"` are only the jump target. Both
+  consumers (the VS Code panel and `<xi-step-map>`) key nodes by `p`. `"f"` is
+  sent relative to the script folder (the folder of the `XI_STEP_RUN()` file),
+  or as a basename for a file outside it, so no absolute build path is
+  broadcast. The same path at two sites is one node: red if either site is, and
+  it jumps to the first site in code order. The design's `name#2` suffix waits
+  for the phase-2 DLL site table.
 
 **Deferred: phase 2 / core decisions**
 - **Crash-safe delivery on the channel (core decision for CT, now optional).**

@@ -5,10 +5,17 @@
 //
 // Trace format (backend/include/xi/xi_step.hpp builds it; the "trace" str entry
 // of an expose pack on channel "xi.steps"):
-//   {"v":1,"run":N,"steps":[{"p":"name","f":"<__FILE__>","l":17,"s":"ok"}]}
+//   {"v":1,"run":N,"steps":[{"p":"name","f":"inspect.cpp","l":17,"s":"ok"}]}
 // extras: step "x":1 = an exception escaped during that step; top-level "x":1 =
 // this is a CRASHED run's trace, carried and delivered just before the next
 // successful run's own trace; "trunc":1 = more sites ran than the trace lists.
+//
+// IDENTITY: a node IS its step path "p". "f" (script-relative file) + "l" are
+// only where a click jumps to. Two sites with the same path (two XI_STEP("x")
+// markers) are ONE node: its status merges both sites (ng / threw win) and it
+// jumps to the first site in code order; `dupes()` lists such paths so a host
+// can warn. Keying by path (not file:line) keeps a node — and anything bound to
+// it — stable when its line moves.
 //
 // A web page has no source to scan (the VS Code panel scans the script), so the
 // node set here is every site SEEN in a trace since the last reset, plus any the
@@ -86,21 +93,35 @@ export class StepModel {
   }
 
   reset() {
-    this.sites = new Map();   // key → { path, file, line, fileIdx }
+    this.paths = new Map();   // path → { path, file, line, fileIdx, sites: Set<siteKey> }
     this.files = new Map();   // normalized file → first-seen index (code order across files)
     this.last = undefined;    // latest normal (non-crashed) trace
     this.crash = undefined;   // latest crashed-run trace (top-level x:1)
-    this.version = 0;         // bumps when the SITE SET changes (structure re-render)
+    this.version = 0;         // bumps when the NODE SET changes (structure re-render)
+  }
+
+  _fileIdx(f) {
+    const nf = normFile(f);
+    if (!this.files.has(nf)) this.files.set(nf, this.files.size);
+    return this.files.get(nf);
   }
 
   _site(p, f, l) {
-    const key = siteKey(f, l);
-    if (this.sites.has(key)) return key;
-    const nf = normFile(f);
-    if (!this.files.has(nf)) this.files.set(nf, this.files.size);
-    this.sites.set(key, { path: String(p || ""), file: String(f || ""), line: l | 0, fileIdx: this.files.get(nf) });
-    this.version++;
-    return key;
+    const path = String(p || ""), line = l | 0, key = siteKey(f, line);
+    let n = this.paths.get(path);
+    if (!n) {
+      n = { path, file: String(f || ""), line, fileIdx: this._fileIdx(f), sites: new Set([key]) };
+      this.paths.set(path, n);
+      this.version++;
+      return;
+    }
+    if (n.sites.has(key)) return;
+    n.sites.add(key);                       // same path, another site: one node
+    const fi = this._fileIdx(f);
+    if (fi < n.fileIdx || (fi === n.fileIdx && line < n.line)) {   // jump to the FIRST site in code order
+      n.file = String(f || ""); n.line = line; n.fileIdx = fi;
+      this.version++;
+    }
   }
 
   /** Seed known sites (e.g. a host-side static scan): [{p|path, f|file, l|line}]. */
@@ -122,18 +143,27 @@ export class StepModel {
   /** The step an exception escaped from in the latest crashed run (or undefined). */
   crashStep() { return this.crash && this.crash.steps.find((s) => s.x === 1); }
 
-  /** Nodes in code order (file first-seen, then line), each with its status from
-   *  the latest run: "ok" | "ng" | "none"; `threw` from the latest crash trace. */
+  /** Paths marked at more than one site: [{path, sites}] (a host may warn). */
+  dupes() {
+    return [...this.paths.values()].filter((n) => n.sites.size > 1).map((n) => ({ path: n.path, sites: n.sites.size }));
+  }
+
+  /** Nodes in code order (file first-seen, then line), one per path, each with
+   *  its status from the latest run: "ok" | "ng" | "none"; `threw` from the
+   *  latest crash trace. A path listed at two sites is "ng" if either is. */
   nodes() {
     const status = new Map(), threw = new Set();
-    if (this.last) for (const st of this.last.steps) status.set(siteKey(st.f, st.l), st.s === "ng" ? "ng" : "ok");
+    if (this.last) for (const st of this.last.steps) {
+      const p = String(st.p || "");
+      if (st.s === "ng") status.set(p, "ng"); else if (!status.has(p)) status.set(p, "ok");
+    }
     const xs = this.crashStep();
-    if (xs) threw.add(siteKey(xs.f, xs.l));
-    return [...this.sites.entries()]
-      .sort((a, b) => a[1].fileIdx - b[1].fileIdx || a[1].line - b[1].line)
-      .map(([key, s]) => ({
-        key, path: s.path, ...splitPath(s.path), file: s.file, base: baseName(s.file), line: s.line,
-        status: status.get(key) || "none", threw: threw.has(key),
+    if (xs) threw.add(String(xs.p || ""));
+    return [...this.paths.values()]
+      .sort((a, b) => a.fileIdx - b.fileIdx || a.line - b.line)
+      .map((s) => ({
+        key: s.path, path: s.path, ...splitPath(s.path), file: s.file, base: baseName(s.file), line: s.line,
+        sites: s.sites.size, status: status.get(s.path) || "none", threw: threw.has(s.path),
       }));
   }
 

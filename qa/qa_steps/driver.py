@@ -10,7 +10,7 @@ frames with qa/lib/xex1.py.
 Asserts:
   1. OK run: acquire/measure/helper/judge all "ok", in execution order; the
      untaken-branch marker "fallback" is ABSENT; "helper" is attributed to the
-     #included header (f = full path of inspect_steps.hpp, l=9); $seq ==
+     #included header (f = "inspect_steps.hpp", script-relative, l=9); $seq ==
      trace.run == run_id.
   2. NG run: the step current at the run's LAST verdict write (xi::ng in
      "measure") is "ng", the rest "ok"; run_result code -2. NG-then-OK run: no
@@ -166,11 +166,13 @@ def main() -> int:
             if "fallback" in st:
                 fails.append("1: untaken-branch marker 'fallback' present (must be absent)")
             h = st.get("helper") or {}
-            same = lambda a, b: os.path.normcase(os.path.abspath(a or "")) == os.path.normcase(str(b))
-            if not same(h.get("f"), ROOT / "inspect_steps.hpp") or h.get("l") != 9:
-                fails.append(f"1: helper marker attribution {h} (want <project>/inspect_steps.hpp:9)")
-            if not same(st.get("acquire", {}).get("f"), ROOT / "inspect.cpp"):
-                fails.append(f"1: acquire file {st.get('acquire')}")
+            # "f" is relative to the script's folder, never an absolute build path.
+            if h.get("f") != "inspect_steps.hpp" or h.get("l") != 9:
+                fails.append(f"1: helper marker attribution {h} (want inspect_steps.hpp:9)")
+            if st.get("acquire", {}).get("f") != "inspect.cpp":
+                fails.append(f"1: acquire file {st.get('acquire')} (want script-relative inspect.cpp)")
+            if any(":" in s.get("f", "") or "\\" in s.get("f", "") for s in tr["steps"]):
+                fails.append(f"1: absolute / backslash path in a trace: {tr['steps']}")
             if tr.get("run") != ok_rid:
                 fails.append(f"1: trace.run {tr.get('run')} != run_id {ok_rid}")
             if os.environ.get("XI_STEPS_DUMP_FRAME") and ok_rid in col.raw:
