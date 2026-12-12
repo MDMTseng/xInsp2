@@ -1,0 +1,178 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "cap",
+      "tpl": "cap",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 7,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "cap#2",
+      "tpl": "cap#2",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 9,
+      "endLine": 9,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "重拍",
+      "tpl": "重拍",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 12,
+      "endLine": 13,
+      "uses": [],
+      "branch": true,
+      "loop": true,
+      "ord": 2
+    },
+    {
+      "name": "等待",
+      "tpl": "等待",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 15,
+      "endLine": 15,
+      "uses": [],
+      "branch": true,
+      "loop": true,
+      "ord": 3
+    },
+    {
+      "name": "量",
+      "tpl": "part/量",
+      "scope": "part",
+      "file": "inspect.cpp",
+      "line": 17,
+      "endLine": 17,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 4
+    },
+    {
+      "name": "量#2",
+      "tpl": "part/量#2",
+      "scope": "part",
+      "file": "inspect.cpp",
+      "line": 20,
+      "endLine": 20,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 5
+    },
+    {
+      "name": "a/b",
+      "tpl": "a/b",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 22,
+      "endLine": 23,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 6
+    }
+  ],
+  "scopes": [
+    {
+      "name": "part",
+      "tpl": "part",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 16,
+      "endLine": 18,
+      "parallel": false
+    },
+    {
+      "name": "part",
+      "tpl": "part",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 19,
+      "endLine": 21,
+      "parallel": false
+    }
+  ],
+  "items": [
+    {
+      "step": "<root>",
+      "kind": "check",
+      "name": "早到",
+      "file": "inspect.cpp",
+      "line": 5
+    },
+    {
+      "step": "a/b",
+      "kind": "check",
+      "name": "寬:度",
+      "file": "inspect.cpp",
+      "line": 23
+    }
+  ],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "check-no-code",
+      "file": "inspect.cpp",
+      "line": 5
+    },
+    {
+      "code": "item-before-step",
+      "file": "inspect.cpp",
+      "line": 5
+    },
+    {
+      "code": "duplicate-name",
+      "file": "inspect.cpp",
+      "line": 9
+    },
+    {
+      "code": "marker-in-loop",
+      "file": "inspect.cpp",
+      "line": 12
+    },
+    {
+      "code": "marker-in-loop",
+      "file": "inspect.cpp",
+      "line": 15
+    },
+    {
+      "code": "duplicate-scope",
+      "file": "inspect.cpp",
+      "line": 19
+    },
+    {
+      "code": "duplicate-name",
+      "file": "inspect.cpp",
+      "line": 20
+    },
+    {
+      "code": "name-chars",
+      "file": "inspect.cpp",
+      "line": 22
+    },
+    {
+      "code": "check-no-code",
+      "file": "inspect.cpp",
+      "line": 23
+    },
+    {
+      "code": "name-chars",
+      "file": "inspect.cpp",
+      "line": 23
+    }
+  ]
+}

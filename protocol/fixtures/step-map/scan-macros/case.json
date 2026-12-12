@@ -1,0 +1,7 @@
+{
+  "name": "scan-macros",
+  "about": "A marker produced by a macro and an unqualified each() under using namespace xi are unsupported-syntax warnings at the use site.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

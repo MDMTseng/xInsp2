@@ -1,0 +1,7 @@
+{
+  "name": "scan-lexer",
+  "about": "Lexer: raw string and char literal holding braces, digit separators, a // comment continued by a backslash, block comments, strings, #if 0 with an unbalanced brace, a hex-escaped UTF-8 name, concatenated literals, u8 and non-literal names (warnings), a multi-line call.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

@@ -1,0 +1,7 @@
+{
+  "name": "scan-one-line",
+  "about": "One-line bodies: ranges never end before their marker; an unbraced if/else body ends with its statement; two markers on one line warn (site = file:line).",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

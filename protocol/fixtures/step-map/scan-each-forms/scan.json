@@ -1,0 +1,130 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "a",
+      "tpl": "slot/a",
+      "scope": "slot",
+      "file": "inspect.cpp",
+      "line": 6,
+      "endLine": 6,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "b",
+      "tpl": "roi/b",
+      "scope": "roi",
+      "file": "inspect.cpp",
+      "line": 9,
+      "endLine": 9,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "c",
+      "tpl": "c",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 11,
+      "endLine": 11,
+      "uses": [],
+      "branch": true,
+      "loop": true,
+      "ord": 2
+    },
+    {
+      "name": "d",
+      "tpl": "d",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 14,
+      "endLine": 14,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 3
+    },
+    {
+      "name": "e",
+      "tpl": "lane/e",
+      "scope": "lane",
+      "file": "inspect.cpp",
+      "line": 17,
+      "endLine": 17,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 4
+    },
+    {
+      "name": "f",
+      "tpl": "f",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 20,
+      "endLine": 20,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 5
+    }
+  ],
+  "scopes": [
+    {
+      "name": "slot",
+      "tpl": "slot",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 5,
+      "endLine": 7,
+      "parallel": false
+    },
+    {
+      "name": "roi",
+      "tpl": "roi",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 8,
+      "endLine": 10,
+      "parallel": false
+    },
+    {
+      "name": "lane",
+      "tpl": "lane",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 16,
+      "endLine": 18,
+      "parallel": true
+    }
+  ],
+  "items": [],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "each-form",
+      "file": "inspect.cpp",
+      "line": 11
+    },
+    {
+      "code": "marker-in-loop",
+      "file": "inspect.cpp",
+      "line": 11
+    },
+    {
+      "code": "each-form",
+      "file": "inspect.cpp",
+      "line": 12
+    },
+    {
+      "code": "each-form",
+      "file": "inspect.cpp",
+      "line": 19
+    }
+  ]
+}

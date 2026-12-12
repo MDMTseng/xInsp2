@@ -1,0 +1,49 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "a",
+      "tpl": "a",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 8,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "b",
+      "tpl": "b",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 10,
+      "endLine": 10,
+      "uses": [],
+      "branch": true,
+      "loop": true,
+      "ord": 1
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "unsupported-syntax",
+      "file": "inspect.cpp",
+      "line": 8
+    },
+    {
+      "code": "unsupported-syntax",
+      "file": "inspect.cpp",
+      "line": 9
+    },
+    {
+      "code": "marker-in-loop",
+      "file": "inspect.cpp",
+      "line": 10
+    }
+  ]
+}

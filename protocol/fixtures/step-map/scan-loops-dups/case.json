@@ -1,0 +1,7 @@
+{
+  "name": "scan-loops-dups",
+  "about": "Duplicates in if/else (cap, cap#2 in source order), markers in for/do loops (loop, marker-in-loop), sibling each scopes with one name (duplicate-scope), check without .code, check before the first step, reserved characters.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

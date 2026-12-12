@@ -1,0 +1,7 @@
+{
+  "name": "scan-no-trace-run",
+  "about": "Markers without XI_TRACE_RUN and an extra closing brace.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}
