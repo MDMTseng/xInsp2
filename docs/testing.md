@@ -193,6 +193,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `ws_compile_degraded.test.mjs` | failed mid-run compile keeps the last-good DLL and sets the sticky `@compile` status |
 | `ws_reload_verify.test.mjs` | hot-reload preserves state, params, fresh code |
 | `ws_lifecycle_resume.test.mjs` | lifecycle ops that quiesce dispatch resume continuous streaming |
+| `ws_openmp.test.mjs` | `"openmp_max_threads": 4` script: `compile_and_load` must reply (regression for the OpenMP warmup deadlocking `LoadLibraryExA` under the loader lock), then `_OPENMP` / cap / `xi::parallel_for` reduction reported via `xi::status` |
 | `ws_crash.test.mjs` | null deref / div0 / array overrun → backend survives |
 | `ws_plugins.test.mjs` | plugin scan + create_instance |
 | `ws_plugin_dirs.test.mjs` / `ws_plugin_dirs_compile.test.mjs` | `project.json` `plugin_dirs` + `plugins` coordinates, per-plugin `compile` flag |

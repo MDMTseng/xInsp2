@@ -61,6 +61,42 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Correctness — latent / edge (real, but not currently reachable or needs a rare race)
 
+- ~~**OpenMP script load deadlocked with `"openmp_max_threads"` >= 2 (or -1)**~~
+  **(FIXED 2026-12-12, branch `fix/omp-loader-lock-deadlock`).** The B2 pool
+  warmup (a `#pragma omp parallel` in `xi_script_support.hpp`) ran from a
+  namespace-scope initializer, i.e. inside `DllMain` under the loader lock; vcomp
+  workers block on that lock for `DLL_THREAD_ATTACH` while the master waits at the
+  join barrier, so `LoadLibraryExA` never returned and `compile_and_load` hung.
+  The warmup is now the optional export `xi_script_omp_warmup`, called by
+  `xi::script::load_script` after the load returns (absent = skipped; the cap
+  itself is still applied at load — `omp_set_num_threads` spawns no threads).
+  Follow-on found by the new test: freeing the last `/openmp` script unloaded
+  `vcomp140.dll` under its live pool threads (access violation); the loader now
+  pins the OpenMP runtime once loaded. Tests: ctest `omp_script_load`,
+  `ws_openmp.test.mjs`. Rule: never spawn threads from a script DLL's static init.
+  **Residual — re-export old AOT bundles:** the deadlock lives in the compiled
+  `script.dll`, not the loader. An AOT bundle (`xinsp-runner`) exported before
+  this fix ships a `script.dll` whose static init still runs the parallel
+  warmup, so it hangs on load under any runner/backend when its project set
+  `"openmp_max_threads"` >= 2 or -1. Re-export such bundles from a fixed build.
+  Second follow-on (same branch): the warmup used to install the script DLL's own
+  inline SEH translator on the pool workers, which outlive the DLL now that vcomp
+  is pinned, so after unload a fault on a worker called unmapped code. The host
+  now passes its own installer (`xi_script_omp_warmup(install)`), and thread 0
+  (the host's loading thread) is left alone. Covered by `omp_script_load`.
+  Observed while testing it: vcomp keeps a separate worker pool per master
+  thread, so the warmup only pre-arms the loading thread's pool. Raw regions
+  started from run/lane threads get fresh, untranslated workers (crash_dump
+  path), which is one more reason the raw-`#pragma omp` guard steers authors to
+  `xi::parallel_for`.
+- **OpenMP runtime is pinned only by the SCRIPT loader** (open, low; found in the
+  2026-12-12 review of `fix/omp-loader-lock-deadlock`). A cmake-mode plugin
+  (`"build":"cmake"`) built with `/openmp` can be the only holder of
+  `vcomp140.dll` when no OpenMP script is loaded. `rebuild_plugins` / plugin unload
+  (`xi_pm_load.hpp`) then frees vcomp under its parked pool threads: the same
+  access violation the script path fixed by pinning. Fix: hoist the pin loop from
+  `xi::script::load_script` into a shared helper and also call it after the plugin
+  `LoadLibraryExA` (`xi_pm_manager_core.hpp`).
 - ~~**F4 — lane group config is a copy, not a live view**~~ **(FIXED 2026-06-27 —
   made self-consistent.)** `lane_for_` used to mix the lane's *copied* `cfg.name`
   with a *live* read of `project_.default_group`. It now reads

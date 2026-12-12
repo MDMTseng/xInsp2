@@ -43,27 +43,55 @@
 #ifdef _OPENMP
 #include <omp.h>
 namespace xi_script_detail {
+// Applied from a namespace-scope initializer, i.e. inside DllMain
+// (DLL_PROCESS_ATTACH) under the OS loader lock. omp_set_num_threads only sets
+// the ICV — it spawns NO threads — so it is safe here.
 inline int apply_omp_thread_cap_() {
 #ifdef XI_OMP_MAX_THREADS
     if ((XI_OMP_MAX_THREADS) > 0) omp_set_num_threads((XI_OMP_MAX_THREADS));
 #endif
-    // B2: warm up MSVC vcomp's PERSISTENT thread pool at DLL load and install the
-    // SEH translator on each worker once. vcomp reuses these threads for later
-    // regions, so a subsequent RAW `#pragma omp parallel` (one NOT routed through
-    // xi::parallel_for, which installs its own per-region) inherits a translator
-    // and its hardware faults become catchable instead of terminating the whole
-    // backend. Done after the thread cap so the team is sized to the project's
-    // ceiling. Not airtight — nested parallelism, omp_set_dynamic, or a later
-    // grown num_threads spawns fresh untranslated threads (those fall back to the
-    // crash_dump VEH → minidump). A best-effort floor, not a guarantee.
-    #pragma omp parallel
-    {
-        xi::install_seh_translator();
-    }
     return 0;
 }
 inline int g_omp_cap_applied_ = apply_omp_thread_cap_();  // runs at DLL load
 } // namespace xi_script_detail
+
+// B2: warm up MSVC vcomp's PERSISTENT thread pool and install the SEH translator
+// on each worker once. vcomp reuses these threads for later regions, so a
+// subsequent RAW `#pragma omp parallel` (one NOT routed through
+// xi::parallel_for, which installs its own per-region) inherits a translator and
+// its hardware faults become catchable instead of terminating the whole backend.
+// It also pre-spawns the team so the first frame does not pay thread creation.
+// Not airtight — nested parallelism, omp_set_dynamic, or a later grown
+// num_threads spawns fresh untranslated threads (those fall back to the
+// crash_dump VEH -> minidump). A best-effort floor, not a guarantee.
+//
+// RULE: never spawn threads (omp parallel, std::thread + join, ...) from static
+// initialization in a script DLL. Static init runs inside DllMain under the
+// loader lock; every new thread must take that lock for DLL_THREAD_ATTACH, so a
+// parallel region there deadlocks — the master waits at the join barrier for
+// workers that wait for the loader lock, and LoadLibraryExA never returns. This
+// warmup used to run from the initializer above and hung every script load with
+// "openmp_max_threads" >= 2 (or -1). It is therefore an OPTIONAL export the host
+// calls right after LoadLibraryExA returns (xi::script::load_script); an older
+// DLL without it simply skips the warmup. Same thread as the load, so the team is
+// sized by the cap applied above. Load-time only — zero per-frame cost.
+//
+// The translator installed on the workers is the HOST's (`install`, passed by
+// load_script), not this DLL's inline xi::seh_translator: vcomp is pinned, so its
+// pool workers outlive this DLL, and a translator pointing into it would dangle
+// after unload (a later fault on that worker would call unmapped code). Only
+// pool workers are touched — thread 0 is the host's loading thread, which is not
+// the script's to configure. `install` == nullptr (not expected from the host)
+// falls back to this DLL's own translator.
+XI_SCRIPT_EXPORT void xi_script_omp_warmup(void (*install)(void)) {
+    #pragma omp parallel
+    {
+        if (omp_get_thread_num() != 0) {
+            if (install) install();
+            else         xi::install_seh_translator();
+        }
+    }
+}
 #endif
 
 #ifndef XI_SCRIPT_NO_DEFAULT_THUNKS

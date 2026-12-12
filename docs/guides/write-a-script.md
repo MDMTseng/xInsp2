@@ -506,6 +506,12 @@ xi::parallel_for(h, [&, f](int y) {          // honours the cap automatically
 
 The cap is applied for you at DLL load — you don't call `omp_set_num_threads()`.
 Links `vcomp140.dll` (in System32; `tools/export_bundle.py` bundles it for AOT).
+Right after the DLL loads, the host also runs a one-time **pool warmup**
+(pre-spawns the team so the first frame doesn't pay thread creation) and pins
+`vcomp140.dll` for the process lifetime. Never start threads (a parallel region,
+`std::thread` + join, ...) from a **global/static initializer** in your script:
+static init runs inside `DllMain` under the OS loader lock, new threads wait on
+that lock, and the script load deadlocks.
 
 > **A raw `#pragma omp` written in your script's own source is rejected at
 > compile time** with an error pointing you here (`allow_raw_omp` below overrides
@@ -520,7 +526,8 @@ Links `vcomp140.dll` (in System32; `tools/export_bundle.py` bundles it for AOT).
 > **Escape hatch:** if you genuinely need a raw pragma (e.g. a per-loop
 > `num_threads` override for IO-wait work) and accept the three worker-thread
 > rules below, set `"allow_raw_omp": true` in `project.json`. You then own the
-> SEH + owner discipline yourself — the DLL-load warmup installs a translator on
+> SEH + owner discipline yourself — the script-load warmup (run by the host right
+> after the DLL loads, never from static init) installs a translator on
 > the persistent OpenMP team as a best-effort floor, but nested / dynamic / grown
 > teams spawn fresh untranslated threads.
 
