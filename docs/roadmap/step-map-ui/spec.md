@@ -578,6 +578,13 @@ Inside VS Code, map `--bg`, `--panel`, `--ink*` and `--acc` to the theme variabl
 `--vscode-foreground`, `--vscode-focusBorder`); keep the status colors and `cur`
 fixed so they mean the same in every theme and on the HMI.
 
+> **As built (P2b, D11):** every colour is a token in
+> `vscode-extension/media/step-map/panel.css`. Neutrals map to `--vscode-*`
+> variables; each status has a per-theme **fill** (dots, cells, bars) and **ink**
+> (status as text) for dark, light and high contrast, the hues kept, every ink
+> ≥ 4.5:1 on its background (audited by `test/step_map_shots.mjs`). The values
+> in the table above are the dark theme's fills.
+
 Sizes: node 196 px wide, radius 8; frame padding 18, header 28, radius 10; grid cell
 12 px; time-bar bar 18 px high; fonts: UI 13 px, values 11.5 px monospace.
 
@@ -587,8 +594,9 @@ Sizes: node 196 px wide, radius 8; frame padding 18, header 28, radius 10; grid 
   check rows carry ✓ / ✗; NG iterations carry `✗` in group labels.
 - The time bar is `role="slider"` with `aria-valuenow`, `aria-valuemax` and
   `aria-valuetext` = position + path; all §8.4 keys work when it has focus.
-- Nodes are focusable (Tab order = code order); Enter selects, arrow keys move the
-  node by 8 px (Shift = 32 px) as an alternative to dragging.
+- Nodes are focusable (Tab order = code order); Enter selects, **Alt+arrow** keys
+  move the node by 8 px (Shift = 32 px) as an alternative to dragging. Plain
+  arrows are the replay keys of §8.4 everywhere in the panel (D11).
 - The details region is `aria-live="polite"` so screen readers announce the selected
   step during replay.
 
