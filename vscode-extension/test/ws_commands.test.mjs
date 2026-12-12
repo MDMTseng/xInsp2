@@ -14,6 +14,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readFileSync } from 'node:fs';
+import { cleanupOnExit } from './helpers/tmp.mjs';
 import {
     withBackend, compileScript, runInspection, scriptPath
 } from './helpers/client.mjs';
@@ -78,7 +79,7 @@ test('list_instances shows created instance', { timeout: 10000 }, async () => {
         await c.nextText();
 
         // create_instance loads the plugin itself (v12: no load_plugin step).
-        const projDir = resolve(tmpdir(), `xi_listinst_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_listinst_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_list' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -111,7 +112,7 @@ test('create_project starter inspect.cpp compiles and runs', { timeout: 180000 }
     await withBackend(async (c) => {
         await c.nextText();
 
-        const projDir = resolve(tmpdir(), `xi_starter_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_starter_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_starter' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -138,7 +139,7 @@ test('set_instance_def updates instance definition', { timeout: 10000 }, async (
     await withBackend(async (c) => {
         await c.nextText();
 
-        const projDir = resolve(tmpdir(), `xi_setdef_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_setdef_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_setdef' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -170,7 +171,7 @@ test('get_instance_def round-trips set_instance_def', { timeout: 10000 }, async 
     await withBackend(async (c) => {
         await c.nextText();
 
-        const projDir = resolve(tmpdir(), `xi_getdef_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_getdef_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_getdef' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -206,7 +207,7 @@ test('get_instance_def round-trips set_instance_def', { timeout: 10000 }, async 
 // 8. save_project / load_project round-trip
 // ---------------------------------------------------------------
 test('save_project then load_project preserves instances and params', { timeout: 10000 }, async () => {
-    const projDir = resolve(tmpdir(), `xi_saveload_${Date.now()}`);
+    const projDir = cleanupOnExit(resolve(tmpdir(), `xi_saveload_${Date.now()}`));
 
     // Phase 1: create project, add instance, save
     await withBackend(async (c) => {

@@ -10,10 +10,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withBackend } from './helpers/client.mjs';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const slash = (s) => s.split('\\').join('/');
 
@@ -55,7 +56,7 @@ void xi_inspect_entry(int){
 async function waitRsp(c, id) { for (;;) { const m = await c.nextText(); if (m.type === 'rsp' && m.id === id) return m; } }
 
 test('OpenMP opt-in (project.json "openmp_max_threads") compiles + caps threads', { skip: 'vars/preview/subscribe removed with VAR (branch refactor/remove-var-core) — pending preview plugin (observed via vars)' }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'xi_omp_'));
+    const dir = tmpProject('xi_omp_');
     writeFileSync(join(dir, 'project.json'), PROJECT_JSON);
     const sp = join(dir, 'inspect.cpp');
     writeFileSync(sp, SCRIPT);

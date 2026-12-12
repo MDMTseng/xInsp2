@@ -12,8 +12,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import WebSocket from 'ws';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
@@ -61,7 +62,7 @@ const SCRIPT =
     'XI_SCRIPT_EXPORT void xi_inspect_entry(int){ VAR(tick, g_n++); }\n';
 
 test('continuous streaming survives a working-copy commit (DispatchPoolGuard resume)', async () => {
-    const proj = mkdtempSync(join(tmpdir(), 'xi_resume_'));
+    const proj = tmpProject('xi_resume_');
     writeFileSync(join(proj, 'inspect.cpp'), SCRIPT);
     writeFileSync(join(proj, 'project.json'), JSON.stringify({ name: 'resume_demo', script: 'inspect.cpp' }));
 

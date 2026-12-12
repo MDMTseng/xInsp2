@@ -43,7 +43,11 @@ def backend_built() -> bool:
 #     live pids;
 #   * iso_tempdir() additionally sweeps dead-pid dirs at driver exit, so a normal
 #     run leaves ~nothing behind and a hard-killed one leaves at most one build
-#     dir per name (reaped by the next run of that driver).
+#     dir per name (reaped by the next run of that driver), and prunes
+#     `crashdumps/` to the newest 10 files or the last 3 days;
+#   * this sharing guarantee covers ONLY the iso dir. Drivers that rmtree+rebuild
+#     a fixed-name project dir (qa_run_result `xi_rr_slow`, qa_dispatch_groups
+#     `xi_dg_clampB`, ...) are still not safe to run twice concurrently.
 
 _SWEEP_DIRS: set[Path] = set()
 
@@ -73,7 +77,10 @@ def sweep_build_dirs(iso: Path, settle: float = 2.0) -> None:
 
     Same rule as the backend's own startup reaper, so it never touches a live
     backend (a concurrent run's). A just-killed backend can take a moment to
-    exit and release its files, so retry for up to `settle` seconds.
+    exit and release its files, so retry for up to `settle` seconds — but only
+    while some pid is still alive. A dead pid whose dir can't be removed (e.g.
+    mspdbsrv still holds a .pdb) is left for the next run's reaper instead of
+    spinning the whole settle window.
     """
     base = iso / "xinsp2"
     deadline = time.monotonic() + settle
@@ -88,15 +95,34 @@ def sweep_build_dirs(iso: Path, settle: float = 2.0) -> None:
                 pending = True
                 continue
             shutil.rmtree(e, ignore_errors=True)
-            pending = pending or e.exists()
         if not pending or time.monotonic() >= deadline:
             return
         time.sleep(0.2)
 
 
+def prune_crashdumps(iso: Path, keep: int = 10, max_age_days: float = 3.0) -> None:
+    """Bound `<iso>/xinsp2/crashdumps/`: now that iso dirs are stable per driver,
+    fault-path drivers would otherwise pile dumps up there forever. A file is
+    kept if it is among the newest `keep` OR younger than `max_age_days`."""
+    d = iso / "xinsp2" / "crashdumps"
+    try:
+        files = sorted((f for f in d.iterdir() if f.is_file()),
+                       key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    cutoff = time.time() - max_age_days * 86400
+    for f in files[keep:]:
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+
+
 def _sweep_all() -> None:
     for d in list(_SWEEP_DIRS):
         sweep_build_dirs(d)
+        prune_crashdumps(d)
 
 
 def iso_tempdir(name: str) -> Path:

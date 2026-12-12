@@ -475,10 +475,17 @@ this for you as `<tag>_iso`). The backend builds scripts in
 must be stable per driver/role, never per port or pid: `<tag>_iso_<port>` once
 leaked ~230 MB per run (27 GB in one night). `iso_tempdir()` also sweeps dead
 backends' build dirs at driver exit, so a normal run leaves nothing behind and a
-hard-killed one leaves at most one build dir per name. Two concurrent runs of the
-same driver can share the dir safely (each backend owns only its `<pid>` subdir;
-both reapers skip live pids). Throwaway project copies under `%TEMP%` should be
-removed at exit too (`atexit.register(shutil.rmtree, dst, True)`).
+hard-killed one leaves at most one build dir per name; it also prunes
+`<dir>/xinsp2/crashdumps/` to the newest 10 files or the last 3 days. Two
+concurrent runs of the same driver can share the **iso dir** safely (each backend
+owns only its `<pid>` subdir; both reapers skip live pids). That does not make
+the drivers themselves concurrency-safe: `qa_run_result` (`xi_rr_slow`) and
+`qa_dispatch_groups` (`xi_dg_clampB`, ...) rmtree and rebuild fixed-name project
+dirs under `%TEMP%`, so two concurrent runs of either wipe each other's project
+mid-test (known limitation). Throwaway project copies under `%TEMP%` should be
+removed at exit too (`atexit.register(shutil.rmtree, dst, True)`; in
+`vscode-extension/test/*.mjs` use `tmpProject(prefix)` / `cleanupOnExit(dir)`
+from `helpers/tmp.mjs`).
 
 ## How to add a new test
 

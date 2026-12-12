@@ -72,6 +72,7 @@ void xi_inspect_entry(int){
 
 function makeProject() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xi_egraph_'));
+    process.once('exit', () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
     fs.mkdirSync(path.join(dir, 'plugins', 'img_clean', 'src'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'plugins', 'img_clean', 'plugin.json'), PLUGIN_JSON);
     fs.writeFileSync(path.join(dir, 'plugins', 'img_clean', 'src', 'plugin.cpp'), PLUGIN_CPP);

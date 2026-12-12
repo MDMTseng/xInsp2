@@ -9,8 +9,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import WebSocket from 'ws';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
@@ -49,7 +50,7 @@ async function withBackend(fn) {
 }
 
 test('project.json groups/default_group/runtime + instance group survive a save', async () => {
-    const proj = mkdtempSync(join(tmpdir(), 'xi_persist_'));
+    const proj = tmpProject('xi_persist_');
     writeFileSync(join(proj, 'inspect.cpp'),
         '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
     writeFileSync(join(proj, 'project.json'), JSON.stringify({
@@ -107,7 +108,7 @@ test('save_project_locked preserves top-level keys owned by another writer', asy
     // Regression: save_project_locked is a full rebuild; before the merge-not-
     // clobber fix, any instance CRUD silently dropped keys it doesn't manage
     // (params, and extension-written fields like auto_respawn / watchdog_ms).
-    const proj = mkdtempSync(join(tmpdir(), 'xi_merge_'));
+    const proj = tmpProject('xi_merge_');
     writeFileSync(join(proj, 'inspect.cpp'),
         '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
     writeFileSync(join(proj, 'project.json'), JSON.stringify({
@@ -141,7 +142,7 @@ test('save_project_locked preserves top-level keys owned by another writer', asy
 });
 
 test('remove_instance (keep folder) persists — instance does not resurrect on reopen', async () => {
-    const proj = mkdtempSync(join(tmpdir(), 'xi_rmkeep_'));
+    const proj = tmpProject('xi_rmkeep_');
     writeFileSync(join(proj, 'inspect.cpp'),
         '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
     writeFileSync(join(proj, 'project.json'),
@@ -179,7 +180,7 @@ test('instance lifecycle state migrates on rename and survives a no-op rename', 
     // Regression for the single-authority instance-state refactor: get_state must
     // follow a rename (was a desync), and a rename(x,x) must NOT delete the state
     // (was a self-delete via rename_inst_state(from==to)).
-    const proj = mkdtempSync(join(tmpdir(), 'xi_state_'));
+    const proj = tmpProject('xi_state_');
     writeFileSync(join(proj, 'inspect.cpp'),
         '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
     writeFileSync(join(proj, 'project.json'),
@@ -223,7 +224,7 @@ test('instance lifecycle state migrates on rename and survives a no-op rename', 
 });
 
 test('create_instance rejects path-escaping names (no filesystem escape)', async () => {
-    const proj = mkdtempSync(join(tmpdir(), 'xi_secname_'));
+    const proj = tmpProject('xi_secname_');
     writeFileSync(join(proj, 'inspect.cpp'),
         '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
     writeFileSync(join(proj, 'project.json'),
