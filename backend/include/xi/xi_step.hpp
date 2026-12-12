@@ -51,11 +51,18 @@
 //
 // EXCEPTIONS: a run whose inspect throws has its staged sink pushes DROPPED by
 // the host (the crashed-run invariant — a crashed frame's outputs never ship).
-// So the crashed run's trace is kept and pushed at the START of the NEXT
-// successful run's flush, with its own $seq = the crashed run id. Limits (a
-// core decision, see the roadmap page): it arrives one run late; while the
-// script crashes on every frame nothing is shown; only the latest crashed trace
-// is kept; a hot reload or an ordered-mode stop-wake of the carrying run loses it.
+// Two copies of the crashed run's trace are therefore sent:
+//   1. IMMEDIATELY, from the guard (during unwinding, before the host's catch),
+//      as ONE host_api->log WARN line — the log path is not staged, so it reaches
+//      every WS client at once, crash loops included:
+//        xi.steps: run N threw in step "name" (file:line) trace={...}
+//      ("before any step" when no marker had run). The trace JSON is the same
+//      shape as the channel's; above kCrashLogMax bytes it is cut to the
+//      throwing step only (+ "trunc":1). The VS Code Step Map reads this line.
+//   2. On the channel, at the START of the NEXT successful run's flush, with its
+//      own $seq = the crashed run id (for expose subscribers that see no logs —
+//      HMI / webUI). Limits: one run late; only the latest crashed trace is kept;
+//      a hot reload or an ordered-mode stop-wake of the carrying run loses it.
 //
 // PER-RUN STATE: a thread_local, trivially-destructible POD armed by
 // XI_STEP_RUN() on the inspect (dispatch) thread — correct under parallel
@@ -327,11 +334,48 @@ inline bool push_trace_(const std::string& json, long long run) {
     return sink.push(p);                             // miss → warned once by use()
 }
 
+constexpr size_t kCrashLogMax = 16 * 1024;   // larger crash traces log the throwing step only
+
+// Crash path only (never on a normal run): the immediate, unstaged copy of a
+// crashed run's trace — see EXCEPTIONS in the header comment. Prefix + shape are
+// parsed by the VS Code extension (src/stepMap.ts parseStepCrashLog).
+inline void log_crash_(const RunState& st, long long run, const std::string& json) {
+    const xi_host_api* h = host_();
+    if (!h || !h->log) return;
+    const Site* x = st.exc_site;
+    std::string m = "xi.steps: run " + std::to_string(run) + " threw ";
+    if (x) {
+        m += "in step \"";
+        m += x->name;
+        m += "\" (";
+        m += basename_(x->file);
+        m += ":" + std::to_string(x->line) + ")";
+    } else {
+        m += "before any step";
+    }
+    m += " trace=";
+    if (json.size() <= kCrashLogMax) {
+        m += json;
+    } else {                                         // keep the line bounded
+        m += "{\"v\":1,\"run\":" + std::to_string(run) + ",\"x\":1,\"trunc\":1,\"steps\":[";
+        if (x) {
+            m += "{\"p\":";
+            json_escape_into(m, x->name);
+            m += ",\"f\":";
+            json_escape_into(m, x->file);
+            m += ",\"l\":" + std::to_string(x->line) + ",\"s\":\"ng\",\"x\":1}";
+        }
+        m += "]}";
+    }
+    h->log(2 /*WARN*/, m.c_str());
+}
+
 inline void finish_(const RunState& st, bool threw) {
     long long run = ::xi::run_id();
     std::string json = build_json(st, run, threw);
     Pending& pd = pending_();
     if (threw) {                                     // this run's pushes will be dropped
+        log_crash_(st, run, json);                   // ... so tell clients NOW (unstaged)
         std::lock_guard<std::mutex> lk(pd.mu);
         pd.json = std::move(json);
         pd.run  = run;

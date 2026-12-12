@@ -409,19 +409,27 @@ XI_INSPECT_ENTRY(t, frame) {
   `{"v":1,"run":N,"steps":[{"p":"measure","f":"C:/…/inspect.cpp","l":17,"s":"ng"}]}`
   - each executed site appears once, in first-execution order;
   - `f` is the marker's `__FILE__`, the full path for a script compiled in place;
-  - `"x":1` marks the step an exception escaped from;
+  - `"x":1` marks the step an exception escaped from (and, at the top level, a
+    crashed run's trace);
   - `"trunc":1` means a site beyond the first 1024 distinct `XI_STEP` sites of
     the script ran. That site is not listed, unless it is the NG or exception step.
 
   The project needs an `expose` instance. Without one, the push is skipped with
   one warning and the run is unaffected.
-- **Exceptions.** The host drops a crashed run's staged pushes, so a crashed run's
-  trace is delivered at the start of the **next successful run** (with its own
-  `$seq`). Its verdict is the framework's `XI_SYS_CRASHED` as usual. Limits, until
-  the host offers a crash-safe path (a core decision; see the roadmap page):
-  - while a script crashes on **every** frame, the crashing step is never shown;
-  - only the latest crashed trace is kept;
-  - a hot reload, or an ordered-mode stop before the next run is emitted, loses it.
+- **Exceptions.** The host drops a crashed run's staged pushes (its verdict is the
+  framework's `XI_SYS_CRASHED` as usual), so the guard sends the crashed run's
+  trace two other ways:
+  - **at once**, while the exception unwinds, as one WARN log line on the host log.
+    That path is not staged, so every WS client gets it immediately, also when
+    the script crashes on every frame:
+    `xi.steps: run N threw in step "explode" (inspect.cpp:63) trace={…"x":1…}`
+    (`threw before any step` when no marker had run). The trace has the same shape
+    as the channel's. Above 16 KB it is cut to the throwing step plus `"trunc":1`.
+    The VS Code Step Map draws the crashed run from this line.
+  - **on the channel**, at the start of the next successful run's flush (with
+    its own `$seq`), for `expose` subscribers that see no logs (HMI, webUI). Only
+    the latest crashed trace is kept, and a hot reload or an ordered-mode stop
+    before the next run is emitted loses this copy.
 - **Threads and parallel code.** Per-run state is thread-local to the inspect
   call, so parallel dispatch (`dispatch_threads > 1`) is safe. Code inside an
   `xi::parallel_for` body, on any OpenMP thread including the inspect thread

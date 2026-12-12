@@ -15,7 +15,9 @@
 //      reserved band). NG-then-OK, a reserved-band code, NG before any marker →
 //      no red; NG in A then NG in B → B red.
 //   3. Exception (C++ and SEH): the crashed run pushes nothing; its trace ("x":1,
-//      throwing step ng) is pushed first in the NEXT run's flush.
+//      throwing step ng) is LOGGED at once (one WARN "xi.steps: run N threw in
+//      step ..." line, unstaged — what the VS Code Step Map reads) and pushed
+//      first in the NEXT run's flush. A huge crash trace logs the throwing step only.
 //   4. Parallel code: markers / NG inside xi::parallel_for (every OMP thread,
 //      incl. thread 0) neither open/move a step nor colour one; a body NG that is
 //      the run's last write leaves no red step; NG after the region lands on the
@@ -129,6 +131,14 @@ static int logs_containing(const char* needle) {
     int n = 0;
     for (auto& l : g_logs) if (l.find(needle) != std::string::npos) ++n;
     return n;
+}
+
+// The one log line containing `needle` ("" if none / more than one).
+static std::string the_log(const std::string& needle) {
+    std::lock_guard<std::mutex> lk(g_log_mu);
+    std::string hit; int n = 0;
+    for (auto& l : g_logs) if (l.find(needle) != std::string::npos) { hit = l; ++n; }
+    return n == 1 ? hit : std::string();
 }
 
 static std::vector<Pushed> take_pushed() {
@@ -252,6 +262,17 @@ static void test_exception_carry_over() {
     { RunScope rs(201); try { run_throwing(); } catch (const std::runtime_error&) { caught = true; } }
     CHECK(caught);                                    // the guard never swallows
     CHECK(take_pushed().empty());                     // would be dropped by the host
+    // ... but the unstaged log copy went out immediately, once.
+    std::string lg = the_log("xi.steps: run 201 ");
+    std::printf("       crash log: %s\n", lg.c_str());
+    CHECK(lg.rfind("xi.steps: run 201 threw in step \"boom\" (", 0) == 0);
+    {
+        size_t at = lg.find(" trace=");
+        CHECK(at != std::string::npos);
+        std::string lj = at == std::string::npos ? "" : lg.substr(at + 7);
+        CHECK(lj.find("\"run\":201,\"x\":1") != std::string::npos);
+        CHECK(status_of(lj, "boom") == "ng+x" && status_of(lj, "before") == "ok");
+    }
     {
         RunScope rs(202);
         run_basic(false);
@@ -274,10 +295,17 @@ static void test_exception_carry_over() {
     { RunScope rs(204); try { run_seh(); } catch (const xi::seh_exception&) { seh = true; } }
     CHECK(seh);
     CHECK(take_pushed().empty());
+    CHECK(the_log("xi.steps: run 204 threw in step \"av\" (").size() > 0);
     { RunScope rs(205); run_basic(false); }
     p = take_pushed();
     CHECK(p.size() == 2 && p[0].seq == 204 && status_of(p[0].trace, "av") == "ng+x" &&
           status_of(p[0].trace, "before_av") == "ok");
+    // Thrown before any marker: still logged, "before any step", empty steps.
+    { RunScope rs(206); try { XI_STEP_RUN(); throw std::runtime_error("early"); } catch (...) {} }
+    CHECK(the_log("xi.steps: run 206 threw before any step trace={\"v\":1,\"run\":206,\"x\":1,\"steps\":[]}").size() > 0);
+    take_pushed();
+    { RunScope rs(207); run_basic(false); }        // flushes 206's carried copy
+    take_pushed();
 }
 
 static void run_parallel_body(int ng_index, bool ng_after) {
@@ -399,6 +427,12 @@ static void test_truncation() {
     }
     CHECK(caught);
     CHECK(take_pushed().empty());
+    {   // the crash log is bounded: throwing step only, "trunc":1
+        std::string lg = the_log("xi.steps: run 601 ");
+        CHECK(lg.size() > 0 && lg.size() < xi::step_detail::kCrashLogMax);
+        CHECK(lg.find("\"trunc\":1") != std::string::npos);
+        CHECK(status_of(lg.substr(lg.find(" trace=") + 7), "t" + std::to_string(x_i)) == "ng+x");
+    }
     { RunScope rs(602); run_basic(false); }
     auto p = take_pushed();
     CHECK(p.size() == 2);
