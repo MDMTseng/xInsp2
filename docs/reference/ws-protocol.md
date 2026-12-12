@@ -356,8 +356,10 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   connection (any id the client picks, one per WebSocket). The core is
   single-client and tells plugins nothing about disconnects. So the first
   subscribe/unsubscribe from a **new** session drops every owner of an older one,
-  and a viewer that died without unsubscribing can't hold the gate open. (Until
-  the next client subscribes, a dead viewer's ref is still held.) The reply
+  and a viewer that died without unsubscribing can't hold the gate open. Known
+  gap, accepted for core minimization: until the next client subscribes, a dead
+  viewer's ref is still held, so producers keep building frames nobody receives
+  (`xi.steps` costs about 1.2 µs per run instead of 49 ns). The reply
   is `{ ok, subscribed:[...], owners:{channel:n} }`.
 - `get` (pull latest) — returns `{ found, channel, seq, frame_b64 }`, where
   `frame_b64` is base64 of the **same `XEX1` frame**; decode it with the same
