@@ -57,7 +57,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::use("ring").process(tp);
 
     // ---- 3. INSPECT: drive blob_analysis through its pack door -------------
-    // Its door is strict on purpose: `gray` must be single-channel u8, and it
+    // Its door is strict on purpose: `frame` must be single-channel u8, and it
     // says so with a fault rather than guessing at a colour conversion it has
     // no business choosing. Converting is the CALLER's job — a station that
     // wants a weighted luma, or only the red channel, gets to say so here.
@@ -77,7 +77,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // with a sealed pack. The recipe travels WITH the request, so two scripts
     // can drive the same detector instance with different settings.
     xi::ScriptPackBuilder in;
-    in.add_image("gray", W, H, 1, gray.data());
+    in.add_image("frame", W, H, 1, gray.data());
     in.add_i64("threshold", threshold);
     in.add_i64("min_area",  min_area);
 

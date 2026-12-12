@@ -4,7 +4,7 @@ qa_pack_fault_path — U1 pack-plane ERROR PATH in the live service
 io_stress / fixturing_demo error pattern).
 
 mock_camera (PACK MODE) drives the pipeline. Per trigger the script mints a
-fault pack (frame_timeout on 'gray'), chains it through TWO blob_analysis
+fault pack (frame_timeout on 'frame'), chains it through TWO blob_analysis
 doors — the host funnel short-circuits both hops (the plugin never runs, the
 reason + $seq are carried, $src/$prov accumulate "det/det2") — exercises a
 REAL door run that mints a contract fault (missing_input, provenance-stamped

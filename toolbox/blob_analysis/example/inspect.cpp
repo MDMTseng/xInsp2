@@ -29,7 +29,7 @@
 //     below is the part every real blob_analysis user has to write once.
 //
 // The image is synthesised in the script so the ground truth is exact. In a real
-// project `gray` is your camera frame converted to single-channel u8 — nothing
+// project `frame` is your camera frame converted to single-channel u8 — nothing
 // else about the call changes.
 //
 // Try it: drag `min_area_gate` up past 16 in the UI and the GATED leg drops to
@@ -129,18 +129,18 @@ bool read_blobs(std::span<const uint8_t> mp, std::vector<Blob>& out) {
     return true;
 }
 
-// One door call: build {gray, threshold, min_area} and read the count back.
+// One door call: build {frame, threshold, min_area} and read the count back.
 long long count_blobs(const std::vector<uint8_t>& gray, int min_area,
                       xi::ScriptPack& result_out) {
     xi::ScriptPackBuilder b;
-    if (!b.add_image_blob("gray", W, H, 1, "u8", gray.data(), (int64_t)W * H)) return -1;
+    if (!b.add_image_blob("frame", W, H, 1, "u8", gray.data(), (int64_t)W * H)) return -1;
     b.add_i64("threshold", 128);      // per-pack parameter: wins over the def
     b.add_i64("min_area", min_area);  // THE knob this example is about
     auto in = b.seal();
     if (!in.valid()) return -1;
 
     result_out = xi::use("det").process(in);
-    // A missing / mis-typed `gray` comes back as a NORMAL sealed pack carrying
+    // A missing / mis-typed `frame` comes back as a NORMAL sealed pack carrying
     // $fault — never a silent zero. Check it before reading results.
     if (!result_out.valid() || result_out.is_fault()) return -1;
     return result_out.get_i64("blob_count").value_or(-1);

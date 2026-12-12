@@ -1,34 +1,7 @@
 //
 // blob_analysis.cpp — threshold + contour analysis plugin.
 //
-// Input/output keys are named ONCE in blob_analysis_keys.h and consumed with a
-// typed view (blob_analysis_io.h); this reader compiles from the same constants
-// so it can't drift from the wrapper a script includes. See
-// docs/new_gen/02-plugin-data-contract.md for the contract this implements.
-//
-// Input Record  (build it with xi::blob::Input):
-//   image "gray"           — single-channel grayscale image (REQUIRED)
-//   "threshold"   (int)    — threshold value (default 128)
-//   "min_area"    (int)    — minimum blob area to keep (default 10)
-//   "max_area"    (int)    — maximum blob area (default 999999)
-//   "invert"      (bool)   — invert threshold (default false)
-//
-// Output Record  (read it with xi::blob::Output):
-//   image "binary"         — thresholded binary image
-//   "blob_count"  (int)    — number of blobs found
-//   "blobs"       (array)  — per-blob data:
-//     [i].area     (int)
-//     [i].cx       (double)  — centroid x
-//     [i].cy       (double)  — centroid y
-//     [i].min_x    (int)     — bounding box
-//     [i].min_y    (int)
-//     [i].max_x    (int)
-//     [i].max_y    (int)
-//     [i].contour  (array)   — [{x,y}, ...] contour points
-//
-// A missing "gray" input (or a header/plugin schema skew) is returned as a
-// structured NA failure the script maps to a verdict — see xi::contract.
-//
+// Pack keys come from contract/plugins/blob_analysis.decl.json.
 
 #include <xi/xi_abi.hpp>
 #include <xi/xi_json.hpp>       // parses exchange/def commands (canonical over cmd.find)
@@ -129,27 +102,27 @@ public:
 
     // polaris2 wave-2 (docs/new_gen/08 Wave 2): the xi.pack@1 pack-in/pack-out
     // door — THE data plane (v12: the Record process path is deleted). Consumes
-    // the contract keyset (the blob_analysis_keys.h constants ARE the pack schema
+    // the contract keyset (the blob_analysis_keys.gen.h constants ARE the pack schema
     // — read via PackIn's typed accessors, no string literals at the call sites)
     // and produces its outputs as a pack: the binary image entry, the scalar
     // counts, and the blobs array (incl. each blob's contour polygon) as ONE
     // nested canonical-msgpack entry (doc 07 D3 — nesting is msgpack's job).
-    // Fail-loud: a missing/mis-typed 'gray' is a normal sealed pack stamped with
+    // Fail-loud: a missing/mis-typed 'frame' is a normal sealed pack stamped with
     // the xi::contract reason code (PackOut::fault), which the caller routes to a
     // verdict — never a silent default.
     void process(xi::PackIn& in, xi::PackOut& out) override {
         // Read the input as an xi/image self-describing blob (spec 30): one
         // fail-loud call carrying the real dtype + the zero-copy payload, no
         // bounce through the @1 xi_pack_image adapter (which assumes u8).
-        auto gray = in.image_blob(keys::kGray);
+        auto gray = in.image_blob(keys::kFrame);
         if (!gray) {
-            out.fault(xi::contract::kMissingInput, keys::kGray,
-                      "blob_analysis(pack): required xi/image 'gray' is missing");
+            out.fault(xi::contract::kMissingInput, keys::kFrame,
+                      "blob_analysis(pack): required xi/image 'frame' is missing");
             return;
         }
         if (gray->channels != 1 || gray->dt != "u8") {
-            out.fault(xi::contract::kWrongType, keys::kGray,
-                      "blob_analysis(pack): 'gray' must be single-channel u8");
+            out.fault(xi::contract::kWrongType, keys::kFrame,
+                      "blob_analysis(pack): 'frame' must be single-channel u8");
             return;
         }
         const int w = gray->width, h = gray->height;

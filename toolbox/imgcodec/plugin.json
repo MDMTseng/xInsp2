@@ -40,5 +40,6 @@
       { "command": "stats",       "doc": "-> {encodes, hits, decodes, cache_entries, registered} — encodes vs hits is the dedup proof counter" },
       { "command": "clear_cache", "doc": "drop the dedup memo cache -> {ok:true}" }
     ]
-  }
+  },
+  "contracts": {"produces": ["xi.fault/1"], "consumes": []}
 }

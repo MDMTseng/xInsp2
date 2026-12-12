@@ -257,7 +257,7 @@ function renderPluginHover(instanceName: string, pluginName: string, manifest: a
     if (inputs.length) {
         md.appendMarkdown(`**Inputs**`);
         md.appendCodeblock(fmt(inputs, (it) => [
-            String(it.name ?? '?'),
+            String(it.key ?? it.name ?? '?'),
             kindOf(it) + ((it.optional === true || it.required === false) ? ' (optional)' : ''),
             trunc(it.doc),
         ]), 'text');
@@ -265,7 +265,7 @@ function renderPluginHover(instanceName: string, pluginName: string, manifest: a
     if (outputs.length) {
         md.appendMarkdown(`**Outputs**`);
         md.appendCodeblock(fmt(outputs, (it) => [
-            String(it.name ?? '?'),
+            String(it.key ?? it.name ?? '?'),
             kindOf(it),
             trunc(it.doc),
         ]), 'text');

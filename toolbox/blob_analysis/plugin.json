@@ -4,5 +4,21 @@
   "dll": "xi-blob_analysis.dll",
   "factory": "xi_plugin_create",
   "has_ui": true,
-  "optional": [ { "iface": "xi.pack", "min": 1 } ]
+  "optional": [ { "iface": "xi.pack", "min": 1 } ],
+  "contracts": {"produces": ["xi.fault/1"], "consumes": ["xi.frame/1"]},
+  "manifest": {
+    "inputs": [
+      {"key": "frame", "type": "image", "required": true},
+      {"key": "threshold", "type": "int", "required": false},
+      {"key": "min_area", "type": "int", "required": false},
+      {"key": "max_area", "type": "int", "required": false},
+      {"key": "invert", "type": "bool", "required": false}
+    ],
+    "outputs": [
+      {"key": "binary", "type": "image"},
+      {"key": "blob_count", "type": "int"},
+      {"key": "threshold_used", "type": "int"},
+      {"key": "blobs", "type": "array"}
+    ]
+  }
 }

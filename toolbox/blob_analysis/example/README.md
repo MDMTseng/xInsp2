@@ -34,11 +34,11 @@ thing to feel before you ship a recipe.
 - a parameter that changes per frame rides **in the pack** (`min_area` here);
   `instances/det/instance.json` is only the fallback the door uses when the pack
   doesn't carry one (`in.i64_or(key, def)`).
-- a missing or mis-typed `gray` comes back as a normal sealed pack carrying
+- a missing or mis-typed `frame` comes back as a normal sealed pack carrying
   `$fault` — checked before the results are read, never a silent zero.
 
 **No camera.** The scene is synthesised in the script so the ground truth is
-exact. In a real project `gray` is your frame converted to single-channel u8;
+exact. In a real project `frame` is your frame converted to single-channel u8;
 nothing else about the call changes.
 
 **Files**: `project.json` (det + expose), `instances/det/instance.json` (the

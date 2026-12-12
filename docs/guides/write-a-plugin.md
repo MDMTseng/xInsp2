@@ -349,6 +349,9 @@ deciding "unchanged" and running stale code forever.
 
 ## What a plugin looks like (Medium template, abbreviated)
 
+For new toolbox work, follow [plugin conventions v1](plugin-conventions.md).
+The standalone Medium template still uses its own `gray` key.
+
 The **Easy** template is an empty pass-through (`process()` with no body). The
 **Medium** template is the first one with real pixel work — read an `xi/image`
 blob, threshold it into a freshly minted output blob (`sdk/templates/medium/src/plugin.cpp`):
@@ -625,10 +628,10 @@ public:
 
     // The pack door: sealed pack in (borrowed), entries out.
     void process(xi::PackIn& in, xi::PackOut& out) override {
-        auto gray = in.image_blob("gray");               // zero-copy xi/image view
+        auto gray = in.image_blob("frame");               // zero-copy xi/image view
         if (!gray) {
-            out.fault(xi::contract::kMissingInput, "gray",
-                      "blob_analysis(pack): required xi/image 'gray' is missing");
+            out.fault(xi::contract::kMissingInput, "frame",
+                      "blob_analysis(pack): required xi/image 'frame' is missing");
             return;                                      // fault = a NORMAL pack
         }
         const int  thresh = (int)in.i64_or("threshold", 128);
@@ -723,7 +726,7 @@ prints `get_def()` and exits. A `XI_PACK_NULL` result exits 1, a `$fault` pack
 exits nonzero. A plugin with no pack door is refused.
 
 ```bat
-xi_run_plugin my_op.dll --image gray=part.png --meta "{\"threshold\":90}" --out-dir out
+xi_run_plugin my_op.dll --image frame=part.png --meta "{\"threshold\":90}" --out-dir out
 ```
 
 For end-to-end coverage through a live backend, the `qa/qa_*` drivers (e.g.

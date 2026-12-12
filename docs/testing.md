@@ -1,5 +1,9 @@
 # Testing
 
+The `ctest` stage of `tools/gate.py` runs `python tools/test_xi_plugin_lint.py`
+and the advisory `python tools/xi_plugin_lint.py toolbox` scan. See
+[plugin conventions](guides/plugin-conventions.md) for strict mode.
+
 This is the live picture of test surface, organisation, and how to run.
 **Update on every test addition.** Replaces the older `TEST_PLAN.md` /
 `TEST_REPORT.md` / `TestAudit.md` trio.

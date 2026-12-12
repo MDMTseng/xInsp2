@@ -8,8 +8,14 @@
   "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order. process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
   "manifest": {
     "params": [],
-    "inputs":  [{"name": "any", "kind": "pack", "doc": "sealed pack of values + images to expose, tagged by channel ($channel)"}],
-    "outputs": [],
+    "inputs": [
+      {"key": "$channel", "type": "string"},
+      {"key": "$seq", "type": "int"}
+    ],
+    "outputs": [
+      {"key": "channel", "type": "string"},
+      {"key": "seen", "type": "int"}
+    ],
     "exchange": [
       {"command": "subscribe",     "doc": "args {channels:[...]} -> { ok, subscribed:[...] } — gate which channels get encoded + pushed"},
       {"command": "unsubscribe",   "doc": "args {channels:[...]} -> { ok, subscribed:[...] }"},
@@ -20,5 +26,6 @@
       {"command": "gate_stats",    "doc": "-> { gen, queries, gate_handouts, retained_show } — diagnostics/tests"},
       {"command": "publish_diag",  "doc": "args {channel, seq, values} -> { ok, channel, pushed } — push at once (crashed-run diagnostics), not stored"}
     ]
-  }
+  },
+  "contracts": {"produces": [], "consumes": ["xi.fault/1"]}
 }

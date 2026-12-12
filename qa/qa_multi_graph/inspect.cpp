@@ -69,7 +69,7 @@ void run_line(const char* tag, const char* det, const char* channel,
     auto px = marker_canvas(w, h, expect_blobs);
     xi::ScriptPackBuilder b;
     bool built = b.valid();
-    built = b.add_image("gray", w, h, 1, px.data()) && built;
+    built = b.add_image("frame", w, h, 1, px.data()) && built;
     built = b.add_i64("threshold", 128) && built;
     built = b.add_i64("min_area", 4) && built;
     built = b.add_i64("$seq", seq) && built;
@@ -102,7 +102,7 @@ void run_line(const char* tag, const char* det, const char* channel,
 void run_line_a_fault(long long seq) {
     xi::ScriptPackBuilder fb;
     bool built = fb.valid();
-    built = fb.fault("frame_timeout", "gray", "qa_multi_graph: injected line-A outage") && built;
+    built = fb.fault("frame_timeout", "frame", "qa_multi_graph: injected line-A outage") && built;
     built = fb.add_i64("$seq", seq) && built;
     auto poison = fb.seal();
     built = built && poison.valid() && poison.is_fault();
@@ -110,7 +110,7 @@ void run_line_a_fault(long long seq) {
     auto r = xi::use("detA").process(poison);
     const bool sc = built && r.valid() && r.is_fault()
         && r.fault_reason().value_or("") == "frame_timeout"
-        && r.fault_key().value_or("") == "gray"
+        && r.fault_key().value_or("") == "frame"
         && !r.get_i64("blob_count").has_value()      // the door never ran
         && (long long)r.get_i64("$seq").value_or(-2) == seq
         && r.prov().value_or("") == "detA";

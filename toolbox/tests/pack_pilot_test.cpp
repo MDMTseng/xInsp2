@@ -11,10 +11,10 @@
 //     control packs). The host adapter reflects both via has_pack_door().
 //   * CHAINED FLOW — mock_camera emits a Pack through the bus;
 //     the test (playing the gray-conversion step a script would own) converts
-//     it to a "gray" pack and drives it through blob_analysis's pack door.
+//     it to a "frame" pack and drives it through blob_analysis's pack door.
 //   * DETERMINISTIC DOOR — a controlled white-square gray pack through the door
 //     yields exactly one blob whose contour (nested msgpack) decodes back.
-//   * FAIL-LOUD — a pack missing "gray" comes back as a normal sealed pack
+//   * FAIL-LOUD — a pack missing "frame" comes back as a normal sealed pack
 //     stamped with the missing_input reason code (PackOut::fault).
 //   * Pooled-handle balance across the whole pilot path.
 //
@@ -169,7 +169,7 @@ int main() {
             for (int x = 5; x < 10; ++x) gray[y * W + x] = 255;   // a 5x5 white square
 
         xi_pack_builder b = fi->builder_new();
-        fi->builder_add_image(b, bkeys::kGray, W, H, 1, gray.data());
+        fi->builder_add_image(b, bkeys::kFrame, W, H, 1, gray.data());
         fi->builder_add_i64(b, bkeys::kThreshold, 128);
         fi->builder_add_i64(b, bkeys::kMinArea, 1);
         xi_pack_handle in = fi->builder_seal(b);
@@ -196,9 +196,9 @@ int main() {
     }
 
     // ---------------------------------------------------------------------
-    // (C) Fail-loud: a pack missing "gray" comes back stamped with the reason.
+    // (C) Fail-loud: a pack missing "frame" comes back stamped with the reason.
     // ---------------------------------------------------------------------
-    SECTION("pack door: missing 'gray' -> a sealed $fault pack (missing_input)");
+    SECTION("pack door: missing 'frame' -> a sealed $fault pack (missing_input)");
     {
         xi_pack_builder b = fi->builder_new();
         fi->builder_add_i64(b, bkeys::kThreshold, 100);   // no gray image
@@ -262,7 +262,7 @@ int main() {
             xi_pack_image rgb{};
             CHECK(fi->get_image(cap, mkeys::kFrame, &rgb) == 1 && rgb.channels == 3);
 
-            // The gray-conversion step (a script's job) — build a "gray" pack.
+            // The gray-conversion step (a script's job) — build a "frame" pack.
             const int W = rgb.width, H = rgb.height;
             std::vector<uint8_t> gray((size_t)W * H);
             const uint8_t* px = static_cast<const uint8_t*>(rgb.pixels);
@@ -270,7 +270,7 @@ int main() {
                 gray[i] = (uint8_t)(((int)px[i*3] + px[i*3+1] + px[i*3+2]) / 3);
 
             xi_pack_builder b = fi->builder_new();
-            fi->builder_add_image(b, bkeys::kGray, W, H, 1, gray.data());
+            fi->builder_add_image(b, bkeys::kFrame, W, H, 1, gray.data());
             fi->builder_add_i64(b, bkeys::kThreshold, 200);   // pick the bright frame-counter strokes
             fi->builder_add_i64(b, bkeys::kMinArea, 1);
             xi_pack_handle gframe = fi->builder_seal(b);

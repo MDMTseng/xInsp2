@@ -428,9 +428,9 @@ void xi_inspect_entry(int frame) {
         for (int bx = 200; bx < 240; ++bx)
             img[(size_t)by * W + bx] = 255;
 
-    // Detection: drive blob_analysis' pack door (input key "gray").
+    // Detection: drive blob_analysis' pack door (input key "frame").
     xi::ScriptPackBuilder db;
-    db.add_image("gray", W, H, 1, img.data());
+    db.add_image("frame", W, H, 1, img.data());
     auto detection = xi::use("det0").process(db.seal());
     if (detection.is_fault()) {
         xi::result(-1, std::string(detection.fault_reason().value_or("fault")));
