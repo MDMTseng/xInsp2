@@ -21,6 +21,7 @@
 #include <xi/xi_cap_abi.hpp>   // R2: cap_abi_detail::CapMetrics for cmd:metrics "capabilities"
 
 #include "service_cmds.hpp"
+#include <xi/xi_ws_server.hpp>
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_health.hpp>
@@ -194,6 +195,18 @@ void cmd_status_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
                 out += ",\"ts_ms\":" + std::to_string(e.ts_ms);
                 out += ",\"seq\":" + std::to_string(e.seq) + "}";
             }
+        }
+        // Multi-client seats: a synthetic "@connections" entry (same {text,ts_ms,seq} shape
+        // so entry-iterating clients stay correct) carrying the live count + control-seat
+        // holder (0 = free). Not part of the retained status map; computed per call.
+        {
+            const int n = srv.connection_count();
+            const auto ctl = (unsigned long long)srv.control_conn();
+            if (out.size() > 1) out += ",";
+            out += "\"@connections\":{\"text\":\"" + std::to_string(n) + " connection(s), controller "
+                 + (ctl ? std::to_string(ctl) : std::string("none")) + "\",\"ts_ms\":"
+                 + std::to_string(now_ms_()) + ",\"seq\":0,\"count\":" + std::to_string(n)
+                 + ",\"controller\":" + std::to_string(ctl) + "}";
         }
         out += "}";
         send_rsp_ok(srv, id, out);

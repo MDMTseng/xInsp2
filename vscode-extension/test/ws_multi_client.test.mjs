@@ -292,3 +292,16 @@ test('expose: producer-visible viewport = union bbox of subscribers; full frame 
         });
     });
 });
+
+test('status carries a @connections summary (count + controller)', async () => {
+    await withBackend(async (connect) => {
+        const a = await connect(); const ha = await a.hello();
+        const b = await connect(); await b.hello();
+        const s = (await b.cmd('status')).data['@connections'];
+        assert.equal(s.count, 2); assert.equal(s.controller, ha.conn);
+        assert.match(s.text, /2 connection/);
+        a.close(); await a.closed; await sleep(300);
+        const s2 = (await b.cmd('status')).data['@connections'];
+        assert.equal(s2.count, 1); assert.equal(s2.controller, 0);
+    });
+});

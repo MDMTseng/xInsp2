@@ -1323,6 +1323,7 @@ stream* — status is one last-value string per component, overwritten in place)
   `host_api->set_status(source, text)` C ABI). The host keys it by the instance
   name (e.g. `cam0`). ABI-additive — older plugins/hosts simply don't use it.
 - The host itself publishes `@compile` — the health of the last `compile_and_load`.
+- `cmd:status` also returns a synthetic `@connections` entry (same `{text, ts_ms, seq}` shape, plus `count` = live WS connections and `controller` = the control-seat holder's `conn`, `0` = free). Computed per call; it is not a retained or pushed status.
   `text == "ok"` after a successful load; a `"degraded: …"` string after a failed
   attempt (compile error, bad DLL, out-of-tree prebuilt). On a mid-run hot-reload
   the failure reply (`ok:false`) only reaches the *calling* client and the line keeps
