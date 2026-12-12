@@ -646,9 +646,13 @@ script lacks them and the host degrades as noted (canonical list:
 
 ## 7. Plugin manifest — `plugin.json`
 
+The offline lint uses the [SDK plugin schema](../../sdk/plugin.schema.json)
+for conventions v1. The table below describes backend loading behavior.
+
 ```json
 { "name": "my_plugin", "description": "...", "dll": "my_plugin.dll",
-  "factory": "xi_plugin_create", "has_ui": false }
+  "factory": "xi_plugin_create", "has_ui": false,
+  "manifest": { "inputs": [], "outputs": [] } }
 ```
 
 | Field | Meaning |
@@ -657,7 +661,7 @@ script lacks them and the host degrades as noted (canonical list:
 | `dll` (req) | DLL filename relative to the folder; `<name>.dll` by convention. |
 | `description` / `factory` / `has_ui` | Tree label / create symbol (default `xi_plugin_create`) / serve `ui/index.html` as the webview. |
 | `reentrant` (alias `thread_safe`) | `process`/`exchange`/`get_def`/`set_def` are safe to call concurrently on one instance. Default `false` = host serializes per instance (so a parallel dispatch pool is safe by default). Set `true` only if internally thread-safe. **Which type are you + the caveats** (T0 stateless-free, T1 host-protected, T2 lock-it-yourself, T3 double-slot): see [`guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "Concurrency & config-change safety". |
-| `json_fallback` | **Vestigial since v12 (THE CUT).** Still parsed, but no longer consulted: the yyjson-layout load gate it opted out of was deleted with the Record path (`xi_cabi_adapter.hpp`). A plugin loads iff its ABI version passes min-compat. |
+| `json_fallback` | **Omit from conventions v1 manifests.** The backend still parses this legacy field. The v12 Record removal deleted the corresponding load gate (`xi_cabi_adapter.hpp`). |
 | `sink` (alias `"role": "sink"`) | **Ordered output sink.** A script feeds it with `xi::use("<this instance>").push(pack)`; the push is NOT run inline during the inspect — the host **stages** it and flushes it AFTER the inspect, inside the ordered-emit gate, so the side effect (comm → PLC, `expose` push) lands in **frame (arrival) order** even under parallel dispatch (`dispatch_threads > 1`), instead of completion order. Fire-and-forget: there is no reply. `process()` on a declared sink is rejected fail-loud (returns an empty pack + a warn-once; `docs/new_gen/17`). Before sealing, the producer stamps `"$seq"` with `xi::run_id()` (the frame's arrival id, == the run's wire `run_id`) for correlation; a dropped frame simply never arrives (no head-of-line gap). The shipped `expose` plugin uses this; see `sdk/examples/comm` for a comm/PLC example. |
 | `build` (alias `prebuilt`) | `"source"` (default) = backend compiles the plugin's `.cpp` with `cl.exe`. `"cmake"` (or `"prebuilt": true`) = the plugin owns its build (own `CMakeLists.txt`, for external libs / CUDA); the backend loads the prebuilt `<name>.dll` and `cmd:rebuild_plugins` runs its CMake. See `guides/write-a-plugin.md` (External libraries & CUDA). |
 | `abi_version` | The `XI_ABI_VERSION` compiled against — written only into a plugin.json that `cmd:export_project_plugin` **synthesizes** (`xi_plugin_export.hpp:137`; a source `plugin.json` is copied as-is). Informational: the load gate (§4) reads the DLL's `xi_plugin_abi_version()` export, not this field. |
@@ -688,14 +692,20 @@ script lacks them and the host degrades as noted (canonical list:
 
 ### 7.1 Contribution points and capability declarations
 
-These optional top-level fields are covered by the [SDK schema](../../sdk/plugin.schema.json).
-The schema checks this subset of `plugin.json` for authoring tools. The backend
-forwards the JSON values without interpreting renderer parameters.
+The backend forwards these optional top-level declarations without interpreting
+renderer parameters.
 
 ```json
 {
   "name": "inspection",
+  "description": "Measure parts and display their scores",
+  "dll": "inspection.dll",
+  "factory": "xi_plugin_create",
   "has_ui": true,
+  "manifest": {
+    "inputs": [{ "key": "frame", "type": "image" }],
+    "outputs": [{ "key": "score", "type": "double" }]
+  },
   "contributes": {
     "panel": { "entry": "ui/settings.html", "title": "Inspection settings" },
     "cards": [

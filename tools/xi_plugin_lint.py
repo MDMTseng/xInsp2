@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Advisory checks for toolbox plugin conventions v1. No SDK or build needed."""
+"""Advisory checks for toolbox plugin conventions v1. No build or dependencies needed."""
 import argparse
 import json
 import os
@@ -7,64 +7,93 @@ from pathlib import Path
 import re
 import sys
 
-CONTRACT = re.compile(r"xi\.[a-z][a-z0-9_.-]*/[1-9][0-9]*")
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / "sdk" / "plugin.schema.json"
+JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool}
+SCHEMA_KEYWORDS = {
+    "$schema", "$defs", "title", "default", "$ref", "type", "oneOf", "anyOf",
+    "enum", "const", "minimum", "minLength", "pattern", "required",
+    "properties", "additionalProperties", "items",
+}
 NATIVE = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".c", ".hh", ".inl"}
 WEB = {".js", ".mjs", ".ts", ".html", ".svelte", ".tsx", ".jsx"}
 IGNORE = {"build", "vendor", "node_modules", "dist", "third_party", ".git"}
 LEGACY = re.compile(r"\b(?:xi::Record\b|XI_PACK_TAG_IMAGE\b|in\s*\.\s*image\s*\()")
 
 
-def nonempty(value):
-    return isinstance(value, str) and bool(value.strip())
-
-
-def schema(doc):
-    if not isinstance(doc, dict):
-        yield "", "expected a plugin object"
+def validate(value, rule, definitions, path="$"):
+    """Yield errors for the JSON Schema subset used by sdk/plugin.schema.json."""
+    if rule is False:
+        yield path, "is not allowed"
         return
-    for key in ("name", "description", "dll", "factory"):
-        if not nonempty(doc.get(key)):
-            yield key, f"{key} must be a non-empty string"
-    if not isinstance(doc.get("has_ui"), bool):
-        yield "has_ui", "has_ui must be boolean"
-    if "json_fallback" in doc:
-        yield "json_fallback", "remove obsolete json_fallback"
-    if "contributes" in doc and not isinstance(doc["contributes"], dict):
-        yield "contributes", "contributes must be an object"
-    manifest = doc.get("manifest")
-    if not isinstance(manifest, dict):
-        yield "manifest", "manifest must be an object with inputs and outputs"
+    if rule is True:
+        return
+    if unsupported := rule.keys() - SCHEMA_KEYWORDS:
+        raise ValueError(f"unsupported schema keywords: {', '.join(sorted(unsupported))}")
+
+    kind = rule.get("type")
+    if kind == "integer":
+        matches_type = type(value) is int or (type(value) is float and value.is_integer())
     else:
-        for key in ("inputs", "outputs"):
-            items = manifest.get(key)
-            if not isinstance(items, list):
-                yield key, f"manifest.{key} must be an array"
-                continue
-            for i, item in enumerate(items):
-                if not isinstance(item, dict) or not all(nonempty(item.get(k)) for k in ("key", "type")):
-                    yield key, f"manifest.{key}[{i}] needs non-empty key and type strings"
-    if "contracts" in doc:
-        contracts = doc["contracts"]
-        if not isinstance(contracts, dict) or set(contracts) != {"produces", "consumes"}:
-            yield "contracts", "contracts needs produces and consumes arrays"
-        else:
-            for key, names in contracts.items():
-                if not isinstance(names, list) or not all(
-                    isinstance(n, str) and CONTRACT.fullmatch(n) for n in names
-                ):
-                    yield key, f"contracts.{key} must list xi.<name>/<major> strings"
+        matches_type = kind is None or type(value) is JSON_TYPES[kind]
+    if not matches_type:
+        yield path, f"must be of type {kind}"
+        return
+
+    if "$ref" in rule:
+        # Draft 2020-12 applies sibling keywords as well as the referenced rule.
+        name = rule["$ref"].removeprefix("#/$defs/")
+        yield from validate(value, definitions[name], definitions, path)
+
+    if "oneOf" in rule:
+        matches = sum(next(validate(value, option, definitions), None) is None
+                      for option in rule["oneOf"])
+        if matches != 1:
+            yield path, "must match exactly one schema alternative"
+    if "anyOf" in rule and not any(
+        next(validate(value, option, definitions), None) is None for option in rule["anyOf"]
+    ):
+        yield path, "must match at least one schema alternative"
+
+    if "enum" in rule and value not in rule["enum"]:
+        yield path, f"must be one of {rule['enum']}"
+    if "const" in rule and value != rule["const"]:
+        yield path, f"must be {rule['const']!r}"
+    if type(value) in (int, float) and "minimum" in rule and value < rule["minimum"]:
+        yield path, f"must be at least {rule['minimum']}"
+    if isinstance(value, str):
+        if "minLength" in rule and len(value) < rule["minLength"]:
+            yield path, f"must have at least {rule['minLength']} character(s)"
+        if "pattern" in rule and not re.search(rule["pattern"], value):
+            yield path, f"must match {rule['pattern']!r}"
+
+    if isinstance(value, dict):
+        for key in rule.get("required", ()):
+            if key not in value:
+                yield f"{path}.{key}", "is required"
+        properties = rule.get("properties", {})
+        for key, item in value.items():
+            if key in properties:
+                yield from validate(item, properties[key], definitions, f"{path}.{key}")
+            elif rule.get("additionalProperties") is False:
+                yield f"{path}.{key}", "is not allowed"
+    if isinstance(value, list) and "items" in rule:
+        for index, item in enumerate(value):
+            yield from validate(item, rule["items"], definitions, f"{path}[{index}]")
 
 
-def lint_manifest(path):
+def lint_manifest(path, schema):
     source = path.read_text(encoding="utf-8-sig")
     try:
         doc = json.loads(source)
     except json.JSONDecodeError as exc:
         yield exc.lineno, exc.msg
         return
-    for key, msg in schema(doc):
-        match = re.search(r'"' + key + r'"\s*:', source)
-        yield source.count("\n", 0, match.start()) + 1 if match else 1, msg
+    for field, msg in validate(doc, schema, schema["$defs"]):
+        top_level = re.match(r"\$\.([^.\[]+)", field)
+        key = top_level[1] if top_level else ""
+        match = re.search(re.escape(json.dumps(key)) + r"\s*:", source)
+        line = source.count("\n", 0, match.start()) + 1 if match else 1
+        yield line, f"{field} {msg}"
 
 
 def lint_source(path):
@@ -105,6 +134,7 @@ def lint_source(path):
 
 
 def lint(root):
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     manifests = sorted(root.glob("*/plugin.json"))
     if (root / "plugin.json").is_file():
         manifests = [root / "plugin.json"]
@@ -115,9 +145,9 @@ def lint(root):
             dirs[:] = sorted(set(dirs) - IGNORE)
             for name in sorted(files):
                 path = Path(folder) / name
-                check = lint_manifest if path == manifest else lint_source
                 try:
-                    for line, message in check(path):
+                    warnings = lint_manifest(path, schema) if name == "plugin.json" else lint_source(path)
+                    for line, message in warnings:
                         yield path, line, message
                 except (OSError, UnicodeError) as exc:
                     yield path, 1, str(exc)
