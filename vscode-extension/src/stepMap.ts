@@ -212,10 +212,13 @@ export function parseStepTrace(values: Record<string, unknown> | undefined): Ste
 export const STEP_CRASH_LOG_PREFIX = 'xi.steps: run ';
 export function parseStepCrashLog(msg: unknown): StepTrace | undefined {
     if (typeof msg !== 'string' || !msg.startsWith(STEP_CRASH_LOG_PREFIX)) return undefined;
-    const at = msg.indexOf(' trace={');
-    if (at < 0) return undefined;
-    const t = parseTraceJson(msg.slice(at + 7));
-    return t && t.x === 1 ? t : undefined;
+    // The step name is written raw into the human part, so it may itself contain
+    // " trace={": take the first occurrence after which the rest parses.
+    for (let at = msg.indexOf(' trace={'); at >= 0; at = msg.indexOf(' trace={', at + 1)) {
+        const t = parseTraceJson(msg.slice(at + 7));
+        if (t) return t.x === 1 ? t : undefined;
+    }
+    return undefined;
 }
 
 export type NodeStatus = 'ok' | 'ng' | 'none';
@@ -576,7 +579,7 @@ XI_INSPECT_ENTRY(t, frame) {
     document.getElementById('bannerText').textContent = m.banner || '';
     const u = document.getElementById('unmatched');
     u.innerHTML = (m.unmatched && m.unmatched.length)
-      ? 'Ran but not in the current scan (rescan after editing?): ' + m.unmatched.map(s => esc(s.p) + ' (' + esc(s.f) + ':' + s.l + ')').join(', ')
+      ? 'Ran but not in the current scan (rescan after editing?): ' + m.unmatched.map(s => esc(s.p) + ' (' + esc(s.f) + ':' + (Number(s.l) | 0) + ')').join(', ')
       : '';
   });
   vscode.postMessage({ type: 'ready' });

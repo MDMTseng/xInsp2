@@ -207,6 +207,15 @@ test('crash log line (immediate copy of a crashed run) parses; anything else doe
     assert.equal(parseStepCrashLog('xi.steps: run 1 threw trace={"v":1,"run":1,"steps":[]}'), undefined); // no x:1
     assert.equal(parseStepCrashLog('xi.steps: run 1 threw trace={bad json'), undefined);
     assert.equal(parseStepCrashLog(undefined), undefined);
+    // The name is raw in the human part: a name containing " trace={" must not
+    // hide the real trace that follows it.
+    const odd = '{"v":1,"run":9,"x":1,"steps":[{"p":"a trace={x","f":"/p/i.cpp","l":2,"s":"ng","x":1}]}';
+    assert.equal(parseStepCrashLog(`xi.steps: run 9 threw in step "a trace={x" (i.cpp:2) trace=${odd}`)?.run, 9);
+});
+
+test('panel script never inserts a trace line number as raw HTML', () => {
+    const html = renderStepMapHtml([{ name: 'a', file: '/p/inspect.cpp', line: 1 }], '/p', { script: '/p/inspect.cpp' });
+    assert.match(html, /esc\(s\.f\) \+ ':' \+ \(Number\(s\.l\) \| 0\)/);
 });
 
 test('groups, leaf labels, cursor → step', () => {
