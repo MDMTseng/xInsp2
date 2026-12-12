@@ -7,8 +7,10 @@
 > `xi::ok/ng/result`, `xi::Param`, `xi::run_id`, `xi::async`, `dashboard.json`) is
 > existing API, cited as it is today.
 >
-> Interactive mockups of every option discussed (A–H) are on the NodeUXLab design
-> canvas: board **G** (code map) and board **H** (HMI). See [Appendix B](#appendix-b--ux-options-studied).
+> Mockups of every option discussed (A–H) are in
+> [`step-map-mockups/`](./step-map-mockups/README.md) (screenshots + static HTML; open
+> `index.html` in a browser): board **G** (code map) and board **H** (HMI). See
+> [Appendix B](#appendix-b--ux-options-studied).
 
 ## Summary
 
@@ -564,7 +566,8 @@ unchanged). One reported Sobel-width bug was a misnamed variable, not a bug.
 
 ## Appendix B — UX options studied
 
-All are interactive boards on the NodeUXLab design canvas.
+Interactive boards on the NodeUXLab design canvas; screenshots and static snapshots in
+[`step-map-mockups/`](./step-map-mockups/README.md).
 
 | Board | Option | Verdict |
 |---|---|---|
