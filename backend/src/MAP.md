@@ -192,7 +192,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `config_swap_probe` (toolbox/config_swap_probe/plugin.json) | — | — | — |
 | `controls_demo` (toolbox/controls_demo/plugin.json) | `has_ui` | — | — |
 | `data_output` (toolbox/data_output/plugin.json) | `has_ui` | — | — |
-| `expose` (toolbox/expose/plugin.json) | `has_ui`, `sink` | `get`, `list_channels`, `subscribe`, `unsubscribe` | — |
+| `expose` (toolbox/expose/plugin.json) | `has_ui`, `sink` | `gate`, `gate_stats`, `get`, `list_channels`, `publish_diag`, `subscribe`, `subscribed`, `unsubscribe` | — |
 | `imgcodec` (toolbox/imgcodec/plugin.json) | `lib`, `autoload`, `reentrant` | `clear_cache`, `stats` | `xi.image.decode`, `xi.jpeg.encode` |
 | `json_source` (toolbox/json_source/plugin.json) | `has_ui` | — | — |
 | `lut_client` (toolbox/lut_owner/example/plugins/lut_client/plugin.json) | — | — | — |

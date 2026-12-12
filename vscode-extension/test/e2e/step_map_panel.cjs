@@ -65,13 +65,13 @@ async function run() {
     assert.strictEqual(vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.label === 'Step Map').length, 1, 'one panel');
 
     // 2) reveal without stealing focus
-    await hook({ type: 'reveal', file: 'inspect.cpp', line: 70, endLine: 74, preserveFocus: true });
+    await hook({ type: 'reveal', file: 'inspect.cpp', line: 55, endLine: 59, preserveFocus: true });
     await sleep(500);
     const ed = vscode.window.visibleTextEditors.find((e) => e.document.uri.fsPath.toLowerCase() === SCRIPT.toLowerCase());
     assert.ok(ed, 'inspect.cpp visible');
-    assert.ok(ed.visibleRanges.some((r) => r.start.line <= 69 && r.end.line >= 69), 'range scrolled into view: ' + JSON.stringify(ed.visibleRanges));
+    assert.ok(ed.visibleRanges.some((r) => r.start.line <= 54 && r.end.line >= 54), 'range scrolled into view: ' + JSON.stringify(ed.visibleRanges));
     assert.ok(tab().isActive, 'the panel keeps focus (preserveFocus)');
-    console.log('  ✓ reveal: inspect.cpp:70 in view, panel kept focus');
+    console.log('  ✓ reveal → host.requestReveal → editor: inspect.cpp:55 in view, panel kept focus');
 
     // 3) layout sidecar
     const before = (await hook()).out.filter((t) => t === 'layout').length;
