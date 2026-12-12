@@ -18,6 +18,7 @@
 
 #include <yyjson.h>
 
+#include <xi/xi_pack_contract.hpp>
 #include <xi/xi_pack_abi.hpp>   // v12: cmd:run injects a sealed pack (pack_v1_iface)
 
 #include "service_cmds.hpp"
@@ -157,6 +158,10 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
                             yyjson_obj_foreach(root, idx, max, k, v) {
                                 const char* key = yyjson_get_str(k);
                                 if (!key) continue;
+                                if (xi::pack_contract::kOrigin == key) {
+                                    inject = true;  // even origin-only input cannot claim live
+                                    continue;
+                                }
                                 if (yyjson_is_str(v)) {
                                     const char* s = yyjson_get_str(v);
                                     pf->builder_add_str(pb, key, s, (int32_t)std::strlen(s));
@@ -178,6 +183,12 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
                     }
                 }
                 if (inject) {
+                    // A headless run may have no plugin factory to publish the
+                    // pack reader and event releaser. The script needs both.
+                    xi::install_pack_abi();
+                    constexpr auto marker = xi::pack_contract::kOriginInject;
+                    pf->builder_add_str(pb, xi::pack_contract::kOrigin.data(),
+                                        marker.data(), (int32_t)marker.size());
                     ev.pack = pf->builder_seal(pb);   // rc=1; the event owns our ref
                     inject = (ev.pack != XI_PACK_NULL);
                 } else {

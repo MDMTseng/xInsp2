@@ -95,9 +95,12 @@ def main() -> int:
         # --- phase 4: retention survives inside the composed graph ---------
         c.call("exchange_instance", {"name": "cam", "cmd": {"command": "stop"}})
         drain(c, 1.0)                                   # let in-flight settle
+        archived = n_captures()
         c.call("exchange_instance", {"name": "ring", "cmd": {"command": "replay_last"}})
         replayed = drain(c, 2.0)
         print(f"[4] runs after replay_last with the camera stopped: {len(replayed)}")
+        if n_captures() != archived:
+            fails.append("ring replay changed the live archive count")
         if not replayed:
             fails.append("replay_last produced no run — the ring did not re-emit")
 

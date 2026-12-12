@@ -148,6 +148,16 @@ int main() {
     std::string def = std::string("{\"enabled\":true,\"naming_rule\":\"cap_{count}\",\"output_dir\":\"")
                       + outdir.generic_string() + "\"}";
     CHECK(rec->set_def(def));
+    for (const char* marker : {"inject", "trial", "future", "", "wrong_type"}) {
+        auto b = fi->builder_new();
+        if (std::string_view(marker) == "wrong_type") fi->builder_add_i64(b, "$origin", 1);
+        else fi->builder_add_str(b, "$origin", marker, (int32_t)std::strlen(marker));
+        auto input = fi->builder_seal(b);
+        auto ack = rec->run_pack_door(input);
+        CHECK(ack && xi::PackIn(fi, ack).str("reason") == "non_live");
+        if (ack) fi->release(ack);
+        fi->release(input);
+    }
 
     // Build one multi-entry input pack: reserved $channel/$seq + scalars + str +
     // bin + nested msgpack + a pooled image (the doc 07 D1/D2/D3 mix).
@@ -161,6 +171,7 @@ int main() {
 
     auto build_input = [&]() -> xi_pack_handle {
         xi_pack_builder b = fi->builder_new();
+        fi->builder_add_str(b, "$origin", "live", 4);
         fi->builder_add_str(b, "$channel", "cam0", 4);
         fi->builder_add_i64(b, "$seq", 7);
         fi->builder_add_i64(b, "count", 42);

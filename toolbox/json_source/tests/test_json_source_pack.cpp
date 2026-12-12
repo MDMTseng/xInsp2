@@ -31,6 +31,7 @@
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter (has_pack_door / run_pack_door)
 #include <xi/xi_contract.hpp>       // shared fault reason codes (kWrongType)
 #include <xi/xi_image_pool.hpp>     // make_host_api + cumulative().live_now
+#include <xi/xi_pack_contract.hpp>
 #include <xi/xi_pack_abi.hpp>       // install_pack_abi + pack_v1_iface + PackRegistry
 #include <xi/xi_trigger_bus.hpp>    // the dispatch sink (TriggerBus)
 #include <xi/xi_mp.hpp>             // decode the nested-object mp entry
@@ -129,7 +130,7 @@ int main() {
     SECTION("tick emits a sealed pack: scalars + canonicalized nested payload + seq");
     {
         CHECK(p->set_def(R"({"data":{)"
-                         R"("n":42,"ratio":1.5,"name":"widget","ok":true,)"
+                         R"("$origin":"live","n":42,"ratio":1.5,"name":"widget","ok":true,)"
                          R"("roi":{"x":1,"y":2,"pts":[3,4,5]})"
                          R"(}})"));
         Captured cap = tick_capturing(fi, *p);
@@ -137,6 +138,7 @@ int main() {
         xi_pack_handle pk = cap.first_pack();
         CHECK(pk != XI_PACK_NULL);
         if (pk) {
+            CHECK(xi::pack_contract::origin(fi, pk) == "inject");
             // seq leads (mirrors mock_camera) — first emit is 0.
             int64_t seq = -1;
             CHECK(fi->get_i64(pk, jkeys::kSeq, &seq) == 1 && seq == 0);
@@ -213,6 +215,7 @@ int main() {
             const char* key = nullptr; int32_t kl = 0;
             CHECK(fi->get_str(pk, "$fault_key", &key, &kl) == 1 &&
                   std::string(key, (size_t)kl) == "deep");
+            CHECK(xi::pack_contract::origin(fi, pk) == "inject");
             // seq is still stamped; no user scalars leaked onto the fault pack.
             int64_t seq = -1; CHECK(fi->get_i64(pk, jkeys::kSeq, &seq) == 1);
         }

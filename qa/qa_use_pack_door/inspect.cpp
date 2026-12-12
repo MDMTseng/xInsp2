@@ -52,6 +52,7 @@ XI_INSPECT_ENTRY(t, frame) {
     meta.key("trigger_seq"); meta.int_(seq);
 
     xi::ScriptPackBuilder b;
+    b.inherit_origin(tp);
     bool built = b.valid();
     built = b.add_image("frame", W, H, 1, gray.data()) && built;
     built = b.add_i64("threshold", 128) && built;
@@ -77,6 +78,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- 3. EXPOSE-FROM-SCRIPT: push a result pack to the sink -------------
     xi::ScriptPackBuilder rb;
+    rb.inherit_origin(tp);
     bool rbuilt = rb.valid();
     rbuilt = rb.add_str("$channel", "qa") && rbuilt;   // routing: expose channel
     rbuilt = rb.add_i64("$seq", seq) && rbuilt;        // ordering: wire seq
@@ -88,6 +90,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // Multi-channel (C2): the script-built synthetic image on its own channel.
     xi::ScriptPackBuilder pb;
+    pb.inherit_origin(tp);
     bool pbuilt = pb.valid();
     pbuilt = pb.add_str("$channel", "qa2") && pbuilt;
     pbuilt = pb.add_i64("$seq", seq) && pbuilt;

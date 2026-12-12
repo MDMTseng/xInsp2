@@ -305,6 +305,12 @@ public:
         if (!detail.empty()) ok = add_str(pack_contract::kFaultDetail, detail) && ok;
         return ok;
     }
+    // Call once when rebuilding a result from the original trigger.
+    bool inherit_origin(const ScriptPack& in) {
+        auto v = pack_contract::origin(in.iface(), in.handle());
+        return !v || add_str(pack_contract::kOrigin.data(), *v);
+    }
+
     bool src(std::string_view id) { return add_str(pack_contract::kSrc, id); }
 
     // ---- seal ---------------------------------------------------------------

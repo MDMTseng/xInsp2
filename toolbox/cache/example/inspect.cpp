@@ -32,7 +32,8 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // Retain THIS pack in the ring. Cheap: the ring holds a reference to the
     // sealed pack, it does not copy pixels.
-    xi::use("buffer").process(p);
+    const bool replay = t.primary_source() == "buffer";
+    if (!replay) xi::use("buffer").process(p);
 
     // A trivial "inspection" whose answer depends on the tunable, so a replay
     // with a different bright_limit gives a different verdict on identical
@@ -44,6 +45,8 @@ XI_INSPECT_ENTRY(t, frame) {
     const int mean = n ? (int)(sum / n) : 0;
 
     xi::ScriptPackBuilder e;
+    if (replay) e.add_str("$origin", "replay");
+    else e.inherit_origin(p);
     e.add_str("$channel", "cache");
     e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_image("frame", img->width, img->height, img->channels, img->pixels.data());

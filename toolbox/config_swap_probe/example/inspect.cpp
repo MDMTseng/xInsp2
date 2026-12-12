@@ -113,6 +113,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // Surface the phase live so the swap is watchable in the UI, not just
     // provable in a test.
     xi::ScriptPackBuilder e;
+    e.inherit_origin(tp);
     e.add_str("$channel", "swap");
     e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_i64("seq", seq);

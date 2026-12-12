@@ -61,6 +61,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- ACTUATE: a control pack into the camera's OWN door -----------------
     xi::ScriptPackBuilder cb;
+    cb.inherit_origin(tp);
     cb.add_str("command", "set_gain");
     cb.add_f64("value", cmd);
     auto ack = xi::use("cam").process(cb.seal());
@@ -70,6 +71,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // Surface the frame + the loop's own state so the webUI shows the settling
     // curve, not just the final number.
     xi::ScriptPackBuilder e;
+    e.inherit_origin(tp);
     e.add_str("$channel", "camera");
     e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_image("frame", img->width, img->height, img->channels, img->payload.data());

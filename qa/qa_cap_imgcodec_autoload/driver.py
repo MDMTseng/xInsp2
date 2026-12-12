@@ -83,7 +83,21 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
-        drain_verdicts(c)                 # zero the event baseline
+        # Exercise frame-only cmd:run with the real autoloaded decoder.
+        with tempfile.TemporaryDirectory() as tmp:
+            frame = Path(tmp) / "test.ppm"
+            frame.write_bytes(b"P6\n1 1\n255\nabc")
+            c.call("run", {"frame_path": str(frame)})
+            until = time.monotonic() + 10
+            while time.monotonic() < until:
+                results = drain_verdicts(c)
+                if results:
+                    if results[0].get("code") != 1 or results[0].get("msg") != "frame_path origin":
+                        fails.append(f"frame injection failed: {results[0]}")
+                    break
+                time.sleep(0.05)
+            else:
+                fails.append("missing frame injection verdict")
         c.call("start", {"fps": 10})      # synthetic timer ticks drive the script
 
         oks: list[tuple] = []

@@ -445,8 +445,12 @@ Contract points:
   `0xc2`/`0xc3` (tag `XI_PACK_TAG_BOOL`); `v` is 0/1 and `get_bool` writes 0/1.
 - **Reserved `$`-keys.** `$fault`/`$fault_key`/`$fault_detail` (fail-loud
   contract failures), `$src`/`$prov` (provenance), `$seq` (ordering identity),
-  `$channel` (routing) — one home in `xi_pack_contract.hpp`; semantics in
+  `$origin` ([run origin](../contracts/origin.md)), `$channel` (routing) — one home in `xi_pack_contract.hpp`; semantics in
   [`../internals/pack-plane.md`](../internals/pack-plane.md).
+
+The host fault short-circuit copies `$origin` alongside `$seq` and `$channel`.
+Normal plugin results carry only the origin their producer supplies.
+`ScriptPackBuilder::inherit_origin(in)` is an SDK convenience with no ABI change.
 
 **The plugin-published mirror** (probed by the host, §1): `xi_pack_proc_v1` —
 `xi_pack_handle (*process)(void* inst, xi_pack_handle input)`. Input is

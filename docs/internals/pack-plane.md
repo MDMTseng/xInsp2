@@ -283,6 +283,7 @@ inline code is correct on every side). Implementation of
 | `$fault_key` / `$fault_detail` | offending key / human detail |
 | `$src` | immediate producer (instance name) |
 | `$prov` | hop chain, `/`-joined, oldest→newest |
+| `$origin` | [Run origin](../contracts/origin.md), forwarded on fault propagation |
 | `$seq` | ordering identity (copied forward on propagation so a fault stays correlatable with its frame) |
 | `$channel` | routing channel — the established expose/XEX1 sink-lane convention (`pack_contract::kChannel`; the v12 replacement for the deleted `xi::Record::kChannelKey`). **Copied forward on propagation** (like `$seq`/`$stream`) so a short-circuited fault keeps routing to its display/record lane (round-1 doc 28) |
 
@@ -290,7 +291,7 @@ A **fault is a normal sealed pack** carrying `$fault` — never `XI_PACK_NULL`,
 which stays reserved for hard internal failure — so the caller always gets a
 pack to route to a verdict. The host funnel **short-circuits** a fault input:
 `propagate_fault(fi, in, hop)` mints a new sealed pack (original reason +
-`$seq`/`$channel`/`$stream`/`$part`/`$eof` when present, `$src` = this hop, hop
+`$origin`/`$seq`/`$channel`/`$stream`/`$part`/`$eof` when present, `$src` = this hop, hop
 appended to `$prov`) *without running the plugin* (the pack successor of the
 retired Record plane's NA short-circuit). By design it carries
 no image/bin payload: a poisoned frame's payload is exactly what downstream must

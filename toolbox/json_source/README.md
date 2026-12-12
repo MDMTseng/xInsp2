@@ -110,3 +110,7 @@ depth-bomb / non-object document is rejected loudly with a `$fault` pack.
 Pooled-handle balance is asserted across the run. It follows
 `pack_pilot_test`'s host-mock pattern (`make_host_api` + `install_pack_abi`).
 Run via `ctest --test-dir toolbox/build -C Release -R json_source_pack_test`.
+
+## Run origin
+
+Each document and fault pack carries `$origin:"inject"`. Input cannot override this reserved field.

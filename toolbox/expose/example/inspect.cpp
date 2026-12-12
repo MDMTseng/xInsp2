@@ -74,6 +74,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // bytes, so it is the channel you leave streaming to a dashboard.
     {
         xi::ScriptPackBuilder m;
+        m.inherit_origin(tp);
         m.add_str("$channel", "measure");        // <- the lane name. THE key.
         m.add_i64("$seq", (int64_t)xi::run_id()); // host ordering stamp
         m.add_i64("seq", seq);
@@ -92,6 +93,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // cost expose skips while nobody is subscribed to this channel.
     {
         xi::ScriptPackBuilder d;
+        d.inherit_origin(tp);
         d.add_str("$channel", "detail");
         d.add_i64("$seq", (int64_t)xi::run_id());
         d.add_i64("seq", seq);

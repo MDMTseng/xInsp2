@@ -404,6 +404,7 @@ int main() {
         fi->builder_add_image(b, bkeys::kFrame, 16, 16, 1, gray.data());
         fi->builder_add_i64(b, bkeys::kThreshold, 128);
         fi->builder_add_i64(b, bkeys::kMinArea, 1);
+        fi->builder_add_str(b, "$origin", "trial", 5);
         fi->builder_add_str(b, "$fault", "upstream_timeout", 16);
         fi->builder_add_i64(b, "$seq", 7);
         auto in = own_pack(fi->builder_seal(b), fi);
@@ -413,6 +414,11 @@ int main() {
         CHECK(g_door_calls == calls_before);                 // the plugin NEVER ran
         CHECK(out.valid());                                  // poison flows, never empties
         CHECK(out.is_fault());
+        CHECK(out.get_str("$origin") == "trial");
+        xi::ScriptPackBuilder rebuilt;
+        CHECK(rebuilt.inherit_origin(out));
+        auto result = rebuilt.seal();
+        CHECK(result.get_str("$origin") == "trial");
         CHECK(out.fault_reason() && *out.fault_reason() == "upstream_timeout");
         CHECK(!out.get_i64(bkeys::kBlobCount));              // no results were computed
         CHECK(!out.get_image(bkeys::kFrame));                 // the poisoned payload is NOT carried

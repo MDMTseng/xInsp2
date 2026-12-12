@@ -52,7 +52,8 @@ See the [pack contract catalogue](../contracts/README.md).
    and preserve [origin](../contracts/origin.md). Sinks must check both
    `$origin` and `$fault` before acting. Skip or segregate non-live
    output and route faults as failures, never successful production.
-   Existing sinks still need the S2 origin migration.
+   Use `builder.inherit_origin(t.pack())` for each rebuilt pack. Check the
+   [cache exception](../contracts/origin.md#s2-implementation) before recording.
 
 ## Declare trial support
 

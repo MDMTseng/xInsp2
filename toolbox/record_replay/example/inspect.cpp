@@ -2,17 +2,13 @@
 //
 // There is no camera in this project. `recorded/` holds five `.xex1` captures
 // (produced by toolbox/record_save/example — the other end of this loop), and
-// record_replay feeds them back into the graph one at a time. What arrives is
-// not a "replayed frame" object with its own API: it is an ordinary sealed pack
-// on an ordinary trigger, indistinguishable from a live grab except that
-// `t.primary_source()` says "replay". That is the whole claim, and it is what
-// makes a recorded run usable for tuning a recipe on your desk.
+// record_replay feeds them back into the graph as ordinary sealed packs.
+// The source name identifies the instance and $origin identifies replay.
 //
-// The fidelity is exact, not approximate:
+// Payload fidelity checks:
 //
-//   * the reserved $channel/$seq the sink lifted into the file header are put
-//     BACK as entries — a capture round-trips entry-for-entry, no gains, no
-//     losses (a file that never carried them replays without them);
+////   * the reserved $channel/$seq the sink lifted into the file header are put
+//     BACK when present. The source also sets $origin to replay.
 //   * every other entry is rebuilt by its on-wire type tag, so the nested `meta`
 //     map is still a map and the image is still an image;
 //   * the pixels are the recorded pixels — this script re-adds them and compares
@@ -93,11 +89,12 @@ XI_INSPECT_ENTRY(t, frame) {
     const bool reserved_ok = chan && *chan == "cap" && hseq >= 0 && seq == hseq;
     const bool pixels_ok   = img && psum >= 0 && got == psum;
     const bool meta_ok     = meta && !meta->empty();
-    const bool count_ok    = entries == 6;   // $channel $seq seq psum meta frame
+    const bool count_ok    = entries == 7 && p.get_str("$origin") == "replay";
 
     // Re-surface it so the recorded frame is visible in the UI exactly as a live
     // one would be.
     xi::ScriptPackBuilder e;
+    e.inherit_origin(p);
     e.add_str("$channel", "replayed");
     e.add_i64("$seq", hseq);
     e.add_i64("seq", seq);

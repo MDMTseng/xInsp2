@@ -63,6 +63,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- 4. ACTUATE: a control pack into the camera's OWN door --------------
     xi::ScriptPackBuilder cb;
+    cb.inherit_origin(tp);
     bool built = cb.valid();
     built = cb.add_str("command", "set_gain") && built;
     built = cb.add_f64("value", cmd) && built;

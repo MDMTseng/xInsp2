@@ -114,6 +114,14 @@ ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
 
 ## C++ unit tests
 
+Toolbox origin coverage includes `record_replay_pack_test` (real replay and
+save DLLs, default skip and tagged opt-in), `record_save_pack_test`,
+`expose_pack_test` and `data_output_save_test` (config-only save refusal).
+`qa/qa_pack_record_replay` checks the marker on the rebuilt display pack.
+`qa/qa_cap_imgcodec_autoload` verifies frame-only injection with the real
+decoder. The station driver checks that ring replay leaves the archive count unchanged.
+
+
 Run all: `ctest --test-dir backend/build -C Release` (one ctest per
 `backend/tests/test_<name>.cpp`, registered as `<name>` in
 `backend/CMakeLists.txt`; `*_heavy` variants re-run a stress test with

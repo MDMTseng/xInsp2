@@ -68,6 +68,7 @@ static size_t live_frames() { return xi::PackRegistry::instance().live_frames();
 struct Captured {
     xi_pack_handle pack = XI_PACK_NULL;
     xi_trigger_id  id   = XI_TRIGGER_NULL;
+    std::string source;
 };
 static std::mutex           g_mu;
 static std::vector<Captured> g_events;
@@ -120,7 +121,7 @@ int main() {
     // Sink: record every dispatched event (record + pack) in fire order.
     xi::TriggerBus::instance().set_sink([](xi::TriggerEvent ev) {
         std::lock_guard<std::mutex> lk(g_mu);
-        g_events.push_back(Captured{ ev.pack, ev.id });
+        g_events.push_back(Captured{ ev.pack, ev.id, ev.leader_source });
     });
 
     const int    base_pool   = pool_live();
@@ -174,6 +175,8 @@ int main() {
         CHECK(pool_live()   == pool_before);
         for (size_t i = 0; i < g_events.size(); ++i) {
             CHECK(g_events[i].pack != XI_PACK_NULL);
+            // The station identifies the retained pack by the cache emitter.
+            CHECK(g_events[i].source == "buffer");
             // Fresh trigger id on every re-emission.
             CHECK(!xi_trigger_id_is_null(g_events[i].id));
             // Identical sealed content: the seq marker + image bytes survive.

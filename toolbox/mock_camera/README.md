@@ -105,3 +105,7 @@ The pack emit + chained-door flow is proven against the real DLL in
 in `toolbox/tests/use_pack_door_test.cpp`; the live closed loop in
 `qa/qa_pack_feedback`; the example in `example/` (`python tools/run_qa.py
 example_mock_camera`). Run the ctests via `ctest --test-dir toolbox/build -C Release`.
+
+## Run origin
+
+Live frames omit `$origin`. The example carries any incoming marker onto derived packs.

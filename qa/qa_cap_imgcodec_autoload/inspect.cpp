@@ -26,7 +26,13 @@
 #include <vector>
 
 XI_INSPECT_ENTRY(t, frame) {
-    (void)frame; (void)t;
+    (void)frame;
+    if (t.is_active()) {
+        auto p = t.pack();
+        bool injected = p.image_blob("frame") && p.get_str("$origin") == "inject";
+        xi::result(injected ? 1 : -1, "frame_path origin");
+        return;
+    }
     static long long run = 0;
     const long long seq = run++;
 

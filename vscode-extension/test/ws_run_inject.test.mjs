@@ -25,6 +25,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) { xi::result(-100, "inactive"); return; }
     auto f = t.pack();
     if (!f) { xi::result(-101, "no pack"); return; }
+    if (f.get_str("$origin") != "inject") { xi::result(-102, "missing inject"); return; }
     long long recipe = f.get_i64("recipe").value_or(-1);
     std::string cmd(f.get_str("command").value_or("missing"));
     xi::result((int)recipe, cmd);
@@ -53,7 +54,7 @@ test('cmd:run injects inline meta as pack entries readable via t.pack()', { time
             assert.equal((await rsp(c, 1)).ok, true, 'compile ok');
 
             // Run WITH inline meta → current_trigger active, scalars ride the pack.
-            c.send({ type: 'cmd', id: 2, name: 'run', args: { meta: { recipe: 42, command: 'topcheck' } } });
+            c.send({ type: 'cmd', id: 2, name: 'run', args: { meta: { $origin: 'live', recipe: 42, command: 'topcheck' } } });
             assert.equal((await rsp(c, 2)).ok, true, 'run ok');
             const r1 = await runResult(c);
             console.log('injected-meta run_result:', JSON.stringify(r1));

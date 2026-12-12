@@ -20,11 +20,11 @@ validation enforced). Blob entries (`xi/image` included) are rebuilt through the
 the frame header the sink lifted them into), then every frame entry in wire
 order, each rebuilt by its on-wire `XI_PACK_TAG_*`.
 
-Re-dumping the emitted pack through `encode_pack_v3` reproduces the file bytes
-**exactly** — record → save → replay is byte-lossless. Proof:
-`toolbox/record_replay/tests/record_replay_pack_test.cpp` (drives the real record_save + record_replay
-DLLs and asserts original pack ≈ file ≈ replayed pack, byte-for-byte at the
-dump level and entry-for-entry at the pack level).
+Every emitted pack, including a corrupt-file fault, carries `$origin:"replay"`.
+The source replaces any stored marker. Payload entries and pixels retain
+their values. A new dump includes the replay marker, so file bytes can differ.
+The real-DLL test verifies that record_save skips these packs by default
+and writes the tagged bytes when explicitly enabled.
 
 Note on copies: file bytes → pack arena / image pool is one unavoidable ingress
 copy (disk bytes are untrusted and pool handles are host-minted); after

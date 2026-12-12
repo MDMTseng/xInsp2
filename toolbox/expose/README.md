@@ -158,3 +158,7 @@ bandwidth, while disk stays raw.
 `qa/qa_jpeg_preview/` — preview present with full-res dims (JPEG SOF),
 size ≪ raw, dedup (`encodes==1` across two channels), per-image raw fail-open on
 a codec `$fault`, and a persistent degraded/raw leg with no imgcodec provider.
+
+## Run origin
+
+Display packs of every origin remain visible. The generic encoder preserves `$origin` as an entry. Set `$seq` to the run ID when the HMI uses it to exclude non-live results.

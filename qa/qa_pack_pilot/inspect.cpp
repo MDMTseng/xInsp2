@@ -32,6 +32,7 @@ XI_INSPECT_ENTRY(t, frame) {
     else                                             xi::ng(1, "malformed frame");
 
     xi::ScriptPackBuilder b;
+    b.inherit_origin(f);
     b.add_str("$channel", "qa");
     b.add_i64("$seq", seq);
     b.add_i64("seq", seq);
