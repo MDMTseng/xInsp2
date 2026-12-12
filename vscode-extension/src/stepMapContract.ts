@@ -75,6 +75,8 @@ export interface TraceWire {
         step: number | null;
         /** Check entry of the first failing check (kept outside the arena). */
         check: number | null;
+        /** D13: the script wrote OK although a check failed (the UI marks the run amber). */
+        warn?: 'check_failed_but_ok';
     } | null;
     /** Dropped entry counts; absent when nothing was dropped. Key entries are never dropped. */
     trunc?: { steps?: number; checks?: number; vals?: number; shows?: number };
@@ -100,6 +102,10 @@ export interface ScanStep {
     /** Inside a non-each loop (for/while/do): may execute several times per iteration (`~k`). */
     loop: boolean;
     ord: number;
+    /** Branch steps only: id of the C++ block / switch arm the marker sits in; same id = one arm. */
+    block?: number;
+    /** The marker sits in a later branch of an unknown `#if` (not the one the scan follows). */
+    cond?: true;
 }
 
 export interface ScanScope {
@@ -157,14 +163,21 @@ export type ConnState = 'idle' | 'live' | 'nosink' | 'stale';
 export interface Playhead { pos: number; path: string; tpl: string; siteKey: string; }
 
 export type HostToPanel =
-    | { type: 'init'; file: string; scan: ScanModel; trace?: TraceWire; layout?: LayoutV1; conn: ConnState }
+    | { type: 'init'; file: string; scan: ScanModel; trace?: TraceWire; layout?: LayoutV1; conn: ConnState;
+        /** a scanned file changed since the last compile (as in `scan`) */
+        stale: boolean;
+        /** host.view.sel — a CodeLens click that opened the panel is not lost */
+        sel: string | null }
     | { type: 'scan'; file: string; scan: ScanModel; stale: boolean }
     | { type: 'trace'; trace: TraceWire; origin: 'live' | 'recorded'; label?: string }
     | { type: 'layout'; layout: LayoutV1 }
     | { type: 'select'; tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }
     | { type: 'conn'; conn: ConnState; note?: string }
     | { type: 'reset'; why: string }
-    | { type: 'show'; runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string };
+    | { type: 'show'; runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string;
+        /** `file:line` of the step site that produced it ("" if unknown): the runtime cannot tell `#n`,
+         *  so a viewer drops an image whose site is not the node's */
+        site: string };
 
 export type PanelToHost =
     | { type: 'ready'; file: string }
@@ -175,4 +188,6 @@ export type PanelToHost =
     | { type: 'rerun'; ref: { rec?: string; frame?: number } }
     | { type: 'focus'; focus: Focus }
     | { type: 'select'; tpl: string | null }
-    | { type: 'playhead'; playhead: Playhead | null };
+    | { type: 'playhead'; playhead: Playhead | null }
+    /** D9 instance overview: open that instance's webUI (xinsp2.openInstanceUI) */
+    | { type: 'openInstance'; instance: string };

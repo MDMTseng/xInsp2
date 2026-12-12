@@ -124,6 +124,15 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Design — DO-LATER (real impact, needs design / has a cost)
 
+- **Step map: a crashed run's trace never reaches the product sink** (v1 gap,
+  accepted 2026-12-12). `XI_TRACE_RUN` sends a crashed run's partial trace only
+  through expose `publish_diag` (live viewers). The host drops a crashed run's
+  staged pushes, so `.product_sink` (`record_save`, the HMI NG log) gets no
+  trace for a crash. Fix options: a `publish_diag`-style exchange into the
+  product sink during unwind, or a core hook that keeps a crashed run's staged
+  pushes. See [the design doc](./step-map-and-hmi.md#channels-over-the-existing-expose-plugin)
+  and [contract §2.5](./step-map-ui/contract.md#25-levels-rate-product-path-d3).
+
 - **Input image is a writable shared pool buffer, read-only only by convention**
   (theme B, pixel level) — **still open, narrowed.** After dedup, multiple consumers
   alias the *same* handle; a plugin doing an in-place op on its input (e.g.

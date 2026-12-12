@@ -23,7 +23,7 @@ import * as path from 'path';
 import { collectStepSources, SourceText, StaleTracker } from './stepMapSources';
 import { StepMapDiagnostics } from './stepMapDiagnostics';
 import { scanSources } from '../../ui-components/src/step-scan.mjs';
-import { rawTraceFromFrame, decodeTrace, STEPS_CHANNEL } from '../../ui-components/src/step-trace.mjs';
+import { rawTraceFromFrame, decodeTrace, showFromFrame, showDataUrl, STEPS_CHANNEL } from '../../ui-components/src/step-trace.mjs';
 import type { DecodedTrace } from '../../ui-components/src/step-trace.mjs';
 import type { ScanModel, TraceWire, ConnState, Focus, Playhead } from './stepMapContract';
 import { registerStepMapPanel } from './stepMapPanel';
@@ -39,6 +39,9 @@ export interface StepMapHostDeps {
 
 /** Shared view state: the panel writes it, CodeLens/decorations read it (and vice versa for select). */
 export interface StepView { sel: string | null; focus: Focus; playhead: Playhead | null; }
+
+/** A step image that arrived on a subscribed `xi.show:<path>` channel (contract §2.6, §4 `show`). */
+export interface StepShow { runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string; site: string; }
 
 export class StepMapHost implements vscode.Disposable {
     static readonly SINK = 'expose';
@@ -66,6 +69,11 @@ export class StepMapHost implements vscode.Disposable {
     private readonly _onView = new vscode.EventEmitter<{ view: StepView; from: 'panel' | 'editor' }>();
     private readonly _onSelectRequest = new vscode.EventEmitter<{ tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }>();
     private readonly _onRevealRequest = new vscode.EventEmitter<{ file: string; line: number; endLine: number; preserveFocus: boolean }>();
+    private readonly _onShow = new vscode.EventEmitter<StepShow>();
+    /** `xi.show:<path>` channels the backend currently has for us (owner OWNER, this session). */
+    private showSubs = new Set<string>();
+    private showWanted: string[] = [];
+    private showTimer: ReturnType<typeof setTimeout> | undefined;
     /** New scan (after an edit, debounced 300 ms, or a save / project change). */
     readonly onDidScan = this._onScan.event;
     /** New live trace (every one; the panel coalesces to ≤ 10 Hz). */
@@ -79,6 +87,8 @@ export class StepMapHost implements vscode.Disposable {
     readonly onDidRequestSelect = this._onSelectRequest.event;
     /** Panel asks the editor side to reveal + decorate a range (`reveal` message; P2c handles it). */
     readonly onDidRequestReveal = this._onRevealRequest.event;
+    /** A subscribed step image arrived (JPEG preview, as a data URL). */
+    readonly onDidShow = this._onShow.event;
 
     constructor(private readonly deps: StepMapHostDeps) {}
 
@@ -96,6 +106,7 @@ export class StepMapHost implements vscode.Disposable {
     hasViewer(viewer: string): boolean { return this.viewers.has(viewer); }
     /** The viewer is gone; the subscription is released with the last one. */
     release(viewer: string): void {
+        if (viewer === 'panel' && this.viewers.has(viewer)) this.setShowChannels([]);
         if (!this.viewers.delete(viewer) || this.viewers.size) return;
         this.trace = undefined;
         if (!this.deps.isConnected()) return;
@@ -114,6 +125,28 @@ export class StepMapHost implements vscode.Disposable {
         } catch (e: any) {
             this.setConn('nosink', `subscribe failed: ${e?.message || e}`);
         }
+    }
+    /** Replace the `xi.show:<path>` image subscriptions (the panel's `subscribe`
+     *  message, debounced 120 ms). Sent to expose as subscribe / unsubscribe
+     *  diffs under the step map owner + session, so the script copies pixels
+     *  only for the images on screen (contract §2.6). */
+    setShowChannels(channels: string[]): void {
+        this.showWanted = [...new Set(channels.filter(c => typeof c === 'string' && c.startsWith('xi.show:')))];
+        clearTimeout(this.showTimer);
+        this.showTimer = setTimeout(() => { void this.syncShows(); }, 120);
+    }
+    private async syncShows(): Promise<void> {
+        if (!this.deps.isConnected() || !this.deps.projectPath()) return;
+        const want = new Set(this.showWanted);
+        const add = [...want].filter(c => !this.showSubs.has(c));
+        const drop = [...this.showSubs].filter(c => !want.has(c));
+        const send = (command: string, channels: string[]) => channels.length
+            ? this.deps.sendCmd('exchange_instance', { name: StepMapHost.SINK,
+                cmd: { command, channels, owner: StepMapHost.OWNER, session: this.session } }).catch(() => undefined)
+            : Promise.resolve(undefined);
+        this.showSubs = want;
+        await send('unsubscribe', drop);
+        await send('subscribe', add);
     }
     private connNote: string | undefined;
     get note(): string | undefined { return this.connNote; }
@@ -208,6 +241,8 @@ export class StepMapHost implements vscode.Disposable {
     onConnection(connected: boolean): void {
         if (connected) {
             this.session = StepMapHost.newSession();
+            this.showSubs.clear();              // a new session holds none; re-sent on the next sync
+            if (this.showWanted.length) this.setShowChannels(this.showWanted);
             this.setConn('idle');
             this.reset('backend (re)connected');
             return;
@@ -224,7 +259,13 @@ export class StepMapHost implements vscode.Disposable {
     onBinary(buf: Uint8Array): void {
         if (!this.viewers.size) return;
         const wire = rawTraceFromFrame(buf, STEPS_CHANNEL) as TraceWire | undefined;
-        if (!wire) return;
+        if (!wire) {
+            if (!this.showSubs.size) return;
+            const s = showFromFrame(buf);
+            const image = s && showDataUrl(s);
+            if (s && image) this._onShow.fire({ runUid: s.runUid, seq: s.seq, path: s.path, key: s.key, w: s.w, h: s.h, image, site: s.site });
+            return;
+        }
         this.trace = { wire, decoded: decodeTrace(wire) };
         this._onTrace.fire(wire);
     }
@@ -246,9 +287,10 @@ export class StepMapHost implements vscode.Disposable {
 
     dispose(): void {
         clearTimeout(this.scanTimer);
+        clearTimeout(this.showTimer);
         this.diagnostics.dispose();
         for (const d of this.subs) d.dispose();
-        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest]) e.dispose();
+        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest, this._onShow]) e.dispose();
     }
 }
 

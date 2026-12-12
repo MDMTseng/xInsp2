@@ -11,9 +11,12 @@ import { decodeTrace } from '../../../ui-components/src/step-trace.mjs';
 import {
   buildModel, normalizeScan, nodeState, entryAt, reconcileFocus, focusFromEntry, chainAtFocus, gridFor, chipsFor,
   navTarget, layoutTimeBar, groupStatus, formatLayout, parseLayout, emptyLayout, autoLayout, placeMissing, orphanKeys,
-  overviewNodes, iterStatus, iterLabel, scopeChain, prefixFor, fmt, ruleText, shortFail, ms, focusLabel,
+  iterStatus, iterLabel, scopeChain, prefixFor, fmt, ruleText, shortFail, ms, focusLabel,
   STATUS_TEXT, STATUS_GLYPH, PAD, HEAD,
 } from '../../../ui-components/src/step-model.mjs';
+// D9 overview + xi::use badges: P2c's pure helpers (no vscode import), shared
+// with the CodeLens side so both show the same instances.
+import { instanceOverview, useBadges } from '../../src/stepMapLens.ts';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -25,8 +28,10 @@ const S = {
   wire: null, origin: 'live', label: '', M: buildModel(normalizeScan(null), null),
   layout: emptyLayout(), layoutFromFile: false, autoKeys: new Set(),
   sel: null, focus: {}, route: false, cur: null, timer: null, tzoom: '', wmode: 'time',
-  zoom: 1, fitted: false, held: null, images: new Map(), details: true,
+  zoom: 1, fitted: false, held: null, images: new Map(), details: true, badges: new Map(),
 };
+const usesOf = (st) => S.badges.get(st.tpl) || st.uses;
+const overview = (scan) => instanceOverview(scan).map((n) => ({ instance: n.instance, tpl: `xi::use/${n.instance}`, file: n.file, line: n.line, count: n.uses }));
 
 // ---------- 2. Model glue ---------------------------------------------------------------
 function rebuild({ keepView = true } = {}) {
@@ -145,13 +150,13 @@ function renderBanner() {
 let BOX = {}, FRAME = {}, MAPW = 0, MAPH = 0;
 function renderMap() {
   const steps = S.scan.steps;
-  const ov = !steps.length ? overviewNodes(S.scan) : [];
+  const ov = !steps.length ? overview(S.scan) : [];
   $('#empty').innerHTML = !S.hasScan ? emptyBox('沒有開啟的腳本', '開啟 xInsp2 專案後，這裡會顯示腳本中每個 <code>XI_STEP</code> 的節點。')
     : !steps.length && !ov.length ? emptyBox('這個腳本沒有步驟標記', '在腳本中加上 <code>XI_STEP("名稱")</code> 標出步驟，用 <code>xi::each("slot", rois)</code> 標出迴圈；存檔後這裡會出現節點。')
     : '';
   if (!steps.length) {
     $('#frames').innerHTML = ''; $('#notes').innerHTML = '';
-    $('#nodes').innerHTML = ov.map((n) => `<div class="ov" tabindex="0" role="button" data-ov="${esc(n.tpl)}" data-file="${esc(n.file)}" data-line="${n.line}" title="xi::use(&quot;${esc(n.instance)}&quot;) · ${esc(n.file)}:${n.line}${n.count > 1 ? ` · ${n.count} 處` : ''}">
+    $('#nodes').innerHTML = ov.map((n) => `<div class="ov" tabindex="0" role="button" data-ov="${esc(n.tpl)}" data-inst="${esc(n.instance)}" data-file="${esc(n.file)}" data-line="${n.line}" title="xi::use(&quot;${esc(n.instance)}&quot;) · ${esc(n.file)}:${n.line}${n.count > 1 ? ` · ${n.count} 處` : ''} · 按一下開啟實例介面，Alt+按一下跳到程式碼">
       <div class="nm">${esc(n.instance)}</div><div class="muted">xi::use · L${n.line}${n.count > 1 ? ` · ${n.count} 處` : ''}</div></div>`).join('');
     if (ov.length) $('#empty').innerHTML = '';
     overviewGeometry(ov);
@@ -218,7 +223,8 @@ function nodeHTML(st) {
   const more = rows.length > 3 ? `<div class="more">+${rows.length - 3} 列</div>` : '';
   const img = e && !future ? e.shows.find((x) => x.t === 'image' && S.images.has(`${e.path}|${x.k}`)) : null;
   const thumb = img ? `<img class="thumb" alt="${esc(img.k)}" src="${S.images.get(`${e.path}|${img.k}`).image}">` : '';
-  const badges = st.uses.length ? `<div class="badges">${st.uses.map((u) => `<span class="badge" title="xi::use(&quot;${esc(u)}&quot;)">${esc(u)}</span>`).join('')}</div>` : '';
+  const uses = usesOf(st);
+  const badges = uses.length ? `<div class="badges">${uses.map((u) => `<span class="badge" title="xi::use(&quot;${esc(u)}&quot;)">${esc(u)}</span>`).join('')}</div>` : '';
   const aria = `${st.name}，${STATUS_TEXT[status]}${e ? `，${ms(e.dt)}，${e.path}` : ''}，第 ${st.line} 行`;
   return `<div class="${cls}" tabindex="0" role="button" aria-label="${esc(aria)}" data-tpl="${esc(st.tpl)}" title="${esc(st.tpl)} · ${esc(st.file)}:${st.line}–${st.endLine}${S.autoKeys.has(st.tpl) ? ' · 自動擺放（拖動後存入版面檔）' : ''}">
     <div class="t">${head}<span class="nm">${esc(st.name)}</span><span class="l">${st.file !== S.scan.file ? esc(st.file.split('/').pop()) + ':' : 'L'}${st.line}</span></div>
@@ -433,7 +439,7 @@ function renderDetails() {
       <span class="p">${esc(e ? e.path : st.tpl)}</span>
       <span class="stw st-${status}">${esc(STATUS_TEXT[status])}</span>
       <span class="muted">${e ? `${ms(e.dt)} · 開始 ${ms(e.t0)} · ` : ''}${esc(st.file)}:${st.line}–${st.endLine}</span>
-      ${st.uses.map((u) => `<span class="badge">${esc(u)}</span>`).join('')}
+      ${usesOf(st).map((u) => `<span class="badge">${esc(u)}</span>`).join('')}
       <span class="sp"></span><button id="reveal">在編輯器開啟</button></div>
     <div class="col">
       <h4>數值（${esc(e ? chainText(e) || '本次' : '—')}）</h4>
@@ -531,7 +537,11 @@ function onMapDown(ev) {
   const cell = ev.target.closest('.cell[data-path]');
   if (cell) { focusPath(cell.dataset.path); return; }
   const ovn = ev.target.closest('.ov');
-  if (ovn) { post({ type: 'reveal', file: ovn.dataset.file, line: +ovn.dataset.line, endLine: +ovn.dataset.line, preserveFocus: true }); return; }
+  if (ovn) {
+    if (ev.altKey) post({ type: 'reveal', file: ovn.dataset.file, line: +ovn.dataset.line, endLine: +ovn.dataset.line, preserveFocus: true });
+    else post({ type: 'openInstance', instance: ovn.dataset.inst });
+    return;
+  }
   const node = ev.target.closest('.node'), fh = ev.target.closest('.fh');
   if (!node && !fh) {   // empty canvas / frame body: pan
     drag = { pan: true, x: ev.clientX, y: ev.clientY, sl: mapwrap().scrollLeft, st: mapwrap().scrollTop };
@@ -580,7 +590,11 @@ function onKey(ev) {
   if ((k === 'Enter' || (k === ' ' && node)) && (node || t.closest?.('.ov'))) {
     ev.preventDefault();
     if (node) select(node.dataset.tpl);
-    else { const o = t.closest('.ov'); post({ type: 'reveal', file: o.dataset.file, line: +o.dataset.line, endLine: +o.dataset.line, preserveFocus: false }); }
+    else {
+      const o = t.closest('.ov');
+      if (ev.altKey) post({ type: 'reveal', file: o.dataset.file, line: +o.dataset.line, endLine: +o.dataset.line, preserveFocus: false });
+      else post({ type: 'openInstance', instance: o.dataset.inst });
+    }
     return;
   }
   if (k === 'Enter' && t.closest && t.closest('tr[data-path]')) { focusPath(t.closest('tr[data-path]').dataset.path); return; }
@@ -744,10 +758,13 @@ function onMessage(ev) {
   const m = ev.data || {};
   switch (m.type) {
     case 'init':
-      S.file = m.file || ''; setScan(m.scan, false);
+      S.file = m.file || ''; setScan(m.scan, !!m.stale);
       S.layout = m.layout ? parseLayout(m.layout) : emptyLayout(); S.layoutFromFile = !!m.layout; S.autoKeys.clear();
       S.conn = m.conn || 'idle'; S.wire = m.trace || null; S.origin = 'live'; S.held = null; S.fitted = false;
-      rebuild({ keepView: false }); render(); break;
+      rebuild({ keepView: false }); render();
+      // a CodeLens click that opened the panel (contract §4: init carries view.sel)
+      if (m.sel && S.scan.byTpl.has(m.sel)) { select(m.sel, { fromHost: true, reveal: false }); scrollNodeIntoView(m.sel); }
+      break;
     case 'scan':
       if (m.file && m.file !== S.file) { S.file = m.file; S.fitted = false; }
       setScan(m.scan, !!m.stale); rebuild(); render(); break;
@@ -764,11 +781,15 @@ function onMessage(ev) {
     case 'reset': stopPlay(); S.cur = null; S.tzoom = ''; S.wire = null; S.held = null; S.images.clear(); S.origin = 'live'; rebuild(); postView(); render(); break;
     case 'show':
       if (!S.M.trace || m.runUid !== S.M.trace.runUid) break;   // D6: never an image under another run's values
+      if (m.site) {      // the runtime cannot tell `#n`: drop an image of another site with the same name
+        const e = S.M.seq.find((x) => x.path === m.path);
+        if (e && e.siteKey && e.siteKey !== m.site) break;
+      }
       S.images.set(`${m.path}|${m.key}`, { image: m.image, w: m.w, h: m.h, runUid: m.runUid });
       renderMap(); break;
   }
 }
-function setScan(scan, stale) { S.scan = normalizeScan(scan); S.hasScan = !!scan && !!(S.file || scan.file); S.stale = stale; }
+function setScan(scan, stale) { S.scan = normalizeScan(scan); S.hasScan = !!scan && !!(S.file || scan.file); S.stale = stale; S.badges = useBadges(S.scan); }
 
 // per-viewer UI state (route toggle, zoom, widths, details) survives reloads
 function setDetailsH(h) { S.detailsH = Math.max(80, Math.min(Math.round(window.innerHeight * 0.6), Math.round(h))); $('#app').style.setProperty('--details-h', `${S.detailsH}px`); }

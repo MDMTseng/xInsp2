@@ -599,6 +599,9 @@ export function scanSources(sources) {
       for (let x = st.blk; x >= 0 && x !== base; x = B[x].parent)
         if (!scopeOfBlock.has(x) && (kw[x] === "for" || kw[x] === "while" || kw[x] === "do")) loop = true;
       st.branch = st.blk !== base || unbraced !== null;
+      st.unbraced = unbraced !== null;
+      st.arm = -1;                        // the case / default label this marker follows in its block
+      for (const li of S.labels) if (T[li].blk === st.blk && li < st.tok && li > st.arm) st.arm = li;
       st.loop = loop;
       if (loop) warn("marker-in-loop", file, st.line, `步驟「${st.name}」在一般迴圈裡：同一輪會重複執行（路徑加 ~k）。要分輪請用 xi::each`);
     }
@@ -667,6 +670,16 @@ export function scanSources(sources) {
   if (!hasTraceRun && steps.length)
     warn("no-trace-run", steps[0].file, steps[0].line, "有步驟標記但沒有 XI_TRACE_RUN()：不會產生執行紀錄，也不會自動判定");
 
+  // `block` (branch steps only): one id per C++ block a marker sits in (an
+  // unbraced `if (x) XI_STEP("a");` body is its own block, and so is each
+  // `case` / `default` arm of a switch). Steps that share an
+  // id are one branch arm: auto layout stacks them in one column (contract §3).
+  const blockIds = new Map();
+  const blockId = (st) => {
+    const k = st.unbraced ? `${st.file}|u${st.tok}` : `${st.file}|${st.blk}|${st.arm}`;
+    if (!blockIds.has(k)) blockIds.set(k, blockIds.size);
+    return blockIds.get(k);
+  };
   const fileIdx = new Map(files.map((f, i) => [f, i]));
   warnings.sort((a, b) => (fileIdx.get(a.file) ?? 0) - (fileIdx.get(b.file) ?? 0) || a.line - b.line);
   const dedup = [];
@@ -682,6 +695,7 @@ export function scanSources(sources) {
       for (const x of uses) if (x.st === st && !u.includes(x.instance)) u.push(x.instance);
       const o = { name: st.outName, tpl: st.tpl, scope: st.scope ? st.scope.tpl : null, file: st.file, line: st.line, endLine: st.endLine,
         uses: u, branch: st.branch, loop: st.loop, ord };
+      if (st.branch) o.block = blockId(st);
       if (st.alt) o.cond = true;
       return o;
     }),

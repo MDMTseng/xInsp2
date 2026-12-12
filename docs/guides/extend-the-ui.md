@@ -226,7 +226,7 @@ the code pane: VS Code's editor is the code view.
 
 | Piece | File | What it does |
 |---|---|---|
-| Host side | `src/stepMapPanel.ts` | creates the panel, holds `host.acquire('panel')` while open, forwards host events as `init` / `scan` / `trace` / `conn` / `reset` / `select` / `layout` messages, and turns `focus` / `select` / `playhead` into `host.setView(…, 'panel')`. `reveal` opens the file beside the panel and scrolls the range into view without taking focus. `scan.stale` is computed here: a hash of the scanned sources at the first scan after a `script recompiled` reset, compared on every later scan. |
+| Host side | `src/stepMapPanel.ts` | creates the panel, holds `host.acquire('panel')` while open, forwards host events as `init` / `scan` / `trace` / `conn` / `reset` / `select` / `layout` messages, and turns `focus` / `select` / `playhead` into `host.setView(…, 'panel')`. `reveal` goes to `host.requestReveal` (the editor side reveals and bars the range), `subscribe` to `host.setShowChannels` (expose `xi.show:<path>`; the images that arrive come back as `show`), `openInstance` to `xinsp2.openInstanceUI`. `scan.stale` / `init.stale` = `host.stale` (P2a's `StaleTracker`). |
 | Layout sidecar | `src/stepMapLayout.ts` | `<script stem>.layout.json` next to the script: read on `init` and on a script change, written on `saveLayout` (re-canonicalised, atomic tmp + rename), and watched; an external change (git checkout, hand edit) is sent as `layout`, the host's own write is ignored. |
 | Webview | `media/step-map/shell.mjs` (HTML + CSP), `panel.css`, `panel.mjs` | bundled by `esbuild.mjs` into `out/step-map/panel.js` (run `npm run build`). |
 | Model | `ui-components/src/step-model.mjs` | pure, shared with the HMI later: joins trace → scan by site, the sequence, iterations, focus, grids, chips, edges, replay navigation, the clamped time bar, auto layout and the layout formatter. |
@@ -252,11 +252,16 @@ Behaviour worth knowing when you change it:
   (`新的執行結果 #N`) and shown when you leave replay. A cursor move never moves
   the playhead; a CodeLens click does.
 - **No markers.** A script with no `XI_STEP` shows its `xi::use` instances as
-  plain nodes (decision D9).
+  plain nodes (decision D9), from `instanceOverview(scan)` in `stepMapLens.ts`
+  (the node badges use `useBadges(scan)` from the same file). Click a node to
+  open the instance's webUI (`openInstance`); Alt+click jumps to its `xi::use`.
 - **Images.** The panel asks for the `xi.show:<path>` channels at the focus
-  (`subscribe`); the host records the request and does not forward it until the
-  `xi.show` transport lands (P1). A `show` message is drawn only when its
-  `runUid` matches the trace on screen.
+  (`subscribe`); the host forwards them to expose (debounced 120 ms, owner
+  `vscode.stepMap`). A `show` message is drawn only when its `runUid` matches the
+  trace on screen and its `site` is the node's site.
+- **Live traces are `full`.** A live viewer always gets the whole trace; the
+  script's `.level` only shapes the product path.
+
 ### Editor side (`stepMapDecorations.ts` + `stepMapLens.ts`)
 
 What the editor shows for a script with `XI_STEP` markers (spec §6), on by

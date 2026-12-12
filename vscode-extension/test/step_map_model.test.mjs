@@ -8,8 +8,9 @@ import { decodeTrace } from '../../ui-components/src/step-trace.mjs';
 import {
     buildModel, normalizeScan, nodeState, entryAt, reconcileFocus, focusFromEntry, gridFor, chipsFor,
     navTarget, layoutTimeBar, formatLayout, parseLayout, autoLayout, placeMissing, orphanKeys, verdictInfo,
-    overviewNodes, ruleText, shortFail,
+    ruleText, shortFail,
 } from '../../ui-components/src/step-model.mjs';
+import { instanceOverview } from '../src/stepMapLens.ts';
 import * as SC from './helpers/step_map_scenarios.mjs';
 
 const model = (s, opts) => buildModel(normalizeScan(s.scan), s.trace ? decodeTrace(s.trace) : null, { stale: !!s.stale, ...opts });
@@ -235,7 +236,8 @@ test('auto layout wraps tall columns (50+ steps stay viewable)', () => {
 });
 
 test('D9 instance overview: unique xi::use instances', () => {
-    const o = overviewNodes(SC.overview().scan);
+    // the panel draws P2c's instanceOverview (stepMapLens.ts), shared with the editor side
+    const o = instanceOverview(SC.overview().scan);
     assert.deepEqual(o.map((n) => n.instance), ['cam0', 'locator', 'caliper', 'ocr', 'comm']);
-    assert.equal(o.find((n) => n.instance === 'caliper').count, 2);
+    assert.equal(o.find((n) => n.instance === 'caliper').uses, 2);
 });

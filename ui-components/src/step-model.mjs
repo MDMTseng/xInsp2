@@ -103,17 +103,6 @@ export function normalizeScan(scan) {
   };
 }
 
-/** D9 fallback: a script with no XI_STEP markers shows its xi::use instances
- *  as plain nodes (no wires). One node per instance, first use site. */
-export function overviewNodes(scan) {
-  const seen = new Map();
-  for (const u of (scan && scan.uses) || []) {
-    if (!seen.has(u.instance)) seen.set(u.instance, { instance: u.instance, tpl: `xi::use/${u.instance}`, file: u.file || scan.file, line: u.line, count: 0 });
-    seen.get(u.instance).count++;
-  }
-  return [...seen.values()];
-}
-
 // ---------------------------------------------------------------------------
 // The model
 // ---------------------------------------------------------------------------

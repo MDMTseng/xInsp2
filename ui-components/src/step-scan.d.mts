@@ -20,7 +20,10 @@ export interface ScanStep {
     branch: boolean;
     loop: boolean;
     ord: number;
-    /** Extra (not in the contract): the marker sits in a later branch of an unknown #if. */
+    /** Branch steps only: id of the C++ block / switch arm the marker sits in;
+     *  steps with the same id are one arm (auto layout stacks them). Contract §3. */
+    block?: number;
+    /** The marker sits in a later branch of an unknown #if (contract §3). */
     cond?: true;
 }
 export interface ScanScope {

@@ -44,7 +44,6 @@ export function shortFail(c: { op: string; lim?: unknown; v: unknown }): string;
 export function ms(us: number): string;
 export function focusLabel(chain: ChainItem[]): string;
 export function normalizeScan(scan: any): NScan;
-export function overviewNodes(scan: any): { instance: string; tpl: string; file: string; line: number; count: number }[];
 export function buildModel(scan: any, trace: DecodedTrace | null, opts?: { stale?: boolean }): StepModel;
 export function verdictInfo(trace: DecodedTrace | null): VerdictInfo;
 export function itersOf(M: StepModel, parentPrefix: string, scopeTpl: string): number[];

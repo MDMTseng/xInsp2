@@ -303,6 +303,15 @@ the hot path, trivially destructible for hot reload). On workers it needs the
   Show images go through ui-egress, tagged with the run's `seq` + `run_uid` + step
   site; expose evicts a show channel's frame on unsubscribe. The script-side calls
   are [contract §2.9](./step-map-ui/contract.md#29-transport-interface-p1--p0).
+- **Levels.** A live viewer (subscribed to `xi.steps`: the panel or the CodeLens)
+  always gets a `full` trace. `.level` (default `summary`, `full` on NG / error)
+  applies to the product path (`.product_sink`) — production with nobody
+  watching. `.level = off` is truly off: nothing is sent, NG and crashes included.
+- **Known v1 gap — crashed runs on the product path.** A crashed run's trace goes
+  out only through expose `publish_diag` (live). The host drops the run's staged
+  pushes, so `record_save` / the HMI NG log never receive a crashed run's trace.
+  Accepted for v1 (lead ruling, 2026-12-12); also in
+  [known issues](./known-issues.md).
 
 ### Trace schema
 
