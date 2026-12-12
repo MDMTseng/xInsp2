@@ -74,7 +74,8 @@ client) and `installVsCodeShim` (run a webview `ui/index.html` unchanged over WS
 > channel pushed via the ABI v8 `emit_binary` host call. A plugin that wants a
 > **live preview of its own pixels** pushes them through the `xi.ui.egress`
 > capability ([`../internals/ui-egress.md`](../internals/ui-egress.md); see
-> `toolbox/mock_camera`'s `ui_preview_push_`). See
+> `toolbox/mock_camera`'s `ui_preview_push_`) or the live-view pluginlet
+> (see `toolbox/blob_analysis`). See
 > [`write-a-script.md`](write-a-script.md),
 > [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (*The `expose`
 > plugin*), and [`../reference/c-abi.md`](../reference/c-abi.md) (`emit_binary` v8 /
@@ -114,8 +115,13 @@ plugin*).
 A plugin's `ui/index.html` talks to the backend **through the extension bridge**
 (`acquireVsCodeApi()` → the extension forwards `{type:"exchange"}` to
 `exchange_instance` and posts the reply back as `{type:"status", …}`; a
-`{type:"request_process"}` message gets `{type:"process_result", …}`). Wire the
-components' events to that bridge:
+`{type:"request_process"}` message gets `{type:"process_result", …}`).
+
+Panels using live-view can request `subscribe_live_view` after installing
+their listener. The extension subscribes to `ui/<instance>` through the
+project's expose instance and releases its ownership when hidden or closed.
+The `live_frame` message contains base64 `jpeg`, [projection](../contracts/frame.md)
+and the remaining `values` from that same frame. See the blob_analysis panel.
 
 ```html
 <script type="module" src="./xi-components.esm.js"></script>  <!-- vendored, see below -->
@@ -132,10 +138,9 @@ components' events to that bridge:
   window.addEventListener("message", (e) => {
     const m = e.data;
     if (m.type === "status" && m.threshold != null) document.getElementById("thr").value = m.threshold;
-    // images: the extension does not push preview frames — feed the viewer from
-    // your own exchange reply (e.g. a base64 PNG/JPEG your plugin returns), or
-    // subscribe to an expose channel (see B below).
+    if (m.type === "live_frame") document.getElementById("view").setFrame("data:image/jpeg;base64," + m.jpeg);
   });
+  vscode.postMessage({ type: "subscribe_live_view" });
   vscode.postMessage({ type: "exchange", cmd: { command: "get_status" } });
 </script>
 ```

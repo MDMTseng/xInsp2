@@ -25,6 +25,14 @@ export interface Viewport {
   h: number;
 }
 
+/** XEX1-v3 values accompanying the img JPEG preview (xi.frame/1). */
+export interface Projection {
+  w: number;
+  h: number;
+  crop: Viewport;
+  scale: number;
+}
+
 /** Serialize a viewport to the "x,y,w,h" CSV the native half parses. */
 export function encodeViewport(v: Viewport): string {
   return `${v.x | 0},${v.y | 0},${v.w | 0},${v.h | 0}`;

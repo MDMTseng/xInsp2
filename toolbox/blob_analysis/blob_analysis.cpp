@@ -9,6 +9,7 @@
 #include <xi/xi_mp.hpp>         // wave-2: canonical msgpack for the pack-door contour (doc 07 D3)
 
 #include "blob_analysis_keys.gen.h"
+#include "../pluginlets/live-view/live_view.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -98,13 +99,14 @@ namespace keys = xi::blob::keys;
 
 class BlobAnalysis : public xi::Plugin {
 public:
-    using xi::Plugin::Plugin;
+    BlobAnalysis(const xi_host_api* host, const std::string& name)
+        : Plugin(host, name), view_(host, "ui/" + name) {}
 
     // polaris2 wave-2 (docs/new_gen/08 Wave 2): the xi.pack@1 pack-in/pack-out
     // door — THE data plane (v12: the Record process path is deleted). Consumes
     // the contract keyset (the blob_analysis_keys.gen.h constants ARE the pack schema
     // — read via PackIn's typed accessors, no string literals at the call sites)
-    // and produces its outputs as a pack: the binary image entry, the scalar
+    // and produces its outputs as a pack: the scalar
     // counts, and the blobs array (incl. each blob's contour polygon) as ONE
     // nested canonical-msgpack entry (doc 07 D3 — nesting is msgpack's job).
     // Fail-loud: a missing/mis-typed 'frame' is a normal sealed pack stamped with
@@ -138,12 +140,7 @@ public:
         const int  max_area = (int)in.i64_or(keys::kMaxArea,   def_max);
         const bool inv      = in.bool_or(keys::kInvert, def_inv);
 
-        // Output the binary image as a self-describing xi/image BLOB (spec 30):
-        // mint a headed pool buffer and threshold straight INTO its 64B-aligned
-        // payload, then adopt it zero-copy — no heap→pool memcpy. find_blobs
-        // labels the same payload bytes in place. (The frozen @1 out.image door
-        // adapter would copy a heap buffer into a headed blob; an in-tree
-        // producer mints the blob directly.)
+        // Threshold once into the same pooled mask used for labeling and preview.
         xi::mp::Writer dw;                        // {"t":"xi/image","w","h","c","dt"}
         dw.map(5);
         dw.key("t");  dw.str("xi/image");
@@ -155,18 +152,21 @@ public:
         xi_image_handle bh = out.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
                                            (int64_t)w * h, &pp);
         if (!bh || !pp) {
-            out.fault("no_blob_plane", keys::kBinary,
+            out.fault("no_blob_plane", "binary",
                       "blob_analysis(pack): host has no xi.pack@4 blob plane");
             return;
         }
+        struct Mask {
+            const xi_host_api* host;
+            xi_image_handle handle;
+            ~Mask() { host->image_release(handle); }
+        } mask{host_, bh};
         uint8_t* bin = static_cast<uint8_t*>(pp);
         for (int i = 0; i < w * h; ++i)
             bin[i] = inv ? (sp[i] < thresh ? 255 : 0) : (sp[i] > thresh ? 255 : 0);
 
         auto blobs = find_blobs(bin, w, h, min_area, max_area);
 
-        out.adopt_blob(keys::kBinary, bh);
-        host_->image_release(bh);                 // pack holds its own addref now
         out.i64(keys::kBlobCount, (int64_t)blobs.size());
         out.i64(keys::kThresholdUsed, thresh);
 
@@ -194,6 +194,17 @@ public:
             }
         }
         out.mp(keys::kBlobs, mw.bytes().data(), mw.bytes().size());
+
+        // Drop a contended preview instead of blocking concurrent inspections.
+        if (std::unique_lock lock(view_mu_, std::try_to_lock); lock) {
+            try {
+                view_.publish_lazy([&] {
+                    return xi::pluginlet::LiveView::Input{
+                        xi::Image::view(w, h, 1, bin), bh, keys::kBlobs, &mw.bytes(),
+                        in.str("$origin").value_or("")};
+                });
+            } catch (...) {}  // best-effort UI must never fault the product
+        }
     }
 
     std::string exchange(const std::string& cmd) override {
@@ -253,6 +264,8 @@ private:
             .dump();
     }
 
+    xi::pluginlet::LiveView view_;
+    std::mutex view_mu_;
     mutable std::mutex mu_;   // guards config members
     int thresh_ = 128;
     int min_area_ = 10;

@@ -46,8 +46,8 @@ See the [pack contract catalogue](../contracts/README.md).
 3. Return measured values and [report](../contracts/report.md) only in
    product results. Send debug images and [overlays](../contracts/overlay.md)
    on the UI pack path with the matching frame. Never paint product images.
-   Source packs can naturally contain images. The existing blob_analysis
-   `binary` output remains a migration exception.
+   Source packs can naturally contain images. The [blob_analysis](../../toolbox/blob_analysis/README.md)
+   v3 detector sends its threshold mask through live-view.
 4. Before sealing a pack for `push`, stamp `$seq` with `xi::run_id()`
    and preserve [origin](../contracts/origin.md). Sinks must check both
    `$origin` and `$fault` before acting. Skip or segregate non-live

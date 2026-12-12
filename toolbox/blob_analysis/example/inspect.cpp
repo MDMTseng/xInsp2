@@ -183,13 +183,10 @@ XI_INSPECT_ENTRY(t, frame) {
                    std::fabs(blobs[i].cy - (PART_XY[i][1] + (SQ - 1) / 2.0)) < 0.01;
     }
 
-    // ---- surface it so the UI shows the gated binary, not just a number -----
+    // ---- expose measurements; the detector publishes its own preview -----
     xi::ScriptPackBuilder e;
     e.add_str("$channel", "blobs");
     e.add_i64("$seq", (int64_t)xi::run_id());
-    if (auto bin = gated_out.image_blob("binary"))
-        e.add_image_blob("binary", bin->width, bin->height, bin->channels, "u8",
-                         bin->payload.data(), (int64_t)bin->payload.size());
     e.add_i64("raw_blobs", raw);
     e.add_i64("gated_blobs", gated);
     e.add_i64("min_area_gate", (int)gate);

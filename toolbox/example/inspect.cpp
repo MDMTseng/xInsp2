@@ -94,8 +94,6 @@ XI_INSPECT_ENTRY(t, frame) {
     v.add_str("$channel", "station");
     v.add_i64("$seq", (int64_t)xi::run_id());
     v.add_image("frame", img->width, img->height, img->channels, img->payload.data());
-    if (auto bin = out.get_image("binary"))
-        v.add_image("binary", bin->width, bin->height, bin->channels, bin->pixels.data());
     v.add_i64("blob_count", blobs);
     v.add_i64("threshold", threshold);
     v.add_i64("verdict", pass ? 1 : 0);

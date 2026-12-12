@@ -1,7 +1,7 @@
 # blob_analysis
 
 Threshold + connected-component analysis. Given a single-channel u8 image it
-produces a binary image and, per blob, area / centroid / bounding box / contour.
+returns each blob's area, centroid, bounding box and contour.
 
 The data plane is the `xi.pack@1` pack door (`XI_PLUGIN_PACK_DOOR`): the plugin
 reads a sealed input pack through `PackIn` and writes its result into a
@@ -11,10 +11,25 @@ in its pack form: keys named once, fail-loud required inputs reported as a
 normal sealed pack carrying `$fault`
 ([docs/new_gen/15-pack-fault-semantics.md](../../docs/new_gen/15-pack-fault-semantics.md)).
 
-Schema v2 uses [the frame contract](../../docs/contracts/frame.md).
+Schema v3 keeps [the frame contract](../../docs/contracts/frame.md).
 Update the old input key to `frame` and convert RGB to grayscale first.
-The threshold mask `binary` is a legacy product output pending a
-subscription-gated UI path.
+Version 3 removes the `binary` output. Scripts should read `blob_count`,
+`threshold_used` and `blobs`. The mask is a display preview and JPEG
+compression can change its pixel values.
+
+## Mask preview
+
+Load `expose` and `imgcodec` in the project. Open the detector panel or
+subscribe to `ui/<instance>` on expose. Live-view sends the threshold mask
+as the `img` JPEG preview with [projection fields](../../docs/contracts/frame.md)
+and the matching `blobs` array in one XEX1-v3 frame. The panel draws
+contours in original coordinates. Identical views are deduplicated.
+
+Detection always needs the mask. It thresholds directly into a pool blob.
+Only a subscriber triggers hashing and encoding. The codec request adopts
+the same handle for an unscaled full frame. Cropping or resizing creates
+a packed raster. Preview delivery is best effort and concurrent inspections
+can skip a busy preview. Missing UI providers do not affect the result.
 
 ## Keys — one source of truth
 
@@ -33,7 +48,6 @@ reader and writer compile from those constants, so a key rename can't drift.
 | input  | `min_area`  | i64  | optional; falls back to the instance def (default 10) |
 | input  | `max_area`  | i64  | optional; falls back to the instance def (default 999999) |
 | input  | `invert`    | bool | optional; falls back to the instance def (default false) |
-| output | `binary`         | `xi/image` blob (1-ch u8) | thresholded; minted in the pool and filled in place (zero-copy) |
 | output | `blob_count`     | i64   | |
 | output | `threshold_used` | i64   | |
 | output | `blobs`          | nested canonical msgpack | array of maps: `area`, `cx`, `cy`, `min_x`, `min_y`, `max_x`, `max_y`, `contour_points`, `contour` (`[{x,y},...]`) |
@@ -89,7 +103,7 @@ A contract failure is a normal sealed pack (`PackOut::fault`) carrying:
 
 Codes the door emits: `missing_input` (no `xi/image` `frame`), `wrong_type`
 (`frame` not single-channel `u8`), `no_blob_plane` (host lacks the `xi.pack@4`
-blob plane, so `binary` cannot be minted). Unknown extra input keys are ignored.
+blob plane, so the internal `binary` mask cannot be minted). Unknown extra input keys are ignored.
 
 ## Exchange commands
 

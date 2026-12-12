@@ -68,6 +68,8 @@ export class StepMapHost implements vscode.Disposable {
     lang: Lang = stepMapLang();
 
     private session = StepMapHost.newSession();
+    // All expose owners on this connection must use the same session.
+    get exposeSession(): string { return this.session; }
     private viewers = new Set<string>();
     private scanTimer: ReturnType<typeof setTimeout> | undefined;
     private readonly subs: vscode.Disposable[] = [];

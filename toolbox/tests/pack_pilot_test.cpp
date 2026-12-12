@@ -181,7 +181,7 @@ int main() {
             CHECK(fi->get_i64(out, bkeys::kBlobCount, &bc) == 1 && bc == 1);
             CHECK(fi->get_i64(out, bkeys::kThresholdUsed, &tu) == 1 && tu == 128);
             xi_pack_image bin{};
-            CHECK(fi->get_image(out, bkeys::kBinary, &bin) == 1 && bin.width == W && bin.channels == 1);
+            CHECK(fi->get_image(out, "binary", &bin) == 0);
             const void* mp = nullptr; int32_t ml = 0;
             CHECK(fi->get_mp(out, bkeys::kBlobs, &mp, &ml) == 1);
             int nblob = 0, ncontour = 0;

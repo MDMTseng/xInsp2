@@ -41,7 +41,7 @@ thing to feel before you ship a recipe.
 exact. In a real project `frame` is your frame converted to single-channel u8;
 nothing else about the call changes.
 
-**Files**: `project.json` (det + expose), `instances/det/instance.json` (the
+**Files**: `project.json` (det + expose + imgcodec for the `ui/det` preview), `instances/det/instance.json` (the
 def-layer fallback), `inspect.cpp`, `driver.py`.
 
 ```

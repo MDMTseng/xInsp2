@@ -14,7 +14,7 @@
 // Covers:
 //   1. DOOR ROUND-TRIP — a white-square gray pack through
 //      xi::use("det0").process(pack) yields one blob (blob_count/threshold_used/
-//      binary image all read back through the returned ScriptPack).
+//      blobs read back through the returned ScriptPack, no mask).
 //   2. RESULT OWNERSHIP — the returned ScriptPack owns its handle: it stays
 //      readable after the input pack AND every other ref are gone, and its
 //      last copy releases the registry entry (live_frames balances).
@@ -219,8 +219,7 @@ int main() {
         if (out) {
             CHECK(out.get_i64(bkeys::kBlobCount).value_or(-1) == 1);
             CHECK(out.get_i64(bkeys::kThresholdUsed).value_or(-1) == 128);
-            auto bin = out.get_image(bkeys::kBinary);
-            CHECK(bin && bin->width == 16 && bin->height == 16 && bin->channels == 1);
+            CHECK(!out.get_image("binary"));
             CHECK(!out.get_str("$fault"));                       // a real result, not a fault pack
             CHECK(out.tag_of(bkeys::kBlobCount) == XI_PACK_TAG_I64);
             CHECK(out.get_mp(bkeys::kBlobs).has_value());        // nested contour payload rode along

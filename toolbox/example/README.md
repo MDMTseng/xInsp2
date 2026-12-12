@@ -18,6 +18,10 @@ det   (blob_analysis) threshold + contours, through its pack door
   +--> saver (record_save) only the FAILURES, as canonical .xex1 on disk
 ```
 
+The five script-facing plugins are joined by the `imgcodec` library for
+the detector panel. The `station` channel carries the source and values.
+Subscribe to `ui/det` on `view` for the detector mask and contours.
+
 **What it shows**
 
 - **The script is the orchestrator.** The five plugins do not know about each
