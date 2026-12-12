@@ -1,0 +1,11 @@
+{
+  "name": "qa_batch_tool",
+  "script": "inspect.cpp",
+  "instances": [
+    { "name": "codec",  "plugin": "imgcodec" },
+    { "name": "det",    "plugin": "blob_analysis" },
+    { "name": "expose", "plugin": "expose" },
+    { "name": "rec",    "plugin": "record_save" }
+  ],
+  "plugins": {}
+}

@@ -296,6 +296,7 @@ def stage_ctest(_args) -> None:
          qa_* flakies quarantined via qa/qa_known_failing.txt are the
          `qa` stage's, not ctests)."""
     _run([sys.executable, REPO / "tools" / "test_xi_plugin_lint.py"])
+    _run([sys.executable, REPO / "tools" / "test_xi_batch.py"])
     _run([sys.executable, REPO / "tools" / "xi_plugin_lint.py", PLUGINS])  # advisory
     _run(["ctest", "--test-dir", BACKEND_BUILD, "-C", "Release",
           "--output-on-failure", "-E", "^contract_live$"])
