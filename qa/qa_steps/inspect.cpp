@@ -39,8 +39,8 @@ static void bench_markers() {
     constexpr int kIters = 500000;                 // 2 markers per iteration
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kIters; ++i) {
-        XI_STEP("bench_a");
-        XI_STEP("bench_b");
+        XI_STEP("bench/a");
+        XI_STEP("bench/b");
     }
     auto t1 = std::chrono::steady_clock::now();
     double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / (2.0 * kIters);
@@ -63,17 +63,17 @@ XI_INSPECT_ENTRY(t, frame) {
 
     if (k >= 8) {                                   // PARALLEL phase
         long long r = xi::run_id();
-        XI_STEP("p_first");
+        XI_STEP("parallel/first");
         xi::parallel_for(8, [r](int i) {
-            XI_STEP("p_body");
+            XI_STEP("parallel/body");
             if (r % 2 == 0 && i == 3) xi::ng(9, "body");
         });
-        if (r % 3 == 0) xi::ng(1, "p_first");
+        if (r % 3 == 0) xi::ng(1, "parallel/first");
         std::this_thread::sleep_for(std::chrono::microseconds(200 + (r % 7) * 300));
-        XI_STEP("p_second");
-        if (r % 3 == 1) xi::ng(1, "p_second");
-        XI_STEP("p_third");
-        if (r % 3 == 2) xi::ng(1, "p_third");
+        XI_STEP("parallel/second");
+        if (r % 3 == 1) xi::ng(1, "parallel/second");
+        XI_STEP("parallel/third");
+        if (r % 3 == 2) xi::ng(1, "parallel/third");
         return;
     }
     if (k == 5 || k == 6) { pf_case(k == 6); return; }

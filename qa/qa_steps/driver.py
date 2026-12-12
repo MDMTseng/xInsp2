@@ -246,9 +246,9 @@ def main() -> int:
         bad = []
         for seq, tr in par.items():
             st = steps_of(tr)
-            want_ng = ["p_first", "p_second", "p_third"][seq % 3]
+            want_ng = ["parallel/first", "parallel/second", "parallel/third"][seq % 3]
             got = {k: v["s"] for k, v in st.items()}
-            want = {n: ("ng" if n == want_ng else "ok") for n in ("p_first", "p_second", "p_third")}
+            want = {n: ("ng" if n == want_ng else "ok") for n in ("parallel/first", "parallel/second", "parallel/third")}
             if got != want or tr.get("run") != seq:
                 bad.append((seq, got))
         print(f"parallel (dispatch x4 + parallel_for): {len(par)} traces, {len(bad)} mismatched")

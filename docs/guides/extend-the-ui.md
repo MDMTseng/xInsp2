@@ -187,9 +187,20 @@ without real mouse events:
 > [`write-a-script.md` → Step markers](./write-a-script.md#step-markers-xi_step).
 
 `xInsp2: Open Step Map` opens a `WebviewPanel` that shows the script's
-`XI_STEP("…")` markers as nodes (code order, plain grid) coloured from the last
-run. It is a small template for a panel that combines a **static scan** with a
-**live `expose` channel**:
+`XI_STEP("…")` markers as node cards on a vertical rail, in code order (two
+columns when the panel is wide), coloured from the last run. A step path
+`"measure/edges"` is drawn as node `edges` inside a `measure` group box
+(consecutive markers with the same prefix share one box). Status is never colour
+only: green **✓** filled circle = ran ok, red **✕** filled square = NG or
+exception (`!` + "threw here" on the throwing step), hollow **–** ring on a
+dashed card = did not run. Colours come from VS Code theme variables
+(`testing.iconPassed` / `testing.iconFailed` / `disabledForeground`), so light,
+dark and high-contrast themes all work. The header shows the run number, a
+summary (`4 of 15 ran · 1 NG`) and a connection pill (*Live* / *No "expose"
+instance* / *Disconnected — stale* / *Not connected*). The node for the step
+containing the editor cursor is outlined. With no markers, the panel explains
+how to add them. It is a small template for a panel that combines a **static
+scan** with a **live `expose` channel**:
 
 - **Pure model** — `src/stepMap.ts` (no `vscode` import, unit-tested by
   `test/step_map.test.mjs`):
@@ -201,11 +212,18 @@ run. It is a small template for a panel that combines a **static scan** with a
   - `scanStepMarkers()` lexes out comments / strings / raw strings first.
   - `applyTrace()` maps a trace step to a node, and only when the match is
     unambiguous. It tries the full `__FILE__` path + line first. If the script was
-    compiled from elsewhere, it falls back to basename + line, but only when that
-    basename names one scanned file. If the scan is stale after an edit, it falls
-    back to the name within that file, but only when one marker has it. Anything
-    else is listed as unmatched, never guessed.
-  - `renderStepMapHtml()` renders the panel.
+    compiled from elsewhere (a working copy, a moved or re-cloned project, a
+    relative `__FILE__`), it picks the scanned file sharing the **longest trailing
+    run of path segments** with `f`, but only when exactly one file has that best
+    score, so `a/util.hpp` and `b/util.hpp` are told apart by their folder. If the
+    scan is stale after an edit, it falls back to the name within that file, but
+    only when one marker has it. Anything else is listed as unmatched, never
+    guessed.
+  - `groupMarkers()` / `cursorStepIndex()` give the group boxes and the cursor
+    node. `buildStepView()` builds the header, summary, banner and node states
+    that are posted to the webview (`stepMapState().view` in the `__test__` API).
+    `parseStepCrashLog()` reads the crashed-run log line (below).
+  - `renderStepMapHtml()` renders the panel (CSP with a script nonce).
 - **Live data** — the extension sends `exchange_instance` →
   `{command:"subscribe", channels:["xi.steps"]}` to the `expose` instance on panel
   open, on every project (re)open, and from the panel's Rescan button. It must,
@@ -217,11 +235,20 @@ run. It is a small template for a panel that combines a **static scan** with a
     test fails if the two drift.
   - The latest **arrival** wins; there is no run-id comparison, because ids
     restart per backend process.
-  - All state is dropped on disconnect, reconnect (incl. crash + respawn),
-    project open / close / switch, and a successful recompile. Stale colours,
-    run headers and crash banners never survive.
-  - A carried crashed-run trace only feeds a dismissable "last crash" banner,
-    which says which run it is from.
+  - **Crashed runs** are drawn at once. The script's guard writes one WARN log
+    line, `xi.steps: run N threw in step "…" (file:line) trace={…}`, while the
+    exception unwinds. The log path is not staged, so the host does not drop it
+    with the crashed run's pushes. The panel shows that run (the throwing node red
+    with `!`) until a newer run arrives. After that the crash stays as a
+    dismissable "Last crash: run N threw in step …" banner. The channel's later
+    carried copy of the same run is ignored.
+  - **Disconnect** keeps the last map, greys it out and labels it *stale*
+    (`Run N (stale)`, pill *Disconnected — stale*). Everything is dropped on
+    reconnect (incl. crash + respawn, where run ids restart lower), project
+    open / close / switch, and a successful recompile.
+  - **Reload**: a `WebviewPanelSerializer` (activation event
+    `onWebviewPanel:xinsp2.stepMap`) restores the panel after a window reload. It
+    rescans and resubscribes.
   - Status posts to the webview are throttled to 10 Hz.
 - **Click → code** — `showTextDocument` + `revealRange` + a 2.5 s whole-line
   decoration.
@@ -229,9 +256,9 @@ run. It is a small template for a panel that combines a **static scan** with a
   unchanged.
 - E2E: `vscode-extension/test/runStepMap.mjs` (suite `e2e/step_map.cjs`).
 
-![Step Map after an NG run: measure red, untaken markers grey](../screenshots/step_map_p1_ng.png)
+![Step Map, dark theme: a crashed run drawn immediately (explode threw), groups bench / parallel](../screenshots/step_map_p1_crash_dark.png)
 
-![Crashed run reported with the next run; a node click put the cursor on the marker](../screenshots/step_map_p1_crash_click.png)
+![Step Map, light theme: an NG run (measure red), cursor node outlined](../screenshots/step_map_p1_ng_light.png)
 
 ## Sending diagnostics (squiggles)
 

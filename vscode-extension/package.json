@@ -12,7 +12,8 @@
     "Other"
   ],
   "activationEvents": [
-    "workspaceContains:project.json"
+    "workspaceContains:project.json",
+    "onWebviewPanel:xinsp2.stepMap"
   ],
   "main": "./out/extension.js",
   "contributes": {

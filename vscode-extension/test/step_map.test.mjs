@@ -10,6 +10,11 @@
 //      webUI (drift guard) and decodes every XEX1-v3 golden fixture.
 //   4. A real xi.steps frame captured from qa_steps (test/fixtures/
 //      xi_steps_frame.bin) decodes and maps onto the scanned nodes.
+//   5. Trace → node mapping tiers (exact path, longest path suffix for a moved
+//      project / relative __FILE__, stale-line name fallback; never guesses).
+//   6. The crashed-run WARN log line ("xi.steps: run N threw …") parses.
+//   7. Step-path groups, cursor → step, the header/banner view model and the
+//      panel HTML (badges, groups, empty states, CSP nonce).
 //
 // Run: node --experimental-strip-types --test test/step_map.test.mjs
 
@@ -23,6 +28,7 @@ import path from 'node:path';
 import {
     scanStepMarkers, scanQuotedIncludes, scanIncludes, collectStepSources, scanStepSources,
     parseStepTrace, applyTrace, STEPS_CHANNEL, renderStepMapHtml,
+    parseStepCrashLog, groupMarkers, stepLeaf, stepPrefix, cursorStepIndex, buildStepView,
 } from '../src/stepMap.ts';
 
 const require = createRequire(import.meta.url);
@@ -39,7 +45,8 @@ test('scan: qa_steps inspect.cpp + #included header, code order', () => {
     const ms = scanStepSources(srcs);
     const byName = Object.fromEntries(ms.map(m => [m.name, m]));
     assert.deepEqual(ms.map(m => m.name), [
-        'bench_a', 'bench_b', 'pf_outer', 'pf_body', 'p_first', 'p_body', 'p_second', 'p_third',
+        'bench/a', 'bench/b', 'pf_outer', 'pf_body',
+        'parallel/first', 'parallel/body', 'parallel/second', 'parallel/third',
         'acquire', 'bench', 'fallback', 'measure', 'explode', 'judge', 'helper']);
     assert.equal(path.basename(byName.helper.file), 'inspect_steps.hpp');
     assert.equal(byName.helper.line, 9);
@@ -131,8 +138,8 @@ test('real xi.steps frame (from qa_steps) decodes and maps onto the scan', () =>
     assert.deepEqual(unmatched, []);
     const st = Object.fromEntries(ms.map((m, i) => [m.name, states[i].status]));
     assert.deepEqual(st, {
-        bench_a: 'none', bench_b: 'none', pf_outer: 'none', pf_body: 'none',
-        p_first: 'none', p_body: 'none', p_second: 'none', p_third: 'none',
+        'bench/a': 'none', 'bench/b': 'none', pf_outer: 'none', pf_body: 'none',
+        'parallel/first': 'none', 'parallel/body': 'none', 'parallel/second': 'none', 'parallel/third': 'none',
         acquire: 'ok', bench: 'none', fallback: 'none', measure: 'ok', explode: 'none',
         judge: 'ok', helper: 'ok' });
     // "f" is the full compile-time path; it maps by exact path in the tree that
@@ -166,7 +173,105 @@ test('applyTrace: full-path match, unique-basename fallback, stale-line name fal
     assert.equal(parseStepTrace({ trace: '{"v":2,"steps":[]}' }), undefined);
     assert.equal(parseStepTrace({ trace: 'not json' }), undefined);
     assert.equal(parseStepTrace({}), undefined);
-    const html = renderStepMapHtml(ms, '/p');
+    const html = renderStepMapHtml(ms, '/p', { script: '/p/inspect.cpp' });
     assert.equal((html.match(/class="node none"/g) || []).length, ms.length);
     assert.ok(html.includes('lane.hpp:5'));
+});
+
+test('applyTrace: moved project / relative __FILE__ map by the longest path suffix', () => {
+    const ms = [
+        { name: 'a', file: '/new/proj/inspect.cpp', line: 10 },
+        { name: 'u', file: '/new/proj/x/util.hpp',  line: 3 },
+        { name: 'u', file: '/new/proj/y/util.hpp',  line: 3 },
+    ];
+    const trace = { v: 1, run: 1, steps: [
+        { p: 'a', f: 'C:\\old\\proj\\inspect.cpp', l: 10, s: 'ok' },   // project moved
+        { p: 'u', f: 'D:/old/proj/y/util.hpp', l: 3, s: 'ng' },        // folder disambiguates
+        { p: 'u', f: 'x/util.hpp', l: 3, s: 'ok' },                    // relative __FILE__
+    ] };
+    const { states, unmatched } = applyTrace(ms, trace);
+    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ok', 'ng']);
+    assert.deepEqual(unmatched, []);
+});
+
+test('crash log line (immediate copy of a crashed run) parses; anything else does not', () => {
+    const json = '{"v":1,"run":42,"x":1,"steps":[{"p":"a","f":"/p/inspect.cpp","l":3,"s":"ok"},' +
+                 '{"p":"boom","f":"/p/inspect.cpp","l":9,"s":"ng","x":1}]}';
+    const t = parseStepCrashLog(`xi.steps: run 42 threw in step "boom" (inspect.cpp:9) trace=${json}`);
+    assert.ok(t);
+    assert.equal(t.run, 42);
+    assert.equal(t.steps[1].x, 1);
+    const t0 = parseStepCrashLog('xi.steps: run 7 threw before any step trace={"v":1,"run":7,"x":1,"steps":[]}');
+    assert.equal(t0?.run, 7);
+    assert.equal(parseStepCrashLog('script exception: boom'), undefined);
+    assert.equal(parseStepCrashLog('xi.steps: run 1 threw trace={"v":1,"run":1,"steps":[]}'), undefined); // no x:1
+    assert.equal(parseStepCrashLog('xi.steps: run 1 threw trace={bad json'), undefined);
+    assert.equal(parseStepCrashLog(undefined), undefined);
+});
+
+test('groups, leaf labels, cursor → step', () => {
+    const ms = [
+        { name: 'acquire',        file: '/p/inspect.cpp', line: 5 },
+        { name: 'measure/edges',  file: '/p/inspect.cpp', line: 9 },
+        { name: 'measure/width',  file: '/p/inspect.cpp', line: 14 },
+        { name: 'judge',          file: '/p/inspect.cpp', line: 20 },
+        { name: 'measure/redo',   file: '/p/inspect.cpp', line: 25 },   // not adjacent: own box
+        { name: '/odd/',          file: '/p/inspect.cpp', line: 30 },   // no real prefix
+        { name: 'helper',         file: '/p/inspect_steps.hpp', line: 9 },
+    ];
+    assert.deepEqual(groupMarkers(ms), [
+        { prefix: null, nodes: [0] }, { prefix: 'measure', nodes: [1, 2] }, { prefix: null, nodes: [3] },
+        { prefix: 'measure', nodes: [4] }, { prefix: null, nodes: [5] }, { prefix: null, nodes: [6] }]);
+    assert.equal(stepLeaf('a/b/c'), 'c');
+    assert.equal(stepPrefix('a/b/c'), 'a/b');
+    assert.equal(stepLeaf('/odd/'), '/odd/');
+    assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 4), -1);    // above the first marker
+    assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 5), 0);
+    assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 13), 1);
+    assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 99), 5);
+    assert.equal(cursorStepIndex(ms, '/p/inspect_steps.hpp', 10), 6);
+    assert.equal(cursorStepIndex(ms, '/p/other.cpp', 10), -1);
+    const html = renderStepMapHtml(ms, '/p', { script: '/p/inspect.cpp', nonce: 'N0NCE' });
+    assert.equal((html.match(/<section class="group"/g) || []).length, 2);
+    assert.ok(html.includes('>edges<') && html.includes('>width<'), 'grouped nodes show the leaf label');
+    assert.ok(html.includes('data-name="measure/edges"'));
+    assert.ok(html.includes("script-src 'nonce-N0NCE'") && html.includes('<script nonce="N0NCE">'));
+});
+
+test('view model: summary, crashed run drawn, older crash → banner, connection states', () => {
+    const ms = [
+        { name: 'a', file: '/p/inspect.cpp', line: 3 },
+        { name: 'boom', file: '/p/inspect.cpp', line: 9 },
+        { name: 'c', file: '/p/inspect.cpp', line: 12 },
+    ];
+    const ok = { v: 1, run: 5, steps: [{ p: 'a', f: '/p/inspect.cpp', l: 3, s: 'ok' },
+                                       { p: 'c', f: '/p/inspect.cpp', l: 12, s: 'ng' }] };
+    const crash = { v: 1, run: 4, x: 1, steps: [{ p: 'a', f: '/p/inspect.cpp', l: 3, s: 'ok' },
+                                                { p: 'boom', f: '/p/inspect.cpp', l: 9, s: 'ng', x: 1 }] };
+    let v = buildStepView({ markers: ms, conn: 'idle' });
+    assert.equal(v.run, undefined); assert.equal(v.summary, ''); assert.equal(v.connText, 'Not connected');
+    v = buildStepView({ markers: ms, shown: ok, conn: 'live' });
+    assert.equal(v.summary, '2 of 3 ran · 1 NG'); assert.equal(v.crashed, false); assert.equal(v.banner, '');
+    assert.equal(v.connText, 'Live');
+    // the crashed run itself is the newest → drawn, red + threw, no banner
+    v = buildStepView({ markers: ms, shown: crash, crash, conn: 'live' });
+    assert.equal(v.crashed, true); assert.equal(v.threwAt, 1);
+    assert.equal(v.summary, '2 of 3 ran · threw in “boom”'); assert.equal(v.banner, '');
+    assert.deepEqual(v.states.map(s => s.status), ['ok', 'ng', 'none']);
+    // a later run is drawn; the crash stays as a banner, no threw overlay on the new run
+    v = buildStepView({ markers: ms, shown: ok, crash, crashAt: '12:00:01', conn: 'live' });
+    assert.equal(v.threwAt, -1);
+    assert.equal(v.banner, 'Last crash: run 4 threw in step “boom” (inspect.cpp:9) at 12:00:01.');
+    // disconnected: the map is kept, labelled stale
+    v = buildStepView({ markers: ms, shown: ok, conn: 'stale' });
+    assert.equal(v.run, 5); assert.equal(v.conn, 'stale'); assert.equal(v.connText, 'Disconnected — stale');
+    assert.equal(buildStepView({ markers: ms, conn: 'nosink' }).connText, 'No “expose” instance');
+});
+
+test('panel HTML: empty states', () => {
+    const none = renderStepMapHtml([], undefined, {});
+    assert.ok(none.includes('No project open'));
+    const noMarkers = renderStepMapHtml([], '/p', { script: '/p/inspect.cpp' });
+    assert.ok(noMarkers.includes('No step markers yet') && noMarkers.includes('XI_STEP_RUN();'));
+    assert.ok(noMarkers.includes('<code>inspect.cpp</code>'));
 });

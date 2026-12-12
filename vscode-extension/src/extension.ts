@@ -13,8 +13,9 @@ import { renderProjectSettingsHtml } from './projectSettingsHtml';
 import { renderPluginBrowserHtml, PBModel, PBRoot, PBTreeNode, PBPlugin } from './pluginBrowser';
 import { locateExampleRoot, listExampleProjects, copyExample, ExampleProject } from './exampleProjects';
 import { ImageViewerPanel } from './imageViewerPanel';
-import { StepMarker, StepTrace, STEPS_CHANNEL, collectStepSources, scanStepSources,
-         parseStepTrace, applyTrace, renderStepMapHtml } from './stepMap';
+import { StepMarker, StepTrace, StepConn, STEPS_CHANNEL, collectStepSources, scanStepSources,
+         parseStepTrace, parseStepCrashLog, applyTrace, buildStepView, cursorStepIndex,
+         renderStepMapHtml } from './stepMap';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { decodeXEX1 } = require('./xex1Decoder.js') as { decodeXEX1: (b: Uint8Array) => any };
 import { resolveBackendMode } from './backendMode.mjs';
@@ -466,11 +467,16 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(projectStatus);
     let currentProjectName: string | undefined;
     let currentProjectPath: string | undefined;
-    // Set by the Step Map block (declared later in activate); called on project (re)open.
-    let stepMapProjectHook: (() => void) | undefined;
-    // Set by the Step Map block: drop every remembered trace (the run-id space and
-    // the script both restart on these events). `rescan` = markers may differ too.
+    // Step Map hooks, set by the Step Map block (declared later in activate):
+    // project (re)opened (folder) or closed (undefined) …
+    let stepMapProjectHook: ((folder: string | undefined) => void) | undefined;
+    // … drop every remembered trace (the run-id space and the script both restart
+    // on these events; `rescan` = markers may differ too) …
     let stepMapResetHook: ((why: string, rescan: boolean) => void) | undefined;
+    // … backend connected (clear) / disconnected (keep the map, mark it stale) …
+    let stepMapConnHook: ((connected: boolean) => void) | undefined;
+    // … and every WS log line (a crashed run's immediate "xi.steps: run N threw …").
+    let stepMapLogHook: ((msg: unknown) => void) | undefined;
     // Absolute path of the open project's inspection script (from project.json's
     // `script` field — NOT a hardcoded filename, since projects pick their own).
     // Drives the editor-toolbar Compile/Run buttons via the xinsp2.isActiveScript
@@ -485,7 +491,7 @@ export function activate(context: vscode.ExtensionContext) {
                 path.join(folder, 'project.json'), 'utf8'));
             if (typeof pj.script === 'string' && pj.script) scr = pj.script;
         } catch { /* use default */ }
-        return path.join(folder, scr);
+        return path.resolve(folder, scr);   // absolute `script` kept; relative → under the project
     };
     const SCRIPT_SRC_EXTS = ['.cpp', '.cc', '.cxx', '.hpp', '.hxx', '.h'];
     // Is `fsPath` part of the open project's SCRIPT side — i.e. the script itself
@@ -518,8 +524,7 @@ export function activate(context: vscode.ExtensionContext) {
         currentProjectName = name;
         currentScriptPath = folder ? resolveScriptPath(folder) : undefined;
         refreshActiveScriptCtx();
-        if (folder) stepMapProjectHook?.();   // Step Map: reset + rescan + resubscribe (expose forgets on reopen)
-        else stepMapResetHook?.('project closed', true);
+        stepMapProjectHook?.(folder);   // Step Map: reset + rescan + resubscribe (expose forgets on reopen)
     };
     const updateProjectStatus = () => {
         if (currentProjectName) {
@@ -1066,13 +1071,17 @@ export function activate(context: vscode.ExtensionContext) {
     // XI_STEP("…") markers (backend/include/xi/xi_step.hpp) found by a static
     // scan of the script + its #included project headers, laid out in code
     // order; each node is coloured from the latest `xi.steps` trace the
-    // script's XI_STEP_RUN() guard pushes to the `expose` instance. Separate
+    // script's XI_STEP_RUN() guard pushes to the `expose` instance — or, for a
+    // crashed run, from the guard's immediate "xi.steps: run N threw …" WARN log
+    // line (the crashed run's channel push is dropped by the host). Separate
     // from the Pipeline Graph above (left untouched). Pure model: stepMap.ts.
     let stepMapPanel: vscode.WebviewPanel | undefined;
     let stepMarkers: StepMarker[] = [];
-    let stepLastTrace: StepTrace | undefined;
-    let stepLastCrash: StepTrace | undefined;
+    let stepShown: StepTrace | undefined;        // the run whose colours are drawn (newest arrival)
+    let stepLastCrash: StepTrace | undefined;    // latest crashed run seen
     let stepCrashAt: Date | undefined;
+    let stepConn: StepConn = 'idle';
+    let stepCursor = -1;
     let stepPostTimer: ReturnType<typeof setTimeout> | undefined;
     const STEP_SINK = 'expose';
     const stepLineDeco = vscode.window.createTextEditorDecorationType({
@@ -1083,16 +1092,17 @@ export function activate(context: vscode.ExtensionContext) {
     let stepDecoTimer: ReturnType<typeof setTimeout> | undefined;
     context.subscriptions.push(stepLineDeco);
 
-    function scanStepMap(): StepMarker[] {
-        const fsmod = require('fs') as typeof import('fs');
+    function stepEntryFiles(): string[] {
         // The script only (+ its #include closure). inspect_* siblings are NOT
         // entries: a script compiles one TU, so an uncompiled sibling would show
         // phantom nodes.
-        let entries = currentScriptPath ? [currentScriptPath] : [];
-        if (!entries.length) {
-            const ed = vscode.window.activeTextEditor;
-            if (ed?.document.languageId === 'cpp' && ed.document.uri.scheme === 'file') entries = [ed.document.uri.fsPath];
-        }
+        if (currentScriptPath) return [currentScriptPath];
+        const ed = vscode.window.activeTextEditor;
+        return ed?.document.languageId === 'cpp' && ed.document.uri.scheme === 'file' ? [ed.document.uri.fsPath] : [];
+    }
+    function scanStepMap(): StepMarker[] {
+        const fsmod = require('fs') as typeof import('fs');
+        const entries = stepEntryFiles();
         const root = currentProjectPath || (entries[0] ? path.dirname(entries[0]) : undefined);
         const open = new Map(vscode.workspace.textDocuments.map(d => [path.resolve(d.uri.fsPath).toLowerCase(), d]));
         const read = (f: string) => {
@@ -1111,24 +1121,12 @@ export function activate(context: vscode.ExtensionContext) {
         }
         return scanStepSources(collectStepSources(entries, { read }, root, includeDirs));
     }
+    function stepView() {
+        return buildStepView({ markers: stepMarkers, shown: stepShown, crash: stepLastCrash,
+                               crashAt: stepCrashAt?.toLocaleTimeString(), conn: stepConn });
+    }
     function postStepStatus() {
-        if (!stepMapPanel) return;
-        const t = stepLastTrace;
-        const { states, unmatched } = applyTrace(stepMarkers, t);
-        let threwAt = -1, crash = '';
-        if (stepLastCrash) {
-            const cs = applyTrace(stepMarkers, stepLastCrash).states;
-            threwAt = cs.findIndex(s => s.threw);
-            const xs = stepLastCrash.steps.find(s => s.x === 1);
-            const when = stepCrashAt ? stepCrashAt.toLocaleTimeString() : '';
-            crash = `Last crash: run ${stepLastCrash.run} threw` +
-                    (xs ? ` in step “${xs.p}” (${path.basename(xs.f)}:${xs.l})` : ' before any step') +
-                    ` — reported ${when} with the next successful run; the node marked “threw” is from that run, ` +
-                    `the colours are from ${t ? 'run ' + t.run : 'no run yet'}.`;
-        }
-        const ng = t ? t.steps.filter(s => s.s === 'ng').length : 0;
-        const summary = t ? `${t.steps.length} step(s) ran` + (ng ? ` · ${ng} NG` : ' · all ok') : '';
-        stepMapPanel.webview.postMessage({ type: 'status', run: t?.run, summary, states, unmatched, threwAt, crash });
+        stepMapPanel?.webview.postMessage(stepView());
     }
     function scheduleStepStatus() {               // ≤10 Hz: a fast line must not flood the webview
         if (stepPostTimer) return;
@@ -1137,33 +1135,52 @@ export function activate(context: vscode.ExtensionContext) {
     function renderStepMap() {
         if (!stepMapPanel) return;
         stepMarkers = scanStepMap();
-        stepMapPanel.webview.html = renderStepMapHtml(stepMarkers, currentProjectPath);
+        stepCursor = -1;
+        const entries = stepEntryFiles();
+        stepMapPanel.webview.html = renderStepMapHtml(stepMarkers, currentProjectPath,
+            { script: entries[0] });              // re-render posts nothing until 'ready'
     }
     // expose clears its subscriptions on reconnect / reload, so this runs on panel
-    // open, on every project (re)open and from the panel's Rescan button.
+    // open / restore, on every project (re)open and from the panel's Rescan button.
     async function subscribeStepChannel() {
         if (!stepMapPanel || !client?.connected || !currentProjectPath) return;
         try {
             const r = await sendCmd('exchange_instance', { name: STEP_SINK,
                 cmd: { command: 'subscribe', channels: [STEPS_CHANNEL] } });
-            const note = r?.ok ? `Live: subscribed to ${STEPS_CHANNEL} on “${STEP_SINK}”.`
+            if (!client?.connected) return;
+            stepConn = r?.ok ? 'live' : 'nosink';
+            const note = r?.ok ? `Subscribed to ${STEPS_CHANNEL} on “${STEP_SINK}”.`
                 : `No “${STEP_SINK}” instance answered (${r?.error || 'error'}) — add an expose instance named “${STEP_SINK}” to see run status.`;
             stepMapPanel?.webview.postMessage({ type: 'note', text: note });
         } catch (e: any) {
+            stepConn = 'nosink';
             stepMapPanel?.webview.postMessage({ type: 'note', text: `subscribe failed: ${e?.message || e}` });
         }
+        postStepStatus();
     }
     // Forget every remembered trace. Run ids restart per backend process and a new
     // project / recompiled script has different markers, so nothing older than
     // these events may colour the map (no run-id watermark across them).
     function resetStepMapState(why: string, rescan: boolean) {
-        stepLastTrace = undefined;
+        stepShown = undefined;
         stepLastCrash = undefined;
         stepCrashAt = undefined;
         if (!stepMapPanel) return;
-        if (rescan) renderStepMap();               // re-render posts nothing until 'ready'
+        if (rescan) renderStepMap();
         else postStepStatus();
         stepMapPanel.webview.postMessage({ type: 'note', text: `Cleared (${why}).` });
+    }
+    // A crashed run, from either path. `immediate` = the guard's WARN log line
+    // (sent during the crashed run itself, so it IS the newest run → drawn);
+    // otherwise the channel's carried copy, pushed just before the next run's own
+    // trace → only the "last crash" banner (and a no-op when the log already
+    // delivered that run).
+    function onStepCrash(trace: StepTrace, immediate: boolean) {
+        if (stepLastCrash?.run === trace.run) return;
+        stepLastCrash = trace;
+        stepCrashAt = new Date();
+        if (immediate) stepShown = trace;
+        scheduleStepStatus();
     }
     function onStepFrame(buf: Buffer) {
         if (!stepMapPanel || buf.length < 8 || buf.readUInt32BE(0) !== 0x58455831) return;   // 'XEX1'
@@ -1176,12 +1193,14 @@ export function activate(context: vscode.ExtensionContext) {
         if (!body || body.channel !== STEPS_CHANNEL) return;
         const trace = parseStepTrace(body.values);
         if (!trace) return;
-        // Latest ARRIVAL wins (no run-id comparison: ids restart per backend). A
-        // carried crashed-run trace ("x":1) only feeds the crash banner — it is
-        // delivered just before the newer run's own trace.
-        if (trace.x === 1) { stepLastCrash = trace; stepCrashAt = new Date(); }
-        else stepLastTrace = trace;
-        scheduleStepStatus();
+        // Latest ARRIVAL wins (no run-id comparison: ids restart per backend).
+        if (trace.x === 1) onStepCrash(trace, false);
+        else { stepShown = trace; scheduleStepStatus(); }
+    }
+    function onStepLog(msg: unknown) {
+        if (!stepMapPanel) return;
+        const t = parseStepCrashLog(msg);
+        if (t) onStepCrash(t, true);
     }
     async function revealStep(i: number) {
         const m = stepMarkers[i];
@@ -1196,33 +1215,71 @@ export function activate(context: vscode.ExtensionContext) {
         clearTimeout(stepDecoTimer);
         stepDecoTimer = setTimeout(() => ed.setDecorations(stepLineDeco, []), 2500);
     }
+    // Highlight the node whose step contains the active editor's cursor (cheap:
+    // one pass over the markers, posted only when the index changes).
+    function updateStepCursor(ed: vscode.TextEditor | undefined = vscode.window.activeTextEditor) {
+        if (!stepMapPanel || !ed || ed.document.uri.scheme !== 'file') return;
+        const i = cursorStepIndex(stepMarkers, ed.document.uri.fsPath, ed.selection.active.line + 1);
+        if (i === stepCursor) return;
+        stepCursor = i;
+        stepMapPanel.webview.postMessage({ type: 'cursor', i });
+    }
 
-    stepMapProjectHook = () => { resetStepMapState('project opened', true); subscribeStepChannel(); };
+    stepMapProjectHook = (folder) => {
+        if (folder) { resetStepMapState('project opened', true); subscribeStepChannel(); return; }
+        // Closed because the backend went away: keep the last map (greyed, "stale").
+        if (stepConn === 'stale') return;
+        resetStepMapState('project closed', true);
+    };
     stepMapResetHook = resetStepMapState;
+    stepMapConnHook = (connected) => {
+        if (connected) { stepConn = 'idle'; resetStepMapState('backend (re)connected', false); return; }
+        stepConn = 'stale';                       // keep the last map, grey it out, label it
+        postStepStatus();
+    };
+    stepMapLogHook = onStepLog;
+
+    // One place wires a panel — a new one or one VS Code restored after a reload.
+    function adoptStepMapPanel(panel: vscode.WebviewPanel) {
+        stepMapPanel = panel;
+        panel.webview.options = { enableScripts: true };
+        // No unsubscribe on close: expose keeps ONE global subscription set
+        // (no ref-count), so unsubscribing would cut every other client
+        // (expose webUI, HMI). The trace is tiny; it stays subscribed.
+        panel.onDidDispose(() => { if (stepMapPanel === panel) stepMapPanel = undefined; });
+        panel.webview.onDidReceiveMessage(async (msg: any) => {
+            if (msg?.type === 'reveal') await revealStep(Number(msg.i));
+            else if (msg?.type === 'ready') { postStepStatus(); stepCursor = -1; updateStepCursor(); }
+            else if (msg?.type === 'rescan') { renderStepMap(); subscribeStepChannel(); }
+            else if (msg?.type === 'dismissCrash') { stepLastCrash = undefined; postStepStatus(); }
+        });
+        renderStepMap();
+        subscribeStepChannel();
+    }
 
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.openStepMap', () => {
             if (!stepMapPanel) {
-                stepMapPanel = vscode.window.createWebviewPanel(
-                    'xinsp2.stepMap', 'Step Map', vscode.ViewColumn.Beside, { enableScripts: true });
-                // No unsubscribe on close: expose keeps ONE global subscription set
-                // (no ref-count), so unsubscribing would cut every other client
-                // (expose webUI, HMI). The trace is tiny; it stays subscribed.
-                stepMapPanel.onDidDispose(() => { stepMapPanel = undefined; });
-                stepMapPanel.webview.onDidReceiveMessage(async (msg: any) => {
-                    if (msg?.type === 'reveal') await revealStep(Number(msg.i));
-                    else if (msg?.type === 'ready') postStepStatus();
-                    else if (msg?.type === 'rescan') { renderStepMap(); subscribeStepChannel(); }
-                    else if (msg?.type === 'dismissCrash') { stepLastCrash = undefined; postStepStatus(); }
-                });
+                adoptStepMapPanel(vscode.window.createWebviewPanel(
+                    'xinsp2.stepMap', 'Step Map', vscode.ViewColumn.Beside, { enableScripts: true }));
+            } else {
+                renderStepMap();
+                subscribeStepChannel();
             }
-            renderStepMap();
-            subscribeStepChannel();
-            stepMapPanel.reveal(vscode.ViewColumn.Beside);
+            stepMapPanel!.reveal(vscode.ViewColumn.Beside);
+        }),
+        // Restore the panel across a window reload (activation: onWebviewPanel:xinsp2.stepMap).
+        vscode.window.registerWebviewPanelSerializer('xinsp2.stepMap', {
+            async deserializeWebviewPanel(panel: vscode.WebviewPanel) {
+                stepMapPanel?.dispose();
+                adoptStepMapPanel(panel);
+            },
         }),
         vscode.workspace.onDidSaveTextDocument((doc) => {
             if (stepMapPanel && isProjectScriptFileOrHeader(doc.uri.fsPath)) renderStepMap();
         }),
+        vscode.window.onDidChangeTextEditorSelection((e) => updateStepCursor(e.textEditor)),
+        vscode.window.onDidChangeActiveTextEditor((ed) => updateStepCursor(ed)),
     );
     // A saved file re-renders the map when it is one of the scanned sources (incl.
     // #included headers) or a script sibling.
@@ -1327,7 +1384,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     client.on('open', () => {
         output.appendLine('[xinsp2] connected to backend');
-        stepMapResetHook?.('backend (re)connected', false);
+        stepMapConnHook?.(true);
         vscode.window.setStatusBarMessage('xInsp2: connected', 3000);
         setCtx('connected', true);
         updateHealthStatus(true);
@@ -1437,7 +1494,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     client.on('close', () => {
         output.appendLine('[xinsp2] disconnected');
-        stepMapResetHook?.('backend disconnected', false);
+        stepMapConnHook?.(false);   // before setCurrentProject(undefined): keeps the map, stale
         setCtx('connected', false);
         setCtx('hasProject', false);
         setCtx('hasInstances', false);
@@ -1575,6 +1632,7 @@ export function activate(context: vscode.ExtensionContext) {
             }).catch(() => {});
         } else if (msg.type === 'log') {
             output.appendLine(`[${msg.level}] ${msg.msg}`);
+            stepMapLogHook?.(msg.msg);
         }
     });
 
@@ -2940,9 +2998,11 @@ export function activate(context: vscode.ExtensionContext) {
         stepMapState: () => ({
             open: !!stepMapPanel,
             markers: stepMarkers.map(m => ({ name: m.name, file: m.file, line: m.line })),
-            run: stepLastTrace?.run,
+            run: stepShown?.run,
             crashRun: stepLastCrash?.run,
-            states: applyTrace(stepMarkers, stepLastTrace).states,
+            states: applyTrace(stepMarkers, stepShown).states,
+            view: stepView(),            // exactly what the webview was last told (conn, banner, threwAt…)
+            cursor: stepCursor,
         }),
         stepMapReveal: (i: number) => revealStep(i),
         renderPipelineGraphHtml: (items: PipelineNode[], edges?: GraphEdge[]) =>

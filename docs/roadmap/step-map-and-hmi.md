@@ -495,16 +495,43 @@ and 10 LOW issues.
 - **Extension WS client.** Fixed a pre-existing double-`connect()` race, which
   left a respawned backend unreachable.
 
-**Deferred: phase 2 / core decisions**
-- **Crash-safe delivery (M4, core decision for CT).** A crashed run's staged
-  pushes are dropped by design, so its trace rides the next successful run.
-  - A script that crashes on every frame never shows its crashing step.
-  - Only the latest crash is kept.
-  - A hot reload or an ordered-mode stop-wake loses the carried trace.
+**Phase 1 UI pass (same branch):**
+- **Crash visibility (was M4), chosen fix: host log at guard time.** No ABI, core
+  or hot-path change; the extra work runs only on the crash path. During
+  unwinding, the `XI_STEP_RUN()` guard writes the crashed run's trace as one
+  WARN `host_api->log` line: `xi.steps: run N threw in step "…" (file:line)
+  trace={…}`. The log path is not staged, so it reaches WS clients at once. That
+  covers crash loops and hot reloads too. The Step Map draws the crashed run from
+  it immediately. The `xi.steps` channel format is unchanged, and the carried
+  copy still rides the next run for log-less subscribers (HMI / webUI).
+  - **Options rejected.** A "deliver on crash" push flag, or flushing
+    diagnostics-only sinks for crashed runs, would change the host's
+    crashed-run invariant or the ABI. Marking the "last active step" from
+    `run_error` would be a guess, because the extension has no data for it.
+  - **Limits.** A crash trace above 16 KB logs only the throwing step. The line
+    also appears in the backend log and the extension output channel, once per
+    crashed run. A fault that kills the process (an unrecoverable stack
+    overflow) may not unwind far enough to log.
+- **Panel.** A node rail in code order with step-path group boxes. Status uses
+  shape + glyph as well as colour, and theme variables
+  (light / dark / high contrast). The header shows the run, the summary and a
+  connection pill. The cursor node is outlined. There is an empty state with a
+  how-to.
+- **Robustness.** A disconnect keeps the last map, greyed and labelled stale. A
+  `WebviewPanelSerializer` restores the panel after a reload. Trace files map by
+  the longest unique path suffix, so a moved project or a relative `__FILE__`
+  still maps. Project-relative `script` paths are resolved with `path.resolve`.
+- **Combined view (was L10).** Resolved: the panel no longer lays a carried
+  crash's "threw" mark over a newer run. The crashed run is shown as itself, then
+  only as a banner.
 
-  Options: a non-staged diagnostics path, such as a "deliver even on crash" push
-  flag, or flushing diagnostics-only sinks for crashed runs. Alternatively, log
-  the crash trace through the host log at guard time.
+**Deferred: phase 2 / core decisions**
+- **Crash-safe delivery on the channel (core decision for CT, now optional).**
+  The extension is served by the log line above. `expose` subscribers (HMI,
+  webUI) still get a crashed run's trace one run late, and lose it in a crash
+  loop. If the HMI needs it live, there are two options. A "deliver even on
+  crash" push flag would change the ABI. Flushing diagnostics-only sinks for
+  crashed runs would be a host change.
 - **Run-scoped step state.** Key the per-run state off the A4 run context (already
   propagated to workers) instead of `thread_local`, with a lock-free worker append
   buffer. This makes `xi::each`, worker markers and async checks attributable,
@@ -525,9 +552,8 @@ and 10 LOW issues.
 - **Ref-counted `expose` subscriptions.** The Step Map no longer unsubscribes,
   so a closed panel leaves `xi.steps` subscribed. The trace is tiny, but the
   subscription is invisible.
-- **Combined view (L10).** The grid shows the latest run while the "threw" mark
-  comes from the carried crashed run. The banner names both runs. A per-node
-  history strip would be clearer.
+- **Per-node history strip.** The last N runs per node, so an intermittent NG
+  shows without watching every run.
 - **Pre-filter layout dependency.** The extension's frame pre-filter looks for the
   channel name in the first 512 bytes of the frame. A long-header test would pin
   this down.

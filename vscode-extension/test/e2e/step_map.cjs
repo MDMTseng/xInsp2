@@ -7,13 +7,17 @@
 //      the real WS (expose subscription + XEX1 decode in the extension host):
 //      run k=0 -> acquire/measure/helper/judge ok, the rest grey;
 //      run k=1 -> measure NG.
-//   3. A thrown run (k=2) is reported with the next run (k=3): crashRun is set.
+//   3. A thrown run (k=2) is drawn IMMEDIATELY (the guard's unstaged WARN log
+//      line): run = the crashed id, "explode" red + threw. The next run (k=3)
+//      replaces it; the crash stays as a "Last crash" banner, and the channel's
+//      carried copy of the crash does not re-draw it.
 //   4. Click → code: the reveal path opens inspect_steps.hpp with the cursor on
-//      the marker line.
-//   5. Stale state never survives (review H1): after a backend CRASH + auto-respawn the map is
-//      cleared and the new process's runs (whose ids restart below the old ones)
-//      colour it again; a PROJECT SWITCH clears it and rescans; a crash banner
-//      does not survive either.
+//      the marker line, and the cursor highlight follows the editor's cursor.
+//   5. Disconnect: the map is KEPT, labelled stale (conn "stale", same run);
+//      after the auto-respawn it is cleared and the new process's runs (whose
+//      ids restart below the old ones) colour it again; a PROJECT SWITCH clears
+//      it and rescans; a crash banner does not survive either.
+//   6. Light + dark theme screenshots of the panel.
 //   Screenshots: screenshot/step_map_*.png (human spot-check).
 
 const vscode = require('vscode');
@@ -28,7 +32,13 @@ const PROJECT = path.join(REPO, 'qa', 'qa_steps');
 const SCRIPT_PATH = path.join(PROJECT, 'inspect.cpp').split('\\').join('/');
 
 const screenshotDir = path.join(REPO, 'screenshot');
-const shot = makeShooter(screenshotDir, 'step_map');
+const rawShot = makeShooter(screenshotDir, 'step_map');
+// Screenshots: hide toasts first so the panel is not covered (sidebar closed below).
+async function shotAsync(label) {
+    await vscode.commands.executeCommand('notifications.clearAll');
+    await sleep(250);
+    rawShot(label);
+}
 
 // The backend this E2E's extension spawned: an xinsp-backend.exe from THIS
 // worktree's build (never touch another tree's or the user's processes).
@@ -71,6 +81,10 @@ async function run() {
     assert.ok(await api.waitConnected(20000), 'backend must connect');
     console.log('  ✓ connected');
     clearOldShots(screenshotDir, 'step_map');
+    const setTheme = (t) => vscode.workspace.getConfiguration('workbench')
+        .update('colorTheme', t, vscode.ConfigurationTarget.Global);
+    await setTheme('Default Dark Modern');
+    await vscode.commands.executeCommand('workbench.action.closeSidebar');
 
     const opened = await vscode.commands.executeCommand('xinsp2.openProject', PROJECT);
     assert.ok(opened && opened.ok !== false, 'open_project should succeed');
@@ -92,8 +106,10 @@ async function run() {
     const helperIdx = st.markers.findIndex(m => m.name === 'helper');
     assert.ok(helperIdx >= 0 && path.basename(st.markers[helperIdx].file) === 'inspect_steps.hpp'
               && st.markers[helperIdx].line === 9, 'helper marker found in the #included header');
+    assert.ok(st.markers.some(m => m.name === 'parallel/first'), 'hierarchical step path scanned');
+    assert.strictEqual(st.view.conn, 'live', 'subscribed: header says Live');
     console.log('  ✓ panel open, static scan ok');
-    shot('scanned_no_run');
+    await shotAsync('scanned_no_run');
 
     const byName = () => {
         const s = api.stepMapState();
@@ -107,9 +123,9 @@ async function run() {
     let s = byName();
     console.log('  run', rid0, JSON.stringify(s));
     for (const n of ['acquire', 'measure', 'helper', 'judge']) assert.strictEqual(s[n], 'ok', n);
-    for (const n of ['fallback', 'explode', 'bench', 'p_first']) assert.strictEqual(s[n], 'none', n);
+    for (const n of ['fallback', 'explode', 'bench', 'parallel/first']) assert.strictEqual(s[n], 'none', n);
     console.log('  ✓ OK run coloured (4 green, rest grey)');
-    shot('run_ok');
+    await shotAsync('run_ok');
 
     // k=1 NG run
     const r1 = await api.sendCmd('run');
@@ -121,19 +137,35 @@ async function run() {
     assert.strictEqual(s.judge, 'ok');
     console.log('  ✓ NG run: measure red');
     await sleep(400);                    // let the 10 Hz post reach the webview
-    shot('run_ng');
+    await shotAsync('run_ng');
 
-    // 3) k=2 throws, k=3 delivers it
+    // 3) k=2 throws: drawn at once from the guard's WARN log line
     const r2 = await api.sendCmd('run');
     const rid2 = r2.data && r2.data.run_id;
-    await sleep(800);
+    await waitFor(() => api.stepMapState().run === rid2, 15000, 'immediate crash trace of run ' + rid2);
+    st = api.stepMapState();
+    s = byName();
+    console.log('  run', rid2, JSON.stringify(s), st.view.summary);
+    assert.strictEqual(st.view.crashed, true, 'the crashed run itself is shown');
+    assert.strictEqual(s.explode, 'ng');
+    assert.strictEqual(st.markers[st.view.threwAt].name, 'explode', 'threw overlay on explode');
+    assert.strictEqual(st.view.banner, '', 'no banner while the crash is the shown run');
+    assert.strictEqual(st.crashRun, rid2);
+    console.log('  ✓ crashed run', rid2, 'drawn immediately (explode threw)');
+    await sleep(400);
+    await shotAsync('crash_immediate');
+    // k=3: a clean run replaces it; the carried channel copy of rid2 does not re-draw
     const r3 = await api.sendCmd('run');
     const rid3 = r3.data && r3.data.run_id;
     await waitFor(() => api.stepMapState().run === rid3, 15000, 'trace of run ' + rid3);
-    assert.strictEqual(api.stepMapState().crashRun, rid2, 'crashed run reported via the next run');
-    console.log('  ✓ crashed run', rid2, 'reported with run', rid3);
-    await sleep(400);
-    shot('crash_banner');
+    await sleep(500);                    // the carried copy arrived first; nothing may flip back
+    st = api.stepMapState();
+    assert.strictEqual(st.run, rid3);
+    assert.strictEqual(st.crashRun, rid2);
+    assert.ok(st.view.banner.includes('run ' + rid2) && st.view.banner.includes('explode'), st.view.banner);
+    assert.strictEqual(st.view.threwAt, -1, 'no threw overlay on the clean run');
+    console.log('  ✓ run', rid3, 'replaces it; banner:', st.view.banner);
+    await shotAsync('crash_banner');
 
     // put the NG run back on screen for the click shot
     // 4) click → code
@@ -142,8 +174,17 @@ async function run() {
     const ed = vscode.window.activeTextEditor;
     assert.ok(ed && path.basename(ed.document.uri.fsPath) === 'inspect_steps.hpp', 'header opened');
     assert.strictEqual(ed.selection.active.line, 8, 'cursor on line 9 (0-based 8)');
-    console.log('  ✓ click → inspect_steps.hpp:9');
-    shot('click_to_code');
+    await waitFor(() => api.stepMapState().cursor === helperIdx, 5000, 'cursor highlight on helper');
+    console.log('  ✓ click → inspect_steps.hpp:9 (+ cursor highlight)');
+    await shotAsync('click_to_code');
+    // moving the cursor in the script moves the highlight to the step it is in
+    const scr = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(SCRIPT_PATH),
+        { viewColumn: vscode.ViewColumn.One });
+    const measure = api.stepMapState().markers.findIndex(m => m.name === 'measure');
+    const ml = api.stepMapState().markers[measure].line;      // 1-based; the line after it is in "measure"
+    scr.selection = new vscode.Selection(ml, 0, ml, 0);
+    await waitFor(() => api.stepMapState().cursor === measure, 5000, 'cursor highlight on measure');
+    console.log('  ✓ editor cursor inside "measure" highlights it');
 
     // 5a) backend crash + respawn: old run ids are higher than the new process's ids.
     const oldRun = api.stepMapState().run;
@@ -151,8 +192,13 @@ async function run() {
     // Kill THIS extension's backend (the xr worktree's exe, our port) the way a
     // watchdog hard-trip / crash would; the extension's auto-respawn restarts it.
     killOwnBackend();
-    await waitFor(() => api.stepMapState().run === undefined, 15000, 'state cleared on disconnect');
-    assert.strictEqual(api.stepMapState().crashRun, undefined, 'crash banner cleared');
+    await waitFor(() => api.stepMapState().view.conn === 'stale', 15000, 'stale on disconnect');
+    st = api.stepMapState();
+    assert.strictEqual(st.run, oldRun, 'the last map is kept while disconnected');
+    assert.strictEqual(st.markers.length, 15, 'markers kept while disconnected');
+    console.log('  ✓ disconnect: map kept, labelled stale (run', oldRun + ')');
+    await sleep(400);
+    await shotAsync('stale');
     const killedAt = Date.now();
     const back = await api.waitConnected(120000);
     console.log('  reconnect after', Date.now() - killedAt, 'ms, connected =', back);
@@ -171,7 +217,22 @@ async function run() {
     assert.strictEqual(api.stepMapState().crashRun, undefined);
     console.log(`  ✓ restart: run ${oldRun} → cleared → run ${rid5} accepted`);
     await sleep(400);
-    shot('after_restart');
+    await shotAsync('after_restart');
+
+    // 6) light theme: an NG run (k=1) and a crash (k=2) of the new process
+    await setTheme('Default Light Modern');
+    await sleep(1200);
+    const r6 = await api.sendCmd('run');
+    await waitFor(() => api.stepMapState().run === (r6.data && r6.data.run_id), 15000, 'light NG run');
+    await sleep(500);
+    await shotAsync('light_ng');
+    const r7 = await api.sendCmd('run');
+    await waitFor(() => api.stepMapState().run === (r7.data && r7.data.run_id) && api.stepMapState().view.crashed,
+                  15000, 'light crash run');
+    await sleep(500);
+    await shotAsync('light_crash');
+    await setTheme('Default Dark Modern');
+    await sleep(800);
 
     // 5b) project switch clears + rescans (qa_run_result has no XI_STEP markers).
     await vscode.commands.executeCommand('xinsp2.openProject', path.join(REPO, 'qa', 'qa_run_result'));
