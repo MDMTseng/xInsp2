@@ -67,11 +67,20 @@ own viewport. `clear` and `publish_diag` stay control-only.
 ## Upstream controls (`control` / `viewport`) are per connection
 
 `{command:"control", channel, key, value}` (and the `viewport` sugar) are stored
-**per connection** (only while the channel is subscribed). The producer's
-`xi.ui.sink` probe reply carries, per key, the **most recently set** value across the
-channel's live connections — two viewers each keep their own viewport, and the
-producer follows whoever moved last. A connection's controls disappear when it
-unsubscribes the channel or disconnects.
+**per connection** (only while the channel is subscribed). What the producer's
+`xi.ui.sink` probe reply carries is defined explicitly (and readable with
+`{command:"controls", channel}`):
+
+- **`viewport`** = the **union bounding box** of every subscribing connection's
+  viewport (`x,y,w,h`). If **any** subscriber has no valid viewport (wants the full
+  frame, or is an addressless script-side subscriber), the key is **omitted** and the
+  producer ships the full frame. A frame is one buffer sent to all subscribers, so it
+  must cover everyone; each viewer crops client-side.
+- **every other key**: the most recently set value across the live connections
+  (expose is byte-blind to what the key means).
+
+A connection's controls disappear when it unsubscribes the channel or disconnects, so
+the union shrinks (or the full frame returns) as viewers leave.
 
 ## Subscription query (`subscribed`) and the gate word (`gate`)
 

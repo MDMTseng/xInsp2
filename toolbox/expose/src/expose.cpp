@@ -457,6 +457,16 @@ public:
             return xi::Json::object().set("ok", true).set("channel", channel)
                 .set("pushed", true).dump();
         }
+        // What the producer would be handed for `channel` right now (the merged control
+        // view, see merged_controls_locked_) — read-only, for diagnostics / tests.
+        //   {command:"controls", channel} -> {ok, channel, controls:{key:value}}
+        if (c == "controls") {
+            const std::string channel = p["channel"].as_string("default");
+            auto o = xi::Json::object();
+            for (auto& [k, v] : merged_controls_locked_(channel)) o.set(k.c_str(), v);
+            return xi::Json::object().set("ok", true).set("channel", channel)
+                .set("controls", o).dump();
+        }
         if (c == "list_channels") {
             auto chans = xi::Json::object();
             for (auto& [name, ch] : channels_)
@@ -811,16 +821,52 @@ private:
     struct Ctl { uint64_t stamp = 0; std::string value; };
     std::map<std::string, std::map<uint64_t, std::map<std::string, Ctl>>> controls_;
     uint64_t ctl_stamp_ = 0;
-    // channel's controls as the producer sees them: per key, the most recently set value
-    // across the channel's live connections (caller holds mu_).
+    // The channel's controls as the PRODUCER sees them (caller holds mu_). Two viewers
+    // can disagree, so the merge is explicit:
+    //  * "viewport" ("x,y,w,h"): the UNION BOUNDING BOX of every subscribing connection's
+    //    viewport — the producer must ship enough pixels for all of them. If ANY
+    //    subscriber has no (valid, w/h > 0) viewport — it wants the full frame, or it is
+    //    an addressless script-side subscriber that gets a broadcast — the key is
+    //    omitted (full frame). A frame is one buffer sent to all subscribers, so each
+    //    viewer crops client-side from the union.
+    //  * every other key: the most recently set value across the live connections
+    //    (byte-blind: expose does not know what the key means).
     std::map<std::string, std::string> merged_controls_locked_(const std::string& channel) const {
         std::map<std::string, std::string> out;
-        std::map<std::string, uint64_t> newest;
         auto it = controls_.find(channel);
-        if (it == controls_.end()) return out;
-        for (auto& [conn, kv] : it->second)
-            for (auto& [k, c] : kv)
-                if (c.stamp > newest[k]) { newest[k] = c.stamp; out[k] = c.value; }
+        if (it != controls_.end()) {
+            std::map<std::string, uint64_t> newest;
+            for (auto& [conn, kv] : it->second)
+                for (auto& [k, c] : kv)
+                    if (k != "viewport" && c.stamp > newest[k]) { newest[k] = c.stamp; out[k] = c.value; }
+        }
+        // viewport union over the channel's subscribing connections
+        auto ow = owners_.find(channel);
+        if (ow == owners_.end() || ow->second.empty()) return out;
+        long x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool all = true, first = true;
+        uint64_t prev_conn = ~0ull;
+        for (auto& o : ow->second) {
+            if (o.first == prev_conn) continue;            // set is ordered by conn
+            prev_conn = o.first;
+            long x, y, w, h; bool ok = false;
+            if (it != controls_.end()) {
+                auto c = it->second.find(o.first);
+                if (c != it->second.end()) {
+                    auto v = c->second.find("viewport");
+                    ok = v != c->second.end() &&
+                         std::sscanf(v->second.value.c_str(), "%ld,%ld,%ld,%ld", &x, &y, &w, &h) == 4 &&
+                         w > 0 && h > 0;
+                }
+            }
+            if (!ok) { all = false; break; }
+            if (first) { x0 = x; y0 = y; x1 = x + w; y1 = y + h; first = false; }
+            else { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x + w); y1 = std::max(y1, y + h); }
+        }
+        if (all && !first) {
+            char csv[96];
+            std::snprintf(csv, sizeof(csv), "%ld,%ld,%ld,%ld", x0, y0, x1 - x0, y1 - y0);
+            out["viewport"] = csv;
+        }
         return out;
     }
     bool                            wire_v3_ = true;    // v12 default: XEX1-v3 (v1 opt-out for one release)

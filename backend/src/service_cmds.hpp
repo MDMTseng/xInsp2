@@ -171,6 +171,8 @@ void cmd_claim_control_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
 bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn, const xp::ParsedCmd& cmd, std::string& why);
 // A connection closed: notify conn_events plugins; tell observers if the control seat freed.
 void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control);
+// Retry queued $conn_closed notices (call once per poll tick; cheap when idle).
+void seat_flush_pending_();
 // Stamp {"$conn":N} (the requesting connection) first into a WS-originated exchange cmd
 // so the plugin knows its caller.
 std::string seat_tag_exchange_(xi::ws::Server& srv, std::string cmd_json);

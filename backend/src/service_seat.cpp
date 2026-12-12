@@ -16,8 +16,12 @@
 // notices, the `$conn` tag stamped onto WS-originated exchanges, and the connection-
 // close notice to plugins that opted in (`conn_events`). See ws-protocol.md "Seats".
 //
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <unordered_set>
 
 #include <yyjson.h>
@@ -75,7 +79,15 @@ bool plugin_marks_readonly_(const std::string& instance, const std::string& comm
 // the client-facing message.
 bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn,
                   const xp::ParsedCmd& cmd, std::string& why) {
-    if (conn == 0 || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
+    if (conn == 0) return true;
+    // Host-internal exchange commands ("$conn_closed", ...) are the core's to send: a
+    // client (either seat) must never be able to forge one — e.g. to drop another
+    // connection's subscriptions.
+    if (cmd.name == "exchange_instance" && exchange_command_(cmd.args_json).rfind("$conn", 0) == 0) {
+        why = "exchange command names starting with '$conn' are reserved for the host";
+        return false;
+    }
+    if (srv.seat_of(conn) == xi::ws::Seat::Control) return true;
     if (kObserverCmds.count(cmd.name)) return true;
     if (cmd.name == "exchange_instance") {
         auto inst = xp::get_string_field(cmd.args_json, "name");
@@ -129,7 +141,20 @@ void send_hello(xi::ws::Server& srv, xi::ws::ConnId conn, xi::ws::Seat seat) {
 // A connection went away. Plugins that opted in (`conn_events`) get
 // exchange({"command":"$conn_closed","conn":N}) so they can drop its per-connection
 // state; if it held the Control seat, tell the remaining observers it is free.
-void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control) {
+//
+// The plugin notice is delivered OFF the WS poll thread: for a non-reentrant plugin
+// exchange() is serialized against process() (CallScope), so a long run would otherwise
+// stall the poll thread — every connection's I/O and the liveness heartbeat. It runs on
+// g_eng.inflight (the same detached-worker owner the one-shot runs use), so lifecycle
+// ops that unload plugin DLLs pause + drain it exactly as they do runs. When a launch
+// is refused (paused for such an op, at the in-flight cap) the ids stay queued and
+// seat_flush_pending_() — called every poll tick — retries; nothing is lost.
+static std::mutex                 g_close_mu;
+static std::vector<xi::ws::ConnId> g_close_pending;   // guarded by g_close_mu
+static std::atomic<bool>          g_close_has{false};
+static std::atomic<bool>          g_close_running{false};
+
+static void notify_conn_closed_(xi::ws::ConnId conn) {
     const std::string msg = "{\"command\":\"$conn_closed\",\"conn\":" + std::to_string(conn) + "}";
     for (auto& inst : xi::InstanceRegistry::instance().list()) {
         auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
@@ -137,11 +162,39 @@ void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control) 
         auto* pi = g_eng.plugin_mgr().find_plugin(inst->plugin_name());
         if (!pi || !pi->conn_events) continue;
         // Same fault boundary as an operator's exchange_instance: a crash is
-        // attributed + policy-applied, never escapes the poll thread.
+        // attributed + policy-applied, never escapes the worker.
         (void)guarded_plugin_call(inst->name().c_str(), adapter, inst->plugin_name(),
                                   "exchange()", /*gate_quarantined=*/true,
                                   [&] { inst->exchange(msg); });
     }
+}
+
+void seat_flush_pending_() {
+    if (!g_close_has.load(std::memory_order_acquire)) return;
+    if (g_close_running.exchange(true)) return;          // a flusher is in flight; it re-checks
+    const bool ok = g_eng.inflight.launch([] {
+        for (;;) {
+            std::vector<xi::ws::ConnId> ids;
+            {
+                std::lock_guard<std::mutex> g(g_close_mu);
+                ids.swap(g_close_pending);
+                if (ids.empty()) g_close_has.store(false, std::memory_order_release);
+            }
+            if (ids.empty()) break;
+            for (auto id : ids) notify_conn_closed_(id);
+        }
+        g_close_running.store(false, std::memory_order_release);
+    });
+    if (!ok) g_close_running.store(false, std::memory_order_release);   // retry next tick
+}
+
+void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control) {
+    {
+        std::lock_guard<std::mutex> g(g_close_mu);
+        g_close_pending.push_back(conn);
+        g_close_has.store(true, std::memory_order_release);
+    }
+    seat_flush_pending_();
     if (was_control) {
         xp::Event ev; ev.name = "control_changed";
         ev.data_json = "{\"controller\":0,\"previous\":" + std::to_string(conn) + "}";
@@ -149,22 +202,28 @@ void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control) 
     }
 }
 
-// Stamp the originating connection onto an exchange cmd: {"$conn":N,...rest}. The tag
-// goes FIRST, so a client that sends its own "$conn" cannot override it (first-key-wins
-// readers — yyjson — see ours). No tag for conn 0 (headless / script-side exchange),
-// and non-object payloads pass through. This is the only way a plugin learns WHICH
-// client is talking to it; it is a plain JSON field, no ABI change.
+// Stamp the originating connection onto an exchange cmd: {"$conn":N,...rest}. Any
+// client-supplied top-level "$conn" is REMOVED first, so the plugin sees exactly one
+// "$conn" whichever duplicate-key rule its JSON parser uses (yyjson is first-wins,
+// nlohmann-style parsers last-wins). No tag for conn 0 (headless / script-side
+// exchange); a payload that is not a JSON object passes through. This is the only way
+// a plugin learns WHICH client is talking to it; it is a plain JSON field, no ABI change.
 std::string seat_tag_exchange_(xi::ws::Server& srv, std::string cmd_json) {
     const xi::ws::ConnId conn = srv.current_conn();
     if (conn == 0) return cmd_json;
-    size_t i = 0;
-    while (i < cmd_json.size() && (cmd_json[i] == ' ' || cmd_json[i] == '\t' ||
-                                   cmd_json[i] == '\r' || cmd_json[i] == '\n')) ++i;
-    if (i >= cmd_json.size() || cmd_json[i] != '{') return cmd_json;
-    size_t j = i + 1;
-    while (j < cmd_json.size() && (cmd_json[j] == ' ' || cmd_json[j] == '\t' ||
-                                   cmd_json[j] == '\r' || cmd_json[j] == '\n')) ++j;
-    const bool empty = j < cmd_json.size() && cmd_json[j] == '}';
-    cmd_json.insert(i + 1, "\"$conn\":" + std::to_string(conn) + (empty ? "" : ","));
-    return cmd_json;
+    yyjson_doc* doc = yyjson_read(cmd_json.data(), cmd_json.size(), 0);
+    if (!doc) return cmd_json;
+    std::string out = cmd_json;
+    if (yyjson_val* root = yyjson_doc_get_root(doc); root && yyjson_is_obj(root)) {
+        yyjson_mut_doc* m = yyjson_mut_doc_new(nullptr);
+        yyjson_mut_val* mr = yyjson_val_mut_copy(m, root);
+        while (yyjson_mut_obj_remove_key(mr, "$conn")) {}    // every duplicate
+        yyjson_mut_obj_add_uint(m, mr, "$conn", conn);
+        yyjson_mut_doc_set_root(m, mr);
+        size_t len = 0;
+        if (char* s = yyjson_mut_write(m, 0, &len)) { out.assign(s, len); free(s); }
+        yyjson_mut_doc_free(m);
+    }
+    yyjson_doc_free(doc);
+    return out;
 }

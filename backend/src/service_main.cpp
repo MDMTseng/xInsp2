@@ -1157,6 +1157,7 @@ int main(int argc, char** argv) {
     int64_t hb_last_ms = 0;
     while (!g_eng.should_exit.load() && srv.is_running()) {
         srv.poll(100);
+        seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         if (now - hb_last_ms >= 1000) { write_heartbeat(); hb_last_ms = now; }

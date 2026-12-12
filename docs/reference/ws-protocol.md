@@ -385,6 +385,7 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
+- `controls` — `{ channel }` → `{ ok, channel, controls:{key:value} }`: the merged per-connection control view the producer receives (`viewport` = union bbox of subscribers' viewports, absent if any subscriber has none; other keys newest-wins). Read-only (observers may call it).
 - `subscribed` — `{ channel? , prefix? }` → `{ ok, gen, channel, subscribed:<bool>, owners:n }` (no
   `channel`: `subscribed` is the list, filtered by `prefix` when given). `gen`
   bumps whenever the subscribed set changes. Lets a producer skip building a pack
@@ -1393,7 +1394,9 @@ and holds one of two seats:
   An observer disconnecting changes nothing for anyone.
 - **Plugin view of connections.** The core stamps `"$conn":<id>` as the *first*
   key of every `exchange_instance` cmd that came from a WS client (a client-supplied
-  `"$conn"` is shadowed — first key wins in the yyjson readers plugins use), and
+  `"$conn"` is stripped first, so the plugin sees exactly one whatever its parser's
+  duplicate-key rule; a client also cannot send an exchange command whose name starts
+  with `$conn` — those are host-internal, e.g. `$conn_closed`), and
   sends a plugin that declares `"conn_events": true` an
   `exchange({"command":"$conn_closed","conn":<id>})` when that connection closes.
   A plugin can address connections with `xi.emit@3 emit_binary_owned_to` (see

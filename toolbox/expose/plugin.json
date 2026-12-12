@@ -7,7 +7,7 @@
   "sink": true,
   "conn_events": true,
   "_conn_events_doc": "the host sends exchange({command:\"$conn_closed\", conn}) when a WS client disconnects, so per-connection subscriptions/controls are dropped with it.",
-  "readonly_commands": ["subscribe", "unsubscribe", "control", "viewport", "subscribed", "list_channels", "get", "get_latest", "gate", "gate_stats"],
+  "readonly_commands": ["subscribe", "unsubscribe", "control", "viewport", "controls", "subscribed", "list_channels", "get", "get_latest", "gate", "gate_stats"],
   "_readonly_doc": "exchange commands an OBSERVER seat may send: all read, or only edit the caller's own per-connection view state (subscriptions / viewport). clear and publish_diag stay control-only.",
   "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order. process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
   "manifest": {
@@ -23,6 +23,7 @@
     "exchange": [
       {"command": "subscribe",     "doc": "args {channels:[...], owner?} -> { ok, subscribed:[...], owners } — gate which channels get encoded + pushed; per WS connection (host-stamped $conn): frames go only to the connections that subscribed"},
       {"command": "unsubscribe",   "doc": "args {channels:[...], owner?} -> { ok, subscribed:[...] }; with owner and no channels drops every channel that owner holds on this connection"},
+      {"command": "controls",      "doc": "args {channel} -> { ok, channel, controls } — the merged per-connection control view the producer's xi.ui.sink probe gets (viewport = union bbox of all subscribers' viewports, omitted if any subscriber has none; other keys newest-wins)"},
       {"command": "$conn_closed",  "doc": "host-internal: args {conn} -> { ok, dropped } — a WS connection closed; drop its subscriptions + controls"},
       {"command": "list_channels", "doc": "{ count, channels: { name: {seen, subscribed} } } — UI tabs"},
       {"command": "get",           "doc": "args {channel} -> { found, channel, seq, frame_b64 } (the same XEX1 frame, base64'd, built on demand)"},

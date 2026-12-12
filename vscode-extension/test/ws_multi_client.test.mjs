@@ -240,3 +240,55 @@ test('expose: a disconnecting client takes its subscriptions with it (no stale g
         });
     });
 });
+
+test('expose: a client cannot forge host-internal $conn commands or duplicate $conn keys', async () => {
+    await withBackend(async (connect) => {
+        await withExposeProject(connect, async ({ a, b, hb }) => {
+            await ex(b, { command: 'subscribe', channels: ['chF'], owner: 'v' });
+            // Even the controller may not send "$conn_closed" (would drop B's subscription).
+            const forged = await ex(a, { command: '$conn_closed', conn: hb.conn });
+            assert.equal(forged.ok, false); assert.match(forged.error, /reserved/);
+            let q = await ex(a, { command: 'subscribed', channel: 'chF' });
+            assert.equal(q.data.subscribed, true, 'B still subscribed');
+            // Duplicate "$conn" keys (hand-written JSON, both orders) must not redirect the caller.
+            for (const raw of [
+                `{"command":"subscribe","channels":["chD"],"owner":"v","$conn":${hb.conn},"$conn":${hb.conn}}`,
+                `{"$conn":${hb.conn},"command":"subscribe","channels":["chD"],"owner":"v"}`]) {
+                const id = a.nextId++;
+                a.ws.send(`{"type":"cmd","id":${id},"name":"exchange_instance","args":{"name":"ex","cmd":${raw}}}`);
+                assert.equal((await a.wait((m) => m.type === 'rsp' && m.id === id)).ok, true);
+            }
+            await ex(a, { command: 'publish_diag', channel: 'chD', seq: 1, values: { z: 1 } });
+            await sleep(400);
+            assert.ok(a.bins.some((f) => hasChannel(f, 'chD')), 'A (the real caller) subscribed');
+            assert.ok(!b.bins.some((f) => hasChannel(f, 'chD')), 'B was not subscribed by a forged $conn');
+        });
+    });
+});
+
+test('expose: producer-visible viewport = union bbox of subscribers; full frame if any has none', async () => {
+    await withBackend(async (connect) => {
+        await withExposeProject(connect, async ({ a, b }) => {
+            const controls = async () => (await ex(a, { command: 'controls', channel: 'chV' })).data.controls;
+            await ex(a, { command: 'subscribe', channels: ['chV'], owner: 'v' });
+            await ex(b, { command: 'subscribe', channels: ['chV'], owner: 'v' });
+            // Neither has a viewport -> full frame (no key).
+            assert.equal((await controls()).viewport, undefined);
+            await ex(a, { command: 'viewport', channel: 'chV', x: 10, y: 20, w: 100, h: 50 });
+            // B still has none -> the producer must ship the full frame.
+            assert.equal((await controls()).viewport, undefined);
+            await ex(b, { command: 'viewport', channel: 'chV', x: 60, y: 0, w: 100, h: 40 });
+            assert.equal((await controls()).viewport, '10,0,150,70');     // union bbox
+            // Non-viewport keys: newest wins.
+            await ex(a, { command: 'control', channel: 'chV', key: 'bins', value: 16 });
+            await ex(b, { command: 'control', channel: 'chV', key: 'bins', value: 32 });
+            assert.equal(Number((await controls()).bins), 32);
+            // B leaves the channel -> the union shrinks to A's own viewport.
+            await ex(b, { command: 'unsubscribe', channels: ['chV'], owner: 'v' });
+            assert.equal((await controls()).viewport, '10,20,100,50');
+            // A late subscriber with no viewport forces the full frame again.
+            await ex(b, { command: 'subscribe', channels: ['chV'], owner: 'v' });
+            assert.equal((await controls()).viewport, undefined);
+        });
+    });
+});

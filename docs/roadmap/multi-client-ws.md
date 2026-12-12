@@ -38,7 +38,10 @@ The backend WebSocket used to serve exactly one client. It now serves up to 16:
   observer must `claim_control`. A flaky observer reconnect must never silently become
   the client allowed to change the line.
 - **Connection ids are plain JSON numbers** in `$conn` (first key, so a client-supplied
-  `$conn` is shadowed under first-key-wins readers such as yyjson).
+  `$conn` is stripped first, so parser duplicate-key rules do not matter; client-sent
+  `$conn*` exchange command names are refused). The `$conn_closed` plugin notice runs on
+  a g_eng.inflight worker, not the WS poll thread (a long non-reentrant `process()`
+  would otherwise stall every connection).
 - **No dead-man changes were needed.** The backend's liveness heartbeat is written by
   the serving loop and never depended on a client; the only per-client bookkeeping
   (the `recent_errors` ring reset) now fires only when the *control* seat's holder

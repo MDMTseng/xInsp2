@@ -1026,6 +1026,8 @@ public:
             i.emit_binary_owned_to = [](const uint64_t* conns, int32_t nconns,
                                         const xi_bin_span* spans, int32_t nspans,
                                         void* owner, void (*release)(void*)) {
+                // Frozen contract: nconns == 0 delivers to NOBODY (token still consumed).
+                if (nconns <= 0) { if (owner && release) release(owner); return; }
                 if (auto fn = xi::binary_owned_to_sink()) {
                     fn(conns, (int)nconns, spans, (int)nspans, owner, release);
                     return;
