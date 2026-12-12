@@ -637,9 +637,14 @@ and 10 LOW issues.
   hidden, so it never comes back showing a stale run as Live). `<xi-step-map>`
   unsubscribes in `disconnectedCallback` and on a client swap. Once the last
   viewer leaves, the gate goes off within the 250 ms "yes" TTL (qa_steps §8,
-  expose_pack_test (E)). Remaining gap: a viewer whose connection dies with
-  nobody reconnecting keeps its ref until the next client subscribes. Closing
-  that gap needs a core disconnect signal for plugins.
+  expose_pack_test (E)). **Known gap, accepted:** if a viewer's connection dies
+  and nobody reconnects, its ref is held until the next client connection
+  subscribes. Until then each run builds and pushes a trace nobody receives:
+  about 1.2 µs per run instead of the gated 49 ns. This was chosen over a core
+  change (core minimization). Option for later, only if this cost ever matters:
+  a passive core connection-generation query (for example
+  `get_interface("xi.conn",1)->generation()`, bumped on WS open/close). expose
+  would tag owners with it and drop stale ones at the next probe.
 
 **Deferred: phase 2 / core decisions**
 - **Crash-safe delivery on the channel.** Resolved without a core change by
@@ -664,7 +669,8 @@ and 10 LOW issues.
   the code runs inline, so its markers count as normal code. This is consistent
   with running serially.
 - **Ref-counted `expose` subscriptions.** Done (subscription lifetime, above);
-  only the dead-connection-no-reconnect case is left.
+  Only the accepted dead-connection-no-reconnect gap is left (about 1.2 µs per
+  run until the next connection; see above for the core-signal option).
 - **Per-node history strip.** The last N runs per node, so an intermittent NG
   shows without watching every run.
 - **Pre-filter layout dependency.** The extension's frame pre-filter looks for the

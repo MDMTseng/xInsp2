@@ -38,7 +38,10 @@ call with no `owner` is the legacy anonymous owner `""` (idempotent, the old
 behaviour). `session` is the client's per-connection id. The core is
 single-client and gives plugins no disconnect signal, so the first call from a
 new session drops every owner of older sessions. That way a viewer that died
-without unsubscribing doesn't keep the gate open for the next client. The reply
+without unsubscribing doesn't keep the gate open for the next client. Known
+gap: with no next client, the dead viewer's ref stays held until one connects
+(for `xi.steps`, about 1.2 µs per run instead of 49 ns). That is accepted rather
+than adding a core disconnect signal. The reply
 is `{ok, subscribed:[...], owners:{channel:n}}`.
 
 ## Subscription query (`subscribed`)
