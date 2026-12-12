@@ -183,7 +183,9 @@ without real mouse events:
 
 ## Worked example: the Step Map panel (`xinsp2.openStepMap`)
 
-> **Experimental — branch `exp/step-map-p1` only.** Script side:
+> **Experimental — branch `feat/step-map` only.** The phase-1 panel below is
+> being replaced by the P2 code map (which also replaces the Pipeline Graph);
+> interfaces: [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md). Script side:
 > [`write-a-script.md` → Step markers](./write-a-script.md#step-markers-xi_step).
 
 `xInsp2: Open Step Map` opens a `WebviewPanel` that shows the script's

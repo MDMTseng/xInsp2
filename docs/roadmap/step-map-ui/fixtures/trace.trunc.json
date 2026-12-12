@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "run": 1044,
+  "file": "inspect.cpp",
+  "trunc": 1,
+  "steps": [
+    { "p": "取像", "f": "inspect.cpp", "l": 10, "t0": 0, "dt": 380, "s": "ran" },
+    { "p": "slot[0]/定位口袋", "f": "inspect.cpp", "l": 20, "t0": 395, "dt": 2100, "s": "ran" },
+    { "p": "slot[0]/找零件", "f": "inspect.cpp", "l": 24, "t0": 2510, "dt": 1380, "s": "ran" }
+  ],
+  "checks": [],
+  "vals": [],
+  "shows": [],
+  "params": [],
+  "verdict": { "code": 1, "msg": "OK", "src": "auto" }
+}

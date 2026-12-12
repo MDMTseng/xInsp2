@@ -252,9 +252,10 @@ function sampleTrace(scan) {
     { score: 0.95, parts: [5.97] },         // one part only   → NG code 3
   ];
   const W_MIN = 5.8, W_MAX = 6.2;
-  const tr = { v: 1, run: 1042, file: FILE, steps: [], notRun: ['補光重拍'], checks: [], shows: [], vals: [], params: [], verdict: null };
+  // No notRun: buildModel computes it as scan − trace (contract.md §1).
+  const tr = { v: 1, run: 1042, file: FILE, steps: [], checks: [], shows: [], vals: [], params: [], verdict: null };
   let t = 0;
-  const step = (p, tpl, dt, s = 'ran') => { tr.steps.push({ p, l: scan.byTpl[tpl].line, t0: t, dt, s }); t += dt + 15; };
+  const step = (p, tpl, dt, s = 'ran') => { tr.steps.push({ p, f: FILE, l: scan.byTpl[tpl].line, t0: t, dt, s }); t += dt + 15; };
   const check = (p, n, v, op, lim, code) => {
     const ok = op === 'eq' ? v === lim : v >= lim[0] && v <= lim[1];
     tr.checks.push({ p, n, v, op, lim, ok, code });
@@ -285,7 +286,7 @@ function sampleTrace(scan) {
     { id: 'part.w_max', p: 'slot/part/判定零件', v: W_MAX },
   ];
   const f = tr.checks.find((c) => !c.ok);
-  tr.verdict = f ? { code: -f.code, msg: `${f.p}#${f.n} ${fmt(f.v)} ${ruleText(f.op, f.lim, false)}` } : { code: 1, msg: 'OK' };
+  tr.verdict = f ? { code: -f.code, msg: `${f.p}#${f.n} ${fmt(f.v)} ${ruleText(f.op, f.lim, false)}`, src: 'check' } : { code: 1, msg: 'OK', src: 'auto' };
   return tr;
 }
 
@@ -320,11 +321,11 @@ function scanSource(src) {
   const lineText = (l) => noC.slice(starts[l - 1], (starts[l] ?? noC.length + 1) - 1);
 
   const ev = [];
-  for (const m of noC.matchAll(/\bXI_STEP\s*\(\s*(?:u8)?"([^"\n]*)"/g)) ev.push({ k: 'step', pos: m.index, name: m[1] });
-  for (const m of noC.matchAll(/\bxi::each(?:_parallel)?\s*\(\s*(?:u8)?"([^"\n]*)"/g)) ev.push({ k: 'scope', pos: m.index, name: m[1] });
+  for (const m of noC.matchAll(/\bXI_STEP\s*\(\s*"([^"\n]*)"/g)) ev.push({ k: 'step', pos: m.index, name: m[1] });
+  for (const m of noC.matchAll(/\bxi::each(?:_parallel)?\s*\(\s*"([^"\n]*)"/g)) ev.push({ k: 'scope', pos: m.index, name: m[1] });
   for (const m of noC.matchAll(/\bxi::use\s*\(\s*"([^"\n]*)"/g)) ev.push({ k: 'use', pos: m.index, name: m[1] });
   const warnings = [];
-  for (const m of noC.matchAll(/\bXI_STEP\s*\(\s*(?!(?:u8)?")/g)) warnings.push(`L${lineOf(m.index)}：XI_STEP 名稱必須是字串常值`);
+  for (const m of noC.matchAll(/\bXI_STEP\s*\(\s*(?!")/g)) warnings.push(`L${lineOf(m.index)}：XI_STEP 名稱必須是字串常值`);
   for (let i = 0; i < noS.length; i++) if (noS[i] === '{' || noS[i] === '}') ev.push({ k: noS[i], pos: i });
   ev.sort((a, b) => a.pos - b.pos);
 
@@ -432,7 +433,7 @@ function buildModel(scan, trace) {
       e.scope = common.at(-1) || null;
     }
   }
-  const notRun = new Set(trace.notRun || []);
+  const notRun = new Set(scan.steps.filter((st) => !inst[st.tpl]).map((st) => st.tpl));   // scan − trace
   for (const st of scan.steps) {
     if (inst[st.tpl] || !notRun.has(st.tpl)) continue;
     const prev = scan.steps.slice(0, st.ord).reverse().find((s) => inst[s.tpl]);

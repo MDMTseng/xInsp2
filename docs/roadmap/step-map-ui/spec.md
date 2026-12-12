@@ -1,6 +1,9 @@
 # Step map panel — UI spec
 
-> **Status: proposal.** Written 2026-12-12. This is the detailed UI spec for the code
+> **Status: in progress on `feat/step-map` (P2 + P3).** Written 2026-12-12. The
+> interfaces (trace v1, scan output, message protocol, layout file, file ownership)
+> are frozen in [`contract.md`](./contract.md); where this spec and the contract
+> differ, the contract wins. This is the detailed UI spec for the code
 > map panel (P2 + P3 in [`../step-map-and-hmi.md`](../step-map-and-hmi.md#implementation-plan)).
 > The script API, trace transport and HMI binding are specified in that doc; this
 > file covers only what the VS Code panel shows and how it behaves.
@@ -93,8 +96,10 @@ Three inputs. The panel derives everything else.
 
 ### 2.1 Scan model (host → panel)
 
-Built by the extension from `gatherScriptTexts()` (see the design doc,
-[Static scan](../step-map-and-hmi.md#static-scan-extension)):
+Built by the extension from the script and its `#include` closure (see the design
+doc, [Static scan](../step-map-and-hmi.md#static-scan-extension)). The full type is
+`ScanModel` in [contract §3](./contract.md#3-static-scan-output); the fields the
+template uses:
 
 ```jsonc
 {
@@ -114,7 +119,9 @@ Built by the extension from `gatherScriptTexts()` (see the design doc,
   must not contain `/`, `[` or `]` (scan warning).
 - `branch` is true when the marker sits in a nested C++ block of its scope (an
   `if`/`else`/`switch` body). Used only by auto layout (§9.3).
-- Steps and scopes are in source order. Multi-file scripts add `file` per step.
+- Steps and scopes are in source order. Every step and scope carries `file`
+  (script-relative).
+- A duplicate name in one scope becomes `name#2` (source order) with a warning.
 
 ### 2.2 Static line range (the rule)
 
@@ -153,13 +160,14 @@ The panel uses:
 
 | Field | Use |
 |---|---|
-| `steps[] {p, l, t0, dt, s}` | the sequence, status, timing; `l` for the stale check |
-| `notRun[]` | dimmed nodes, route stubs |
+| `steps[] {p, f, l, t0, dt, s}` | the sequence (one entry per execution), status, timing; `f`/`l` for the stale check and multi-file mapping |
+| (not-run) | not in the trace: scan steps with no instance → dimmed nodes, route stubs |
 | `checks[] {p, n, v, op, lim, ok, code}` | node rows, details, iteration verdicts |
 | `vals[] {p, k, v}` | node rows, details |
 | `shows[] {p, k, t, w, h}` | which concrete paths have images (viewer subscriptions) |
 | `params[] {id, p, v}` | details: parameters read by this step template |
-| `verdict {code, msg}` | toolbar; initial focus (§5.3) |
+| `verdict {code, msg, src}` | toolbar; initial focus (§5.3); `null` on a crashed run |
+| `trunc`, `crashed` | toolbar warning; crash banner |
 
 Proposed optional addition for parallel scopes: `w` (worker lane, integer) on each
 `steps[]` entry written inside `xi::each_parallel` (§8.7).
@@ -214,7 +222,7 @@ Status precedence wherever several statuses merge into one color: `error` > `ng`
 |---|---|---|
 | ok / ng / ran / error | the instance at focus has that status | dot color (§12) |
 | none | the step ran, but not in the focused iteration (`part[1]` under a slot with one part) | dot `none`, text `此輪無 · slot[2]›part[1]` |
-| not run | template has no instance in this run (`notRun` or simply absent) | dashed border, darker fill, text `本次未執行` |
+| not run | template has no instance in this run (scan − trace) | dashed border, darker fill, text `本次未執行` |
 | selected | `sel` = this template | accent border + 2 px glow |
 | replay current | the playhead's entry is this node's instance at focus | amber border + 3 px glow |
 | replay future | replay is on and the instance at focus is after the playhead, or missing | `filter: grayscale(1) brightness(.5)` (opaque, so route lines do not show through) |
@@ -492,6 +500,10 @@ not know are listed in the warning and skipped on the map, but kept in the time 
 
 ## 11. Webview message protocol
 
+The tables below are the template's subset. The implemented protocol, with the
+additions `select`, `conn`, `reset` (host → panel) and `view` (panel → host), is
+[contract §4](./contract.md#4-webview-message-protocol).
+
 Host → panel:
 
 | `type` | Payload | When |
@@ -624,9 +636,8 @@ Code layout in `template.html` (search for these headers): `1. Inputs`,
 
 ## 17. Changes to the design doc
 
-Two refinements found while building the template; fold them into
-[`../step-map-and-hmi.md`](../step-map-and-hmi.md) (Semantics details) when the design
-is accepted:
+Two refinements found while building the template. Both are folded into
+[`../step-map-and-hmi.md`](../step-map-and-hmi.md) (Semantics details):
 
 1. **Static ranges respect C++ blocks.** The runtime boundary stays "next executed
    marker in the same scope". The static line range (for navigation, decorations and
