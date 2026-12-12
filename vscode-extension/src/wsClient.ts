@@ -116,6 +116,25 @@ export class WsClient extends EventEmitter {
         xi.connect().catch(() => { /* close handler schedules the retry */ });
     }
 
+    // "Reconnect soon" for callers that know the backend is (about to be) back,
+    // e.g. the extension's auto-respawn right after it spawned a new process.
+    // Unlike connect() it never supersedes: if a connection is already OPEN or
+    // its handshake is in flight it does nothing; otherwise it skips the pending
+    // backoff and connects now. The auto-respawn used to call connect() ~2 s
+    // after the drop -- the same moment the close-loop's own retry fires -- so
+    // whenever the loop's attempt opened first (~30 ms earlier) the respawn's
+    // connect() superseded a just-opened connection: the open handler's
+    // open_project/compile_and_load replay and any cmd sent on that open were
+    // rejected ("connection superseded"), or dropped while `connected` read
+    // false (-> 120 s timeout), and the replacement handshake met the
+    // single-client 503 until the old slot freed.
+    kick(): void {
+        if (this.closed) return;
+        const ws = this.xi?.ws;
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+        this.connect();
+    }
+
     // Fire a command with a CALLER-supplied id and surface its reply as a
     // synthetic `{type:'rsp', id, ...}` json event, so the extension's existing
     // id-keyed pending map keeps working unchanged. XiClient owns the on-the-wire

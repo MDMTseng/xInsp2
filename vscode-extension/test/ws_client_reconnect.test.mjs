@@ -339,3 +339,44 @@ test('a malformed URL (constructor throw) keeps the reconnect loop alive; setUrl
         await stopServer(server);
     }
 });
+
+test('kick() never supersedes an open / in-flight connection; it only skips a pending backoff', { timeout: 20000 }, async () => {
+    // The extension's auto-respawn fires ~2 s after the drop -- the same moment
+    // the close-loop's own retry fires. kick() must leave a connection that has
+    // already opened (or is mid-handshake) alone, so its open handler's replay
+    // and the cmds sent on it are not rejected as "connection superseded".
+    const port = await randomPort();
+    const server = await startServer(port);
+    const client = new WsClient({ url: `ws://127.0.0.1:${port}`, reconnectMs: 5000 });
+    client.on('error', () => {});
+    const seq = [];
+    client.on('open', () => seq.push('open'));
+    client.on('close', () => seq.push('close'));
+    try {
+        client.connect();
+        client.kick();                       // handshake in flight: no-op
+        assert.ok(await waitConnected(client, 3000), 'initial connect');
+        const r = waitRsp(client, 11, 2000);
+        client.sendCmd(11, 'hang-free-ping');
+        client.kick();                       // open: no-op, in-flight cmd survives
+        assert.equal((await r).ok, true, 'cmd sent before kick() still answered');
+        await sleep(100);
+        assert.deepEqual(seq, ['open'], 'no close/open cycle from kick()');
+        assert.equal(server.upgrades, 1, 'kick() made no handshake while connected/connecting');
+
+        // Drop: the close-loop now waits reconnectMs (5 s). kick() connects at once.
+        for (const c of server.wss.clients) c.terminate();
+        await sleep(100);
+        assert.deepEqual(seq, ['open', 'close']);
+        const t0 = Date.now();
+        client.kick();
+        assert.ok(await waitConnected(client, 1000), 'kick() skips the pending backoff');
+        assert.ok(Date.now() - t0 < 1000, 'reconnected well before the 5 s backoff');
+        await sleep(100);
+        assert.deepEqual(seq, ['open', 'close', 'open']);
+        assert.equal(server.live, 1, 'exactly one live connection');
+    } finally {
+        client.dispose();
+        await stopServer(server);
+    }
+});
