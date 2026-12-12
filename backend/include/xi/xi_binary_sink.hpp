@@ -28,6 +28,18 @@ inline BinaryOwnedSinkFn& binary_owned_sink() {
     return fn;
 }
 
+// The TARGETED owned-emit sink (xi.emit@3, multi-client WS seats): the same contract
+// as BinaryOwnedSinkFn, delivered only to the listed WS connection ids. Installed once
+// at boot like its siblings; null (headless / test hosts) => the xi_core forwarder
+// falls back to the broadcast owned sink.
+using BinaryOwnedToSinkFn = void (*)(const uint64_t* conns, int nconns,
+                                     const xi_bin_span* spans, int nspans,
+                                     void* owner, void (*release)(void*));
+inline BinaryOwnedToSinkFn& binary_owned_to_sink() {
+    static BinaryOwnedToSinkFn fn = nullptr;
+    return fn;
+}
+
 // The holder is a PLAIN non-atomic static. This is safe ONLY under the boot-once-
 // install discipline: the backend installs the sink once at startup (service_main)
 // before any plugin/worker thread can call through it, and never re-installs it at

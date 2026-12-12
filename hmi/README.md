@@ -118,17 +118,27 @@ cd ../WebTunnelHub
 
 ## Caveats & gotchas (learned during bring-up)
 
-- **Single-client backend.** The backend WS accepts **one** client. `serve.mjs`
-  opens one backend connection **per browser**, so a second tab / a stale tab
-  contends for the slot. When it loses the race the backend replies `503
-  single-client-busy`; `serve.mjs` relays that to the page as a distinct WS close
-  code and the badge shows **"another client is connected"** (not a generic
-  "disconnected") while it keeps retrying — so the operator knows to close the
-  other tab, not to go restart a backend that is running fine (review 10 #6). (A
-  browser connecting **directly** — `?ws=…`, no proxy — can't read the 503 HTTP
-  status, a platform limit, so that path still shows a generic retry.) For
-  multi-viewer (operator wall + an office screen), v1.1 should make the proxy hold
-  **one** upstream and **fan-out/broadcast** to N browsers.
+- **Multi-client backend: the HMI is an observer.** The backend serves up to 16
+  clients at once, one of which holds the **control seat** (VS Code, a driver). The
+  HMI never needs control, so `serve.mjs` dials the backend as `?role=observer` (and
+  the page's `XiClient` does the same for a direct `?ws=…` URL): it receives every
+  event / frame, runs read-only commands, and can sit beside an editor or a second
+  HMI tab without a fight. Writes (set_param, run, commit_group…) from an observer
+  are refused with a clear error; a page that must drive the line opens with
+  `?role=control` (the proxy then dials a normal client and the page claims the seat
+  on `hello`). `serve.mjs` still opens one backend connection **per browser**; only
+  past the 16-connection cap does the backend reply `503 connection-limit`, which
+  `serve.mjs` relays as a distinct WS close code so the badge shows **"backend
+  connection limit reached"** (not a generic "disconnected") while it keeps
+  retrying (review 10 #6).
+  **Seat indicator:** the header shows a chip — **觀察 / Observer** (amber) or **控制 /
+  Control** (green); language follows `?lang=` / the browser. An observer also gets a
+  **取得控制 / Take control** button: it sends `claim_control` (after a confirm dialog
+  when another connection holds the seat, then with `force:true`; a free seat is claimed
+  plainly) and the chip follows the backend's `control_changed` events. While
+  observing, write controls (`xi-slider`, `xi-number`, …) are dimmed and inert with a
+  read-only tooltip. State model: `ui-components/src/seat-model.mjs`. (A browser connecting **directly** can't read the 503
+  HTTP status, a platform limit, so that path shows a generic retry.)
 - **Browser ESM runtime errors are invisible to `node --check`.** A stale
   call-site after a rename (`buildGrid()` → `buildLayout()`) threw a *ReferenceError*
   at module load, so `connect()` never ran and the badge sat on its default

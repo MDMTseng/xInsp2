@@ -85,34 +85,55 @@ test("open then close emits open + a non-busy close (normal disconnect)", async 
   assert.equal(closeInfo.code, 1000);
 });
 
-// --- integration: a real backend rejects the 2nd client ---------------------
+// --- integration: a real backend (multi-client seats) --------------------------
 // Native WebSocket (undici) can't read the 503 status — that's the platform
-// limit the proxy exists to paper over — so here we only assert the shim surfaces
-// the single-client rejection as a settled (rejected) connect, not a hang.
+// limit the proxy exists to paper over — so for the capacity reject we only assert
+// the shim surfaces it as a settled (rejected) connect, not a hang.
 const port = 38000 + Math.floor(Math.random() * 20000);
 
-test("real backend: the 2nd client's connect rejects (single-client enforced)", { skip: skipLiveBackendTest, timeout: 30000 }, async () => {
+test("real backend: 2nd client is an observer, claimControl hands the seat over, the cap rejects", { skip: skipLiveBackendTest, timeout: 60000 }, async () => {
   const child = spawn(backendExe, [`--port=${port}`], { stdio: ["ignore", "ignore", "inherit"] });
-  let a;
+  const url = `ws://127.0.0.1:${port}/`;
+  const opened = [];
+  const until = async (pred, ms = 3000) => { for (let i = 0; i < ms / 20 && !pred(); i++) await sleep(20); return pred(); };
   try {
+    let a;
     for (let i = 0; i < 40 && !a; i++) {
       await sleep(150);
-      try { a = await new XiClient(`ws://127.0.0.1:${port}/`).connect(); } catch { a = null; }
+      try { a = await new XiClient(url).connect(); } catch { a = null; }
     }
     assert.ok(a, "first client connected");
+    opened.push(a);
     assert.equal((await a.ping()).pong, true, "first client is live");
+    assert.ok(await until(() => a.role !== null), "hello tracked");
+    assert.equal(a.role, "control", "first connection takes the control seat");
 
-    // Second client must not hang and must not succeed while A holds the slot.
-    const b = new XiClient(`ws://127.0.0.1:${port}/`);
+    // A 2nd client is ACCEPTED (observer), and ?role=observer is honoured.
+    const b = await new XiClient(url).connect(); opened.push(b);
+    assert.ok(await until(() => b.role !== null));
+    assert.equal(b.role, "observer");
+    const v = await new XiClient(url, { role: "observer" }).connect(); opened.push(v);
+    assert.match(v.url, /\?role=observer$/);
+    assert.equal((await b.ping()).pong, true, "observer can run read-only commands");
+    await assert.rejects(b.claimControl(), /held by connection/, "no force => refused");
+    assert.equal((await a.ping()).pong, true, "first client unaffected");
+
+    // Forced handoff: b controls, a hears about it and its tracked role follows.
+    const r = await b.claimControl(true);
+    assert.equal(r.role, "control");
+    assert.ok(await until(() => a.role === "observer" && b.role === "control"), "roles follow control_changed");
+
+    // The connection cap (16): the 17th connect settles as a rejection, never hangs.
+    while (opened.length < 16) opened.push(await new XiClient(url).connect());
+    const extra = new XiClient(url);
     const settled = await Promise.race([
-      b.connect().then(() => "opened", (e) => `rejected:${e.message}`),
+      extra.connect().then(() => "opened", (e) => `rejected:${e.message}`),
       sleep(5000).then(() => "timeout"),
     ]);
-    assert.ok(settled.startsWith("rejected:"), `2nd connect rejected, got "${settled}"`);
-
-    assert.equal((await a.ping()).pong, true, "first client still live after 2nd was refused");
+    assert.ok(settled.startsWith("rejected:"), `17th connect rejected, got "${settled}"`);
+    assert.equal((await b.ping()).pong, true, "existing clients live after the reject");
   } finally {
-    if (a) a.close();
+    for (const c of opened) c.close();
     if (child.exitCode === null) { child.kill(); await sleep(100); }
   }
 });

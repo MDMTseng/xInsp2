@@ -42,10 +42,11 @@ crash, lost command, or unrecoverable stall). Per-run details land in
 
 ### Single-client server / dev-box note (read this)
 
-The WS server is **single-client by design** (`single-client-busy`, HTTP
-503 to a second connection). On a developer box the **VS Code extension
-auto-grabs the slot on the default port `7823`** the instant any backend
-opens it, which races — and 503s — a fuzz client. If you are running
+The WS server now takes several clients (one control seat + observers, 503
+`connection-limit` past 16), but a fuzz client that connects second is an
+**observer** and its writes are refused. On a developer box the **VS Code extension
+auto-grabs the control seat on the default port `7823`** the instant any backend
+opens it, which leaves a fuzz client an observer. If you are running
 locally with VS Code open, run the smoke on a free port the extension is
 not watching:
 

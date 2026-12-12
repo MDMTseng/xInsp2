@@ -74,7 +74,7 @@ test('plugin ABI numbers match xi_abi.h read independently', () => {
     assert.ok(Number.isInteger(m.plugin_abi.version) && m.plugin_abi.version > 0);
 });
 
-test('ws_protocol.abi matches service_main.cpp, command_count is plausible', () => {
+test('ws_protocol.abi matches service_seat.cpp (send_hello), command_count is plausible', () => {
     const m = buildManifest(ROOT, { gitSha: 'x' });
     assert.equal(m.ws_protocol.abi, parseWsAbi(ROOT));
     assert.ok(Number.isInteger(m.ws_protocol.command_count));
@@ -99,7 +99,7 @@ test('compat-matrix.json pins match the real per-package version sources', () =>
     assert.equal(kc.python_client, parsePyprojectVersion(ROOT),
         'matrix python_client != pyproject.toml');
     assert.equal(kc.plugin_abi, parseAbi(ROOT).version, 'matrix plugin_abi != xi_abi.h');
-    assert.equal(kc.ws_protocol_abi, parseWsAbi(ROOT), 'matrix ws_protocol_abi != service_main.cpp');
+    assert.equal(kc.ws_protocol_abi, parseWsAbi(ROOT), 'matrix ws_protocol_abi != service_seat.cpp');
 });
 
 // README's "Known-compatible set" table is prose, so drift is a WARNING, not a

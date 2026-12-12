@@ -317,6 +317,10 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
         }
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         if (inst) {
+            // Tell the plugin WHICH client is asking ({"$conn":N,...} - service_seat.cpp)
+            // so per-connection state (expose subscriptions) can be keyed by it. Plugin
+            // instances only; the script-declared path below keeps the raw cmd.
+            cmd_str = seat_tag_exchange_(srv, std::move(cmd_str));
             // Item-14 fault surface — the SAME guarded_plugin_call boundary as
             // the script-side exchange (use_exchange_cb) / pack-door surfaces:
             // quarantined → refuse WITHOUT entering plugin code (data plane ⇒

@@ -1107,12 +1107,40 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
+    // Multi-client seats (docs/reference/ws-protocol.md "Seats"): the backend serves
+    // several clients but only ONE holds the control seat; every other connection is a
+    // read-only observer. VS Code is the authoring client, so it takes the seat whenever
+    // it is not already granted one — politely first (a plain claim only succeeds when
+    // the seat is free), and if another client holds it, ask before taking it by force.
+    let myConn = -1;
+    let haveControl = false;
+    const claimControl = () => {
+        sendCmd('claim_control').then((r: any) => {
+            if (r?.ok) { haveControl = true; return; }
+            vscode.window.showWarningMessage(
+                'xInsp2: another client holds control of this backend — this window is read-only until it takes control.',
+                'Take control',
+            ).then((pick) => {
+                if (pick) sendCmd('claim_control', { force: true }).catch(() => {});
+            });
+        }).catch(() => {});
+    };
+
     client.on('json', (msg: any) => {
         if (msg.type === 'event' && msg.name === 'hello') {
             // Classify extension<->backend skew and surface it (versionCompat.ts).
             // Compatible → silence; notice → one output line; incompatible →
             // warning notification + persistent status chip. Never blocks.
             applySkew(classifyHello(msg, extensionVersion));
+            myConn = typeof msg.data?.conn === 'number' ? msg.data.conn : -1;
+            haveControl = msg.data?.role === 'control';
+            if (!haveControl && myConn >= 0) claimControl();   // older backends send no conn/role → nothing to claim
+        } else if (msg.type === 'event' && msg.name === 'control_changed') {
+            const nowControl = msg.data?.controller === myConn;
+            if (haveControl && !nowControl && msg.data?.controller !== 0) {
+                vscode.window.showWarningMessage('xInsp2: another client took control of this backend — this window is now read-only.');
+            }
+            haveControl = nowControl;
         } else if (msg.type === 'event' && msg.name === 'status') {
             // Live status delta — accelerator between the connect snapshots.
             const src = msg.data?.source;

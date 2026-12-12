@@ -227,6 +227,8 @@ inline bool PluginManager::register_plugin_folder_locked_(const std::string& fol
             existing->second.manifest_json = info.manifest_json;
             existing->second.declarations = std::move(info.declarations);
             existing->second.pluginlets    = info.pluginlets;   // doc 37
+            existing->second.readonly_commands = info.readonly_commands;
+            existing->second.conn_events       = info.conn_events;
         }
     } else {
         plugins_[info.name] = std::move(info);

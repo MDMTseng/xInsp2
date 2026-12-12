@@ -77,7 +77,7 @@ namespace xp = xi::proto;
 // Server is passed only by reference / held only by pointer throughout this
 // header, so a forward declaration keeps the heavy xi_ws_server.hpp out of the
 // shared foundation. TUs that call Server methods include <xi/xi_ws_server.hpp>.
-namespace xi { namespace ws { class Server; } }
+namespace xi { namespace ws { class Server; using ConnId = uint64_t; enum class Seat; } }
 
 // PluginManager + LoadedScript are held inside the opaque Engine::EngineImpl (pimpl),
 // so this header only forward-declares them — Engine exposes them via the
@@ -359,7 +359,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err, std::string 
 void push_recent_error(std::string source, std::string message,
                        int64_t cmd_id = 0, int64_t run_id = 0);
 void emit_error_log(xi::ws::Server& srv, const std::string& msg, int64_t run_id = 0);
-void send_hello(xi::ws::Server& srv);
+void send_hello(xi::ws::Server& srv, xi::ws::ConnId conn, xi::ws::Seat seat);   // service_seat.cpp
 
 // ---- status registry -------------------------------------------------------
 void set_status_internal(const std::string& who, const char* text);

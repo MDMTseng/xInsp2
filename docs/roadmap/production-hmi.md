@@ -86,7 +86,15 @@ flowchart LR
 
 - FE autostarts BE headless and supervises it (existing `fe_main.cpp` +
   `--project/--autostart-fps`). On the line there is no dev client, so the **HMI is
-  the single WS client** — fits the existing single-client protocol with no change.
+  the only WS client** — it connects as an **observer** (`?role=observer`, the
+  `hmi/` default) and is happy to sit beside a VS Code window / driver that holds the
+  control seat (multi-client seats, `reference/ws-protocol.md` "Seats"). A page that
+  must drive the line opts in with `?role=control`. CT decision: the HMI **stays an
+  observer by default**. The header shows the seat (觀察 / 控制 via the shared
+  `step-i18n` table) and an observer can **取得控制 / Take control** (`claim_control`,
+  confirm first when another connection holds the seat, then `force:true`); write controls
+  are inert with a tooltip while observing (`ui-components/src/seat-model.mjs`, e2e
+  `ui-components/e2e/hmi-seat.spec.mjs`).
 - The HMI subscribes to the existing streams and renders per `dashboard.json`.
 
 ## What we reuse (already on the wire)

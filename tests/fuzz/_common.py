@@ -176,9 +176,10 @@ class BackendProc:
         return self.proc.poll()
 
 
-def open_ws(timeout: float = 5.0):
+def open_ws(timeout: float = 5.0, path: str = ""):
+    """Open a WS to the backend; `path` (e.g. "/?role=observer") is appended to WS_URL."""
     import websocket
-    return websocket.create_connection(WS_URL, timeout=timeout)
+    return websocket.create_connection(WS_URL.rstrip("/") + path if path else WS_URL, timeout=timeout)
 
 
 def drain_events(client) -> int:

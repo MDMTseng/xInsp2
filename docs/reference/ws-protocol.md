@@ -1,7 +1,9 @@
 # xInsp2 WebSocket Protocol
 
-Single-client WebSocket protocol between the `xinsp-backend.exe` service and
-its clients (VS Code extension, browser, CLI, test harness).
+Multi-client WebSocket protocol between the `xinsp-backend.exe` service and
+its clients (VS Code extension, browser, CLI, test harness). Up to 16 clients
+connect at once; exactly one holds the **control seat**, the rest are read-only
+**observers** (see *Seats* below).
 
 - **Framing**: WebSocket does framing. One message = one WS frame.
 - **Text frames**: UTF-8 JSON objects. Every JSON message has a `type` field.
@@ -193,8 +195,15 @@ Out-of-band notifications that don't fit the above.
 { "type": "event", "name": "state_dropped", "data": { "store": "kv", "old_schema": 1, "new_schema": 2 } }
 { "type": "event", "name": "compile_started", "data": { "path": "..." } }
 { "type": "event", "name": "compile_finished", "data": { "path": "...", "ok": true } }
+{ "type": "event", "name": "hello", "data": { "version": "0.1.0", "commit": "abc123", "abi": 2, "conn": 2, "role": "observer", "controller": 1 } }
+{ "type": "event", "name": "control_changed", "data": { "controller": 2, "previous": 1 } }
 { "type": "event", "name": "health_changed", "data": { "schema": "xi.health/1", "state": "degraded", "since_ms": 1751430000123, "component": { "kind": "instance", "name": "cam0", "health": "degraded", "reason_code": "plugin_fault" }, "ts_ms": 1751430000123 } }
 ```
+
+`hello` is sent to the connecting client only. `control_changed` is broadcast
+whenever the control seat changes hands: `controller` is the new holder's `conn`
+(`0` = the seat is now free because the controller disconnected) and `previous` the
+old one; a demoted controller learns it is now read-only from this event.
 
 (There is no `script_reloaded` event — a reload is observable via
 `compile_started` / `compile_finished` and the `@compile` status entry.)
@@ -352,27 +361,31 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   "args": { "name":"expose", "cmd": { "command":"list_channels" } } }
 ```
 
-- `subscribe` / `unsubscribe` — `{ channels:[...], owner?, session? }` add/remove
-  channel ids from the push set, **ref-counted per `owner`**. A channel is pushed
-  while any owner holds it, so one viewer leaving never cuts another. Give each
-  viewer its own `owner` string and unsubscribe it when the viewer goes away.
+- `subscribe` / `unsubscribe` — `{ channels:[...], owner? }` add/remove channel
+  ids from the push set. Subscriptions are **per connection**: the core stamps
+  every `exchange_instance` that came from a WS client with that connection's id
+  (`"$conn"`, see *Seats*), and `expose` keeps its ref-counts per `(connection,
+  owner)`. A channel is pushed while any `(connection, owner)` holds it, and a
+  frame is sent **only to the connections that subscribed its channel** (targeted
+  `xi.emit@3` send; a script-side subscriber with no connection falls back to a
+  broadcast). Give each viewer on a connection its own `owner` string.
   `unsubscribe` with an `owner` and no `channels` drops every channel that owner
-  holds. A call without an `owner` uses the legacy anonymous owner `""`, which is
-  idempotent and matches the old single-set behaviour. `session` names the client
-  connection (any id the client picks, one per WebSocket). The core is
-  single-client and tells plugins nothing about disconnects. So the first
-  subscribe/unsubscribe from a **new** session drops every owner of an older one,
-  and a viewer that died without unsubscribing can't hold the gate open. Known
-  gap, accepted for core minimization: until the next client subscribes, a dead
-  viewer's ref is still held, so producers keep building frames nobody receives
-  (`xi.steps` costs about 1.2 µs per run instead of 49 ns). The reply
-  is `{ ok, subscribed:[...], owners:{channel:n} }`.
+  holds on this connection. A call without an `owner` uses the anonymous owner
+  `""` of the connection. When a connection closes the core tells `expose`
+  (`{command:"$conn_closed", conn}`, enabled by `"conn_events": true` in its
+  `plugin.json`) and everything that connection owned is dropped at once — a viewer
+  that died without unsubscribing can no longer hold the gate open, and two live
+  clients never disturb each other's subscriptions. (The old `session` argument and
+  its "new session clears the old one" heuristic are gone; a stray `session` is
+  ignored.) The reply is `{ ok, subscribed:[...], owners:{channel:n} }`. An
+  **observer** may subscribe/unsubscribe (expose lists them in `readonly_commands`).
 - `get` (pull latest) — returns `{ found, channel, seq, frame_b64 }`, where
   `frame_b64` is base64 of the **same `XEX1` frame**; decode it with the same
   decoder. `expose` keeps exactly one latest frame per channel (plugin state, not
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
+- `controls` — `{ channel }` → `{ ok, channel, controls:{key:value} }`: the merged per-connection control view the producer receives (`viewport` = union bbox of subscribers' viewports, absent if any subscriber has none; other keys newest-wins). Read-only (observers may call it).
 - `subscribed` — `{ channel? , prefix? }` → `{ ok, gen, channel, subscribed:<bool>, owners:n }` (no
   `channel`: `subscribed` is the list, filtered by `prefix` when given). `gen`
   bumps whenever the subscribed set changes. Lets a producer skip building a pack
@@ -396,7 +409,8 @@ push). Frames still broadcast on the wire; each client filters by the frame's
 ### The `XEX1` binary frame (one record = one atomic frame)
 
 Per run, for **each subscribed channel**, the plugin pushes one self-contained
-binary frame via `emit_binary` (broadcast, ordered by `$seq`). No cross-message
+binary frame via `emit_binary_owned_to` (to the connections subscribed to that
+channel, ordered by `$seq` per connection). No cross-message
 reassembly — a consumer always receives a whole record atomically.
 
 > **Preview wire at THE CUT (v12): `XEX1-v3` is the default.** The default frame
@@ -484,7 +498,7 @@ XINSP2_FIXTURES=protocol/fixtures ./toolbox/build/Release/xex1_fixtures_test --r
 
 ## Commands
 
-The backend implements 48 commands (the `doc_coverage` gate extracts the exact
+The backend implements 49 commands (the `doc_coverage` gate extracts the exact
 set from the `g_cmd_table` dispatch table in `service_main.cpp` and fails if any
 is undocumented — see `docs/testing.md`). The core commands are documented in
 detail below; additional commands are listed at the end of this section.
@@ -976,6 +990,21 @@ Generic passthrough to an instance's `exchange()` method — used by plugin
 UIs that ship their own command vocabulary.
 `args: { "name": "cam0", "cmd": { ... } }` → `data: <whatever the plugin returns>`
 
+The plugin receives `cmd` with `"$conn":<requesting connection id>` stamped in as
+the first key (see *Seats*). An observer seat may send only the commands the plugin
+lists in `plugin.json` `readonly_commands`.
+
+### `claim_control`
+`args: { "force"?: bool }` → `data: { "conn": <your id>, "role": "control", "previous": <id of the previous holder, 0 = was free, == conn = you already held it> }`
+
+Take the control seat (see *Seats*). Succeeds when the seat is free, already
+yours (idempotent), or `force:true` (the current controller is demoted to
+observer — there is never a moment with two controllers). When it succeeds and the
+holder changed, **every** connection receives `event control_changed`. Without
+`force` on a seat held by another connection it fails with `ok:false`,
+`control seat held by connection <n> (pass force:true to take it)`, and nothing
+changes. Allowed for observers (it is how they get promoted).
+
 ### `get_state`
 Orchestrator read: the host-tracked instance state machine.
 `args: { "name": "cam0" }` → `data: { "state": "created"|"active"|"faulted",
@@ -1294,6 +1323,7 @@ stream* — status is one last-value string per component, overwritten in place)
   `host_api->set_status(source, text)` C ABI). The host keys it by the instance
   name (e.g. `cam0`). ABI-additive — older plugins/hosts simply don't use it.
 - The host itself publishes `@compile` — the health of the last `compile_and_load`.
+- `cmd:status` also returns a synthetic `@connections` entry (same `{text, ts_ms, seq}` shape, plus `count` = live WS connections and `controller` = the control-seat holder's `conn`, `0` = free). Computed per call; it is not a retained or pushed status.
   `text == "ok"` after a successful load; a `"degraded: …"` string after a failed
   attempt (compile error, bad DLL, out-of-tree prebuilt). On a mid-run hot-reload
   the failure reply (`ok:false`) only reaches the *calling* client and the line keeps
@@ -1317,23 +1347,80 @@ appears as `last_status` in the crash report if the backend dies.
 ## Connection lifecycle
 
 1. Client connects to `ws://host:PORT/`.
-2. Backend sends a welcome `event` with `name: "hello"` and `data: { "version": "...", "commit": "<git-sha>", "abi": 2 }`. `hello.data.abi` is the v12 stamp (bumped `1`→`2` at THE CUT); a v12 client should read it on connect and **warn loudly on mismatch** — a v11 client and a v12 backend no longer share a data plane.
+2. Backend sends a welcome `event` with `name: "hello"` and `data: { "version": "...", "commit": "<git-sha>", "abi": 2, "conn": <your connection id>, "role": "control"|"observer", "controller": <control-seat holder's id, 0 = free> }`. The `hello` goes to **that connection only**. `hello.data.abi` is the v12 stamp (bumped `1`→`2` at THE CUT); a v12 client should read it on connect and **warn loudly on mismatch** — a v11 client and a v12 backend no longer share a data plane.
 3. Client sends `cmd: version` to double-check, then `cmd: load_project` if it has one.
 4. Client drives `compile_and_load` → `run` cycles.
 5. Either side closes the socket to end the session; backend on `cmd: shutdown` also exits its process.
 
-No heartbeat ping/pong beyond what WebSocket itself provides. Single-client
-v1 does not need session resumption.
+No heartbeat ping/pong beyond what WebSocket itself provides. Sessions are not
+resumable: a reconnect is a new connection with a new id.
 
-### Single-client enforcement
+### Seats
 
-Only one WS client may be connected at a time. While a client is
-connected, the server still calls `accept()` on incoming connections
-(so the OS SYN queue does not fill) but immediately responds with
-`HTTP/1.1 503 Service Unavailable` and `X-Xi-Reason: single-client-busy`,
-then closes the socket. Callers should treat 503 from the upgrade
-endpoint as "another client owns the backend; retry after they
-disconnect" rather than a backend health problem.
+The backend accepts several simultaneous connections (cap **16**). Each gets a
+**connection id** (`conn`, monotonic from 1, never reused while the backend runs)
+and holds one of two seats:
+
+| Seat | Who | May |
+|---|---|---|
+| **control** | exactly one connection: the first one while the seat is free, or whoever `claim_control`s it | every command (today's semantics) |
+| **observer** | every other connection | receives every broadcast (events, logs, push frames) and runs **read-only** commands only |
+
+- **Replies are private.** A command's `rsp` (and its error) goes only to the
+  connection that sent it. Events, `log` lines and plugin push frames are
+  broadcast to every connection (plugins may narrow their frames to chosen
+  connections, e.g. `expose` — see above).
+- **Observer allow-list.** Core commands an observer may run: `ping`, `version`,
+  `claim_control`, `status`, `metrics`, `dispatch_stats`, `image_pool_stats`,
+  `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`,
+  `toolchain_health`, `list_params`, `list_instances`, `list_plugins`,
+  `get_instance_def`, `get_state`, `get_plugin_ui`, `get_dashboard`. Anything else
+  is refused with `ok:false`, e.g. `observer seat: command 'run' requires the
+  control seat (held by another connection — send claim_control, force:true to take
+  it)`. A new command is control-only until it is deliberately added to the list.
+- **`exchange_instance` for observers.** Allowed only for exchange `command`s the
+  plugin declares in `plugin.json` `"readonly_commands": [...]` (commands that
+  change no shared project / instance / inspection state — a command that only
+  edits the caller's own per-connection view state, like expose's `subscribe`,
+  qualifies). Otherwise: `observer seat: exchange_instance '<command>' is not
+  marked readonly by the plugin (plugin.json readonly_commands); requires the
+  control seat`. Script-declared instances declare nothing, so they are
+  control-only.
+- **`?role=observer`.** A client that must never become the controller (an HMI,
+  a wall display) connects to `ws://host:PORT/?role=observer`: it is an observer
+  even when the seat is free.
+- **The seat is not sticky and never auto-promotes.** When the controller
+  disconnects the seat is **free** (everyone is told via `control_changed`
+  with `controller:0`); observers stay observers until one sends `claim_control`.
+  An observer disconnecting changes nothing for anyone.
+- **Plugin view of connections.** The core stamps `"$conn":<id>` as the *first*
+  key of every `exchange_instance` cmd that came from a WS client (a client-supplied
+  `"$conn"` is stripped first, so the plugin sees exactly one whatever its parser's
+  duplicate-key rule; a client also cannot send an exchange command whose name starts
+  with `$conn` — those are host-internal, e.g. `$conn_closed`), and
+  sends a plugin that declares `"conn_events": true` an
+  `exchange({"command":"$conn_closed","conn":<id>})` when that connection closes.
+  A plugin can address connections with `xi.emit@3 emit_binary_owned_to` (see
+  `reference/c-abi.md`). Exchanges with no WS origin (script-side `use().exchange`,
+  headless) carry no `$conn` (= connection 0).
+- **Backpressure is per connection.** Every connection has its own outbound queue
+  and writer thread with the same drop-not-queue policy as before: a client that
+  stops draining is cut off alone once its backlog passes the byte cap (256 MiB) or
+  its socket send stalls (1.5 s) — it never costs another connection a frame.
+- **Dead-man / heartbeat.** The backend's liveness heartbeat (`--heartbeat-file`)
+  is written by the serving loop and does not depend on any client. The
+  per-connection state the backend resets on a departure ("fresh view for the next
+  driver": the `recent_errors` ring) is cleared only when the **control** seat's
+  holder leaves — an observer leaving never trips it.
+
+### Connection limit
+
+At the cap (16), a further connection is accepted by the OS and immediately
+answered `HTTP/1.1 503 Service Unavailable` with `X-Xi-Reason: connection-limit`,
+then closed (the legacy single-client backend used `single-client-busy`; clients
+should treat either as "full, retry when someone leaves"). The server still
+`accept()`s so the OS SYN queue does not fill. Treat the 503 as "no free
+connection slot" rather than a backend health problem.
 
 Node clients on the `ws` package: listening to `unexpected-response` (the
 only way to read the 503 + `X-Xi-Reason`) disables the library's own
@@ -1364,10 +1451,10 @@ flight, otherwise it skips the pending backoff and connects now. Calling
 `connect()` there superseded a connection that had opened ~30 ms earlier,
 rejecting the open handler's project replay and any cmd sent on it.
 
-Prior to FL r7 this case was not handled — a 2nd connection's SYN
-would sit in the kernel queue until Windows timed it out (~21 s),
-which surfaced to the caller as a long stall. The `accept()`-and-
-reject path replaces that with a fast, diagnosable error.
+Prior to FL r7 this case was not handled — a connection past the limit would
+sit in the kernel SYN queue until Windows timed it out (~21 s), which surfaced to
+the caller as a long stall. The `accept()`-and-reject path replaces that with a
+fast, diagnosable error.
 
 ### Additional implemented commands
 

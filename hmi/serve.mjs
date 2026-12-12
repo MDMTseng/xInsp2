@@ -67,17 +67,22 @@ server.on("upgrade", (req, sock, head) => {
   if (!(req.url || "").startsWith("/ws")) { console.log("[ws] not /ws -> destroy"); sock.destroy(); return; }
   wss.handleUpgrade(req, sock, head, (client) => {
     console.log("[ws] browser handshake OK -> dialing backend");
-    const up = new WebSocket(BE_URL);          // one backend conn per browser
+    // The HMI is a viewer: it dials the backend as an OBSERVER (never takes the control
+    // seat, so it can sit beside VS Code / a driver). A page that really must drive
+    // the line asks for it with /ws?role=control — see hmi/README.md.
+    const wantControl = new URL(req.url, "http://x").searchParams.get("role") === "control";
+    const up = new WebSocket(wantControl ? BE_URL : BE_URL + "?role=observer");   // one backend conn per browser
     const queue = [];
     up.on("open", () => { console.log("[ws] backend open"); for (const [d, b] of queue) up.send(d, { binary: b }); queue.length = 0; });
-    // The backend rejects a 2nd connection with `503 single-client-busy`. A browser
+    // The backend rejects a connection past its connection cap with `503 connection-limit`
+    // (legacy single-client backends: `503 single-client-busy`). A browser
     // can't read that HTTP status, so relay it as a distinct WS close code the shim
     // recognises — otherwise the operator sees a generic "disconnected" retry loop
     // when the real cause is "another client owns the backend" (review 10 #6).
     up.on("unexpected-response", (_req, res) => {
-      const busy = res.statusCode === 503 && res.headers["x-xi-reason"] === "single-client-busy";
+      const busy = res.statusCode === 503 && /^(connection-limit|single-client-busy)$/.test(res.headers["x-xi-reason"] || "");
       console.log(`[ws] backend upgrade rejected status=${res.statusCode} reason=${res.headers["x-xi-reason"] || "-"}`);
-      try { client.close(busy ? BUSY_CLOSE_CODE : 1011, busy ? "single-client-busy" : "backend upgrade failed"); } catch {}
+      try { client.close(busy ? BUSY_CLOSE_CODE : 1011, busy ? "connection-limit" : "backend upgrade failed"); } catch {}
       try { up.close(); } catch {}
     });
     client.on("message", (d, isBin) => { up.readyState === 1 ? up.send(d, { binary: isBin }) : queue.push([d, isBin]); });

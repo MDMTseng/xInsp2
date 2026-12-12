@@ -164,6 +164,18 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
 void cmd_ping_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_version_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_shutdown_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+
+// ---- multi-client WS seats (service_seat.cpp) -------------------------------
+void cmd_claim_control_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+// May `conn` run `cmd`? (observer allow-list + plugin readonly_commands); `why` = refusal text.
+bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn, const xp::ParsedCmd& cmd, std::string& why);
+// A connection closed: notify conn_events plugins; tell observers if the control seat freed.
+void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control);
+// Retry queued $conn_closed notices (call once per poll tick; cheap when idle).
+void seat_flush_pending_();
+// Stamp {"$conn":N} (the requesting connection) first into a WS-originated exchange cmd
+// so the plugin knows its caller.
+std::string seat_tag_exchange_(xi::ws::Server& srv, std::string cmd_json);
 void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

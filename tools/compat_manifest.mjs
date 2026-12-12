@@ -15,7 +15,7 @@
 // Sources of truth (each parsed here, never duplicated):
 //   backend version   backend/CMakeLists.txt   set(XINSP2_VERSION "…")
 //   plugin ABI        backend/include/xi/xi_abi.h   XI_ABI_VERSION / XI_ABI_MIN_COMPAT
-//   WS protocol abi   backend/src/service_main.cpp   hello event `"abi":N`
+//   WS protocol abi   backend/src/service_seat.cpp   hello event `"abi":N`
 //   WS command count  backend/src/service_main.cpp   g_cmd_table entries
 //   contract schemas  contract/schemas/*.schema.json
 //   extension version vscode-extension/package.json
@@ -68,9 +68,9 @@ export function parseAbi(root = ROOT) {
 export function parseWsAbi(root = ROOT) {
     // The hello event embeds the WS-protocol version as `"abi":N` in a raw
     // string literal in send_hello(). Distinct from the plugin ABI above.
-    const txt = read(join(root, 'backend', 'src', 'service_main.cpp'));
+    const txt = read(join(root, 'backend', 'src', 'service_seat.cpp'));
     const m = txt.match(/"abi"\s*:\s*(\d+)/);
-    if (!m) throw new Error('WS protocol `"abi":N` not found in service_main.cpp');
+    if (!m) throw new Error('WS protocol `"abi":N` not found in service_seat.cpp');
     return Number(m[1]);
 }
 

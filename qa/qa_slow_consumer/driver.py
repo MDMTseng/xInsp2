@@ -23,10 +23,11 @@ qa/lib/ports.free_port):
        the slow drain and the ratio collapses to ~1 — see the unit test's
        -DXINSP2_WS_SYNC_SEND_DEMO demonstration.)
 
-  PHASE 2 — CLEAN DROP + CONTINUITY
-    A fully-wedged client (stops reading entirely) must be dropped within a
-    bounded time so the single-client slot frees; a second FAST client then
-    connects and receives an in-order stream while the lane keeps serving.
+  PHASE 2 — PER-CONNECTION WEDGE DROP + CONTROLLER CONTINUITY (multi-client seats)
+    A fully-wedged OBSERVER (stops reading entirely) must be dropped within a
+    bounded time (visible as `status` @connections 3 -> 2) while the healthy
+    CONTROLLER on the same channels loses nothing: every frame in order, no gaps,
+    the stream still flowing after the drop.
 
 Run:  python qa/qa_slow_consumer/driver.py   (Windows; backend + plugins built)
 """
@@ -60,7 +61,7 @@ class WsError(Exception):
 
 
 class RawWS:
-    def __init__(self, port: int):
+    def __init__(self, port: int, target: str = "/"):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
         # Socket-level recv timeout so a STARVED handoff / stalled lane surfaces as
         # a clean, diagnosable WsError (see _recv_into_buf) instead of an opaque
@@ -72,7 +73,7 @@ class RawWS:
         self._next_id = 1
         # RFC 6455 handshake (server does not verify the accept key echo).
         req = (
-            "GET / HTTP/1.1\r\n"
+            f"GET {target} HTTP/1.1\r\n"
             "Host: 127.0.0.1\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
@@ -321,76 +322,77 @@ def phase1(fails: list[str]) -> None:
 
 
 def phase2(fails: list[str]) -> None:
+    """Per-connection wedge drop (multi-client seats): a CONTROLLER drains its stream
+    normally while an OBSERVER on the same channels wedges (stops reading). The
+    observer must be dropped within a bounded time (seen through `status`
+    @connections) and the controller must lose NOTHING: every frame, in order, with
+    no gap, before AND after the drop."""
+    import threading
     port = free_port()
     proc = spawn(port)
     try:
-        wedged = wait_connect(port)
-        if not wedged:
-            fails.append("phase2: could not connect wedged client"); return
-        setup_lane(wedged, fps=200)
-        # Read a couple frames to confirm the stream is live, then WEDGE: stop
-        # reading entirely. The writer's ::send fills the socket, SO_SNDTIMEO
-        # fires, and the backend proactively drops us within a bounded time.
-        wedged.next_frame(); wedged.next_frame()
-        t_wedged = time.time()
+        ctl = wait_connect(port)                       # first connection = control seat
+        if not ctl:
+            fails.append("phase2: could not connect controller"); return
+        setup_lane(ctl, fps=200)                        # controller subscribes a,b and starts the lane
+        mon = RawWS(port, "/?role=observer")            # healthy monitor: only asks status
+        obs = RawWS(port, "/?role=observer")            # the one that will wedge
+        obs.call("exchange_instance", {"name": "expose",
+                                       "cmd": {"command": "subscribe", "channels": ["a", "b"]}})
+        obs.next_frame(); obs.next_frame()              # stream is live for it ...
+        def conns() -> int:
+            return int(mon.call("status")["@connections"]["count"])
+        if conns() != 3:
+            fails.append(f"phase2: expected 3 connections, status says {conns()}"); return
 
-        # A second FAST client can only connect once the wedged one is dropped
-        # (single-client server 503s a 2nd connect while the first is alive).
-        fast = None
-        deadline = time.time() + 12.0
-        while time.time() < deadline:
-            try:
-                fast = RawWS(port)
+        # Controller drains continuously on its own thread, recording per-channel seqs.
+        seqs: dict[str, list[int]] = {"a": [], "b": []}
+        stop = threading.Event()
+        def drain():
+            while not stop.is_set():
+                try:
+                    op, payload = ctl.next_frame()
+                except Exception:
+                    return
+                if op == 0x2 and is_xex1(payload):
+                    try:
+                        fr = decode_xex1(payload)
+                    except Exception:
+                        continue
+                    if fr.get("channel") in seqs and isinstance(fr.get("seq"), int):
+                        seqs[fr["channel"]].append(fr["seq"])
+        th = threading.Thread(target=drain, daemon=True); th.start()
+
+        # ... now WEDGE the observer: it never reads again. Its writer's ::send fills,
+        # SO_SNDTIMEO / the byte cap fire, and the backend drops IT (and only it).
+        t_wedged = time.time()
+        drop_secs = None
+        while time.time() - t_wedged < 12.0:
+            if conns() == 2:
+                drop_secs = time.time() - t_wedged
                 break
-            except Exception:
-                time.sleep(0.25)
-        drop_secs = time.time() - t_wedged
-        if not fast:
-            fails.append(f"phase2: wedged client NOT dropped within 12s — "
-                         f"the single-client slot never freed."); return
-        print(f"phase2: wedged client dropped + fast client connected after {drop_secs:.1f}s")
+            time.sleep(0.25)
+        if drop_secs is None:
+            fails.append("phase2: wedged observer NOT dropped within 12s"); stop.set(); return
+        print(f"phase2: wedged observer dropped after {drop_secs:.1f}s "
+              f"(connections 3 -> 2, controller still attached)")
         if drop_secs > 8.0:
             fails.append(f"phase2: drop took {drop_secs:.1f}s (> 8s bound)")
-
-        # Continuity: the fast client must get an in-order live stream while the
-        # lane keeps serving (frames_total advances).
-        fast.call("exchange_instance", {"name": "expose",
-                                        "cmd": {"command": "subscribe", "channels": ["a", "b"]}})
-        f0 = metrics_frames_total(fast)
-        last_seq: dict[str, int] = {}
-        got = 0
-        order_ok = True
-        t_end = time.time() + 1.5
-        while time.time() < t_end and got < 60:
-            try:
-                op, payload = fast.next_frame()
-            except WsError:
-                break
-            if op == 0x2 and is_xex1(payload):
-                try:
-                    fr = decode_xex1(payload)
-                except Exception:
-                    continue
-                ch, seq = fr.get("channel"), fr.get("seq")
-                if ch in ("a", "b") and isinstance(seq, int):
-                    got += 1
-                    prev = last_seq.get(ch)
-                    if prev is not None and seq <= prev:
-                        order_ok = False
-                        fails.append(f"phase2: fast client seq not increasing on "
-                                     f"{ch!r}: {seq} after {prev}")
-                    last_seq[ch] = seq
-        f1 = metrics_frames_total(fast)
-        fast.call("stop")
-        print(f"phase2: fast client got {got} in-order frames; "
-              f"frames_total {f0}->{f1} (lane serving)")
-        if got < 10:
-            fails.append(f"phase2: fast client only got {got} frames (stream not served)")
-        if f1 <= f0:
-            fails.append(f"phase2: lane not advancing for fast client ({f0}->{f1})")
-        if not order_ok:
-            fails.append("phase2: fast client wire order FAIL")
-        fast.close(); wedged.close()
+        n_at_drop = {c: len(v) for c, v in seqs.items()}
+        time.sleep(1.5)                                  # the lane keeps serving the controller
+        stop.set(); th.join(timeout=5)
+        for ch, v in seqs.items():
+            gaps = sum(1 for x, y in zip(v, v[1:]) if y != x + 1)
+            print(f"phase2: controller channel {ch!r}: {len(v)} frames "
+                  f"(+{len(v) - n_at_drop[ch]} after the drop), gaps/disorder={gaps}")
+            if len(v) < 20:
+                fails.append(f"phase2: controller got only {len(v)} frames on {ch!r}")
+            if len(v) - n_at_drop[ch] < 5:
+                fails.append(f"phase2: controller stream stalled after the observer drop on {ch!r}")
+            if gaps:
+                fails.append(f"phase2: controller LOST/reordered frames on {ch!r} ({gaps} gaps)")
+        ctl.call("stop")
+        ctl.close(); mon.close(); obs.close()
     except Exception as e:
         fails.append(f"phase2: exception: {e!r}")
     finally:
@@ -418,8 +420,7 @@ def main() -> int:
     print("VERDICT: PASS: a slow-but-alive WS consumer does NOT pin the ordered lane "
           "(backend frames_total runs free, >=3x the slow drain), frames arrive in strict "
           "per-channel seq order, and a fully-wedged client is dropped within a bounded "
-          "time so a fresh fast client is served an in-order stream while the lane keeps "
-          "computing")
+          "time while the controller keeps an in-order, gap-free stream")
     return 0
 
 

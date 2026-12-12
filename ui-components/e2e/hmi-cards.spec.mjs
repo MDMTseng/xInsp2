@@ -25,7 +25,7 @@ for (const theme of ["light", "dark", "hc"]) test("declared cards and visible su
   const calls = [], errors = [];
   page.on("pageerror", e => errors.push(e.message));
   let socket;
-  await page.routeWebSocket("**/ws", ws => {
+  await page.routeWebSocket("**/ws**", ws => {
     socket = ws;
     ws.onMessage(raw => {
       const { id, name, args } = JSON.parse(raw);
@@ -94,7 +94,7 @@ test("toolbox station publishes the declared count and raw frame", async ({ page
   const backend = await startBackend({ project: join(REPO, "toolbox", "example"), fps: 1 });
   try {
     // The station camera is command-driven. Start it on the same socket once
-    // HMI discovery has subscribed, preserving the backend's single-client rule.
+    // HMI discovery has subscribed, over the page's own connection (which holds the control seat).
     await page.routeWebSocket("**/*", ws => {
       const server = ws.connectToServer();
       let started = false;
@@ -108,7 +108,8 @@ test("toolbox station publishes the declared count and raw frame", async ({ page
         }
       });
     });
-    await page.goto(site.url + "/?ws=ws://127.0.0.1:" + backend.port + "/");
+    // ?role=control: the page injects `cam start` (a write), which an observer HMI may not send.
+    await page.goto(site.url + "/?role=control&ws=ws://127.0.0.1:" + backend.port + "/");
     await expect(page.locator("xi-card-value strong")).toHaveText(/^\d+$/, { timeout: 25000 });
     await expect(page.locator("xi-card-image canvas")).toBeVisible();
   } finally { backend.stop(); }

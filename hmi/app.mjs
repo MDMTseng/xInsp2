@@ -2,14 +2,19 @@
 import { exposeSink, projectCards, appendedCards, CARDS, XiClient,
          isLeaf, isSplit, isTabs, weightsOf, validate,
          getNode, addSibling, setCard, setWeights, removePane,
-         wrapInTabs, addTab, removeTab, renameTab, setActive } from "./lib/xi-components.esm.js";
+         wrapInTabs, addTab, removeTab, renameTab, setActive,
+         SeatModel, xiT, langOf } from "./lib/xi-components.esm.js";
 
 const qs = new URLSearchParams(location.search);
 // Default to a same-origin /ws (served by serve.mjs's proxy) so one HTTP tunnel
 // exposes both the page and the WS. Override with ?ws=ws://host:port/ for a
 // direct backend connection to a separately-started backend).
+// An HMI is a viewer: it connects as an OBSERVER (never takes the backend's control
+// seat, never competes with VS Code / a driver). ?role=control opts back in: the
+// proxy then dials the backend as a normal client and the page claims the seat on hello.
+const WANT_CONTROL = qs.get("role") === "control";
 const WS_URL = qs.get("ws") ||
-  `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+  `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws${WANT_CONTROL ? "?role=control" : ""}`;
 document.documentElement.dataset.theme = qs.get("theme") || "dark";
 const DASH = qs.get("dashboard") || "./dashboard.json";
 
@@ -369,7 +374,9 @@ function syncVisible() {
 document.getElementById("grid").addEventListener("xi-nonlive", e => {
   for (const card of cards) card.excludeRun?.(e.detail);
 });
-const client = new XiClient(WS_URL);
+const client = new XiClient(WS_URL, WANT_CONTROL ? {} : { role: "observer" });
+if (WANT_CONTROL)   // the hello says whether we already got the seat; claim it if not
+  client.onEvent((m) => { if (m.name === "hello" && m.data && m.data.role !== "control") client.claimControl().catch((e) => dlog(`claim_control: ${e.message}`)); });
 let statsTimer = 0, reconnectPending = false;
 
 const stopStatsPoll = () => { if (statsTimer) { clearInterval(statsTimer); statsTimer = 0; } };
@@ -445,6 +452,42 @@ client.onEvent((m) => {
   else if (m.name === "health_changed" && healthSupported) { setHealth(m.data); }
 });
 
+// ---- seat indicator (multi-client backend seats) ----------------------------------
+// The chip shows whether THIS connection is the observer or the controller; an observer
+// gets a "Take control" button (confirming first when another connection holds the
+// seat, then claiming with force). While observing, write controls are inert + titled.
+const seat = new SeatModel();
+const SEAT_LANG = langOf(qs.get("lang") || navigator.language);
+const WRITE_TAGS = new Set(["xi-slider", "xi-number", "xi-toggle", "xi-radio", "xi-dropdown", "xi-text", "xi-button"]);
+function applyWriteTitles(tip) {
+  for (const el of document.querySelectorAll([...WRITE_TAGS].join(","))) {
+    if (tip) { if (el.dataset.seatTitle === undefined) el.dataset.seatTitle = el.title || ""; el.title = tip; }
+    else if (el.dataset.seatTitle !== undefined) { el.title = el.dataset.seatTitle; delete el.dataset.seatTitle; }
+  }
+}
+function renderSeat() {
+  const v = seat.view(SEAT_LANG);
+  const chip = document.getElementById("seat"), btn = document.getElementById("seat-take");
+  document.documentElement.dataset.seat = v.visible ? v.kind : "";
+  if (chip) { chip.hidden = !v.visible; chip.textContent = v.label; chip.title = v.tooltip; chip.dataset.kind = v.kind; }
+  if (btn) { btn.hidden = !v.button; btn.textContent = v.buttonText; }
+  applyWriteTitles(seat.readOnly ? v.tooltip : "");
+}
+// Cards mount after the seat is known (and on tab switches): keep their titles current.
+new MutationObserver(() => { if (seat.readOnly) renderSeat(); }).observe(document.getElementById("grid"), { childList: true, subtree: true });
+// A write control must not fire while observing (the backend would refuse it anyway).
+for (const type of ["click", "input", "change", "pointerdown", "keydown"])
+  document.addEventListener(type, (e) => {
+    if (seat.readOnly && e.composedPath().some((n) => n.localName && WRITE_TAGS.has(n.localName))) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+document.getElementById("seat-take")?.addEventListener("click", async () => {
+  const v = seat.view(SEAT_LANG);
+  if (v.confirm && !confirm(v.confirm)) return;
+  try { await client.claimControl(seat.heldByOther); }
+  catch (e) { dlog(`claim_control: ${e.message}`); }       // the control_changed event updates the chip
+});
+client.onEvent((m) => { if (m.type === "event" && seat.onEvent(m)) renderSeat(); });
+
 client.onOpen(() => { dlog("WS OPEN ✓"); setConn("● live", "#1e6a3a"); requestDashboard(); requestHealth(); });
 client.onClose((info) => {
   ready = false;
@@ -455,12 +498,13 @@ client.onClose((info) => {
   // Health is per-connection; drop the pill + re-pull on reconnect (a stale
   // "running" from a dead backend would mislead).
   resetHealth();
+  seat.reset(); renderSeat();
   if (info.busy) {
-    // Single-client reject: the backend is up and healthy but owned by another
-    // client (ws-protocol.md "Single-client enforcement"). Say so instead of a
-    // generic "disconnected" — and keep retrying, since it clears when they leave.
-    dlog(`WS CLOSE — another client owns the backend (single-client-busy; code=${info.code ?? "-"})`);
-    setConn("● another client is connected", "#7a4a1e");
+    // Connection-limit reject: the backend is up and healthy but out of connection
+    // slots (ws-protocol.md "Seats"). Say so instead of a generic "disconnected" —
+    // and keep retrying, since it clears when someone leaves.
+    dlog(`WS CLOSE — backend has no free connection slot (connection-limit; code=${info.code ?? "-"})`);
+    setConn("● backend connection limit reached", "#7a4a1e");
   } else {
     dlog(`WS CLOSE code=${info.code ?? "-"} reason=${info.reason || "-"}`);
     setConn("● disconnected", "#6a1e1e");

@@ -111,6 +111,10 @@ The frontend reads that declaration and auto-mounts `live_view.ui.ts` bound to t
 plugin's channel. The author touches **no** channel string, subscription probe, or
 viewport message — the fiddly protocol is internal to the pluginlet.
 
+> **Multi-client:** with several viewers on one channel expose hands the producer the
+> **union bounding box** of all subscribers' viewports (full frame if any subscriber has
+> none); other control keys are newest-wins. See `toolbox/expose/README.md`.
+
 ### Delivery: header for native, its "header-equivalent" for UI
 
 Each half has the same header-vs-loaded axis the native tier had, and the clean

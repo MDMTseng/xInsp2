@@ -1,4 +1,7 @@
-// Every viewer on a socket must share the session or expose evicts its peers.
+// A per-socket session id that every viewer on the socket shares. Multi-client backends
+// key expose subscriptions by the connection itself ($conn, stamped by the core) and
+// ignore `session`; it is still sent so a PRE-seat backend (where expose evicted the
+// owners of an older session) keeps treating all viewers on this socket as one session.
 const sessions = new WeakMap();
 export const sessionOf = (c) => {
   const ws = c && c.ws;

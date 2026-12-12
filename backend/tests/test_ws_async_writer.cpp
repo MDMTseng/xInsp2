@@ -142,8 +142,8 @@ int main() {
     xi::ws::Server srv;
     std::atomic<bool> opened{false};
     std::atomic<int>  closes{0};
-    srv.on_open  = [&] { opened.store(true, std::memory_order_release); };
-    srv.on_close = [&] { closes.fetch_add(1, std::memory_order_relaxed); };
+    srv.on_open  = [&](xi::ws::ConnId, xi::ws::Seat) { opened.store(true, std::memory_order_release); };
+    srv.on_close = [&](xi::ws::ConnId, xi::ws::Seat) { closes.fetch_add(1, std::memory_order_relaxed); };
 
     CHECK(srv.start(0));   // ephemeral port — unique to this process (see teardown-race note)
     const int port = srv.local_port();
@@ -268,12 +268,14 @@ int main() {
     CLOSESOCK(fastc);
 
     // ------------------------------------------------------------------
-    // Phase 3: CONNECTION-EPOCH GUARD. A frame the writer has already POPPED
-    // (for client A) must NOT be sent to a newly-accepted client B if A is
-    // closed and B accepted in the pop→send window. tx_mu_ alone does not bind
-    // the popped frame to A's fd (the writer fresh-loads client_ after the
-    // handoff); the connection-epoch tag is what drops it. We force exactly that
-    // interleave deterministically via the on_writer_after_pop_ test seam.
+    // Phase 3: NO FRAME CROSSES CONNECTIONS. A frame a connection's writer has
+    // already POPPED (for client A) must NOT be sent to a newly-accepted client B if
+    // A is closed and B accepted in the pop→send window. Each connection owns its
+    // queue, its writer thread and its fd, and close joins A's writer before the fd
+    // is closed, so the popped frame can only ever target A's (shut-down) socket.
+    // We force exactly that interleave deterministically via the on_writer_after_pop_
+    // test seam (which parks A's writer; close_conn_ therefore waits for it, so the
+    // test releases it shortly after closing A).
     // ------------------------------------------------------------------
     {
         // Wait for the phase-2 client's close to settle.
@@ -307,11 +309,13 @@ int main() {
             while (!in_pop_window.load() && std::chrono::steady_clock::now() < d2)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        CHECK(in_pop_window.load());   // writer holds F, parked before tx_mu_
+        CHECK(in_pop_window.load());   // A's writer holds F, parked before the send
 
-        // Swap A -> B while the writer is parked. Close A (poll runs close_client,
-        // client_ -> INVALID), then accept B (poll bumps conn_epoch_, publishes B).
+        // Swap A -> B while the writer is parked. Close A (poll runs close_conn_,
+        // which waits on the parked writer), release the writer, then accept B.
         CLOSESOCK(A);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        resume_writer.store(true, std::memory_order_release);
         {
             auto d3 = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
             while (srv.has_client() && std::chrono::steady_clock::now() < d3)
@@ -338,20 +342,15 @@ int main() {
             }
         });
 
-        // Release the writer: it now sees client_ == B (valid fd) but F.epoch !=
-        // conn_epoch_ (B's), so it MUST drop F rather than send it to B.
-        resume_writer.store(true, std::memory_order_release);
-
-        // Then enqueue a fresh frame G (marker 0x60) for B — its epoch matches, so
-        // B must receive it. This confirms the guard drops only the superseded
-        // frame, not a legitimate same-connection one.
+        // Enqueue a fresh frame G (marker 0x60) for B — it must receive it. This
+        // confirms only the superseded A-frame was dropped, not a legitimate B one.
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::vector<uint8_t> G(2048, 0x60);
         CHECK(srv.send_binary(G.data(), G.size()));
         b_reader.join();
 
         srv.on_writer_after_pop_ = nullptr;
-        std::fprintf(stderr, "  phase3(epoch): saw_F(crossed)=%d saw_G(same-conn)=%d\n",
+        std::fprintf(stderr, "  phase3(no-cross): saw_F(crossed)=%d saw_G(same-conn)=%d\n",
             (int)saw_F.load(), (int)saw_G.load());
         CHECK(!saw_F.load());   // the popped A-frame did NOT cross onto B
         CHECK(saw_G.load());    // a legitimate B-frame is still delivered

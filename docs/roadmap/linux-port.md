@@ -169,7 +169,9 @@ next round has a record:
   the only pack-*/multi-plugin driver still nt-only). The other 15 pack-* drivers
   pass — global plugins load fine — but qa_slow_consumer's phase 2 fails: a wedged
   client (slow/0-drain reader) is NOT dropped within its 12 s budget, so the
-  single-client slot never frees. `xi_ws_server.hpp` drops a wedged peer via the
+  connection slot never frees *(since multi-client seats the driver's "slot frees"
+  signal is gone — a 2nd client now connects immediately; phase 2 needs to watch the
+  wedged socket itself get closed instead)*. `xi_ws_server.hpp` drops a wedged peer via the
   `kOutboundHardCapBytes` outbound byte budget + `SO_SNDTIMEO`; but as the header's
   own comment notes, a **large SNDBUF widens the wedge-detection window** (the
   kernel silently absorbs the backlog before `::send` blocks), and the 2026-07

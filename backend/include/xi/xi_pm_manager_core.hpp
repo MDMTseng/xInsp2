@@ -370,6 +370,8 @@ private:
         // is the scan-path twin of this reload-path source of truth).
         pi.is_lib        = json_flag_true(mc, "lib");
         pi.autoload      = json_flag_true(mc, "autoload");
+        pi.readonly_commands = parse_string_list(mc, "readonly_commands");
+        pi.conn_events       = json_flag_true(mc, "conn_events");
         // item 14: per-plugin post-fault policy DEFAULT (an instance.json
         // "on_fault" overrides it). Unknown/absent → Reuse (today's behavior).
         pi.default_on_fault = parse_on_fault(extract_string(mc, "on_fault").value_or(""),

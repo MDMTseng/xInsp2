@@ -8,7 +8,9 @@
 //     (host->compress_image — encoded once globally) and PUSHES the whole record
 //     as ONE atomic binary frame (host->emit_binary). No subscriber → no encode,
 //     no push (subscription gating, tracked here in the plugin per the dumb-pipe
-//     core: emit_binary is broadcast, the client filters by channel).
+//     core). Subscriptions are PER CONNECTION: the host stamps every WS exchange with
+//     "$conn" and sends "$conn_closed" when a client leaves, so a frame goes only to
+//     the connections watching its channel (xi.emit@3 emit_binary_owned_to).
 //
 // FRAME FORMAT (plugin -> WS; clients + webui mirror this):
 //   [0..3] magic 'XEX1' | [4..] a minimal msgpack map:
@@ -156,9 +158,11 @@ public:
         // lets the broadcast run OUTSIDE the lock while eviction stays safe.
         auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(frame));
         long long seen = 0; bool subscribed;
+        Targets targets;
         {
             std::lock_guard<std::mutex> lk(mu_);
             subscribed = subscribed_.count(channel) != 0;
+            if (subscribed) targets = targets_locked_(channel);
             if (subscribed || !is_show_channel(channel)) {   // show frames: only while watched
                 Channel& ch = store_channel_(channel);
                 ch.seq         = seq;
@@ -170,7 +174,7 @@ public:
         // the encoded frame instead of a copy — the host sends straight from these
         // bytes and drops its share after. The store above holds its own share for
         // pull, so both survive. (Falls back to a copy on a host without xi.emit@2.)
-        if (subscribed) emit_binary_owned(shared);
+        if (subscribed) emit_to_(targets, shared);
 
         out.str("channel", channel).i64("seen", (int64_t)seen);
     }
@@ -199,18 +203,24 @@ public:
 
         long long seen = 0; bool subscribed;
         std::map<std::string, std::string> controls;
+        Targets targets;
+        std::shared_ptr<const std::vector<uint8_t>> stored;   // the one retained copy, shared with the send
         {
             std::lock_guard<std::mutex> lk(mu_);
             subscribed = subscribed_.count(channel) != 0;
-            if (subscribed) { auto v = controls_.find(channel); if (v != controls_.end()) controls = v->second; }
+            if (subscribed) {
+                controls = merged_controls_locked_(channel);
+                targets  = targets_locked_(channel);
+            }
             if (has_frame && (subscribed || !is_show_channel(channel))) {
                 Channel& ch = store_channel_(channel);
                 ch.frame_bytes = std::make_shared<const std::vector<uint8_t>>(
                     (const uint8_t*)fp, (const uint8_t*)fp + fn);
                 seen = ++ch.seen;
+                stored = ch.frame_bytes;
             }
         }
-        if (has_frame && subscribed) emit_binary(fp, (int)fn);   // byte-blind broadcast
+        if (has_frame && subscribed && stored) emit_to_(targets, stored);   // byte-blind, to the watchers
 
         xi_pack_builder b = pk->builder_new();
         pk->builder_add_i64(b, "subscribed", subscribed ? 1 : 0);
@@ -235,47 +245,44 @@ public:
         const std::string c = p["command"].as_string();
         std::lock_guard<std::mutex> lk(mu_);
 
-        // Subscriptions are REF-COUNTED by owner (one viewer = one owner key):
-        //   {command:"subscribe"|"unsubscribe", channels:[...], owner?, session?}
-        //   {command:"unsubscribe", owner, session?}   (no channels) -> every
-        //                                               channel that owner holds
-        // A channel is subscribed while ANY owner holds it, so one viewer leaving
-        // never cuts another. Owner-less calls are the legacy anonymous owner ""
-        // (idempotent, exactly the old single-set behaviour for old clients).
-        // `session` names the client CONNECTION the owner lives on (any string the
-        // client picks per connection). The core is single-client and tells
-        // plugins nothing about disconnects, so the first subscribe/unsubscribe
-        // from a NEW session drops every owner of an older session: that
-        // connection is gone, and a viewer that died without unsubscribing must
-        // not hold the gate open for the next client. (Anonymous / session-less
-        // owners are untouched.) Reply: {ok, subscribed:[channels], owners:{ch:n}}.
+        // Subscriptions are REF-COUNTED by (connection, owner) (one viewer = one owner
+        // key on one WS connection):
+        //   {command:"subscribe"|"unsubscribe", channels:[...], owner?}
+        //   {command:"unsubscribe", owner}   (no channels) -> every channel that owner
+        //                                      holds on THIS connection
+        // The host stamps every exchange that came from a WS client with "$conn" (the
+        // connection id; absent = a script-side / headless caller, the anonymous conn 0)
+        // and sends {command:"$conn_closed", conn} when a client goes away, so a viewer
+        // that dies without unsubscribing can never hold the gate open: its connection
+        // closing drops every subscription it owned (no "new session clears old"
+        // heuristic any more — two live clients are independent). A channel is subscribed
+        // while ANY (conn, owner) holds it, so one viewer leaving never cuts another;
+        // frames are pushed only to the connections that hold the channel.
+        // Reply: {ok, subscribed:[channels], owners:{ch:n}}.
         if (c == "subscribe" || c == "unsubscribe") {
             const bool sub = (c == "subscribe");
-            const std::string owner   = p["owner"].as_string();
-            const std::string session = p["session"].as_string();
-            if (!session.empty() && session != session_) {
-                for (auto it = owners_.begin(); it != owners_.end(); ) {
-                    for (auto o = it->second.begin(); o != it->second.end(); )
-                        o = (!o->second.empty() && o->second != session) ? it->second.erase(o) : std::next(o);
-                    it = it->second.empty() ? (unsub_channel_(it->first), owners_.erase(it)) : std::next(it);
-                }
-                session_ = session;
-            }
+            const std::string owner = p["owner"].as_string();
+            const Owner me{conn_of_(p), owner};
             auto drop = [&](const std::string& name) {
                 auto it = owners_.find(name);
-                if (it == owners_.end() || !it->second.erase(owner)) return;
+                if (it == owners_.end() || !it->second.erase(me)) return;
+                // This connection no longer watches the channel -> its control state goes too.
+                bool conn_still_owns = false;
+                for (auto& o : it->second) conn_still_owns = conn_still_owns || o.first == me.first;
+                if (!conn_still_owns)
+                    if (auto cit = controls_.find(name); cit != controls_.end()) cit->second.erase(me.first);
                 if (it->second.empty()) { unsub_channel_(name); owners_.erase(it); }
             };
             if (!sub && !owner.empty() && !p["channels"].is_array()) {
                 std::vector<std::string> held;
-                for (auto& [name, os] : owners_) if (os.count(owner)) held.push_back(name);
+                for (auto& [name, os] : owners_) if (os.count(me)) held.push_back(name);
                 for (auto& name : held) drop(name);
             }
             p["channels"].for_each([&](const char*, const xi::Json& v) {
                 const std::string name = v.as_string();
                 if (name.empty()) return;
                 if (sub) {
-                    owners_[name][owner] = session;
+                    owners_[name].insert(me);
                     if (subscribed_.insert(name).second) bump_gen_();
                 } else {
                     drop(name);
@@ -290,6 +297,21 @@ public:
             }
             return xi::Json::object().set("ok", true).set("subscribed", arr)
                 .set("owners", refs).dump();
+        }
+        // A WS connection closed (host notice, plugin.json "conn_events"): drop everything
+        // it owned — its subscriptions (a channel that loses its last owner unsubscribes
+        // and bumps the gate) and its control state. {command:"$conn_closed", conn}.
+        if (c == "$conn_closed") {
+            const uint64_t conn = (uint64_t)p["conn"].as_double(0);
+            int dropped = 0;
+            for (auto it = owners_.begin(); it != owners_.end(); ) {
+                for (auto o = it->second.begin(); o != it->second.end(); )
+                    if (o->first == conn) { o = it->second.erase(o); ++dropped; } else ++o;
+                if (it->second.empty()) { unsub_channel_(it->first); it = owners_.erase(it); }
+                else ++it;
+            }
+            for (auto& [ch, per_conn] : controls_) per_conn.erase(conn);
+            return xi::Json::object().set("ok", true).set("dropped", dropped).dump();
         }
         // GENERIC upstream control relay (doc 37): a UI widget reports some control
         // state for a channel; we store the latest per (channel, key) and hand it
@@ -326,7 +348,9 @@ public:
                         .set("reason", "missing key").dump();
             }
             if (subscribed_.count(channel)) {
-                controls_[channel][key] = value;
+                // Per connection: two viewers of one channel each keep their own control
+                // (e.g. their own viewport); the producer is handed the newest per key.
+                controls_[channel][conn_of_(p)][key] = {++ctl_stamp_, value};
                 return xi::Json::object().set("ok", true).set("channel", channel)
                     .set("key", key).set("value", value).dump();
             }
@@ -428,9 +452,20 @@ public:
                                  : build_v1_from_pack_(in, channel, (uint64_t)seq);
             }
             pk->release(h);
-            emit_binary(frame);
+            emit_to_(targets_locked_(channel),
+                     std::make_shared<const std::vector<uint8_t>>(std::move(frame)));
             return xi::Json::object().set("ok", true).set("channel", channel)
                 .set("pushed", true).dump();
+        }
+        // What the producer would be handed for `channel` right now (the merged control
+        // view, see merged_controls_locked_) — read-only, for diagnostics / tests.
+        //   {command:"controls", channel} -> {ok, channel, controls:{key:value}}
+        if (c == "controls") {
+            const std::string channel = p["channel"].as_string("default");
+            auto o = xi::Json::object();
+            for (auto& [k, v] : merged_controls_locked_(channel)) o.set(k.c_str(), v);
+            return xi::Json::object().set("ok", true).set("channel", channel)
+                .set("controls", o).dump();
         }
         if (c == "list_channels") {
             auto chans = xi::Json::object();
@@ -736,10 +771,34 @@ private:
     int64_t                         gate_handouts_ = 0;   // "gate" replies
     void     bump_gen_() { if (gate_) gate_->gen.fetch_add(1, std::memory_order_release); }
     uint64_t gen_() const { return gate_ ? gate_->gen.load(std::memory_order_acquire) : 0; }
-    // channel -> {owner -> session}: the ref-count behind subscribed_ (see the
-    // subscribe exchange). Owner "" = legacy anonymous subscriber.
-    std::map<std::string, std::map<std::string, std::string>> owners_;
-    std::string                     session_;       // newest client connection seen
+    // channel -> {(conn, owner)}: the ref-count behind subscribed_ (see the subscribe
+    // exchange). conn 0 = a caller with no WS connection (script-side / headless);
+    // owner "" = anonymous viewer on that connection.
+    using Owner = std::pair<uint64_t, std::string>;
+    std::map<std::string, std::set<Owner>> owners_;
+    // The connection that sent an exchange: the host-stamped "$conn" (0 when absent).
+    static uint64_t conn_of_(const xi::Json& p) { return (uint64_t)p["$conn"].as_double(0); }
+
+    // Who a frame for `channel` goes to (caller holds mu_): the connections that
+    // subscribed it. `broadcast` when some owner has no connection (a script-side
+    // subscriber — it cannot be addressed, so send to all and let the client filter,
+    // exactly the pre-seat behaviour).
+    struct Targets { std::vector<uint64_t> conns; bool broadcast = false; };
+    Targets targets_locked_(const std::string& channel) const {
+        Targets t;
+        auto it = owners_.find(channel);
+        if (it == owners_.end()) return t;
+        for (auto& o : it->second) {
+            if (o.first == 0) { t.broadcast = true; continue; }
+            if (t.conns.empty() || t.conns.back() != o.first)   // set is ordered by conn
+                t.conns.push_back(o.first);
+        }
+        return t;
+    }
+    void emit_to_(const Targets& t, std::shared_ptr<const std::vector<uint8_t>> frame) const {
+        if (t.broadcast)            emit_binary_owned(std::move(frame));
+        else if (!t.conns.empty())  emit_binary_owned_to(std::move(frame), t.conns);
+    }
     // A channel lost its last owner: leave the subscribed set, drop its controls,
     // and EVICT a show channel's retained frame (D6: nobody watches that step).
     void unsub_channel_(const std::string& name) {
@@ -757,7 +816,59 @@ private:
     // breaking doc 37's additive invariant. Now `viewport` is just one key like
     // any other, so a new plet needs NO change here (see additive invariant).
     // Bounded by subscribed_ (stored only while subscribed; erased on unsubscribe).
-    std::map<std::string, std::map<std::string, std::string>> controls_;
+    // Stored PER CONNECTION (a viewer's viewport is its own), each value stamped so the
+    // probe reply can hand the producer the newest across connections (merged_controls_locked_).
+    struct Ctl { uint64_t stamp = 0; std::string value; };
+    std::map<std::string, std::map<uint64_t, std::map<std::string, Ctl>>> controls_;
+    uint64_t ctl_stamp_ = 0;
+    // The channel's controls as the PRODUCER sees them (caller holds mu_). Two viewers
+    // can disagree, so the merge is explicit:
+    //  * "viewport" ("x,y,w,h"): the UNION BOUNDING BOX of every subscribing connection's
+    //    viewport — the producer must ship enough pixels for all of them. If ANY
+    //    subscriber has no (valid, w/h > 0) viewport — it wants the full frame, or it is
+    //    an addressless script-side subscriber that gets a broadcast — the key is
+    //    omitted (full frame). A frame is one buffer sent to all subscribers, so each
+    //    viewer crops client-side from the union.
+    //  * every other key: the most recently set value across the live connections
+    //    (byte-blind: expose does not know what the key means).
+    std::map<std::string, std::string> merged_controls_locked_(const std::string& channel) const {
+        std::map<std::string, std::string> out;
+        auto it = controls_.find(channel);
+        if (it != controls_.end()) {
+            std::map<std::string, uint64_t> newest;
+            for (auto& [conn, kv] : it->second)
+                for (auto& [k, c] : kv)
+                    if (k != "viewport" && c.stamp > newest[k]) { newest[k] = c.stamp; out[k] = c.value; }
+        }
+        // viewport union over the channel's subscribing connections
+        auto ow = owners_.find(channel);
+        if (ow == owners_.end() || ow->second.empty()) return out;
+        long x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool all = true, first = true;
+        uint64_t prev_conn = ~0ull;
+        for (auto& o : ow->second) {
+            if (o.first == prev_conn) continue;            // set is ordered by conn
+            prev_conn = o.first;
+            long x, y, w, h; bool ok = false;
+            if (it != controls_.end()) {
+                auto c = it->second.find(o.first);
+                if (c != it->second.end()) {
+                    auto v = c->second.find("viewport");
+                    ok = v != c->second.end() &&
+                         std::sscanf(v->second.value.c_str(), "%ld,%ld,%ld,%ld", &x, &y, &w, &h) == 4 &&
+                         w > 0 && h > 0;
+                }
+            }
+            if (!ok) { all = false; break; }
+            if (first) { x0 = x; y0 = y; x1 = x + w; y1 = y + h; first = false; }
+            else { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x + w); y1 = std::max(y1, y + h); }
+        }
+        if (all && !first) {
+            char csv[96];
+            std::snprintf(csv, sizeof(csv), "%ld,%ld,%ld,%ld", x0, y0, x1 - x0, y1 - y0);
+            out["viewport"] = csv;
+        }
+        return out;
+    }
     bool                            wire_v3_ = true;    // v12 default: XEX1-v3 (v1 opt-out for one release)
 
     // --- xi.ui.sink@1 provider (spec 31): the egress -> transport ingestion ---

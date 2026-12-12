@@ -30,21 +30,57 @@ and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
   and record_save's on-disk `.xex1` file are BYTE-IDENTICAL for the same pack
   (the memory ≈ wire ≈ disk surface).
 
-## Subscriptions: ref-counted per owner
+## Subscriptions: per connection, ref-counted per owner
 
-`{command:"subscribe"|"unsubscribe", channels:[...], owner?, session?}`. A channel
-is subscribed while **any** owner holds it. Each viewer passes its own `owner` and
-unsubscribes it when it goes away; another viewer's subscription is untouched.
-`unsubscribe {owner}` without `channels` releases everything that owner holds. A
-call with no `owner` is the legacy anonymous owner `""` (idempotent, the old
-behaviour). `session` is the client's per-connection id. The core is
-single-client and gives plugins no disconnect signal, so the first call from a
-new session drops every owner of older sessions. That way a viewer that died
-without unsubscribing doesn't keep the gate open for the next client. Known
-gap: with no next client, the dead viewer's ref stays held until one connects
-(for `xi.steps`, about 1.2 µs per run instead of 49 ns). That is accepted rather
-than adding a core disconnect signal. The reply
-is `{ok, subscribed:[...], owners:{channel:n}}`.
+`{command:"subscribe"|"unsubscribe", channels:[...], owner?}`. The core stamps every
+exchange that came from a WS client with `"$conn":<connection id>` (first key of the
+cmd) and expose keeps its ref-counts per `(connection, owner)`. A channel is
+subscribed while **any** `(connection, owner)` holds it. Each viewer passes its own
+`owner` and unsubscribes it when it goes away; another viewer's subscription — on the
+same or another connection — is untouched. `unsubscribe {owner}` without `channels`
+releases everything that owner holds **on this connection**. A call with no `owner`
+is the connection's anonymous owner `""`. The reply is
+`{ok, subscribed:[...], owners:{channel:n}}`.
+
+**Frames go only to the subscribers.** For a subscribed channel expose collects the
+connections that hold it and sends the frame with `emit_binary_owned_to` (`xi.emit@3`)
+— one shared buffer, no per-recipient copy. A subscriber with no connection (a
+script-side `xi::use("expose").exchange({subscribe})` carries no `$conn`, i.e.
+connection 0) cannot be addressed, so such a channel falls back to the broadcast
+`emit_binary_owned` and clients filter by channel, exactly as before multi-client
+seats.
+
+**Disconnects clean up by themselves.** `plugin.json` sets `"conn_events": true`, so
+when a WS connection closes the host calls `exchange({command:"$conn_closed", conn})`
+and expose drops everything that connection owned — subscriptions (a channel that
+loses its last owner unsubscribes and bumps the gate generation, so producers stop
+building frames nobody watches) and its control state. The old heuristic ("the first
+subscribe from a new `session` drops every owner of an older one") is gone; a stray
+`session` argument is ignored. A dead viewer's ref is released the moment its
+connection drops, not when the next client shows up.
+
+**Observer seats.** `plugin.json` lists `subscribe`, `unsubscribe`, `control`,
+`viewport`, `subscribed`, `list_channels`, `get`, `get_latest`, `gate`, `gate_stats` in
+`readonly_commands`: an HMI connected as an observer may watch channels and send its
+own viewport. `clear` and `publish_diag` stay control-only.
+
+## Upstream controls (`control` / `viewport`) are per connection
+
+`{command:"control", channel, key, value}` (and the `viewport` sugar) are stored
+**per connection** (only while the channel is subscribed). What the producer's
+`xi.ui.sink` probe reply carries is defined explicitly (and readable with
+`{command:"controls", channel}`):
+
+- **`viewport`** = the **union bounding box** of every subscribing connection's
+  viewport (`x,y,w,h`). If **any** subscriber has no valid viewport (wants the full
+  frame, or is an addressless script-side subscriber), the key is **omitted** and the
+  producer ships the full frame. A frame is one buffer sent to all subscribers, so it
+  must cover everyone; each viewer crops client-side.
+- **every other key**: the most recently set value across the live connections
+  (expose is byte-blind to what the key means).
+
+A connection's controls disappear when it unsubscribes the channel or disconnects, so
+the union shrinks (or the full frame returns) as viewers leave.
 
 ## Subscription query (`subscribed`) and the gate word (`gate`)
 

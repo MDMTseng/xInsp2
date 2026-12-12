@@ -172,7 +172,7 @@ static void test_rapid_respawn() {
     for (int i = 0; i < CYCLES; ++i) {
         xi::ws::Server srv;
         std::atomic<long> opens{0};
-        srv.on_open = [&] { opens.fetch_add(1, std::memory_order_relaxed); };
+        srv.on_open = [&](xi::ws::ConnId, xi::ws::Seat) { opens.fetch_add(1, std::memory_order_relaxed); };
 
         // The property under test: rebinding the same fixed port right after the
         // previous listener closed must SUCCEED. A failure here is exactly the FE

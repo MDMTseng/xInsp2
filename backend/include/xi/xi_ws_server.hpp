@@ -1,39 +1,48 @@
 #pragma once
 //
-// xi_ws_server.hpp — minimal single-client WebSocket server.
+// xi_ws_server.hpp — minimal multi-client WebSocket server.
 //
 // Header-only, Windows-only (uses Winsock2). Zero external deps beyond the
 // system's schannel-less crypto (we bundle a tiny SHA1 for the handshake).
 //
-// Scope: localhost, single client at a time, text + binary frames up to
-// 16 MiB (kMaxFrame/kMaxMessage), RFC 6455 handshake. No TLS, no extensions, no fragmentation on
-// send (we always send whole messages in one frame). This is exactly what
-// xInsp2 needs and nothing more.
+// Scope: localhost, a handful of simultaneous clients (kMaxConns), text + binary
+// frames up to 16 MiB (kMaxFrame/kMaxMessage), RFC 6455 handshake. No TLS, no
+// extensions, no fragmentation on send (we always send whole messages in one
+// frame). This is exactly what xInsp2 needs and nothing more.
+//
+// SEATS. Every connection has a ConnId and holds one of two seats: exactly ONE
+// Control seat (the first connection while it is free, or whoever claim_control()s
+// it) and any number of Observer seats. The server only tracks WHO holds the seat;
+// what an observer may do is policy in the service layer. A connection can ask to be
+// an observer from the start with `?role=observer` on the upgrade URL.
 //
 // Usage:
 //
 //   xi::ws::Server srv;
-//   srv.on_text   = [](std::string_view s) { ... };
-//   srv.on_binary = [](const uint8_t* p, size_t n) { ... };
-//   srv.on_open   = [] { ... };
-//   srv.on_close  = [] { ... };
+//   srv.on_text   = [](xi::ws::ConnId c, std::string_view s) { ... };
+//   srv.on_binary = [](xi::ws::ConnId c, const uint8_t* p, size_t n) { ... };
+//   srv.on_open   = [](xi::ws::ConnId c, xi::ws::Seat seat) { ... };
+//   srv.on_close  = [](xi::ws::ConnId c, xi::ws::Seat seat) { ... };
 //   srv.start(7823);
 //   while (srv.is_running()) srv.poll(100);   // 100ms poll interval
 //
 // Outbound sends are thread-safe AND non-blocking: send_text/send_binary build
-// the whole WS frame into one owned buffer and ENQUEUE it on an ordered outbound
-// queue, then return. A single long-lived writer thread (owned by the Server,
-// spawned in start(), joined in stop()) drains that queue FIFO and does the only
-// blocking ::send. This decouples the caller (dispatch worker inside the
-// ordered-emit gate) from the client's socket drain rate: a slow-but-alive WS
-// client can no longer pin the whole ordered inspection lane on its network I/O
-// (red-team RT8 / doc 21 §P2 — see docs/new_gen/23-rt8-async-writer.md). Inbound
-// callbacks still fire on the thread that called poll().
+// the whole WS frame into one owned buffer and ENQUEUE it on each recipient
+// connection's ordered outbound queue, then return. Every connection has its OWN
+// long-lived writer thread (spawned at accept, joined at close) that drains its
+// queue FIFO and does the only blocking ::send for that socket. This decouples the
+// caller (dispatch worker inside the ordered-emit gate) from every client's socket
+// drain rate: a slow-but-alive WS client can no longer pin the whole ordered
+// inspection lane on its network I/O (red-team RT8 / doc 21 §P2 — see
+// docs/new_gen/23-rt8-async-writer.md), and — per-connection queues + per-
+// connection byte cap — a slow observer is dropped alone without costing the
+// controller a frame. Inbound callbacks still fire on the thread that called poll().
 //
-// send_frame therefore returns true on ENQUEUE, not on delivery (a WS send was
-// never a delivery guarantee — TCP buffering already meant sent != received). It
-// returns false only when there is NO client, or the outbound byte budget
-// (kOutboundHardCapBytes) is exceeded and the wedged client is dropped.
+// send_* therefore return true on ENQUEUE, not on delivery (a WS send was never a
+// delivery guarantee — TCP buffering already meant sent != received). They return
+// false only when they reached NO connection (none live / none matched), or the
+// outbound byte budget (kOutboundHardCapBytes) was exceeded and the wedged client
+// was dropped.
 //
 
 #ifdef _WIN32
@@ -75,6 +84,7 @@
 #include <ctime>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -260,14 +270,31 @@ inline bool ct_equal(std::string_view a, std::string_view b) {
 // on xi_abi.h — the host forwarder translates the ABI spans into these.
 struct BinSpan { const uint8_t* data; size_t len; };
 
+// Connection id: assigned by the Server at accept, monotonic from 1, NEVER reused
+// within a Server's lifetime (0 = "no connection"). It is the stable handle the
+// service layer and plugins use to address one client (reply routing, seat
+// ownership, targeted binary sends, per-connection subscription cleanup).
+using ConnId = uint64_t;
+
+// The seat a connection holds. Exactly ONE connection holds Control at a time;
+// every other live connection is an Observer (receives everything the server
+// broadcasts, but the service layer only lets it run read-only commands). The
+// transport owns only WHICH connection holds the seat; what each seat may do is
+// policy in the service layer (service_main.cpp handle_command).
+enum class Seat { Control, Observer };
+
 // ---------- Server ----------
 
 class Server {
 public:
-    std::function<void()>                            on_open;
-    std::function<void()>                            on_close;
-    std::function<void(std::string_view)>            on_text;
-    std::function<void(const uint8_t*, size_t)>      on_binary;
+    // Lifecycle + inbound callbacks. All fire on the thread that calls poll() (or,
+    // for on_close during stop(), on the stop() caller's thread). `seat` in on_open
+    // is the seat granted at accept; in on_close it is the seat the connection held
+    // when it went away (Control => the seat is now free).
+    std::function<void(ConnId, Seat)>                      on_open;
+    std::function<void(ConnId, Seat)>                      on_close;
+    std::function<void(ConnId, std::string_view)>          on_text;
+    std::function<void(ConnId, const uint8_t*, size_t)>    on_binary;
 
     Server() = default;
     ~Server() { stop(); }
@@ -341,14 +368,13 @@ public:
             listen_ = INVALID_SOCK;
             return false;
         }
-        // Backlog: although we only serve one client at a time, the OS-level
-        // listen backlog buffers SYNs that arrive while we're between accept()
-        // calls (e.g. select() yet to fire, or poll() blocked in read_pending).
-        // backlog=1 caused FL r7 P1: under sustained malformed input, fresh
-        // probe connections received WSAECONNREFUSED for 1-2 s every 50-200
-        // iters because the kernel had nowhere to queue the new SYN. SOMAXCONN
-        // costs nothing extra on Windows (clamped internally) and gives us
-        // headroom for transient bursts.
+        // Backlog: the OS-level listen backlog buffers SYNs that arrive while
+        // we're between accept() calls (e.g. select() yet to fire, or poll()
+        // blocked in read_pending). backlog=1 caused FL r7 P1: under sustained
+        // malformed input, fresh probe connections received WSAECONNREFUSED for
+        // 1-2 s every 50-200 iters because the kernel had nowhere to queue the new
+        // SYN. SOMAXCONN costs nothing extra on Windows (clamped internally) and
+        // gives us headroom for transient bursts.
         if (::listen(listen_, SOMAXCONN) != 0) {
             CLOSESOCK(listen_);
             listen_ = INVALID_SOCK;
@@ -366,57 +392,22 @@ public:
             local_port_ = port;
         }
         running_ = true;
-        // Spawn the ordered outbound writer AFTER the listen socket is up. It is
-        // the ONLY thread the Server owns (the poll loop is driven externally by
-        // the service main loop). It drains out_q_ FIFO and does the sole
-        // blocking ::send — see writer_loop_.
-        writer_stop_ = false;
-        writer_thread_ = std::thread(&Server::writer_loop_, this);
         return true;
     }
 
     // Idempotent — safe to call twice (stop() may be invoked explicitly AND again
-    // from ~Server()). Order matters: signal + JOIN the writer FIRST (so nothing
-    // is torn down out from under a running writer), THEN close the client and the
-    // listen socket. The join is bounded: a writer blocked in ::send is unblocked
-    // by its own SO_SNDTIMEO (<=1.5s) at worst, after which it observes the stop
-    // flag and exits.
+    // from ~Server()). Closes every connection (each one's writer thread is
+    // unblocked + joined by close_conn_) and fires on_close for each, THEN closes
+    // the listen socket. on_close fires on the stop() caller's thread — safe for the
+    // sole production consumer (service_main clears the recent-errors ring under its
+    // own mutex and notifies plugins, and main() calls stop() after the poll loop
+    // exits while g_eng is still alive). Gated on live connections so the idempotent
+    // second stop() (~Server) cannot double-fire it.
     void stop() {
         running_ = false;
-        // 1) Wake + join the writer. Set the stop flag under out_mu_ so a writer
-        //    parked in out_cv_.wait sees it, then notify. joinable() guards against
-        //    a double-join on the second stop() call.
-        {
-            std::lock_guard<std::mutex> g(out_mu_);
-            writer_stop_ = true;
-        }
-        out_cv_.notify_all();
-        // G5: unblock a writer parked in ::send() to a slow-but-PROGRESSING client
-        // BEFORE joining. SO_SNDTIMEO only catches a fully-wedged 0-drain peer; a
-        // client draining each 1 MiB chunk in <1.5s never trips it, so join() would
-        // otherwise wait out the whole in-flight frame (a 16 MiB preview at
-        // ~500 KB/s ≈ 30s), blowing the ≤1.5s stop bound. shutdown() is the same
-        // unblock close_client()/the writer error path use; full teardown still runs
-        // in close_client() below.
-        {
-            socket_t fd = client_.load(std::memory_order_acquire);
-            if (fd != INVALID_SOCK) ::shutdown(fd, 2 /* SD_BOTH / SHUT_RDWR */);
-        }
-        if (writer_thread_.joinable()) writer_thread_.join();
-        // 2) Now that no writer is touching client_ or the queue, tear down the
-        //    client (close_client also clears the — now unattended — queue).
-        //    Round-3 W2 #3: every other client-death path (poll's proactive-drop
-        //    honor, the read_pending failure) runs close_client()+on_close() as a
-        //    PAIR; stop() was the lone asymmetric path, so a client dropped by
-        //    shutdown never got its on_close bookkeeping. on_close fires on the
-        //    stop() caller's thread — safe for the sole production consumer
-        //    (service_main clears the recent-errors ring under its own mutex,
-        //    and main() calls stop() after the poll loop exits while g_eng is
-        //    still alive). Gated on a live client so the idempotent second
-        //    stop() (~Server) cannot double-fire it.
-        bool had_client = client_.load(std::memory_order_acquire) != INVALID_SOCK;
-        close_client();
-        if (had_client && on_close) on_close();
+        std::vector<std::shared_ptr<Conn>> live;
+        { std::lock_guard<std::mutex> g(conns_mu_); live = conns_; }
+        for (auto& c : live) close_and_notify_(c);
         if (listen_ != INVALID_SOCK) {
             CLOSESOCK(listen_);
             listen_ = INVALID_SOCK;
@@ -425,7 +416,9 @@ public:
     }
 
     bool is_running() const { return running_; }
-    bool has_client() const { return client_.load(std::memory_order_acquire) != INVALID_SOCK; }
+    // True while at least one connection (either seat) is live. Lock-free.
+    bool has_client() const { return nconn_.load(std::memory_order_acquire) > 0; }
+    int  connection_count() const { return nconn_.load(std::memory_order_acquire); }
 
     // The TCP port the listen socket is actually bound to. Meaningful after a
     // successful start(); equals the requested port, or the OS-assigned
@@ -434,40 +427,72 @@ public:
     // it, so they never collide on a shared fixed port.
     int local_port() const { return local_port_; }
 
-    // Blocks up to timeout_ms for activity. Accepts a new client, performs
-    // the handshake, and reads any pending frames, dispatching callbacks.
+    // ---- seats --------------------------------------------------------------
+    // The id of the connection holding the Control seat, 0 when free (it is freed
+    // when its holder disconnects; observers are NEVER auto-promoted — a client
+    // takes the seat explicitly via claim_control, so a flaky observer reconnect
+    // can't silently become the one allowed to change the line).
+    ConnId control_conn() const { return control_.load(std::memory_order_acquire); }
+    Seat   seat_of(ConnId id) const { return id != 0 && id == control_conn() ? Seat::Control : Seat::Observer; }
+    // Try to make `conn` the controller. Succeeds (true) when the seat is free,
+    // already `conn`'s, or `force` is set (the previous holder is then demoted to
+    // observer — the seat is a single atomic word, so there is never a moment with
+    // two controllers). `*previous` (optional) receives the holder before the call
+    // (0 = was free; == conn = already held). false = held by someone else, no force.
+    bool claim_control(ConnId conn, bool force, ConnId* previous = nullptr) {
+        ConnId cur = control_.load(std::memory_order_acquire);
+        for (;;) {
+            if (previous) *previous = cur;
+            if (cur == conn) return true;
+            if (cur != 0 && !force) return false;
+            if (control_.compare_exchange_weak(cur, conn, std::memory_order_acq_rel)) return true;
+        }
+    }
+
+    // The connection whose inbound message is being dispatched on THIS thread (set
+    // around on_text/on_binary), else 0. Lets a command handler — which keeps its
+    // (srv, id) signature — address its requester without a signature change. It is
+    // thread-local on purpose: only the poll thread dispatches commands, and a
+    // detached/worker thread (which has no requester) correctly sees 0.
+    static ConnId current_conn() { return tl_conn_(); }
+
+    // Blocks up to timeout_ms for activity. Accepts new clients, performs the
+    // handshake, and reads any pending frames, dispatching callbacks.
     void poll(int timeout_ms) {
         if (!running_) return;
 
+        // The poll thread is the SOLE mutator of conns_ (accept / close), so it may
+        // read it without conns_mu_; `live` is a local copy because the loops below
+        // may close (erase) entries.
+        std::vector<std::shared_ptr<Conn>> live = conns_;
+
         // Honor a proactive drop requested by the send side (byte-cap or a failed
-        // writer ::send). close_client()+on_close run HERE, on the poll thread, so
-        // the rx/msg buffers stay single-threaded and a silent wedged client that
-        // never reacts to the FIN is still dropped within one poll tick.
-        if (drop_requested_.exchange(false, std::memory_order_acq_rel)) {
-            if (client_.load(std::memory_order_acquire) != INVALID_SOCK) {
-                close_client();
-                if (on_close) on_close();
+        // writer ::send). close + on_close run HERE, on the poll thread, so the
+        // per-connection rx/msg buffers stay single-threaded and a silent wedged
+        // client that never reacts to the FIN is still dropped within one poll tick.
+        for (size_t i = 0; i < live.size();) {
+            if (live[i]->drop_requested.exchange(false, std::memory_order_acq_rel)) {
+                close_and_notify_(live[i]);
+                live.erase(live.begin() + i);
+            } else {
+                ++i;
             }
         }
 
         fd_set rfds;
         FD_ZERO(&rfds);
         socket_t maxfd = 0;
-        // Always watch listen_ — even with a client connected. A 2nd client's
-        // SYN that the kernel queued must reach accept() promptly; otherwise
-        // it sits in the SYN queue until the OS times it out (~21 s on
-        // Windows), which the caller perceives as connection-refused-after-
-        // long-stall. We accept-and-reject immediately below.
+        // Always watch listen_ — even with clients connected — so a queued SYN
+        // reaches accept() promptly (otherwise it sits in the SYN queue until the
+        // OS times it out, ~21 s on Windows, which the caller perceives as
+        // connection-refused-after-long-stall).
         if (listen_ != INVALID_SOCK) {
             FD_SET(listen_, &rfds);
             maxfd = std::max(maxfd, listen_);
         }
-        // Poll thread is the sole writer of client_, so this snapshot is stable
-        // for the rest of poll(); the writer thread only reads it (under tx_mu_).
-        socket_t cl = client_.load(std::memory_order_acquire);
-        if (cl != INVALID_SOCK) {
-            FD_SET(cl, &rfds);
-            maxfd = std::max(maxfd, cl);
+        for (auto& c : live) {
+            FD_SET(c->fd, &rfds);
+            maxfd = std::max(maxfd, c->fd);
         }
 
         timeval tv;
@@ -482,130 +507,43 @@ public:
             socklen_t peerlen = sizeof(peer);
             socket_t s = ::accept(listen_, reinterpret_cast<sockaddr*>(&peer), &peerlen);
             if (s != INVALID_SOCK) {
-                if (cl == INVALID_SOCK) {
-                    if (do_handshake(s)) {
-                        // Bound the SEND direction. Post-RT8 the blocking ::send
-                        // runs ONLY on the Server's single writer thread (never the
-                        // dispatch workers — they just enqueue). SO_SNDTIMEO still
-                        // matters: it bounds the WRITER's ::send so a FULLY-wedged
-                        // (0-drain) client — TCP window full, never draining — is
-                        // noticed and dropped after a bounded wait instead of parking
-                        // the writer forever. (A slow-but-progressing client that
-                        // never trips this is instead caught by the outbound
-                        // byte-cap, kOutboundHardCapBytes.)
-                        const int kSendTimeoutMs = 1500;
-#ifdef _WIN32
-                        DWORD sto = kSendTimeoutMs;
-                        ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sto, sizeof(sto));
-#else
-                        struct timeval sto{}; sto.tv_sec = kSendTimeoutMs / 1000;
-                        sto.tv_usec = (kSendTimeoutMs % 1000) * 1000;
-                        ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof(sto));
-#endif
-                        // Egress tuning. TCP_NODELAY here (removes the tail-segment
-                        // Nagle stall on each enqueue boundary; cheap, no memory tax).
-                        //
-                        // SO_SNDBUF is DEFERRED — the writer boosts it to 4 MiB the
-                        // FIRST time it is about to send a LARGE frame (>1 MiB) on this
-                        // connection (see kSndbufBoost / writer_loop_). Rationale
-                        // (adaptive SNDBUF, perf/ws-lean): a raw 5-20 MP preview needs
-                        // the big kernel buffer to stream ahead of the writer's chunk
-                        // loop (the default 64 KB throttled the sole writer to ~350
-                        // MB/s), but a big SNDBUF also WIDENS the wedge-detection window
-                        // — the kernel silently absorbs a wedged client's backlog before
-                        // ::send blocks, so SO_SNDTIMEO fires only after SNDBUF fills,
-                        // and the wedge-drop bound grows with SNDBUF/production-rate.
-                        // Setting 4 MiB on EVERY accept made a small-frame slow-consumer
-                        // lane (qa_slow_consumer, ~200 fps modest previews) miss its
-                        // 8s/12s wedge-drop bounds under machine load. Deferring the
-                        // boost to the first large frame keeps SHARP wedge detection for
-                        // small-frame / control-plane clients (they never trip the
-                        // threshold, so they keep the default buffer) AND the raw-preview
-                        // throughput win for large-frame lanes. Do NOT restore an
-                        // unconditional SNDBUF here without re-running qa_slow_consumer
-                        // solo AND inside a full gate (see docs/new_gen/23 §adaptive).
-                        {
-                            int nodelay = 1;
-                            ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
-                                         (const char*)&nodelay, sizeof(nodelay));
-                        }
-                        // Publish under tx_mu_ so the store is ordered against
-                        // the writer's snapshot of client_ (which also holds
-                        // tx_mu_) — symmetric with the close side. Bump the
-                        // connection epoch in the SAME lock section: this new
-                        // connection gets a tag distinct from any prior one, so a
-                        // frame still in flight for the previous client (even one
-                        // the writer already popped) fails the writer's epoch check
-                        // and is dropped rather than sent to this client.
-                        {
-                            std::lock_guard<std::mutex> g(tx_mu_);
-                            conn_epoch_.fetch_add(1, std::memory_order_release);
-                            client_.store(s, std::memory_order_release);
-                        }
-                        if (on_open) on_open();
-                    } else {
-                        CLOSESOCK(s);
-                    }
-                } else {
-                    // We're already serving a client. Reject the 2nd
-                    // connection immediately with HTTP 503 so the caller
-                    // gets a clean error instead of a SYN-timeout. Drained
-                    // every poll cycle so the kernel SYN queue stays empty.
-                    static const char busy[] =
-                        "HTTP/1.1 503 Service Unavailable\r\n"
-                        "Content-Length: 0\r\n"
-                        "Connection: close\r\n"
-                        "X-Xi-Reason: single-client-busy\r\n"
-                        "\r\n";
-                    ::send(s, busy, (int)sizeof(busy) - 1, 0);
-                    // Graceful close so the 503 actually reaches the caller (it
-                    // needs it to tell "busy" from "backend down"). closesocket()
-                    // with unread inbound data RSTs, discarding the 503. So:
-                    // half-close (FIN after the 503), then read until the peer
-                    // closes its end (recv == 0) — bounded by a recv timeout so a
-                    // misbehaving 2nd connector can't stall the poll loop.
-                    // shutdown arg 1 == SD_SEND (Win32) == SHUT_WR (POSIX).
-                    ::shutdown(s, 1);
-                    // M4: drain NON-BLOCKING so a benign reconnect storm can't stall the
-                    // poll thread (this runs on it, and it also owns the attached client's
-                    // inbound + drop_requested_ + heartbeat). Was a blocking recv-loop with
-                    // SO_RCVTIMEO=400ms → up to 400ms/reject on the liveness thread. One
-                    // non-blocking pass reads whatever's already buffered; any unread tail
-                    // is discarded by CLOSESOCK (harmless — the connection was rejected).
-                    // Portable (round-3): closing with unread inbound RSTs the 503 away
-                    // on POSIX too, so BOTH platforms flip the socket non-blocking
-                    // (FIONBIO / O_NONBLOCK) and run the same drain loop.
-#ifdef _WIN32
-                    u_long nb = 1;
-                    ::ioctlsocket(s, FIONBIO, &nb);
-#else
-                    int fl = ::fcntl(s, F_GETFL, 0);
-                    if (fl != -1) ::fcntl(s, F_SETFL, fl | O_NONBLOCK);
-#endif
-                    char drain[1024];
-                    while (::recv(s, drain, (int)sizeof(drain), 0) > 0) { /* buffered only, no block */ }
-                    CLOSESOCK(s);
-                }
+                if (live.size() < kMaxConns) accept_one_(s);
+                else                         reject_busy_(s);
             }
         }
 
-        cl = client_.load(std::memory_order_acquire);
-        if (cl != INVALID_SOCK && FD_ISSET(cl, &rfds)) {
-            if (!read_pending()) {
-                close_client();
-                if (on_close) on_close();
-            }
+        for (auto& c : live) {
+            if (FD_ISSET(c->fd, &rfds) && !read_pending(*c))
+                close_and_notify_(c);
         }
     }
 
-    // Thread-safe send. Returns false if no client is connected or the
-    // send fails.
+    // ---- outbound (thread-safe, non-blocking, all return true on ENQUEUE) -------
+    // Outbound sends build the whole WS frame into one owned buffer and ENQUEUE it on
+    // the TARGET connection's ordered queue, then return; each connection has its own
+    // writer thread, so a slow client never delays another (nor the caller).
+    // "Broadcast" = every live connection of either seat; the `_to` forms address
+    // specific connections (an id that is not (or no longer) connected is skipped).
+    // Every send returns false only when it reached NO connection (none live /
+    // none matched / the byte cap dropped the lone target).
+
+    // Broadcast: events, logs, push frames — what every seat is entitled to see.
     bool send_text(std::string_view s) {
-        return send_frame(0x1, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        return send_frame_(0x1, reinterpret_cast<const uint8_t*>(s.data()), s.size(), nullptr, 0);
     }
-
     bool send_binary(const uint8_t* data, size_t n) {
-        return send_frame(0x2, data, n);
+        return send_frame_(0x2, data, n, nullptr, 0);
+    }
+    // One connection: hello, command replies, targeted notices.
+    bool send_text_to(ConnId id, std::string_view s) {
+        return send_frame_(0x1, reinterpret_cast<const uint8_t*>(s.data()), s.size(), &id, 1);
+    }
+    // Command reply: to the connection whose message is being dispatched on this
+    // thread (current_conn()). False (dropped) when called outside a dispatch — a
+    // reply has exactly one legitimate recipient; never guess one.
+    bool reply_text(std::string_view s) {
+        ConnId id = tl_conn_();
+        return id != 0 && send_text_to(id, s);
     }
 
     // Zero-copy binary send (xi.emit@2 / perf/ws-lean). Enqueue ONE binary WS
@@ -616,13 +554,20 @@ public:
     // after the send (or a later drop/teardown); on ANY early return here (no
     // client / byte-cap drop / oversize) it is released before returning — so a
     // producer never has to worry which happened. `owner`+`release` must be non-
-    // null. Returns true on ENQUEUE (same contract as send_binary), false when
-    // there is no client, the byte-cap fired (wedged client dropped), or the total
-    // exceeds a single legal frame. release() runs on the writer/enqueue thread in
-    // the producer's TU.
+    // null. Returns true on ENQUEUE (same contract as send_binary). release() runs
+    // on a writer/enqueue thread in the producer's TU; with several recipients it runs
+    // ONCE, after the last recipient's frame is sent/dropped.
     bool send_binary_owned(const BinSpan* segs, int nseg,
                            void* owner, void (*release)(void*)) {
-        return enqueue_owned_(0x2, segs, nseg, owner, release);
+        return enqueue_owned_(0x2, segs, nseg, owner, release, nullptr, 0);
+    }
+    // Same, addressed to the given connections only (xi.emit@3 — the expose plugin
+    // decides the targets from its per-connection subscriptions; the core is still a
+    // dumb pipe). Same ownership contract; nids == 0 reaches nobody (owner released).
+    bool send_binary_owned_to(const ConnId* ids, size_t nids,
+                              const BinSpan* segs, int nseg,
+                              void* owner, void (*release)(void*)) {
+        return enqueue_owned_(0x2, segs, nseg, owner, release, ids ? ids : kNoIds_, nids);
     }
 
 private:
@@ -633,69 +578,49 @@ private:
     static constexpr size_t kMaxFrame   = 16u * 1024u * 1024u;
     static constexpr size_t kMaxMessage = 16u * 1024u * 1024u;
 
-    // Outbound queue byte budget. If enqueuing a frame would push the total
-    // buffered (unsent) outbound bytes past this, the client is a slow-but-alive
-    // consumer that never trips SO_SNDTIMEO yet cannot keep up — we drop it
-    // cleanly (shutdown → poll's recv returns → close_client) rather than let the
-    // backend's memory grow without bound. Sized for RAW-preview streaming
-    // (bench5mp): a 20MP RGB frame is ~59 MB, so the old 64 MiB cap held ONE
-    // frame — any scheduling jitter meant enqueue #2 crossed the cap and dropped
-    // the client on an otherwise-sustainable stream. 256 MiB ≈ a 3-4 frame burst
-    // at 20MP (or ~17 frames at 5MP): plenty for jitter, still a bounded blast
-    // radius for a wedged localhost client.
+    // Live-connection cap (each costs one writer thread + a select slot). Past it a
+    // new connect gets the 503 "busy" reject. Generous for "one VS Code + an HMI wall
+    // + a few tools"; small enough that a runaway client can't exhaust threads.
+    static constexpr size_t kMaxConns = 16;
+
+    // PER-CONNECTION outbound queue byte budget. If enqueuing a frame would push
+    // that connection's buffered (unsent) bytes past this, the client is a slow-but-
+    // alive consumer that never trips SO_SNDTIMEO yet cannot keep up — we drop THAT
+    // connection cleanly (shutdown → poll closes it) rather than let the backend's
+    // memory grow without bound. Sized for RAW-preview streaming (bench5mp): a 20MP
+    // RGB frame is ~59 MB, so the old 64 MiB cap held ONE frame — any scheduling
+    // jitter meant enqueue #2 crossed the cap and dropped the client on an otherwise-
+    // sustainable stream. 256 MiB ≈ a 3-4 frame burst at 20MP (or ~17 frames at 5MP):
+    // plenty for jitter, still a bounded blast radius for a wedged localhost client.
+    // Per connection ⇒ one wedged observer is dropped alone; it never costs the
+    // controller (or anyone else) a frame. Frames shared by several recipients are
+    // counted against each, but the payload exists once.
     static constexpr size_t kOutboundHardCapBytes = 256u * 1024u * 1024u;
 
     // Adaptive SO_SNDBUF (perf/ws-lean). Accepted sockets keep the small default
     // buffer (sharp SO_SNDTIMEO wedge detection, no kernel memory tax on control-
-    // plane / small-frame clients). The writer boosts SO_SNDBUF to kSndbufBoost
-    // the first time it is about to send a frame whose total exceeds
-    // kSndbufBoostThreshold on the current connection — the raw-preview lanes that
-    // actually need the kernel to stream ahead of the chunk loop. Tracked against
-    // conn_epoch_ (sndbuf_boosted_for_epoch_) so a reconnect re-arms the boost.
+    // plane / small-frame clients). A connection's writer boosts SO_SNDBUF to
+    // kSndbufBoost the first time it is about to send a frame whose total exceeds
+    // kSndbufBoostThreshold — the raw-preview lanes that actually need the kernel to
+    // stream ahead of the chunk loop.
     static constexpr int    kSndbufBoost          = 4 * 1024 * 1024;   // 4 MiB
     static constexpr size_t kSndbufBoostThreshold = 1u * 1024u * 1024u; // >1 MiB frame
 
-    socket_t    listen_ = INVALID_SOCK;
-    int         local_port_ = 0;   // actual bound port (see local_port())
-    // client_ is written by the poll thread (accept / close) and read by the
-    // WRITER thread inside writer_loop_ under tx_mu_. It is atomic so those reads
-    // are not a data race, and — crucially — the actual CLOSESOCK is done under
-    // tx_mu_ (see close_client) so the writer can never be mid-::send on an fd the
-    // poll thread is closing (external review 08 finding 2). tx_mu_ is now taken
-    // ONLY by the single writer thread (not every dispatch worker), so the fd-
-    // reuse-UAF guard is unchanged while the blocking ::send no longer serializes
-    // the workers.
-    std::atomic<socket_t> client_{INVALID_SOCK};
-    bool        running_ = false;
-    std::vector<uint8_t> rx_buf_;
-    std::mutex  tx_mu_;
-
-    // ---- ordered async outbound writer (RT8 / doc 21 §P2) ----
-    // send_frame builds the whole WS frame into one owned buffer and pushes it
-    // here under out_mu_; the writer thread pops FIFO and sends. Because every
-    // send_frame for the ordered lane runs UNDER the emit gate (service_inspect
-    // emit_run_outcome_, between wait_turn() and complete()), enqueue order ==
-    // gate order == wire order. The writer is a strict single drainer, so FIFO ==
-    // exact enqueue order: never reorder or coalesce.
-    //
-    // Each queued frame carries the connection epoch it was built for (see
-    // conn_epoch_) so a frame that outlives its connection — including one the
-    // writer has already POPPED into its local variable when the swap happens — is
-    // dropped instead of being sent to a newly-accepted client.
-    // One queued outbound WS frame. TWO shapes share it:
-    //  • COPY path (send_frame): `bytes` is the WHOLE [hdr|payload] frame, `segs`
+    // ---- one queued outbound WS frame ------------------------------------------
+    // TWO shapes share it:
+    //  • COPY path (send_frame_): `bytes` is the WHOLE [hdr|payload] frame, `segs`
     //    empty, `owner` null. `bytes` is a pooled buffer (recycled by the writer).
     //  • OWNED path (send_binary_owned, xi.emit@2): `bytes` is ONLY the small host-
     //    built WS header; the payload rides in `segs`, borrowed and kept alive by
     //    `owner`. The host copies no payload; the writer sends hdr then each seg,
     //    then releases `owner`.
     // OWNER RELEASE IS RAII + MOVE-ONLY: ~OutFrame releases the owner exactly once,
-    // so EVERY drop path — normal send, epoch/connection drop, byte-cap drop,
-    // out_q_.clear() on close_client, stop() abandoning the backlog — frees the
-    // producer's bytes with no hand-written release at each site (the RT8/L1 drain
-    // discipline made structural). `release` runs in the producer's TU.
+    // so EVERY drop path — normal send, byte-cap drop, queue clear on close —
+    // frees the producer's bytes with no hand-written release at each site (the
+    // RT8/L1 drain discipline made structural). `release` runs in the producer's TU.
+    // There is no connection tag: a frame lives in ONE connection's queue and dies
+    // with it, so it cannot reach another connection by construction.
     struct OutFrame {
-        uint64_t              epoch   = 0;
         std::vector<uint8_t>  bytes;                 // whole frame (copy) or just hdr (owned)
         std::vector<BinSpan>  segs;                  // borrowed payload segments (owned path)
         void*                 owner   = nullptr;     // ownership token (owned path)
@@ -717,17 +642,90 @@ private:
             owner = nullptr; release = nullptr;
         }
         void steal_(OutFrame& o) {
-            epoch = o.epoch; bytes = std::move(o.bytes); segs = std::move(o.segs);
+            bytes = std::move(o.bytes); segs = std::move(o.segs);
             owner = o.owner; release = o.release; total = o.total;
             o.owner = nullptr; o.release = nullptr; o.total = 0;
         }
     };
-    std::deque<OutFrame>      out_q_;
-    size_t                    out_bytes_ = 0;   // sum of out_q_ element byte sizes (guarded by out_mu_)
-    std::mutex                out_mu_;
-    std::condition_variable   out_cv_;
-    std::thread               writer_thread_;
-    bool                      writer_stop_ = false;  // guarded by out_mu_
+
+    // ---- one client connection --------------------------------------------------
+    // Lifetime: created + published by the poll thread (accept_one_), destroyed by
+    // it after close_conn_ joined the writer. Threads and what each may touch:
+    //  • poll thread  — id/fd (immutable after publish), rx_buf/msg_*, registry.
+    //  • senders (any thread) — only the out_* members, under out_mu, and only while
+    //    holding conns_mu_ (which pins the Conn in the registry — see close_conn_).
+    //  • this connection's writer thread — pops out_q under out_mu; is the ONLY user
+    //    of the socket for sending; the fd is closed only after it is joined.
+    struct Conn {
+        ConnId   id = 0;
+        socket_t fd = INVALID_SOCK;
+
+        // poll-thread only
+        std::vector<uint8_t> rx_buf;
+        std::vector<uint8_t> msg_buf;          // fragmented-message reassembly (RFC 6455 §5.4)
+        int                  msg_opcode      = 0;
+        bool                 msg_in_progress = false;
+
+        // outbound queue (guarded by out_mu); drained FIFO by `writer`
+        std::deque<OutFrame>     out_q;
+        size_t                   out_bytes = 0;     // sum of out_q totals
+        std::mutex               out_mu;
+        std::condition_variable  out_cv;
+        bool                     closing = false;   // guarded by out_mu: writer must exit
+        std::thread              writer;
+
+        // Proactive-drop signal. The send side (byte-cap, or the writer's failed
+        // ::send) can only ::shutdown the socket — it must NOT close it itself (the
+        // poll thread owns close). On Windows a server that shuts down its OWN socket
+        // does not make its own select() readable, so a fully-wedged client that never
+        // reacts to the FIN would otherwise stay attached forever. The send side sets
+        // this and poll() honors it within one tick — a bounded, peer-independent drop.
+        std::atomic<bool> drop_requested{false};
+
+        bool sndbuf_boosted = false;               // writer thread only
+    };
+
+    // One producer ownership token shared by SEVERAL recipients' frames (broadcast /
+    // multi-target). Each recipient's OutFrame holds one ref; the last ref released
+    // (send, drop, or teardown — whichever comes last) frees the payload. For a COPY-
+    // path broadcast `own` holds the single built frame all recipients stream from; for
+    // an owned broadcast it forwards to the producer's release().
+    struct SharedOwner {
+        std::atomic<int>     refs;
+        void*                owner   = nullptr;
+        void               (*release)(void*) = nullptr;
+        std::vector<uint8_t> own;
+        explicit SharedOwner(int n) : refs(n) {}
+        static void unref(void* p) {
+            auto* s = static_cast<SharedOwner*>(p);
+            if (s->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (s->owner && s->release) s->release(s->owner);
+                delete s;
+            }
+        }
+    };
+
+    socket_t    listen_ = INVALID_SOCK;
+    int         local_port_ = 0;   // actual bound port (see local_port())
+    bool        running_ = false;
+
+    // Connection registry. conns_ is MUTATED only by the poll thread (accept, close)
+    // and under conns_mu_; senders read it under conns_mu_ (the poll thread itself may
+    // read it unlocked — it is the only writer). Holding conns_mu_ pins every listed
+    // Conn alive AND its fd open: close_conn_ removes the entry (under the lock)
+    // BEFORE it shuts the socket down / joins the writer / closes the fd, so a sender
+    // that found a Conn can safely enqueue to it and ::shutdown its fd.
+    // Lock order: conns_mu_ → Conn::out_mu (never the reverse).
+    std::mutex                          conns_mu_;
+    std::vector<std::shared_ptr<Conn>>  conns_;
+    std::atomic<int>                    nconn_{0};     // == conns_.size(); lock-free has_client()
+    std::atomic<ConnId>                 control_{0};   // the Control seat (0 = free)
+    ConnId                              next_id_ = 0;  // poll thread only
+
+    std::string          bind_host_;     // empty/127.0.0.1 = loopback
+    std::string          auth_secret_;   // empty = no auth required
+
+    static constexpr ConnId kNoIds_[1] = {0};   // non-null "empty target list" sentinel
 
     // ---- recycled outbound payload buffers (perf/ws-lean) ----
     // A large WS frame's buffer (a raw 5–20 MP preview is 15–60 MB) is expensive
@@ -735,21 +733,22 @@ private:
     // "page-zero" fault cost), and a >1 MiB block is released straight back to the
     // OS on free, so a per-frame FRESH vector re-faults every page EVERY frame.
     // The writer returns a just-sent frame's buffer here instead of freeing it;
-    // send_frame reuses one of adequate capacity, so a steady same-size stream
+    // send_frame_ reuses one of adequate capacity, so a steady same-size stream
     // pays that fault cost ONCE, not per frame. Bounded by kBufPoolMax buffers so
     // a transient huge frame cannot pin memory (worst-case idle ≈ kBufPoolMax ×
     // max-frame). Only buffers at/above kBufPoolMinCap are pooled — tiny control-
     // frame buffers free normally. Guarded by its OWN short mutex (buf_pool_mu_),
     // taken only to pop/push a buffer — NEVER held across the big frame memcpy or
-    // the ::send, so it never serializes producers or the writer.
+    // the ::send, so it never serializes producers or the writer. (Frames shared by
+    // several recipients are not pooled: their buffer is freed with the last ref.)
     std::vector<std::vector<uint8_t>> buf_pool_;
     std::mutex                        buf_pool_mu_;
     static constexpr size_t kBufPoolMax    = 4;            // ≤ N idle buffers retained
     static constexpr size_t kBufPoolMinCap = 64u * 1024u; // don't pool sub-64KiB buffers
 
     // Take a cleared buffer with capacity ≥ need — a pooled one if available, else
-    // a fresh reservation. Runs OUTSIDE out_mu_ (send_frame calls it before the
-    // enqueue critical section) so the big fill/memcpy that follows is unlocked.
+    // a fresh reservation. Runs OUTSIDE every other lock (send_frame_ calls it before
+    // the enqueue critical section) so the big fill/memcpy that follows is unlocked.
     std::vector<uint8_t> acquire_buf_(size_t need) {
         {
             std::lock_guard<std::mutex> g(buf_pool_mu_);
@@ -774,170 +773,206 @@ private:
             buf_pool_.push_back(std::move(v));
     }
 
-    // Connection epoch. Incremented (under tx_mu_) each time a new client is
-    // published on a successful accept, so every distinct connection has a unique
-    // tag. send_frame stamps the CURRENT epoch onto each queued frame; the writer,
-    // under tx_mu_ (the authoritative check, same lock accept/close use), sends a
-    // frame ONLY if its epoch still equals conn_epoch_. This is what actually
-    // enforces "no frame crosses connections" for a frame the writer already
-    // popped before a close+reaccept: tx_mu_ serializes each op atomically but does
-    // NOT bind a popped frame to the fd that was live at pop time — the epoch does.
-    // Atomic because send_frame reads it under out_mu_ (a DIFFERENT lock than the
-    // tx_mu_ writers), so this cross-lock read must be defined/non-torn; the
-    // tx_mu_-guarded store↔writer-read pair is additionally ordered by tx_mu_.
-    std::atomic<uint64_t>     conn_epoch_{0};
-
-    // Adaptive-SNDBUF state (guarded by tx_mu_, touched ONLY by the writer while it
-    // holds tx_mu_ to send): the conn_epoch_ for which SO_SNDBUF is already boosted.
-    // 0 = none (a live connection's epoch is always >=1 — the first accept bumps
-    // conn_epoch_ to 1 before publishing client_). A reconnect bumps the epoch, so
-    // it no longer matches and the next large frame re-boosts the fresh socket.
-    uint64_t                  sndbuf_boosted_for_epoch_ = 0;
+    static ConnId& tl_conn_() { static thread_local ConnId v = 0; return v; }
+    // Scopes tl_conn_() around an inbound callback (restores the previous value, so a
+    // callback that re-enters poll()/handle_command on the same thread nests cleanly).
+    struct ConnScope {
+        ConnId prev;
+        explicit ConnScope(ConnId id) : prev(tl_conn_()) { tl_conn_() = id; }
+        ~ConnScope() { tl_conn_() = prev; }
+    };
 
 public:
     // Test-only seam (null in production; a single null-check per frame). Invoked
-    // by the writer AFTER it pops a frame and releases out_mu_, but BEFORE it
-    // acquires tx_mu_ to send — i.e. inside the exact pop→send window that the
-    // connection-epoch tag guards. A test sets it to force a client swap in that
-    // window and prove the popped frame is dropped (epoch mismatch) instead of
-    // crossing onto the new connection. Never set outside tests.
+    // by a connection's writer AFTER it pops a frame and releases that connection's
+    // out_mu, but BEFORE it sends — the pop→send window. A test sets it to park the
+    // writer there, close that connection and accept another, and prove the popped
+    // frame never reaches the new one. Never set outside tests.
     std::function<void()> on_writer_after_pop_;
 
 private:
-    // Proactive-drop signal. The send side (send_frame's byte-cap, or the writer's
-    // failed ::send) can only ::shutdown the socket — it must NOT call close_client
-    // itself (close_client owns the poll-thread-only rx/msg buffers). On Windows a
-    // server that shuts down its OWN socket does not make its own select() readable,
-    // so a fully-wedged client that never reacts to the FIN would otherwise stay
-    // attached forever (recv never returns). This flag closes that gap: the send
-    // side sets it, and poll() honors it by running close_client()+on_close on the
-    // poll thread within one poll tick — a bounded, peer-independent drop.
-    std::atomic<bool>         drop_requested_{false};
-
-    // Fragmented-message reassembly state (RFC 6455 §5.4). When a data
-    // frame arrives with fin=0 we stash its opcode and payload; subsequent
-    // continuation frames (opcode 0x0) append until fin=1.
-    std::vector<uint8_t> msg_buf_;
-    int                  msg_opcode_     = 0;
-    bool                 msg_in_progress_ = false;
-
-    std::string          bind_host_;     // empty/127.0.0.1 = loopback
-    std::string          auth_secret_;   // empty = no auth required
-
-    // Runs on the poll thread. The actual CLOSESOCK must not happen while a
-    // worker is mid-::send on the fd (an fd-reuse UAF — external review 08
-    // finding 2), yet the poll thread must not block indefinitely on tx_mu_
-    // if a worker is stuck in a slow ::send. Order of operations:
-    //   1. ::shutdown(fd) — unblocks any in-flight ::send (it errors out and
-    //      returns) WITHOUT freeing the fd number, so no reuse can occur yet.
-    //   2. Under tx_mu_: null client_ (no new send will pick up fd), then
-    //      CLOSESOCK(fd). Holding tx_mu_ guarantees no worker is inside ::send
-    //      on fd at the moment we close it — the in-flight one (if any) already
-    //      returned in step 1 and dropped the lock.
-    void close_client() {
-        socket_t fd = client_.load(std::memory_order_acquire);
-        if (fd == INVALID_SOCK) return;
-        ::shutdown(fd, 2 /* SD_BOTH / SHUT_RDWR */);
-        {
-            std::lock_guard<std::mutex> g(tx_mu_);
-            client_.store(INVALID_SOCK, std::memory_order_release);
-            CLOSESOCK(fd);
+    // Accept path (poll thread): handshake, publish, grant a seat, fire on_open.
+    void accept_one_(socket_t s) {
+        auto c = std::make_shared<Conn>();
+        c->fd = s;
+        bool observer_hint = false;
+        if (!do_handshake(s, *c, observer_hint)) {
+            CLOSESOCK(s);
+            return;
         }
-        // Drop this connection's outbound backlog so NO frame crosses connections
-        // (an old client's queued frames must never reach the next client). The
-        // ordering is load-bearing: we null client_ (above, under tx_mu_) BEFORE
-        // clearing the queue (here, under out_mu_). A send_frame racing us either
-        //   (a) acquires out_mu_ before this clear → its frame is enqueued and
-        //       then removed by the clear, or
-        //   (b) acquires out_mu_ after this clear → it re-reads client_ == INVALID
-        //       (nulled above) and enqueues nothing.
-        // Either way no QUEUED frame survives. A frame the writer has already
-        // POPPED (in its local var, no longer in out_q_) is NOT covered by this
-        // clear and is NOT bound to this fd by tx_mu_ (the writer fresh-loads
-        // client_ after the handoff and could see a newly-accepted client). That
-        // case is handled by the connection-epoch tag: the popped frame carries
-        // this connection's epoch, the next accept bumps conn_epoch_, and the
-        // writer's under-tx_mu_ epoch check drops the superseded frame — that
-        // epoch check is the real barrier here. (M3: the notify_all below does NOT
-        // make the writer "re-check client_" — the writer only ever re-evaluates
-        // its wait predicate `writer_stop_ || !out_q_.empty()`, never client_; with
-        // the queue just cleared the predicate is false, so a woken writer simply
-        // re-parks. The notify is a harmless spurious wake, kept for stop-path
-        // symmetry.)
+        // Bound the SEND direction. The blocking ::send runs ONLY on a connection's
+        // writer thread (never the dispatch workers — they just enqueue).
+        // SO_SNDTIMEO bounds the WRITER's ::send so a FULLY-wedged (0-drain) client —
+        // TCP window full, never draining — is noticed and dropped after a bounded
+        // wait instead of parking the writer forever. (A slow-but-progressing client
+        // that never trips this is instead caught by the outbound byte-cap,
+        // kOutboundHardCapBytes.)
+        const int kSendTimeoutMs = 1500;
+#ifdef _WIN32
+        DWORD sto = kSendTimeoutMs;
+        ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sto, sizeof(sto));
+#else
+        struct timeval sto{}; sto.tv_sec = kSendTimeoutMs / 1000;
+        sto.tv_usec = (kSendTimeoutMs % 1000) * 1000;
+        ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof(sto));
+#endif
+        // Egress tuning. TCP_NODELAY (removes the tail-segment Nagle stall on each
+        // enqueue boundary; cheap, no memory tax).
+        //
+        // SO_SNDBUF is DEFERRED — the writer boosts it to 4 MiB the FIRST time it is
+        // about to send a LARGE frame (>1 MiB) on this connection (see kSndbufBoost /
+        // writer_loop_). Rationale (adaptive SNDBUF, perf/ws-lean): a raw 5-20 MP
+        // preview needs the big kernel buffer to stream ahead of the writer's chunk
+        // loop (the default 64 KB throttled the sole writer to ~350 MB/s), but a big
+        // SNDBUF also WIDENS the wedge-detection window — the kernel silently absorbs a
+        // wedged client's backlog before ::send blocks, so SO_SNDTIMEO fires only after
+        // SNDBUF fills. Setting 4 MiB on EVERY accept made a small-frame slow-consumer
+        // lane (qa_slow_consumer, ~200 fps modest previews) miss its 8s/12s wedge-drop
+        // bounds under machine load. Deferring the boost to the first large frame keeps
+        // SHARP wedge detection for small-frame / control-plane clients AND the raw-
+        // preview throughput win for large-frame lanes. Do NOT restore an unconditional
+        // SNDBUF here without re-running qa_slow_consumer solo AND inside a full gate
+        // (see docs/new_gen/23 §adaptive).
+        int nodelay = 1;
+        ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+
+        c->id = ++next_id_;
+        // Seat: the first connection while the seat is free takes it, unless it asked
+        // to observe (`?role=observer` — a viewer that must never become the one
+        // allowed to change the line, e.g. an HMI).
+        ConnId none = 0;
+        const bool got_seat = !observer_hint &&
+            control_.compare_exchange_strong(none, c->id, std::memory_order_acq_rel);
+        c->writer = std::thread(&Server::writer_loop_, this, c.get());
         {
-            std::lock_guard<std::mutex> g(out_mu_);
-            out_q_.clear();
-            out_bytes_ = 0;
+            std::lock_guard<std::mutex> g(conns_mu_);
+            conns_.push_back(c);
+            nconn_.store((int)conns_.size(), std::memory_order_release);
         }
-        // Drop the recycled-buffer pool too (perf/ws-lean): with no client attached
-        // there is no stream to serve, so idle retained buffers are pure waste. The
-        // next client's first few frames re-fault their pages once — negligible.
-        {
-            std::lock_guard<std::mutex> g(buf_pool_mu_);
-            buf_pool_.clear();
-        }
-        // Clear any pending drop request so it can't fire on the NEXT client (the
-        // one we just closed satisfied it). Safe: the send side only re-arms it
-        // while a client is attached, and none is now.
-        drop_requested_.store(false, std::memory_order_release);
-        out_cv_.notify_all();
-        // rx/msg reassembly buffers are touched only by the poll thread.
-        rx_buf_.clear();
-        msg_buf_.clear();
-        msg_buf_.shrink_to_fit();
-        msg_in_progress_ = false;
-        msg_opcode_      = 0;
+        if (on_open) on_open(c->id, got_seat ? Seat::Control : Seat::Observer);
     }
 
-    // The ordered outbound writer. Owns the sole blocking ::send. Runs from
-    // start() to stop(). Pops one frame at a time FIFO (exact enqueue order ==
-    // wire order), then sends it under tx_mu_ so the close_client fd-reuse-UAF
-    // guard (external review 08 finding 2) still holds — now only THIS thread ever
-    // blocks on the socket, never the dispatch workers. Snapshots client_ under
-    // tx_mu_ each frame; if the connection is gone (INVALID) the frame is dropped
-    // (the client it was destined for no longer exists). A short/failed ::send
-    // (incl. an SO_SNDTIMEO timeout from a fully-wedged 0-drain client) means the
-    // stream is desynced: ::shutdown the socket so the poll thread's recv returns
-    // and close_client runs — the SAME terminal outcome as the pre-async drop, but
-    // reached without ever stalling a worker.
-    void writer_loop_() {
+    // At the connection cap: answer 503 so the caller gets a clean error instead of a
+    // SYN-timeout. Drained every poll cycle so the kernel SYN queue stays empty.
+    void reject_busy_(socket_t s) {
+        static const char busy[] =
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "X-Xi-Reason: connection-limit\r\n"
+            "\r\n";
+        ::send(s, busy, (int)sizeof(busy) - 1, 0);
+        // Graceful close so the 503 actually reaches the caller (it needs it to tell
+        // "busy" from "backend down"). closesocket() with unread inbound data RSTs,
+        // discarding the 503. So: half-close (FIN after the 503), then drain what is
+        // already buffered.
+        // shutdown arg 1 == SD_SEND (Win32) == SHUT_WR (POSIX).
+        ::shutdown(s, 1);
+        // M4: drain NON-BLOCKING so a benign reconnect storm can't stall the poll
+        // thread (this runs on it, and it also owns every attached client's inbound +
+        // drop_requested + heartbeat). One non-blocking pass reads whatever's already
+        // buffered; any unread tail is discarded by CLOSESOCK (harmless — the
+        // connection was rejected). Portable (round-3): closing with unread inbound
+        // RSTs the 503 away on POSIX too, so BOTH platforms flip the socket non-blocking
+        // (FIONBIO / O_NONBLOCK) and run the same drain loop.
+#ifdef _WIN32
+        u_long nb = 1;
+        ::ioctlsocket(s, FIONBIO, &nb);
+#else
+        int fl = ::fcntl(s, F_GETFL, 0);
+        if (fl != -1) ::fcntl(s, F_SETFL, fl | O_NONBLOCK);
+#endif
+        char drain[1024];
+        while (::recv(s, drain, (int)sizeof(drain), 0) > 0) { /* buffered only, no block */ }
+        CLOSESOCK(s);
+    }
+
+    // close + on_close as a PAIR (round-3 W2 #3: every client-death path runs both).
+    void close_and_notify_(const std::shared_ptr<Conn>& c) {
+        const ConnId id = c->id;
+        const bool was_control = close_conn_(c);
+        if (on_close) on_close(id, was_control ? Seat::Control : Seat::Observer);
+    }
+
+    // Tear one connection down. Poll thread (or stop()'s caller). Returns whether it
+    // held the Control seat (which is now free). Order is load-bearing:
+    //   1. Unregister under conns_mu_ — after this no sender can find the Conn, so no
+    //      new frame can be enqueued for it (a sender mid-enqueue holds conns_mu_, so
+    //      it has fully finished before we get past this lock).
+    //   2. Free the seat (CAS: only if it is still this connection's).
+    //   3. Flag the writer to exit and DROP the backlog (no frame outlives its
+    //      connection; each ~OutFrame releases its producer token).
+    //   4. ::shutdown(fd) — unblocks a writer parked in ::send WITHOUT freeing the fd
+    //      number, so no reuse can occur yet — then join the writer.
+    //   5. Only now CLOSESOCK: the writer was the only other user of the fd, and it is
+    //      gone (external review 08 finding 2, the fd-reuse UAF, is structurally
+    //      impossible).
+    bool close_conn_(const std::shared_ptr<Conn>& c) {
+        {
+            std::lock_guard<std::mutex> g(conns_mu_);
+            conns_.erase(std::remove(conns_.begin(), conns_.end(), c), conns_.end());
+            nconn_.store((int)conns_.size(), std::memory_order_release);
+            // Drop the recycled-buffer pool with the last connection (perf/ws-lean):
+            // with nobody attached there is no stream to serve, so idle retained
+            // buffers are pure waste. The next client's first few frames re-fault
+            // their pages once — negligible.
+            if (conns_.empty()) {
+                std::lock_guard<std::mutex> pg(buf_pool_mu_);
+                buf_pool_.clear();
+            }
+        }
+        ConnId expected = c->id;
+        const bool was_control = control_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> g(c->out_mu);
+            c->closing = true;
+            c->out_q.clear();
+            c->out_bytes = 0;
+        }
+        c->out_cv.notify_all();
+        ::shutdown(c->fd, 2 /* SD_BOTH / SHUT_RDWR */);
+        if (c->writer.joinable()) c->writer.join();
+        CLOSESOCK(c->fd);
+        c->fd = INVALID_SOCK;
+        return was_control;
+    }
+
+    // One connection's ordered outbound writer. Owns that connection's sole blocking
+    // ::send. Pops one frame at a time FIFO (exact enqueue order == wire order, per
+    // connection), then sends it. A short/failed ::send (incl. an SO_SNDTIMEO timeout
+    // from a fully-wedged 0-drain client) means the stream is desynced: ::shutdown the
+    // socket and ask poll to drop the connection — reached without ever stalling a
+    // worker, and without touching any other connection. Runs from accept_one_ until
+    // close_conn_ sets `closing`; the fd stays open until this thread is joined.
+    void writer_loop_(Conn* c) {
         for (;;) {
             OutFrame frame;
             {
-                std::unique_lock<std::mutex> lk(out_mu_);
-                out_cv_.wait(lk, [&] { return writer_stop_ || !out_q_.empty(); });
-                if (writer_stop_) return;            // stop: abandon any backlog (client is going away)
-                frame = std::move(out_q_.front());
-                out_q_.pop_front();
-                out_bytes_ -= frame.total;   // total wire bytes (hdr + payload/segs)
+                std::unique_lock<std::mutex> lk(c->out_mu);
+                c->out_cv.wait(lk, [&] { return c->closing || !c->out_q.empty(); });
+                if (c->closing) return;            // abandon any backlog (client is going away)
+                frame = std::move(c->out_q.front());
+                c->out_q.pop_front();
+                c->out_bytes -= frame.total;       // total wire bytes (hdr + payload/segs)
             }
-            // Test seam: the pop→send window the epoch tag guards (see member).
+            // Test seam: the pop→send window (see member).
             if (on_writer_after_pop_) on_writer_after_pop_();
-            std::lock_guard<std::mutex> g(tx_mu_);
-            socket_t fd = client_.load(std::memory_order_acquire);
-            // Authoritative cross-connection guard: send ONLY if the socket is live
-            // AND this frame's epoch still matches the current connection. The
-            // epoch catches the case tx_mu_ alone cannot — a frame popped for
-            // client A while A is then closed and B accepted: fd would be B's
-            // (valid), but frame.epoch (A's) != conn_epoch_ (B's), so we drop it.
-            if (fd == INVALID_SOCK ||
-                frame.epoch != conn_epoch_.load(std::memory_order_acquire)) {
-                release_buf_(std::move(frame.bytes));  // recycle (perf/ws-lean)
-                continue;                            // connection gone or superseded — drop
+            {
+                // A close that raced the pop: the socket is shut down — don't send.
+                std::lock_guard<std::mutex> lk(c->out_mu);
+                if (c->closing) return;
             }
+            const socket_t fd = c->fd;
             // Adaptive SO_SNDBUF (perf/ws-lean): the first LARGE frame on this
             // connection boosts the kernel send buffer so a raw preview streams
             // ahead of the chunk loop. Small-frame lanes never reach here (their
             // frames stay under the threshold), so they keep the small default and
-            // its sharp SO_SNDTIMEO wedge detection. Under tx_mu_ with the fd live
-            // and frame.epoch == conn_epoch_ confirmed just above, so the boost is
-            // stamped against THIS connection; a reconnect (new epoch) re-arms it.
-            if (frame.total > kSndbufBoostThreshold &&
-                sndbuf_boosted_for_epoch_ != frame.epoch) {
+            // its sharp SO_SNDTIMEO wedge detection.
+            if (frame.total > kSndbufBoostThreshold && !c->sndbuf_boosted) {
                 int sndbuf = kSndbufBoost;
                 ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
                              reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
-                sndbuf_boosted_for_epoch_ = frame.epoch;
+                c->sndbuf_boosted = true;
             }
             // Send one contiguous span in 4 MiB chunks (matches the boosted
             // SNDBUF for large frames): big enough that a 15 MB raw preview streams
@@ -945,7 +980,7 @@ private:
             // client per chunk (a progressing client must drain >2.7 MB/s, vs
             // >0.7 with the old 1 MiB chunks — still far below any live localhost
             // consumer). Returns false on a short/failed ::send (desynced/wedged):
-            // the caller stops sending the rest of the frame and the socket is
+            // the caller stops sending the rest of the frame and the connection is
             // dropped. On the OWNED path (perf/ws-lean) `data` may borrow into the
             // producer's buffer — safe: `owner` keeps it alive until ~OutFrame.
             auto send_span = [&](const uint8_t* data, size_t len) -> bool {
@@ -959,7 +994,7 @@ private:
                         // (avoids the recv/fd-reuse race) and does not depend on the
                         // peer reacting to the FIN.
                         ::shutdown(fd, 2 /* SD_BOTH / SHUT_RDWR */);
-                        drop_requested_.store(true, std::memory_order_release);
+                        c->drop_requested.store(true, std::memory_order_release);
                         return false;
                     }
                     sent += (size_t)s;
@@ -975,15 +1010,16 @@ private:
                 ok = send_span(frame.segs[i].data, frame.segs[i].len);
             release_buf_(std::move(frame.bytes));  // recycle the header/frame buffer
             // ~OutFrame (end of iteration) releases the owner token — after the send,
-            // and on EVERY drop path (epoch/cap/teardown) — exactly once (RAII).
+            // and on EVERY drop path (cap/teardown) — exactly once (RAII).
         }
     }
 
     // Read HTTP request, parse Sec-WebSocket-Key, send 101 switching.
     // Any trailing bytes after the \r\n\r\n (a pipelined first frame) are
-    // preserved in rx_buf_ so read_pending() can consume them on the next
-    // poll cycle.
-    bool do_handshake(socket_t s) {
+    // preserved in c.rx_buf so read_pending() can consume them on the next
+    // poll cycle. `observer_hint` reports whether the upgrade URL asked for
+    // `role=observer` (see accept_one_).
+    bool do_handshake(socket_t s, Conn& c, bool& observer_hint) {
         // P0-D5: previously do_handshake's recv() was untimed. A
         // slow-loris peer (1 byte per minute, never ending its HTTP
         // header) held the WS server's poll thread hostage. The
@@ -1041,6 +1077,15 @@ private:
         auto key_hdr = detail::get_header_(lc, req, "sec-websocket-key:");
         if (!key_hdr) return false;
         std::string key = std::move(*key_hdr);
+
+        // Seat hint: the request target's query string, e.g. `GET /?role=observer`.
+        // Matched on the request line only, so a header value can't spoof it.
+        {
+            const std::string_view line(req.data(), req.find("\r\n"));
+            const size_t q = line.find('?');
+            observer_hint = q != std::string_view::npos &&
+                            line.substr(q).find("role=observer") != std::string_view::npos;
+        }
 
         // Optional shared-secret auth. Two modes:
         //
@@ -1127,22 +1172,19 @@ private:
         // Preserve anything we accidentally slurped past \r\n\r\n.
         size_t body_start = header_end + 4;
         if (body_start < req.size()) {
-            rx_buf_.insert(rx_buf_.end(),
+            c.rx_buf.insert(c.rx_buf.end(),
                 reinterpret_cast<const uint8_t*>(req.data() + body_start),
                 reinterpret_cast<const uint8_t*>(req.data() + req.size()));
         }
         return true;
     }
 
-    bool read_pending() {
-        // Poll thread only; it is the sole closer of client_, so the fd is
-        // stable across this call.
-        socket_t fd = client_.load(std::memory_order_acquire);
-        if (fd == INVALID_SOCK) return false;
+    bool read_pending(Conn& c) {
+        // Poll thread only; it is the sole closer of the fd, so it is stable here.
         uint8_t tmp[16384];
-        int n = ::recv(fd, reinterpret_cast<char*>(tmp), (int)sizeof(tmp), 0);
+        int n = ::recv(c.fd, reinterpret_cast<char*>(tmp), (int)sizeof(tmp), 0);
         if (n <= 0) return false;
-        rx_buf_.insert(rx_buf_.end(), tmp, tmp + n);
+        c.rx_buf.insert(c.rx_buf.end(), tmp, tmp + n);
 
         // Parse as many frames as present
         for (;;) {
@@ -1150,10 +1192,10 @@ private:
             int    op       = 0;
             bool   fin      = false;
             std::vector<uint8_t> payload;
-            auto r = parse_frame(rx_buf_.data(), rx_buf_.size(), op, fin, payload, consumed);
+            auto r = parse_frame(c.rx_buf.data(), c.rx_buf.size(), op, fin, payload, consumed);
             if (r == ParseResult::Need) break;
             if (r == ParseResult::Bad)  return false;
-            rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + consumed);
+            c.rx_buf.erase(c.rx_buf.begin(), c.rx_buf.begin() + consumed);
 
             // Control frames (opcode ≥ 0x8) must not be fragmented and
             // must carry ≤125 bytes (RFC 6455 §5.5).
@@ -1162,8 +1204,8 @@ private:
 
             if (op == 0x8) return false; // close
             if (op == 0x9) {
-                // ping -> pong
-                send_frame(0xA, payload.data(), payload.size());
+                // ping -> pong, to the pinger only
+                send_frame_(0xA, payload.data(), payload.size(), &c.id, 1);
                 continue;
             }
             if (op == 0xA) continue; // pong ignored
@@ -1171,32 +1213,35 @@ private:
             // Data frames: handle continuation / fragmentation.
             if (op == 0x0) {
                 // Continuation frame.
-                if (!msg_in_progress_) return false; // protocol error
-                if (msg_buf_.size() + payload.size() > kMaxMessage) return false;
-                msg_buf_.insert(msg_buf_.end(), payload.begin(), payload.end());
+                if (!c.msg_in_progress) return false; // protocol error
+                if (c.msg_buf.size() + payload.size() > kMaxMessage) return false;
+                c.msg_buf.insert(c.msg_buf.end(), payload.begin(), payload.end());
             } else if (op == 0x1 || op == 0x2) {
                 // Start of a new data message.
-                if (msg_in_progress_) return false; // missing continuation
-                msg_opcode_      = op;
-                msg_in_progress_ = true;
+                if (c.msg_in_progress) return false; // missing continuation
+                c.msg_opcode      = op;
+                c.msg_in_progress = true;
                 if (payload.size() > kMaxMessage) return false;
-                msg_buf_ = std::move(payload);
+                c.msg_buf = std::move(payload);
             } else {
                 // Unknown opcode.
                 return false;
             }
 
             if (fin) {
-                if (msg_opcode_ == 0x1 && on_text) {
-                    on_text(std::string_view(reinterpret_cast<const char*>(msg_buf_.data()),
-                                             msg_buf_.size()));
-                } else if (msg_opcode_ == 0x2 && on_binary) {
-                    on_binary(msg_buf_.data(), msg_buf_.size());
+                {
+                    ConnScope scope(c.id);   // handlers reply to THIS connection (reply_text)
+                    if (c.msg_opcode == 0x1 && on_text) {
+                        on_text(c.id, std::string_view(reinterpret_cast<const char*>(c.msg_buf.data()),
+                                                       c.msg_buf.size()));
+                    } else if (c.msg_opcode == 0x2 && on_binary) {
+                        on_binary(c.id, c.msg_buf.data(), c.msg_buf.size());
+                    }
                 }
-                msg_buf_.clear();
-                msg_buf_.shrink_to_fit();
-                msg_in_progress_ = false;
-                msg_opcode_      = 0;
+                c.msg_buf.clear();
+                c.msg_buf.shrink_to_fit();
+                c.msg_in_progress = false;
+                c.msg_opcode      = 0;
             }
         }
         // Guard against unbounded growth: check AFTER the parse loop has
@@ -1207,7 +1252,7 @@ private:
         // the cap on the raw buffer; here those completed frames are
         // already erased. If what's LEFT still exceeds a legal frame's
         // worth, the peer is broken or malicious. Drop.
-        if (rx_buf_.size() > kMaxFrame + 16) return false;
+        if (c.rx_buf.size() > kMaxFrame + 16) return false;
         return true;
     }
 
@@ -1251,22 +1296,10 @@ private:
         return ParseResult::Ok;
     }
 
-    // Build the WHOLE WS frame (header + payload) into one owned buffer and
-    // ENQUEUE it for the writer thread; do NOT touch the socket. Returns true on
-    // ENQUEUE (see the file-header note — WS send was never a delivery guarantee),
-    // false only when there is no client OR the hard byte-cap fired and the wedged
-    // client was dropped. Callable from any thread; when called under the ordered-
-    // emit gate the enqueue order is the wire order.
-    //
-    // Cost: one owned buffer holding a copy of the caller's payload (up to ~16 MiB
-    // for a max preview). That extra memcpy is unavoidable — the caller's buffer
-    // is transient (a staged sink's scratch) and must not outlive this call — and
-    // is a bounded, memcpy-scale price versus the pre-async cost: a blocking
-    // ::send that could stall the whole ordered lane on the client's socket for up
-    // to SO_SNDTIMEO (1.5 s) per frame.
+
     // Build the 2/4/10-byte WS frame header for `opcode` + an `n`-byte payload into
     // `hdr` (must hold >=10 bytes); returns the header length. Factored so the copy
-    // path (send_frame) and the zero-copy owned path (enqueue_owned_) emit BYTE-
+    // path (send_frame_) and the zero-copy owned path (enqueue_owned_) emit BYTE-
     // IDENTICAL headers.
     static size_t build_header_(int opcode, size_t n, uint8_t* hdr) {
         hdr[0] = 0x80 | (uint8_t)opcode;
@@ -1283,61 +1316,113 @@ private:
         return 10;
     }
 
-    bool send_frame(int opcode, const uint8_t* data, size_t n) {
+    // Collect the recipients into `out` (caller holds conns_mu_): every live
+    // connection when `ids` is null, else the live ones among `ids` (unknown ids are
+    // skipped — a client that left between the plugin's decision and the send).
+    // Returns the count; `out` needs kMaxConns slots (the registry can't exceed it).
+    size_t pick_targets_(const ConnId* ids, size_t nids, Conn** out) const {
+        size_t n = 0;
+        if (!ids) {
+            for (auto& c : conns_) out[n++] = c.get();
+            return n;
+        }
+        for (size_t i = 0; i < nids; ++i)
+            for (auto& c : conns_)
+                if (c->id == ids[i]) {
+                    bool dup = false;                       // an id listed twice gets one copy
+                    for (size_t k = 0; k < n; ++k) dup = dup || out[k] == c.get();
+                    if (!dup) out[n++] = c.get();
+                    break;
+                }
+        return n;
+    }
+
+    // Push one frame onto ONE connection's queue (caller holds conns_mu_, which pins
+    // the Conn and its fd). Backpressure, per connection: a slow-but-alive consumer
+    // that never trips SO_SNDTIMEO can still let its backlog grow without bound. When
+    // it would cross the cap, wedge-drop THAT connection cleanly (shutdown → poll
+    // closes it), clear its backlog, and fail this send. We drop the WHOLE connection
+    // rather than silently discarding individual frames: a dropped frame desyncs the WS
+    // stream and gives a monitor a phantom gap; a clean full drop is honest and
+    // terminal (same outcome the FE already handles for a SO_SNDTIMEO drop). `f` is
+    // consumed either way (a rejected frame releases its token when it destructs).
+    bool enqueue_(Conn& c, OutFrame&& f) {
+        std::lock_guard<std::mutex> g(c.out_mu);
+        if (c.out_bytes + f.total > kOutboundHardCapBytes) {
+            ::shutdown(c.fd, 2 /* SD_BOTH / SHUT_RDWR */);
+            c.drop_requested.store(true, std::memory_order_release);  // poll() finishes the close
+            c.out_q.clear();
+            c.out_bytes = 0;
+            return false;
+        }
+        c.out_bytes += f.total;
+        c.out_q.push_back(std::move(f));
+        c.out_cv.notify_one();
+        return true;
+    }
+
+    // Build the WHOLE WS frame (header + payload) into one owned buffer and
+    // ENQUEUE it for the recipients' writer threads; do NOT touch a socket. Returns
+    // true if it reached at least one connection (see the send_* contract above).
+    // Callable from any thread; when called under the ordered-emit gate the enqueue
+    // order is the wire order (per connection).
+    //
+    // Cost: one owned buffer holding a copy of the caller's payload (up to ~16 MiB
+    // for a max preview) — built ONCE however many connections receive it. That
+    // extra memcpy is unavoidable — the caller's buffer is transient (a staged sink's
+    // scratch) and must not outlive this call — and is a bounded, memcpy-scale price
+    // versus the pre-async cost: a blocking ::send that could stall the whole ordered
+    // lane on the client's socket for up to SO_SNDTIMEO (1.5 s) per frame. With no
+    // connection at all nothing is built (the has_client() fast path).
+    bool send_frame_(int opcode, const uint8_t* data, size_t n,
+                     const ConnId* ids, size_t nids) {
+        if (nconn_.load(std::memory_order_acquire) == 0) return false;
         uint8_t hdr[10];
         size_t  hlen = build_header_(opcode, n, hdr);
         std::vector<uint8_t> frame = acquire_buf_(hlen + n);  // pooled buffer (perf/ws-lean)
         frame.insert(frame.end(), hdr, hdr + hlen);
         if (n) frame.insert(frame.end(), data, data + n);
 
-        std::lock_guard<std::mutex> g(out_mu_);
-        // Re-check client_ UNDER out_mu_ (paired with close_client's null-then-
-        // clear ordering): no client → nothing to send. This also means a frame
-        // built for a just-departed client is never enqueued.
-        if (client_.load(std::memory_order_acquire) == INVALID_SOCK) return false;
-        // Backpressure: a slow-but-alive consumer that never trips SO_SNDTIMEO can
-        // still let the backlog grow without bound. When it would cross the cap,
-        // wedge-drop the client cleanly (shutdown → poll's recv returns →
-        // close_client), clear the backlog, and fail this send. We drop the WHOLE
-        // client rather than silently discarding individual frames: a dropped frame
-        // desyncs the WS stream and gives a monitor a phantom gap; a clean full drop
-        // is honest and terminal (same outcome the FE already handles for a
-        // SO_SNDTIMEO drop).
-        if (out_bytes_ + frame.size() > kOutboundHardCapBytes) {
-            socket_t fd = client_.load(std::memory_order_acquire);
-            if (fd != INVALID_SOCK) {
-                ::shutdown(fd, 2 /* SD_BOTH / SHUT_RDWR */);
-                drop_requested_.store(true, std::memory_order_release);  // poll() finishes the close
-            }
-            out_q_.clear();
-            out_bytes_ = 0;
-            return false;
+        std::lock_guard<std::mutex> g(conns_mu_);
+        Conn* tgt[kMaxConns];
+        const size_t nt = pick_targets_(ids, nids, tgt);
+        if (nt == 0) { release_buf_(std::move(frame)); return false; }
+        if (nt == 1) {                                   // the common case: pooled, no sharing
+            OutFrame f;
+            f.total = frame.size();
+            f.bytes = std::move(frame);
+            return enqueue_(*tgt[0], std::move(f));
         }
-        // Stamp the frame with the CURRENT connection epoch (read here under
-        // out_mu_; the authoritative match happens in the writer under tx_mu_).
-        OutFrame f;
-        f.epoch = conn_epoch_.load(std::memory_order_acquire);
-        f.total = frame.size();
-        f.bytes = std::move(frame);
-        out_bytes_ += f.total;
-        out_q_.push_back(std::move(f));
-        out_cv_.notify_one();
-        return true;
+        // Several recipients: ONE buffer, one ref per recipient (freed with the last).
+        auto* sh = new SharedOwner((int)nt);
+        sh->own = std::move(frame);
+        bool any = false;
+        for (size_t i = 0; i < nt; ++i) {
+            OutFrame f;
+            f.segs.push_back({sh->own.data(), sh->own.size()});
+            f.owner   = sh;
+            f.release = &SharedOwner::unref;
+            f.total   = sh->own.size();
+            any = enqueue_(*tgt[i], std::move(f)) || any;
+        }
+        return any;
     }
 
-    // Zero-copy owned enqueue (xi.emit@2 / perf/ws-lean). Mirrors send_frame's
-    // client / byte-cap / epoch handling, but the payload is BORROWED (`segs`, kept
-    // alive by `owner`) and NEVER copied — only the small WS header is host-owned.
-    // Takes ownership of `owner` UNCONDITIONALLY: the local Guard releases it on
-    // every early return; on a successful enqueue the queued OutFrame owns it and
-    // ~OutFrame releases it after the send (or a later drop/teardown), exactly once.
+    // Zero-copy owned enqueue (xi.emit@2 / perf/ws-lean). Mirrors send_frame_'s
+    // recipient / byte-cap handling, but the payload is BORROWED (`segs`, kept alive by
+    // `owner`) and NEVER copied — only the small WS header is host-owned. Takes
+    // ownership of `owner` UNCONDITIONALLY: the local Guard releases it on every early
+    // return; on a successful enqueue the queued OutFrame owns it and ~OutFrame
+    // releases it after the send (or a later drop/teardown), exactly once.
     bool enqueue_owned_(int opcode, const BinSpan* segs, int nseg,
-                        void* owner, void (*release)(void*)) {
+                        void* owner, void (*release)(void*),
+                        const ConnId* ids, size_t nids) {
         struct Guard {
             void* o; void (*r)(void*);
             ~Guard() { if (o && r) r(o); }
         } guard{owner, release};
 
+        if (nconn_.load(std::memory_order_acquire) == 0) return false;   // Guard frees owner
         size_t payload = 0;
         for (int i = 0; i < nseg; ++i)
             if (segs[i].data) payload += segs[i].len;
@@ -1346,30 +1431,29 @@ private:
         size_t  hlen  = build_header_(opcode, payload, hdr);
         size_t  total = hlen + payload;
 
-        std::lock_guard<std::mutex> g(out_mu_);
-        if (client_.load(std::memory_order_acquire) == INVALID_SOCK) return false;  // Guard frees owner
-        if (out_bytes_ + total > kOutboundHardCapBytes) {
-            socket_t fd = client_.load(std::memory_order_acquire);
-            if (fd != INVALID_SOCK) {
-                ::shutdown(fd, 2 /* SD_BOTH / SHUT_RDWR */);
-                drop_requested_.store(true, std::memory_order_release);
-            }
-            out_q_.clear();
-            out_bytes_ = 0;
-            return false;                                                            // Guard frees owner
+        std::lock_guard<std::mutex> g(conns_mu_);
+        Conn* tgt[kMaxConns];
+        const size_t nt = pick_targets_(ids, nids, tgt);
+        if (nt == 0) return false;                                       // Guard frees owner
+        // One recipient hands the producer's token straight through; several share it
+        // behind a refcount so release() still runs exactly once.
+        SharedOwner* sh = nullptr;
+        if (nt > 1) {
+            sh = new SharedOwner((int)nt);
+            sh->owner = owner; sh->release = release;
+            guard.o = nullptr;                  // disarm: the SharedOwner owns the token now
         }
-        OutFrame f;
-        f.epoch = conn_epoch_.load(std::memory_order_acquire);
-        f.bytes.assign(hdr, hdr + hlen);        // small host-owned header only
-        f.segs.assign(segs, segs + nseg);       // borrowed payload spans (tiny copy)
-        f.owner   = owner;
-        f.release = release;
-        f.total   = total;
-        guard.o = nullptr;                      // disarm: the OutFrame owns the token now
-        out_bytes_ += total;
-        out_q_.push_back(std::move(f));
-        out_cv_.notify_one();
-        return true;
+        bool any = false;
+        for (size_t i = 0; i < nt; ++i) {
+            OutFrame f;
+            f.bytes.assign(hdr, hdr + hlen);        // small host-owned header only
+            f.segs.assign(segs, segs + nseg);       // borrowed payload spans (tiny copy)
+            f.total = total;
+            if (sh) { f.owner = sh;    f.release = &SharedOwner::unref; }
+            else    { f.owner = owner; f.release = release; guard.o = nullptr; }
+            any = enqueue_(*tgt[i], std::move(f)) || any;
+        }
+        return any;
     }
 };
 

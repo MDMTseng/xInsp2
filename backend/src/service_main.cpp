@@ -190,7 +190,7 @@ void send_rsp_ok(xi::ws::Server& srv, int64_t id, std::string data_json) {
     r.id = id;
     r.ok = true;
     r.data_json = std::move(data_json);
-    srv.send_text(r.to_json());
+    srv.reply_text(r.to_json());   // to the requesting connection only (an observer must not see another client's replies)
 }
 
 // Ring buffer of recent error messages so an AI / scripted client can
@@ -218,7 +218,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err) {
     r.id = id;
     r.ok = false;
     r.error = err;
-    srv.send_text(r.to_json());
+    srv.reply_text(r.to_json());
     push_recent_error("rsp", std::move(err), id);
 }
 
@@ -233,7 +233,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err, std::string 
     r.ok = false;
     r.error = err;
     r.data_json = std::move(data_json);
-    srv.send_text(r.to_json());
+    srv.reply_text(r.to_json());
     push_recent_error("rsp", std::move(err), id);
 }
 
@@ -248,14 +248,7 @@ void emit_error_log(xi::ws::Server& srv, const std::string& msg,
     push_recent_error("log", msg, /*cmd_id=*/0, run_id);
 }
 
-void send_hello(xi::ws::Server& srv) {
-    xp::Event e;
-    e.name = "hello";
-    e.data_json = std::string(R"({"version":")") + XINSP2_VERSION
-                + R"(","commit":")" + XINSP2_COMMIT
-                + R"(","abi":2})";
-    srv.send_text(e.to_json());
-}
+// send_hello (the per-connection hello carrying the seat) lives in service_seat.cpp.
 
 
 // (seh_exception and seh_translator defined above, before use_process_cb)
@@ -334,6 +327,7 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"toolchain_health", cmd_toolchain_health_},
     {"set_toolchain_override", cmd_set_toolchain_override_},
     {"get_health", cmd_get_health_},
+    {"claim_control", cmd_claim_control_},
 };
 
 // One dispatch shell (adoption-map item 1 / review 09 findings 1-2). The parse,
@@ -344,18 +338,27 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
 // the serve loop into std::terminate. A malformed envelope with a recoverable id
 // gets a correlated error rather than stalling the client to its timeout, and
 // every malformed reject bumps the counter surfaced by dispatch_stats.
+//
+// SEATS: the connection whose message is being dispatched (srv.current_conn(); 0 for
+// the headless autostart) is checked against its seat BEFORE the handler runs - an
+// observer is refused anything that is not read-only (service_seat.cpp). Replies
+// (send_rsp_*) go to that connection only; events/logs still broadcast.
 static void handle_command(xi::ws::Server& srv, std::string_view text) {
     xp::dispatch_command_guarded(
         text,
         /*send_err=*/[&](int64_t id, std::string msg) { send_rsp_err(srv, id, std::move(msg)); },
         /*send_log=*/[&](std::string msg) {
             xp::LogMsg lm; lm.level = "error"; lm.msg = std::move(msg);
-            srv.send_text(lm.to_json());
+            srv.reply_text(lm.to_json());
         },
         /*on_reject=*/[] { g_eng.malformed_cmd_rejected.fetch_add(1, std::memory_order_relaxed); },
         /*invoke=*/[&](std::string_view name, int64_t id, const xp::ParsedCmd* parsed) -> bool {
             auto it = g_cmd_table.find(name);
             if (it == g_cmd_table.end()) return false;
+            if (std::string why; !seat_allows_(srv, srv.current_conn(), *parsed, why)) {
+                send_rsp_err(srv, id, std::move(why));
+                return true;
+            }
             it->second(srv, id, parsed);
             return true;
         });
@@ -735,27 +738,35 @@ int main(int argc, char** argv) {
     g_eng.plugin_mgr().set_compile_env(env);
 
     xi::ws::Server srv;
-    srv.on_open  = [&] {
-        std::fprintf(stderr, "[xinsp2] client connected\n");
-        send_hello(srv);
+    srv.on_open  = [&](xi::ws::ConnId conn, xi::ws::Seat seat) {
+        std::fprintf(stderr, "[xinsp2] client connected (conn %llu, %s)\n",
+                     (unsigned long long)conn,
+                     seat == xi::ws::Seat::Control ? "control" : "observer");
+        send_hello(srv, conn, seat);
     };
-    srv.on_close = [&] {
-        std::fprintf(stderr, "[xinsp2] client disconnected\n");
-        // E-P1-2: a fresh client should get a fresh server view. Without this
-        // clear the next driver to reconnect inherits the prior session's error
-        // ring — not visible from the new client's perspective, at best confuses,
-        // at worst hides regressions.
-        {
+    srv.on_close = [&](xi::ws::ConnId conn, xi::ws::Seat seat) {
+        std::fprintf(stderr, "[xinsp2] client disconnected (conn %llu, %s)\n",
+                     (unsigned long long)conn,
+                     seat == xi::ws::Seat::Control ? "control" : "observer");
+        const bool was_control = seat == xi::ws::Seat::Control;
+        // E-P1-2: a fresh CONTROLLER should get a fresh server view. Without this
+        // clear the next driver to take the seat inherits the prior session's error
+        // ring - not visible from the new client's perspective, at best confuses,
+        // at worst hides regressions. Only the control seat's departure clears it:
+        // an observer leaving (an HMI tab closing) must not wipe what the controller
+        // - and the other observers - are still looking at.
+        if (was_control) {
             std::lock_guard<std::mutex> lk(g_eng.recent_errors_mu);
             g_eng.recent_errors.clear();
         }
         // (E-P1-1: the per-instance-death dedup set was removed with
         // process isolation in 2026-05; no set to clear here.)
+        seat_on_close_(srv, conn, was_control);   // plugins' per-connection state + seat-free notice
     };
-    srv.on_text = [&](std::string_view s) {
+    srv.on_text = [&](xi::ws::ConnId, std::string_view s) {
         handle_command(srv, s);
     };
-    srv.on_binary = [&](const uint8_t*, size_t n) {
+    srv.on_binary = [&](xi::ws::ConnId, const uint8_t*, size_t n) {
         std::fprintf(stderr, "[xinsp2] unexpected binary frame: %zu bytes\n", n);
     };
 
@@ -812,6 +823,25 @@ int main(int argc, char** argv) {
             segs[i].len  = (size_t)(spans[i].len > 0 ? spans[i].len : 0);
         }
         s->send_binary_owned(segs, n, owner, release);
+    };
+    // xi.emit@3 (multi-client WS seats): the TARGETED variant — same ownership contract,
+    // delivered only to the listed connection ids (the plugin decides the targets from
+    // its own per-connection subscriptions; the core just routes bytes).
+    xi::binary_owned_to_sink() = [](const uint64_t* conns, int nconns,
+                                    const xi_bin_span* spans, int n,
+                                    void* owner, void (*release)(void*)) {
+        auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire);
+        if (!s || n <= 0 || nconns <= 0) { if (owner && release) release(owner); return; }
+        constexpr int kInline = 8;
+        xi::ws::BinSpan inl[kInline];
+        std::vector<xi::ws::BinSpan> heap;
+        xi::ws::BinSpan* segs = inl;
+        if (n > kInline) { heap.resize((size_t)n); segs = heap.data(); }
+        for (int i = 0; i < n; ++i) {
+            segs[i].data = static_cast<const uint8_t*>(spans[i].data);
+            segs[i].len  = (size_t)(spans[i].len > 0 ? spans[i].len : 0);
+        }
+        s->send_binary_owned_to(conns, (size_t)nconns, segs, n, owner, release);
     };
     // ABI v9: a generic JPEG-encode host service — process-global N-rotate cache
     // keyed by a content hash of the pixels, so the SAME image compressed by
@@ -1130,6 +1160,7 @@ int main(int argc, char** argv) {
     int64_t hb_last_ms = 0;
     while (!g_eng.should_exit.load() && srv.is_running()) {
         srv.poll(100);
+        seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         if (now - hb_last_ms >= 1000) { write_heartbeat(); hb_last_ms = now; }

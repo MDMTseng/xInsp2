@@ -111,6 +111,27 @@ def gen_payload(rng: random.Random) -> bytes:
     return b'{}'
 
 
+def sentinel_ping(ws) -> bool:
+    """ping over an ALREADY-OPEN connection; True iff its rsp arrives."""
+    try:
+        ws.send(json.dumps({"type": "cmd", "id": 9, "name": "ping"}))
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            ws.settimeout(max(0.1, deadline - time.time()))
+            data = ws.recv()
+            if not data or not isinstance(data, (str, bytes)):
+                continue
+            try:
+                msg = json.loads(data if isinstance(data, str) else data.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if msg.get("type") == "rsp" and msg.get("id") == 9:
+                return msg.get("ok") is True
+    except Exception:
+        return False
+    return False
+
+
 def liveness_check(retries: int = 4) -> tuple[bool, str]:
     """Open a fresh WS, send ping, expect a rsp. Return (alive, info).
 
@@ -171,6 +192,11 @@ def main() -> int:
             return 2
 
         ws = open_ws(timeout=5.0)
+        # Multi-client seats: a healthy OBSERVER stays connected for the whole run. The
+        # fuzz socket is hostile (garbage frames, oversize payloads, forced drops); a
+        # per-connection server must never let that disturb its neighbour, so the sentinel
+        # must still answer ping on its ORIGINAL connection at every probe.
+        sentinel = open_ws(timeout=8.0, path="/?role=observer")
         last_status_t = time.time()
         recent_payloads: list[tuple[str, bytes]] = []
 
@@ -208,18 +234,20 @@ def main() -> int:
             except Exception:
                 pass
 
-            # liveness probe periodically. The server is single-client, so
-            # we MUST close the fuzz socket before opening the probe socket
-            # — otherwise the probe's connect is rejected with HTTP 503
-            # `single-client-busy` (that is the server enforcing its
-            # contract, not a crash; it was the r7 P1 "accept-stall" wart).
-            # We always reopen the fuzz socket afterwards to continue.
+            # liveness probe periodically. The server is multi-client, so the fresh
+            # probe connection coexists with the fuzz socket (no close/reopen dance);
+            # on top of that the long-lived sentinel observer must still be answered.
             probe_every = 50 if ITERS < 400 else 200
             if (i + 1) % probe_every == 0:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
+                s_ok = sentinel_ping(sentinel)
+                if not s_ok:
+                    findings.append({"iter": i, "seed": SEED, "kind": "sentinel_observer_disturbed"})
+                    print(f"[STALL] sentinel observer unanswered at iter {i}", flush=True)
+                    try:
+                        sentinel.close()
+                    except Exception:
+                        pass
+                    sentinel = open_ws(timeout=8.0, path="/?role=observer")
                 ok, info = liveness_check()
                 if not ok:
                     proc_alive = bp.proc_alive()
@@ -247,14 +275,6 @@ def main() -> int:
                 if time.time() - last_status_t > 8.0:
                     print(f"[ws_cmd] iter={i+1}/{ITERS} alive ({info})", flush=True)
                     last_status_t = time.time()
-                # Reopen the fuzz socket (closed before the probe) so the
-                # next iteration can keep sending.
-                try:
-                    ws = open_ws(timeout=8.0)
-                except Exception:
-                    if not port_open():
-                        findings.append({"iter": i, "kind": "reopen_failed_port_closed", "fatal": True})
-                    break
 
         try:
             ws.close()

@@ -9,6 +9,16 @@
     "dll": { "$ref": "#/$defs/nonblank" },
     "factory": { "$ref": "#/$defs/nonblank" },
     "has_ui": { "type": "boolean" },
+    "readonly_commands": {
+      "description": "exchange commands an OBSERVER WS seat may send via exchange_instance: they change no shared project/instance/inspection state (editing the caller's own per-connection view state counts as read-only). Absent = control seat only.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonblank" },
+      "uniqueItems": true
+    },
+    "conn_events": {
+      "description": "true = the host sends exchange({command:'$conn_closed', conn}) to every live instance when a WS connection closes, so the plugin can drop per-connection state.",
+      "type": "boolean"
+    },
     "json_fallback": false,
     "manifest": {
       "type": "object",
