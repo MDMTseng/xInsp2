@@ -1,0 +1,674 @@
+[
+ {
+  "file": "p2b_no-script_dark.png",
+  "n": 5,
+  "min": 6.01,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_no-markers_dark.png",
+  "n": 5,
+  "min": 6.01,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_overview_dark.png",
+  "n": 11,
+  "min": 6.01,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_scanned_dark.png",
+  "n": 31,
+  "min": 5.87,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ok_dark.png",
+  "n": 56,
+  "min": 5.87,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_dark.png",
+  "n": 61,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_dark_narrow.png",
+  "n": 61,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_dark_wide.png",
+  "n": 61,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_amber_dark.png",
+  "n": 62,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_aborted_dark.png",
+  "n": 44,
+  "min": 5.87,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_trunc_dark.png",
+  "n": 56,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_stale_dark.png",
+  "n": 66,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_disconnected_dark.png",
+  "n": 61,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_helper_dark.png",
+  "n": 41,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_async_dark.png",
+  "n": 24,
+  "min": 6.01,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_branches_dark.png",
+  "n": 33,
+  "min": 6.01,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_dark.png",
+  "n": 273,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_dark_narrow.png",
+  "n": 273,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_dark_wide.png",
+  "n": 273,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big-zoom_dark.png",
+  "n": 273,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_route_dark.png",
+  "n": 61,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_dark.png",
+  "n": 37,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_dark_narrow.png",
+  "n": 37,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_dark_wide.png",
+  "n": 37,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay-big_dark.png",
+  "n": 147,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_held_dark.png",
+  "n": 48,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_keyboard_dark.png",
+  "n": 61,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_keyboard-replay_dark.png",
+  "n": 37,
+  "min": 5.57,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_no-script_light.png",
+  "n": 5,
+  "min": 10.55,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_no-markers_light.png",
+  "n": 5,
+  "min": 6.11,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_overview_light.png",
+  "n": 11,
+  "min": 6.11,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_scanned_light.png",
+  "n": 31,
+  "min": 6.11,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ok_light.png",
+  "n": 56,
+  "min": 5.29,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_light.png",
+  "n": 61,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_light_narrow.png",
+  "n": 61,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_light_wide.png",
+  "n": 61,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_amber_light.png",
+  "n": 62,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_aborted_light.png",
+  "n": 44,
+  "min": 5.2,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_trunc_light.png",
+  "n": 56,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_stale_light.png",
+  "n": 66,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_disconnected_light.png",
+  "n": 61,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_helper_light.png",
+  "n": 41,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_async_light.png",
+  "n": 24,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_branches_light.png",
+  "n": 33,
+  "min": 5.29,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_light.png",
+  "n": 273,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_light_narrow.png",
+  "n": 273,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_light_wide.png",
+  "n": 273,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big-zoom_light.png",
+  "n": 273,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_route_light.png",
+  "n": 61,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_light.png",
+  "n": 37,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_light_narrow.png",
+  "n": 37,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_light_wide.png",
+  "n": 37,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay-big_light.png",
+  "n": 147,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_held_light.png",
+  "n": 48,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_keyboard_light.png",
+  "n": 61,
+  "min": 4.62,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_keyboard-replay_light.png",
+  "n": 37,
+  "min": 4.72,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_no-script_hc.png",
+  "n": 5,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_no-markers_hc.png",
+  "n": 5,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_overview_hc.png",
+  "n": 11,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_scanned_hc.png",
+  "n": 31,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ok_hc.png",
+  "n": 56,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_hc.png",
+  "n": 61,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_hc_narrow.png",
+  "n": 61,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_ng_hc_wide.png",
+  "n": 61,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_amber_hc.png",
+  "n": 62,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_aborted_hc.png",
+  "n": 44,
+  "min": 8.06,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_trunc_hc.png",
+  "n": 56,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_stale_hc.png",
+  "n": 66,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_disconnected_hc.png",
+  "n": 61,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_helper_hc.png",
+  "n": 41,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_async_hc.png",
+  "n": 24,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_branches_hc.png",
+  "n": 33,
+  "min": 9.35,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_hc.png",
+  "n": 273,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_hc_narrow.png",
+  "n": 273,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big_hc_wide.png",
+  "n": 273,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_big-zoom_hc.png",
+  "n": 273,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_route_hc.png",
+  "n": 61,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_hc.png",
+  "n": 37,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_hc_narrow.png",
+  "n": 37,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay_hc_wide.png",
+  "n": 37,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_replay-big_hc.png",
+  "n": 147,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_held_hc.png",
+  "n": 48,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_keyboard_hc.png",
+  "n": 61,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ },
+ {
+  "file": "p2b_keyboard-replay_hc.png",
+  "n": 37,
+  "min": 6.67,
+  "bad": [],
+  "overflow": false,
+  "errors": []
+ }
+]

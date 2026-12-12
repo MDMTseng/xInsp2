@@ -212,6 +212,47 @@ The panel (`stepMapPanel.ts`) and the editor side (`stepMapDecorations.ts`) are
 registered from `host.start()`, so their work packages never edit
 `extension.ts`. The webview message protocol is contract §4.
 
+### The step map panel (`stepMapPanel.ts`, P2b)
+
+`xInsp2: Open Step Map` (`xinsp2.openStepMap`) opens one webview beside the
+editor (view type `xinsp2.stepMap`; a serializer restores it after a window
+reload). It is the template (`docs/roadmap/step-map-ui/template.html`) without
+the code pane: VS Code's editor is the code view.
+
+| Piece | File | What it does |
+|---|---|---|
+| Host side | `src/stepMapPanel.ts` | creates the panel, holds `host.acquire('panel')` while open, forwards host events as `init` / `scan` / `trace` / `conn` / `reset` / `select` / `layout` messages, and turns `focus` / `select` / `playhead` into `host.setView(…, 'panel')`. `reveal` opens the file beside the panel and scrolls the range into view without taking focus. `scan.stale` is computed here: a hash of the scanned sources at the first scan after a `script recompiled` reset, compared on every later scan. |
+| Layout sidecar | `src/stepMapLayout.ts` | `<script stem>.layout.json` next to the script: read on `init` and on a script change, written on `saveLayout` (re-canonicalised, atomic tmp + rename), and watched; an external change (git checkout, hand edit) is sent as `layout`, the host's own write is ignored. |
+| Webview | `media/step-map/shell.mjs` (HTML + CSP), `panel.css`, `panel.mjs` | bundled by `esbuild.mjs` into `out/step-map/panel.js` (run `npm run build`). |
+| Model | `ui-components/src/step-model.mjs` | pure, shared with the HMI later: joins trace → scan by site, the sequence, iterations, focus, grids, chips, edges, replay navigation, the clamped time bar, auto layout and the layout formatter. |
+
+Behaviour worth knowing when you change it:
+
+- **Not run vs unknown.** A scanned step with no trace entry shows `本次未執行`
+  only when the trace is complete. A crashed, truncated or `summary` trace makes
+  it `未知`; a stale scan makes it `掃描過期` (decision D7).
+- **Status is never colour alone.** Each status has a per-theme fill and ink
+  token in `panel.css` (dark, light, high contrast), a glyph (✓ ✗ ! • ○ – ? ≈)
+  and a word; NG and error cells and bars are hatched. Text inks are checked
+  at ≥ 4.5:1 by the screenshot audit (`test/step_map_shots.mjs`).
+- **Keys.** ← → replay (Shift = same step, Ctrl = iteration, N / Shift+N = NG,
+  Home / End, Space = play, Esc = leave). Alt+arrows move the focused node
+  (Shift = 32 px). Tab walks the toolbar, then every node in code order;
+  Enter selects. `+` / `-` zoom, `0` fits.
+- **Big runs.** Iteration grids cap at 6 rows × 12 cells (24 compact), with
+  `+N`; toolbar and frame chips show first / last / focus ±1 / NG with a picker
+  for the rest; the time bar collapses whole iterations (innermost first, never
+  the playhead's) until it fits the panel width.
+- **Replay holds live traces.** A trace that arrives during replay is kept
+  (`新的執行結果 #N`) and shown when you leave replay. A cursor move never moves
+  the playhead; a CodeLens click does.
+- **No markers.** A script with no `XI_STEP` shows its `xi::use` instances as
+  plain nodes (decision D9).
+- **Images.** The panel asks for the `xi.show:<path>` channels at the focus
+  (`subscribe`); the host records the request and does not forward it until the
+  `xi.show` transport lands (P1). A `show` message is drawn only when its
+  `runUid` matches the trace on screen.
+
 ## Sending diagnostics (squiggles)
 
 The extension owns one `DiagnosticCollection` named `'xinsp2'`. To add

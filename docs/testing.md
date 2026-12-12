@@ -172,6 +172,8 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
 | `step_map_sources.test.mjs` | Step map host-side source gathering (`src/stepMapSources.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order; lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes); include resolution (quoted / `<…>` / `include_dirs`, root-bounded). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
+| `step_map_model.test.mjs` | Step map model (`ui-components/src/step-model.mjs`, P2b) against the shared fixtures (`protocol/fixtures/step-map/`) and the generated cases in `test/helpers/step_map_scenarios.mjs`: join by site, not run per site, unknown on crash / trunc / summary, stale on a stale scan (tpl fallback keeps values), helper + `#include`d header markers, `<async>`, the amber `check_failed_but_ok` verdict, focus reconcile, edges (one loop-back per scope, stubs), the §8.4 replay keys incl. the nested fall-back example, capped grids / chips / time bar on a 52-step × 30-slot run, the layout formatter (sorted keys, integers, raw UTF-8, orphans kept), auto layout (if / else / switch fan out, tall columns wrap) and the D9 instance overview |
+| `step_map_panel.test.mjs` | Step map panel (P2b): the webview shell's CSP, the layout sidecar writer (`src/stepMapLayout.ts`: canonical, atomic, no BOM, orphans kept, lenient read), and the webview side of the contract §4 protocol in jsdom with the real esbuild bundle (ready → init, verdict focus + select, arrows → playhead, Esc → null, cursor vs CodeLens select during replay, chip focus, reveal, Alt+arrow → debounced `saveLayout`, live trace held during replay, `show` dropped for another run, reset, subscribe, stale / crash / amber, D9 overview) |
 | `ws_client_reconnect.test.mjs` | `WsClient` (`src/wsClient.ts`) against an in-process single-client WS stand-in: an explicit `connect()` racing the reconnect loop converges to ONE connection; a superseding `connect()` fails the old connection's in-flight cmds fast (hard close — also against a half-dead peer that never answers the close frame, each cmd rejected exactly once); superseding an OPEN connection emits `close` synchronously, so consumers see close → open (never open → open) and the old socket's late close stays swallowed; `dispose()` hard-closes too (in-flight cmds reject at once, no `close` after dispose); supersede / `dispose()` clear the pending reconnect timer; a malformed URL (constructor throw) still surfaces as `close`, so the loop keeps retrying until `setUrl()` fixes it; a `503 single-client-busy` reject surfaces as `close` (no wedged CONNECTING socket) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
@@ -248,6 +250,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
+| `step_map_panel.cjs` | `runStepMapPanel.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
 | `viewer_run.cjs` | opens the viewer panel and asserts the rendered layout |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
@@ -281,6 +284,28 @@ dataflow recording on (`captureGraphEdges`), and asserts the reconstructed
 a→b edge (via the `cleaned` image) plus that `renderPipelineGraphHtml` emits
 the SVG connector. The backend half is also covered headless by
 `ws_graph_capture.test.mjs`. Capture is OFF by default (no hot-path cost).
+
+`step_map_panel.cjs` covers the step map panel host side (P2b) in a real VS
+Code on `qa/qa_steps`: `xinsp2.openStepMap` opens one `Step Map` tab, the
+webview's `ready` gets `init`, `reveal` scrolls `inspect.cpp` without taking
+focus, `saveLayout` writes `inspect.layout.json` canonically (the host's own
+write is ignored, an external edit is forwarded as `layout`), `focus` /
+`select` / `playhead` land in `host.view`, and closing the panel clears the
+playhead. The webview cannot be driven from the extension host, so the panel's
+messages are injected through the hidden `xinsp2.stepMap.__test` command; the
+webview side is `step_map_panel.test.mjs`. Screenshots in dark, light and high
+contrast: `screenshot/step_map_panel_*.png`.
+
+**Step map screenshots** (`test/step_map_shots.mjs`, not an E2E): the real
+webview bundle in Chromium (Playwright from `ui-components/node_modules`) with
+VS Code theme variables, fed host messages for 22 states (empty, no markers,
+D9 overview, scanned, OK, NG, amber, aborted, trunc, stale, disconnected,
+helper markers, `<async>`, if/else/switch fan-out, 52 steps × 30 slots,
+zoom, route, replay, held trace, keyboard) × dark / light / high contrast, plus
+720 px and 1500 px widths for three of them →
+`docs/screenshots/step_map/p2b_*.png`. It also audits every status ink on
+screen (WCAG ≥ 4.5:1 against the composited background), page overflow and
+page errors, and exits 1 on any finding (`p2b_audit.json`).
 
 `graph_multi.cjs` is a 3-node connected pipeline (a→b→c, chained by the
 `cleaned` image): it captures, repaints the open graph panel with edges
