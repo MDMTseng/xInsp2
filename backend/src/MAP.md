@@ -26,6 +26,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
 | `service_main.cpp` | xinsp-backend.exe entry point (M2 skeleton). |
 | `service_result.cpp` | the status registry (set_status_internal / status_cb) and the per-run Result surface (result_cb, trigger_id_hex, outcome_class_for_code, emit_run_result). |
+| `service_seat.cpp` | multi-client WS seat POLICY (the transport, xi::ws::Server, only tracks WHICH connection holds the Control seat; this TU decides what each seat may do). |
 | `service_sinks.cpp` | the script host_api callback surface: ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks, watchdog-slot arm/disarm, and… |
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
@@ -124,7 +125,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_trigger_bus.hpp` | the host-side dispatch funnel for emit_pack. |
 | `xi_use.hpp` | script-side proxy to access backend-managed instances. |
 | `xi_working_copy.hpp` | filesystem mechanics for transactional working-copy edits (the <project>/.xinsp_work scratch model). |
-| `xi_ws_server.hpp` | minimal single-client WebSocket server. |
+| `xi_ws_server.hpp` | minimal multi-client WebSocket server. |
 
 ## ② WS commands → handler → defining file
 
@@ -132,6 +133,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 
 | Command | Handler | Defined in |
 | --- | --- | --- |
+| `claim_control` | `cmd_claim_control_` | `backend/src/service_seat.cpp` |
 | `clear_crash_reports` | `cmd_clear_crash_reports_` | `backend/src/service_cmd_observability.cpp` |
 | `close_project` | `cmd_close_project_` | `backend/src/service_cmd_project_lc.cpp` |
 | `commit_group` | `cmd_commit_group_` | `backend/src/service_cmd_dispatch.cpp` |
@@ -192,7 +194,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `config_swap_probe` (toolbox/config_swap_probe/plugin.json) | — | — | — |
 | `controls_demo` (toolbox/controls_demo/plugin.json) | `has_ui` | — | — |
 | `data_output` (toolbox/data_output/plugin.json) | `has_ui` | — | — |
-| `expose` (toolbox/expose/plugin.json) | `has_ui`, `sink` | `gate`, `gate_stats`, `get`, `list_channels`, `publish_diag`, `subscribe`, `subscribed`, `unsubscribe` | — |
+| `expose` (toolbox/expose/plugin.json) | `has_ui`, `sink` | `$conn_closed`, `gate`, `gate_stats`, `get`, `list_channels`, `publish_diag`, `subscribe`, `subscribed`, `unsubscribe` | — |
 | `imgcodec` (toolbox/imgcodec/plugin.json) | `lib`, `autoload`, `reentrant` | `clear_cache`, `stats` | `xi.image.decode`, `xi.jpeg.encode` |
 | `json_source` (toolbox/json_source/plugin.json) | `has_ui` | — | — |
 | `lut_client` (toolbox/lut_owner/example/plugins/lut_client/plugin.json) | — | — | — |

@@ -273,9 +273,12 @@ load-bearing contract that lives only in a comment/convention.
 - ~~`frozen_` non-atomic on the Record COW path~~ — **moot:** `xi::Record` and its
   COW machinery were deleted at THE CUT (v12); no `frozen_` remains in
   `backend/include` or `sdk/`.
-- ~~Per-connection subscription set (multi-client preview stomp)~~ — moot:
-  deployment is single-client, and the core `subscribe`/preview path was removed
-  from core; `expose` tracks its channel subscriptions plugin-side.
+- ~~Per-connection subscription set (multi-client preview stomp)~~ — **done**
+  (multi-client WS seats): the WS server takes up to 16 connections (one control seat,
+  N observers), the core stamps each exchange with `$conn` and tells opted-in plugins
+  when a connection closes, and `expose` keeps its subscriptions per connection and
+  sends frames only to the subscribers (`xi.emit@3`). See
+  [`multi-client-ws.md`](multi-client-ws.md).
 - Verifying plugin self-declared `reentrant` / `XI_PLUGIN_STAGED` — plugins are
   trusted; this would be a hostile-plugin defense.
 

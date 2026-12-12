@@ -655,11 +655,15 @@ and 10 LOW issues.
   Release): cached check 16 ns/run, a whole gated run with 3 markers 49 ns and
   0 allocations, versus about 1.2 µs to build and push when subscribed. A
   crashed run is not gated by the cache (expose gates `publish_diag` itself).
-- **Subscription lifetime (hardening round).** expose now ref-counts
-  subscriptions per `owner` (one per viewer). Each client connection has a
-  `session` id, and the first call from a new session drops older sessions'
-  owners. The core is single-client and tells plugins nothing about
-  disconnects. The VS Code panel unsubscribes when it is closed (not when
+- **Subscription lifetime (hardening round).** expose ref-counts
+  subscriptions per `owner` (one per viewer). *(Superseded by multi-client WS seats:
+  the core now stamps `$conn` on each exchange and sends `$conn_closed` to expose
+  when a connection closes, so a dead viewer's refs are dropped at once — the
+  `session` heuristic and the "known gap" below no longer exist; see
+  [`multi-client-ws.md`](multi-client-ws.md).)* Historical text follows.
+  Each client connection had a `session` id, and the first call from a new session
+  dropped older sessions' owners. The core was single-client and told plugins
+  nothing about disconnects. The VS Code panel unsubscribes when it is closed (not when
   hidden, so it never comes back showing a stale run as Live). `<xi-step-map>`
   unsubscribes in `disconnectedCallback` and on a client swap. Once the last
   viewer leaves, the gate goes off within the 250 ms "yes" TTL (qa_steps §8,

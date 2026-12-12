@@ -123,6 +123,17 @@ struct PluginInfo {
     // FRAME order even under parallel dispatch. Fire-and-forget: the process()
     // reply is dropped. See run_one_inspection / docs/reference/c-abi.md.
     bool        is_sink = false;
+    // Multi-client WS seats (docs/reference/ws-protocol.md "Seats"). `readonly_commands`
+    // (plugin.json `"readonly_commands": ["list_channels", ...]`) names the exchange
+    // `command`s that an OBSERVER seat may send through exchange_instance: commands that
+    // change no shared project / instance / inspection state (a command that only edits
+    // the caller's own per-connection view state, like expose's subscribe, qualifies).
+    // Any other exchange from an observer is refused by the core. `conn_events`
+    // (`"conn_events": true`) opts the plugin into the connection-close notice: when a WS
+    // connection closes the core sends every live instance of the plugin
+    // exchange({"command":"$conn_closed","conn":<id>}) so it can drop per-connection state.
+    std::vector<std::string> readonly_commands;
+    bool        conn_events = false;
     // Informational lib-plugin marker (plugin.json `"lib": true`, doc 14): a
     // capability provider with NO data plane — never wired as a pipeline input/
     // output. Parsed for documentation + as a sanity signal; the autoload gate

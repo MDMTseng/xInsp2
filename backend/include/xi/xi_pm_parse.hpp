@@ -128,12 +128,12 @@ inline bool detail_find_key(const std::string& json, const std::string& key,
 // opt-in list of pluginlets. Parsed here (the ONE manifest parse point) so the
 // runtime can surface it; the C++ and webui builds read the same key from the
 // manifest themselves. Non-string / empty entries are skipped; absent → empty.
-inline std::vector<std::string> parse_pluginlets(const std::string& json) {
+inline std::vector<std::string> parse_string_list(const std::string& json, const char* key) {
     std::vector<std::string> out;
     yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
     yyjson_val* root = doc ? yyjson_doc_get_root(doc) : nullptr;
     if (root) {
-        yyjson_val* arr = yyjson_obj_get(root, "pluginlets");
+        yyjson_val* arr = yyjson_obj_get(root, key);
         if (arr && yyjson_is_arr(arr)) {
             size_t idx, max; yyjson_val* el;
             yyjson_arr_foreach(arr, idx, max, el) {
@@ -145,6 +145,9 @@ inline std::vector<std::string> parse_pluginlets(const std::string& json) {
     }
     if (doc) yyjson_doc_free(doc);
     return out;
+}
+inline std::vector<std::string> parse_pluginlets(const std::string& json) {
+    return parse_string_list(json, "pluginlets");
 }
 
 // Preserve complete values, including unknown renderer parameters and legacy
@@ -322,6 +325,9 @@ inline PluginInfo parse_manifest(const std::string& path, const std::string& fol
     // instance (PluginManager::autoload_machine_providers). See PluginInfo.
     pi.is_lib   = json_flag_true(content, "lib");
     pi.autoload = json_flag_true(content, "autoload");
+    // Multi-client seats: observer-safe exchange commands + connection-close events.
+    pi.readonly_commands = parse_string_list(content, "readonly_commands");
+    pi.conn_events       = json_flag_true(content, "conn_events");
     // item 14: per-plugin post-fault policy DEFAULT ("on_fault"). An instance.json
     // "on_fault" overrides it per instance. Absent/unknown → Reuse (unchanged).
     pi.default_on_fault = parse_on_fault(extract_string(content, "on_fault").value_or(""),

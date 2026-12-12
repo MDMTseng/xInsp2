@@ -332,8 +332,31 @@ typedef struct xi_emit_v2 {
                               void* owner, void (*release)(void*));
 } xi_emit_v2;
 
+/* xi.emit@3 — TARGETED zero-copy binary emit (multi-client WS seats). The WS server
+ * hands every connection a stable id (the `$conn` field the host stamps on each
+ * exchange_instance cmd that came from a WS client — see docs/reference/ws-protocol.md
+ * "Seats"). A plugin that tracks WHICH connection subscribed to what can send a frame
+ * to just those connections instead of broadcasting to all:
+ *
+ *   emit_binary_owned_to(conns, nconns, spans, nspans, owner, release):
+ *     Exactly emit_binary_owned (xi.emit@2: same spans/ownership/ordering/release-
+ *     exactly-once contract), but delivered ONLY to the listed connection ids. An id
+ *     that is not (or no longer) connected is skipped; with several live recipients the
+ *     bytes are shared (never copied per recipient) and release(owner) runs once, after
+ *     the last recipient's send/drop. nconns == 0 delivers to nobody (the token is still
+ *     released). Subscription SEMANTICS stay in the plugin — the core is a byte pipe.
+ *     NULL interface on a host without it — fall back to xi.emit@2 (broadcast; the
+ *     clients filter). Field order frozen forever; a change ships as xi_emit_v4. */
+typedef struct xi_emit_v3 {
+    void (*emit_binary_owned_to)(const uint64_t* conns, int32_t nconns,
+                                 const xi_bin_span* spans, int32_t nspans,
+                                 void* owner, void (*release)(void*));
+} xi_emit_v3;
+
 #if defined(__cplusplus)
 #include <cstddef>
+static_assert(sizeof(xi_emit_v3) == 1 * sizeof(void*),
+              "xi_emit_v3 layout changed: xi.emit@3 is frozen — ship xi.emit@4.");
 static_assert(sizeof(xi_emit_v2) == 1 * sizeof(void*),
               "xi_emit_v2 layout changed: xi.emit@2 is frozen — append a verb "
               "only at the tail (updating this count) or ship xi.emit@3.");
@@ -816,6 +839,9 @@ typedef struct xi_host_api {
     /*       copy emit_binary_owned scatter/ownership-handoff door,        */
     /*       perf/ws-lean; NULL on a host without it — fall back to        */
     /*       emit_binary, which copies).                                    */
+    /*   get_interface("xi.emit", 3)    -> const xi_emit_v3*  (the          */
+    /*       TARGETED emit_binary_owned_to: send to chosen WS connection   */
+    /*       ids; NULL on a host without it — fall back to xi.emit@2).    */
     /*   get_interface("xi.log", 1)     -> const xi_log_v1*  (log +       */
     /*       set_status, Phase 3).                                        */
     /*   get_interface("xi.pack", 1)    -> const xi_pack_v1*  (the v3     */

@@ -124,8 +124,8 @@ int main() {
     xi::ws::Server srv;
     std::atomic<long> opens{0};
     std::atomic<long> closes{0};
-    srv.on_open  = [&] { opens.fetch_add(1, std::memory_order_relaxed); };
-    srv.on_close = [&] { closes.fetch_add(1, std::memory_order_relaxed); };
+    srv.on_open  = [&](xi::ws::ConnId, xi::ws::Seat) { opens.fetch_add(1, std::memory_order_relaxed); };
+    srv.on_close = [&](xi::ws::ConnId, xi::ws::Seat) { closes.fetch_add(1, std::memory_order_relaxed); };
 
     // Bind an OS-assigned ephemeral port (start(0)), NOT a fixed one. A fixed
     // port (this test used to hard-code 39187) is shared by every concurrent

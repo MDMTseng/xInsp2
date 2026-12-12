@@ -168,7 +168,7 @@ generic.
 
 | Layer | What it carries about expose |
 |---|---|
-| **core** (backend) | **nothing** — generic `emit_binary` broadcast + `compress_image` + sink `$seq` ordering only. No `vars` wire, no `PreviewHeader`, no `xi_var.hpp`/VAR. |
+| **core** (backend) | **nothing** — generic `emit_binary` broadcast (+ `emit_binary_owned_to`, the targeted send plugins use with their own per-connection subscriptions) + `compress_image` + sink `$seq` ordering only. No `vars` wire, no `PreviewHeader`, no `xi_var.hpp`/VAR. |
 | **`expose` plugin** | **everything**: the C++ sink (XEX1 encode, channel gating, latest-per-channel) **and** its own `ui/` webUI (self-contained XEX1 decoder + channel render). |
 | **vscode-extension** | generic plugin-webUI host (`get_plugin_ui`); zero expose/preview/vars code. |
 | **ui-components** | generic `xi-*` components + a generic `XiClient` (`onBinary` raw passthrough, no decode). |

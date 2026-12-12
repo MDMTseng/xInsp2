@@ -1,0 +1,170 @@
+//
+// service_seat.cpp — multi-client WS seat POLICY (the transport, xi::ws::Server,
+// only tracks WHICH connection holds the Control seat; this TU decides what each
+// seat may do). Runs entirely on the WS poll thread — never on the inspection path.
+//
+//   * Control seat  — exactly one connection (the first while the seat is free, or
+//                     whoever claim_control's it). Runs every command: today's
+//                     semantics, unchanged.
+//   * Observer seat — every other connection. Receives all broadcasts (events, logs,
+//                     push frames) and may run read-only commands only: the core
+//                     allow-list below, plus exchange_instance for the exchange
+//                     commands a plugin's plugin.json lists in `readonly_commands`.
+//                     Everything else is refused with an error naming the fix.
+//
+// Also here: the `claim_control` command, the per-connection `hello`, the seat-change
+// notices, the `$conn` tag stamped onto WS-originated exchanges, and the connection-
+// close notice to plugins that opted in (`conn_events`). See ws-protocol.md "Seats".
+//
+#include <string>
+#include <string_view>
+#include <unordered_set>
+
+#include <yyjson.h>
+
+#include "service_guard.hpp"
+#include <xi/xi_plugin_manager.hpp>
+#include <xi/xi_ws_server.hpp>
+
+namespace {
+
+// Core commands an observer may run: they only READ (status / listings / health /
+// diagnostics) or are session-local (ping/version/claim_control). Anything that
+// mutates the project, a script, an instance, the dispatch, the process, or the
+// crash-report store is absent on purpose — a new command is control-only until it is
+// deliberately added here.
+const std::unordered_set<std::string_view> kObserverCmds = {
+    "ping", "version", "claim_control",
+    "status", "metrics", "dispatch_stats", "image_pool_stats", "recent_errors",
+    "crash_reports", "open_project_warnings", "get_health", "toolchain_health",
+    "list_params", "list_instances", "list_plugins",
+    "get_instance_def", "get_state", "get_plugin_ui", "get_dashboard",
+};
+
+// The exchange `command` of an exchange_instance request, read with yyjson (the same
+// first-key-wins parse the plugins use, so the gate and the plugin agree on which
+// command a request carries). Empty when absent / malformed.
+std::string exchange_command_(std::string_view args_json) {
+    std::string out;
+    yyjson_doc* doc = yyjson_read(args_json.data(), args_json.size(), 0);
+    if (!doc) return out;
+    if (yyjson_val* root = yyjson_doc_get_root(doc)) {
+        yyjson_val* cmd = yyjson_obj_get(root, "cmd");
+        yyjson_val* c   = cmd ? yyjson_obj_get(cmd, "command") : nullptr;
+        if (c && yyjson_is_str(c)) out = yyjson_get_str(c);
+    }
+    yyjson_doc_free(doc);
+    return out;
+}
+
+bool plugin_marks_readonly_(const std::string& instance, const std::string& command) {
+    if (command.empty()) return false;
+    auto inst = xi::InstanceRegistry::instance().find(instance);
+    if (!inst) return false;   // script-declared instances declare nothing → control-only
+    auto* pi = g_eng.plugin_mgr().find_plugin(inst->plugin_name());
+    if (!pi) return false;
+    for (auto& c : pi->readonly_commands)
+        if (c == command) return true;
+    return false;
+}
+
+} // namespace
+
+// Gate: may `conn` run `cmd`? conn 0 (the headless autostart feeding handle_command
+// directly, no WS client) is the host itself and always may. On refusal `why` carries
+// the client-facing message.
+bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn,
+                  const xp::ParsedCmd& cmd, std::string& why) {
+    if (conn == 0 || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
+    if (kObserverCmds.count(cmd.name)) return true;
+    if (cmd.name == "exchange_instance") {
+        auto inst = xp::get_string_field(cmd.args_json, "name");
+        if (inst && plugin_marks_readonly_(*inst, exchange_command_(cmd.args_json))) return true;
+        why = "observer seat: exchange_instance '" + exchange_command_(cmd.args_json)
+            + "' is not marked readonly by the plugin (plugin.json readonly_commands); "
+              "requires the control seat (claim_control)";
+        return false;
+    }
+    why = "observer seat: command '" + cmd.name + "' requires the control seat "
+          + (srv.control_conn() == 0 ? "(the seat is free — send claim_control)"
+                                    : "(held by another connection — send claim_control, force:true to take it)");
+    return false;
+}
+
+// claim_control {force?: bool} -> {conn, role:"control", previous}
+//   Succeeds when the seat is free, already yours, or force:true. force demotes the
+//   current controller to observer; everyone is told via a `control_changed` event.
+//   Without force on a held seat it fails and nothing changes.
+void cmd_claim_control_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+    const xi::ws::ConnId me = srv.current_conn();
+    if (me == 0) { send_rsp_err(srv, id, "claim_control needs a WS connection"); return; }
+    const bool force = xp::get_bool_field(parsed->args_json, "force", false);
+    xi::ws::ConnId prev = 0;
+    if (!srv.claim_control(me, force, &prev)) {
+        send_rsp_err(srv, id, "control seat held by connection " + std::to_string(prev)
+                              + " (pass force:true to take it)");
+        return;
+    }
+    if (prev != me) {   // an actual handover (free→me or demote) — tell everyone
+        xp::Event ev; ev.name = "control_changed";
+        ev.data_json = "{\"controller\":" + std::to_string(me) + ",\"previous\":" + std::to_string(prev) + "}";
+        srv.send_text(ev.to_json());
+    }
+    send_rsp_ok(srv, id, "{\"conn\":" + std::to_string(me) + ",\"role\":\"control\",\"previous\":"
+                         + std::to_string(prev) + "}");
+}
+
+// Per-connection hello: the version + THIS connection's id and seat.
+void send_hello(xi::ws::Server& srv, xi::ws::ConnId conn, xi::ws::Seat seat) {
+    xp::Event e;
+    e.name = "hello";
+    e.data_json = std::string(R"({"version":")") + XINSP2_VERSION
+                + R"(","commit":")" + XINSP2_COMMIT
+                + R"(","abi":2,"conn":)" + std::to_string(conn)
+                + R"(,"role":")" + (seat == xi::ws::Seat::Control ? "control" : "observer")
+                + R"(","controller":)" + std::to_string(srv.control_conn()) + "}";
+    srv.send_text_to(conn, e.to_json());
+}
+
+// A connection went away. Plugins that opted in (`conn_events`) get
+// exchange({"command":"$conn_closed","conn":N}) so they can drop its per-connection
+// state; if it held the Control seat, tell the remaining observers it is free.
+void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control) {
+    const std::string msg = "{\"command\":\"$conn_closed\",\"conn\":" + std::to_string(conn) + "}";
+    for (auto& inst : xi::InstanceRegistry::instance().list()) {
+        auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        if (!adapter) continue;
+        auto* pi = g_eng.plugin_mgr().find_plugin(inst->plugin_name());
+        if (!pi || !pi->conn_events) continue;
+        // Same fault boundary as an operator's exchange_instance: a crash is
+        // attributed + policy-applied, never escapes the poll thread.
+        (void)guarded_plugin_call(inst->name().c_str(), adapter, inst->plugin_name(),
+                                  "exchange()", /*gate_quarantined=*/true,
+                                  [&] { inst->exchange(msg); });
+    }
+    if (was_control) {
+        xp::Event ev; ev.name = "control_changed";
+        ev.data_json = "{\"controller\":0,\"previous\":" + std::to_string(conn) + "}";
+        srv.send_text(ev.to_json());
+    }
+}
+
+// Stamp the originating connection onto an exchange cmd: {"$conn":N,...rest}. The tag
+// goes FIRST, so a client that sends its own "$conn" cannot override it (first-key-wins
+// readers — yyjson — see ours). No tag for conn 0 (headless / script-side exchange),
+// and non-object payloads pass through. This is the only way a plugin learns WHICH
+// client is talking to it; it is a plain JSON field, no ABI change.
+std::string seat_tag_exchange_(xi::ws::Server& srv, std::string cmd_json) {
+    const xi::ws::ConnId conn = srv.current_conn();
+    if (conn == 0) return cmd_json;
+    size_t i = 0;
+    while (i < cmd_json.size() && (cmd_json[i] == ' ' || cmd_json[i] == '\t' ||
+                                   cmd_json[i] == '\r' || cmd_json[i] == '\n')) ++i;
+    if (i >= cmd_json.size() || cmd_json[i] != '{') return cmd_json;
+    size_t j = i + 1;
+    while (j < cmd_json.size() && (cmd_json[j] == ' ' || cmd_json[j] == '\t' ||
+                                   cmd_json[j] == '\r' || cmd_json[j] == '\n')) ++j;
+    const bool empty = j < cmd_json.size() && cmd_json[j] == '}';
+    cmd_json.insert(i + 1, "\"$conn\":" + std::to_string(conn) + (empty ? "" : ","));
+    return cmd_json;
+}

@@ -27,8 +27,9 @@
 #include <xi/xi_health_mirror.hpp>
 
 // FE mirror: the top-level health, written to a tiny file the FE supervisor polls
-// (it can't read get_health — that would consume the single WS client slot the
-// HMI/extension needs; see docs/internals/fe-be.md). Set once at boot from
+// (it can't read get_health — that would hold a WS connection slot; since multi-client
+// seats that is no longer exclusive, but the file keeps the FE independent of the WS
+// plane; see docs/internals/fe-be.md). Set once at boot from
 // install_health_notifier_(); empty = no mirror (a bare/manually-run BE).
 static std::string g_health_mirror_path;
 

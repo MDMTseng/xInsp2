@@ -544,6 +544,28 @@ public:
         return true;
     }
 
+    // TARGETED zero-copy emit (xi.emit@3, multi-client WS seats): like emit_binary_owned
+    // but delivered only to the given WS connection ids (the `$conn` values the host
+    // stamps on exchange cmds that came from WS clients). The host shares one buffer
+    // across the recipients and drops its share after the last send. An empty `conns`
+    // reaches nobody. On a host without xi.emit@3 this degrades to the broadcast
+    // emit_binary_owned (clients filter by channel, so the frame still arrives).
+    bool emit_binary_owned_to(std::shared_ptr<const std::vector<uint8_t>> buf,
+                              const std::vector<uint64_t>& conns) const {
+        if (!buf || buf->empty()) return false;
+        if (const xi_emit_v3* ev3 = emit3_iface()) {
+            if (ev3->emit_binary_owned_to) {
+                auto* owner =
+                    new std::shared_ptr<const std::vector<uint8_t>>(std::move(buf));
+                xi_bin_span span{ (*owner)->data(), (int64_t)(*owner)->size() };
+                ev3->emit_binary_owned_to(conns.data(), (int32_t)conns.size(), &span, 1,
+                                          owner, &owned_shared_release_);
+                return true;
+            }
+        }
+        return emit_binary_owned(std::move(buf));
+    }
+
     // On-disk folder for THIS instance: project/instances/<name>/
     // Already created by the host before this plugin was constructed.
     // Use it to persist files beyond the JSON config returned by get_def.
@@ -825,6 +847,15 @@ private:
         }
         return emit_;
     }
+    const xi_emit_v3* emit3_iface() const {
+        if (!emit3_resolved_) {
+            emit3_resolved_ = true;
+            if (host_ && host_->get_interface)
+                emit3_ = static_cast<const xi_emit_v3*>(
+                    host_->get_interface("xi.emit", 3));
+        }
+        return emit3_;
+    }
     const xi_emit_v2* emit2_iface() const {
         if (!emit2_resolved_) {
             emit2_resolved_ = true;
@@ -857,6 +888,8 @@ private:
     mutable const xi_emit_v1*    emit_             = nullptr;
     mutable bool                 emit2_resolved_   = false;
     mutable const xi_emit_v2*    emit2_            = nullptr;   // xi.emit@2 (zero-copy owned)
+    mutable bool                 emit3_resolved_   = false;
+    mutable const xi_emit_v3*    emit3_            = nullptr;   // xi.emit@3 (targeted zero-copy)
     mutable bool                 log_resolved_     = false;
     mutable const xi_log_v1*     log_              = nullptr;
     mutable bool                 pack_resolved_   = false;

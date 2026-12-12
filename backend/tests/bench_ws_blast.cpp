@@ -207,7 +207,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered — see progress live
     xi::ws::Server srv;
     std::atomic<bool> opened{false};
-    srv.on_open  = [&] { opened.store(true, std::memory_order_release); };
+    srv.on_open  = [&](xi::ws::ConnId, xi::ws::Seat) { opened.store(true, std::memory_order_release); };
     if (!srv.start(0)) { std::fprintf(stderr, "server start failed\n"); return 1; }
     int port = srv.local_port();
 

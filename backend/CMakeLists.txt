@@ -830,6 +830,19 @@ endif()
 add_test(NAME ws_async_writer COMMAND test_ws_async_writer)
 set_tests_properties(ws_async_writer PROPERTIES TIMEOUT 60)
 
+# Multi-client seats (xi_ws_server.hpp): first connection = Control, the rest
+# Observers; claim_control handoff + seat freeing; broadcast vs targeted
+# (send_text_to / reply_text / send_binary_owned_to) routing with the shared
+# ownership token released exactly once; per-connection backpressure (a wedged
+# observer is dropped alone, the controller loses nothing); the connection cap.
+add_executable(test_ws_multi_conn tests/test_ws_multi_conn.cpp)
+target_include_directories(test_ws_multi_conn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(NOT MSVC)
+    target_link_libraries(test_ws_multi_conn PRIVATE pthread)
+endif()
+add_test(NAME ws_multi_conn COMMAND test_ws_multi_conn)
+set_tests_properties(ws_multi_conn PROPERTIES TIMEOUT 90)
+
 # Ordered-emit gate probe (§28 Tier-1 GAP: dispatch queue + EmitGate). Header-only
 # primitive (xi_emit_gate.hpp) so it links nothing but the test itself; exercises
 # the parallel-compute/ordered-emit invariant, the dtor backstop, and the
@@ -1057,6 +1070,7 @@ add_executable(xinsp_backend
     src/service_cmd_project.cpp
     src/service_cmd_observability.cpp
     src/service_health.cpp
+    src/service_seat.cpp
     src/stb_impl.cpp
     src/xi_image_io.cpp
 )
