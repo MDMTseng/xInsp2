@@ -33,6 +33,7 @@ restate it.
 | Working copy (transactional scratch + commit + crash-resume) | [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (`open_project` `working_copy`) |
 | Capture / replay / record as plugins (`cache`, `record_save`, `record_replay`) | [`../reference/plugin-cache.md`](../reference/plugin-cache.md), [`../internals/pack-plane.md`](../internals/pack-plane.md) |
 | Frame-perfect config swap verbs (`prepare`/`commit`, ABI v7) + `commit_group` drain barrier | [`../reference/c-abi.md`](../reference/c-abi.md), [`config-bundles-and-orchestration.md`](config-bundles-and-orchestration.md) (partially shipped) |
+| [Declared HMI cards](../reference/hmi-cards.md) | [Contribution points phase 2](../internals/contribution-points.md) |
 | Production HMI v1 + AOT export bundle (`--aot`, `tools/export_bundle.py`) | [`production-hmi.md`](production-hmi.md), [`../guides/deploy.md`](../guides/deploy.md) |
 | Linux (aarch64/GCC) headless backend (merged `d5d73b1`, 2026-07-22) | [`linux-port.md`](linux-port.md) |
 | Backend slim — `service_internal` god-header split, Engine pimpl, lifecycle TU split, generated backend map + agent navigation card (merged `c91b142`) | [`../../backend/src/MAP.md`](../../backend/src/MAP.md), [`../agent/NAVIGATION.md`](../agent/NAVIGATION.md) |

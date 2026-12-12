@@ -6,6 +6,14 @@
   "has_ui": true,
   "optional": [ { "iface": "xi.pack", "min": 1 } ],
   "contracts": {"produces": ["xi.fault/1"], "consumes": ["xi.frame/1"]},
+  "contributes": {
+    "cards": [
+      { "id": "count", "title": "Blob count", "kind": "value",
+        "source": { "channel": "station", "key": "blob_count", "seqIsRunId": true } },
+      { "id": "frame", "title": "Station image", "kind": "image",
+        "source": { "channel": "station", "key": "frame", "seqIsRunId": true } }
+    ]
+  },
   "manifest": {
     "inputs": [
       {"key": "frame", "type": "image", "required": true},

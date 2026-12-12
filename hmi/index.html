@@ -5,17 +5,44 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>xInsp2 HMI</title>
   <style>
-    :root { color-scheme: dark; }
+    :root { color-scheme:dark; --xi-bg:#1e232b; --xi-fg:#edf2fa; --xi-muted:#adb9ca;
+      --xi-border:#39424f; --xi-panel:#272e38; --page:#11161d; --xi-accent:#99caff; }
+    :root[data-theme=light] { color-scheme:light; --xi-bg:white; --xi-fg:#172536;
+      --xi-muted:#506176; --xi-border:#cad4e0; --xi-panel:#f2f6fb; --page:#edf2f7;
+      --xi-ok:#087341; --xi-ng:#bc2431; --xi-ng-bg:#ffeaec; --xi-accent:#155aa2; --xi-warn:#955000; }
+    :root[data-theme=hc] { --xi-bg:black; --xi-fg:white; --xi-muted:white; --xi-border:white;
+      --xi-panel:black; --page:black; --xi-ok:lime; --xi-ng:#ff9292; --xi-accent:cyan; }
     * { box-sizing: border-box; }
     body { margin: 0; height: 100vh; display: flex; flex-direction: column;
-           background: #141414; color: #ddd; font: 14px/1.4 system-ui, sans-serif; }
+           background: var(--page); color: var(--xi-fg); font: 14px/1.4 system-ui, sans-serif; }
     header { display: flex; align-items: center; gap: 12px; padding: 6px 12px;
-             background: #1b1b1b; border-bottom: 1px solid #333; }
-    header h1 { font-size: 14px; font-weight: 600; margin: 0; color: #bbb; }
+             flex-wrap:wrap; background:var(--xi-bg); border-bottom:1px solid var(--xi-border); }
+    header h1 { font-size: 14px; font-weight: 600; margin: 0; color:var(--xi-fg); }
     #conn { margin-left: auto; font-size: 12px; padding: 2px 10px; border-radius: 10px;
             background: #444; color: #fff; }
     #err { color: #f88; font-size: 12px; }
-    #grid { flex: 1; display: grid; gap: 8px; padding: 10px; overflow: auto; }
+    #err:empty { display:none; }
+    #grid { flex:1; min-height:0; display:flex; flex-direction:column; gap:12px; padding:12px; overflow:auto; }
+    #grid > :first-child { min-height:340px !important; }
+    #contributions { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));
+      grid-auto-rows:clamp(230px,36vh,440px); flex:none; gap:10px; }
+    @media(max-width:600px) {
+      header { gap:6px; padding:8px; }
+      header h1 { font-size:13px; }
+      #grid { padding:6px; gap:6px; }
+      header h1 { flex:1 0 60%; }
+      #conn { margin-left:0; }
+      #grid:has(#contributions) { flex:none; overflow:visible; }
+      #grid:has(#contributions) > :first-child { height:360px !important; min-height:360px !important; }
+      #grid:has(#contributions) > :first-child:not(:has(xi-card-steps,xi-card-groups,.split-col)) {
+        height:176px !important; min-height:176px !important;
+      }
+      #grid > :first-child { min-height:420px !important; }
+      #contributions xi-card-value { height:105px; }
+      #contributions { grid-auto-rows:auto; }
+      #contributions xi-card-image { height:230px; }
+      #contributions xi-card-table { height:190px; }
+    }
   </style>
 </head>
 <body>

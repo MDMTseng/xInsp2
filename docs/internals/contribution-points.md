@@ -20,6 +20,9 @@ through `exchange`. A declaration creates no data flow or per-run work.
 
 1. Phase 1 mounts instance panels. The extension lists other declarations
    in the xInsp2 output channel for debugging.
-2. Phase 2 will render HMI cards with built-in value, image and table views.
+2. Phase 2 shipped. The standalone HMI discovers cards for project instances
+   and subscribes visible value, image and table views through expose.
+   See the [card reference](../reference/hmi-cards.md) for source bindings,
+   layout selection, projection and origin handling.
 3. Phase 3 will add workbench overlay layers.
 4. Assistants and tools will follow later.

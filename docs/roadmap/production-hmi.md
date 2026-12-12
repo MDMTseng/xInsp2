@@ -20,13 +20,14 @@
 > per channel over the plugin's `exchange` and renders one atomic `XEX1` frame
 > (values + images) per channel. The one core path still live is the `run_result`
 > event. Treat the `VAR`/`vars`/preview/`gid` references in this doc as the
-> *pre-refactor* design. **Re-verified at `cad2572` (2026-12):** the shared
-> dashboard ships only the generic cards `verdict` / `throughput` / `yield` /
-> `groups` (`ui-components/src/dashboard/cards.mjs`), plus, on
-> `exp/step-map-webcomp`, `steps` (an `<xi-step-map>` that reads the expose
-> `xi.steps` channel through the host's client); the `image` / `value` / `spc`
-> cards listed under v1 below were deleted in `738830d` (2026-06-30) and `hmi/`
-> does not decode `XEX1` frames.
+> *pre-refactor* design.
+
+> **Contribution points phase 2 shipped.** Alongside verdict, throughput,
+> yield, groups and steps, the HMI renders declared value, image and table
+> cards using bundled views and the shared expose connection. Projects can
+> place, order or hide instance cards in their dashboard. Production counters
+> filter identifiable non-live runs. See the [HMI card reference](../reference/hmi-cards.md).
+> The historical design below predates this implementation.
 
 ## The gap
 

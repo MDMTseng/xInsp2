@@ -361,7 +361,14 @@ window) for ok / ng / replay / amber / crash / stale / overview × dark / light 
 high contrast → `docs/screenshots/step_map/live_<state>_<theme>.png`
 (`STEP_MAP_SHOTS_DIR` overrides, `STEP_MAP_NO_SHOTS=1` skips). The HMI half:
 `HMI_SHOTS_DIR=<dir> npx playwright test e2e/hmi.spec.mjs` in `ui-components/`
-writes `live_hmi_{dark,hc}.png` (the HMI is dark-only).
+writes `live_hmi_{dark,hc}.png`.
+
+Run `npx playwright test e2e/hmi-cards.spec.mjs` in `ui-components/` for
+declared cards. The live station case requires a Release backend and the
+toolbox example DLLs. The browser fixture uses the real blob manifest and
+synthetic XEX1 frames for repeatable theme, projection, tab and origin tests.
+Set `CARDS_SHOTS_DIR` to save desktop and narrow PNGs in light, dark and
+high contrast. The model and DOM tests run with `npm test`.
 
 **Step map UI language (D14).** `runStepMapPanel.mjs`, `runStepMapEditor.mjs`,
 `runStepMapLive.mjs` and `hmi.spec.mjs` run once per language (zh-TW, then en;

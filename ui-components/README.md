@@ -23,6 +23,7 @@ src/
     cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats;
                      steps — hosts <xi-step-map>, handed the dashboard's client)
     layout.mjs       N-ary split/tabs layout engine (pure)
+    channel-cards.mjs value/image/table renderers for subscribed expose frames
     dashboard.mjs    mountDashboard(host,{client,dashboard}) — render cards from a config + feed from WS
   demo/              TeachPanel reference app-custom widget (registerTeachPanelDemo)
   ws-client.mjs      XiClient — generic transport: connect + version check + cmd/exchange +
@@ -274,9 +275,9 @@ mountDashboard(document.getElementById("dash"), {
 It renders the `xi-card-*` cards via the layout engine and feeds them from the
 generic WS streams (run_result / run_finished / status / dispatch_stats). RUN
 mode (read-only); the standalone `hmi/` keeps its own compose editor and sources
-the cards + layout from this same library (one source). The cards carry **no**
-preview/vars/gid coupling — a plugin's own webUI renders per-frame value/image
-tiles from frames it decodes itself.
+the cards and layout from this library. Use [direct card bindings](../docs/reference/hmi-cards.md)
+for value, image and table views. They share the client with Steps and release
+subscriptions on inactive tabs. The standalone HMI handles plugin discovery.
 
 ## UI export — library-import scaffold
 

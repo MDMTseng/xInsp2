@@ -36,6 +36,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`reference/c-abi.md`](./reference/c-abi.md) | Plugin DLL exports + the `xi_host_api` service table + the `get_interface` planes (`xi.pack@1`, the capability plane) + optional script exports — one ABI doc. |
 | [`reference/data-types.md`](./reference/data-types.md) | What crosses the boundary: Pack + Image + typed I/O. |
 | [`reference/ws-protocol.md`](./reference/ws-protocol.md) | WebSocket commands / replies / events / binary frames. |
+| [`reference/hmi-cards.md`](./reference/hmi-cards.md) | HMI card kinds, expose bindings, project layout and counter origins. |
 | [`reference/instances.md`](./reference/instances.md) | Instance load / persist / registry / teardown + `instance.json`. |
 
 ## How it works inside (`internals/`) — SHIPPED design-of-record

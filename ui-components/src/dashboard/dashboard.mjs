@@ -25,12 +25,18 @@ export function mountDashboard(host, { client, dashboard, pollStatsMs = 200 }) {
     const el = doc.createElement(C ? `xi-card-${card.type}` : "div");
     if (!C) { el.textContent = `unknown card: ${card.type}`; el.style.cssText = "color:#f88;padding:8px"; }
     el.binding = card.bind || {}; el.config = card.config || {};
-    if (C && "client" in el) el.client = client;   // e.g. steps: reads its own expose channel
     el.style.minWidth = "0"; el.style.minHeight = "0"; el.style.overflow = "hidden";
     if (C) cards.push(el);
     return el;
   }
 
+  function syncVisible() {
+    for (const el of cards) {
+      if (!("client" in el)) continue;
+      const transport = el.closest("[hidden]") ? null : client;
+      if (el.client !== transport) el.client = transport;
+    }
+  }
   function renderTabs(node) {
     let active = Math.min(node.active || 0, node.tabs.length - 1);
     const wrap = doc.createElement("div");
@@ -42,13 +48,13 @@ export function mountDashboard(host, { client, dashboard, pollStatsMs = 200 }) {
     const tabEls = [], bodies = [];
     const restyle = () => {
       tabEls.forEach((t, k) => { const on = k === active; t.style.background = on ? "#1e1e1e" : "#121212"; t.style.color = on ? "#ddd" : "#888"; });
-      bodies.forEach((b, k) => { b.style.display = k === active ? (b.dataset.disp || "") : "none"; });
+      bodies.forEach((b, k) => { b.hidden = k !== active; b.style.display = k === active ? (b.dataset.disp || "") : "none"; });
     };
     node.tabs.forEach((tb, i) => {
       const tab = doc.createElement("div");
       tab.style.cssText = "padding:4px 11px;cursor:pointer;border-radius:6px 6px 0 0;border:1px solid #333;border-bottom:none;font:12px system-ui,sans-serif";
       tab.textContent = tb.name || `Page ${i + 1}`;
-      tab.onclick = () => { active = i; restyle(); };
+      tab.onclick = () => { active = i; restyle(); syncVisible(); };
       tabEls.push(tab); strip.appendChild(tab);
       const body = renderNode(tb.child);
       body.style.cssText += ";position:absolute;inset:0;min-width:0;min-height:0;border:1px solid #333;border-radius:0 6px 6px 6px;overflow:hidden";
@@ -80,12 +86,18 @@ export function mountDashboard(host, { client, dashboard, pollStatsMs = 200 }) {
     if (!lay) return;
     const el = renderNode(lay); el.style.flex = "1 1 0"; el.style.minWidth = "0"; el.style.minHeight = "0";
     host.appendChild(el);
+    syncVisible();
     scheduleRender();
   }
 
   // Live streams (built on the shared generic XiClient). The dashboard cards are
   // fed only by the run_result / run_finished / status events + dispatch_stats.
+  const exclude = e => {
+    for (const card of cards) card.excludeRun?.(e.detail);
+  };
+  host.addEventListener("xi-nonlive", exclude);
   const offs = [
+    () => host.removeEventListener("xi-nonlive", exclude),
     client.onEvent((m) => {
       if (m.name === "run_finished" && m.data) {
         if (typeof m.data.run_id === "number") state.run_id = m.data.run_id;
