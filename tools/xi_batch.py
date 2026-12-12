@@ -23,7 +23,7 @@ Usage:
   python tools/xi_batch.py --load batch-X.json [--compare OLD.json] [--html]
 
 Guide: docs/guides/batch-testing.md. Stdlib + the repo's xinsp2 client
-(tools/xinsp2_py) + the shared XEX1 decoder (qa/lib/xex1.py).
+(tools/xinsp2_py, including its XEX1 decoder `xinsp2.xex1`).
 """
 from __future__ import annotations
 
@@ -595,9 +595,8 @@ class _BackendBusy(RuntimeError):
 
 def _import_live():
     sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
-    sys.path.insert(0, str(REPO / "qa" / "lib"))
-    import xinsp2  # noqa: F401
-    import xex1    # noqa: F401
+    import xinsp2                 # noqa: F401
+    from xinsp2 import xex1       # noqa: F401
     return xinsp2, xex1
 
 

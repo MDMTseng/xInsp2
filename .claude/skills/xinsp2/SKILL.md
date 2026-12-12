@@ -1,6 +1,6 @@
 ---
 name: xinsp2
-description: A Python client (`tools/xinsp2_py`) that wraps the xInsp2 backend WS protocol — compile a C++ inspection script, run it on a frame, read the run outcome/verdict, and read script data-out from `expose` channels (XEX1 v3 frames, decoded by `qa/lib/xex1.py`); dump run reports to disk. Available when working on inspection scripts / plugins / projects in this repo. Use it, ignore it, or bypass it — whichever fits.
+description: A Python client (`tools/xinsp2_py`) that wraps the xInsp2 backend WS protocol — compile a C++ inspection script, run it on a frame, read the run outcome/verdict, and read script data-out from `expose` channels (XEX1 v3 frames, decoded by `xinsp2.xex1`); dump run reports to disk. Available when working on inspection scripts / plugins / projects in this repo. Use it, ignore it, or bypass it — whichever fits.
 ---
 
 # xinsp2 — what's available
@@ -11,7 +11,7 @@ This is a **map**, not a recipe. Pick what helps; skip what doesn't.
 
 - **Python SDK** at `tools/xinsp2_py/` — sync `Client` over WebSocket. Wraps a few common commands (`compile_and_load`, `set_param`, `run`); everything else goes through `c.call(name, args)`. Source is one file (`client.py`, ~1k lines); read it if you want to know exactly what it does.
 - **`dump_run(run, dir)`** — writes a run's outcome metadata to disk as `report.json` (run_id, ms, verdict, raw data, events). It does not hold images. Optional.
-- **Script data-out** — the client no longer collects VARs. A script pushes a pack to the `expose` plugin (`xi::use("expose").push(pack)`, `$channel`); read it back with `qa/lib/xex1.py` (`subscribe` / `collect_frames` / `pull_latest` → `decode_xex1`). See `toolbox/expose/README.md`.
+- **Script data-out** — the client no longer collects VARs. A script pushes a pack to the `expose` plugin (`xi::use("expose").push(pack)`, `$channel`); read it back with `xinsp2.xex1` (`subscribe` / `collect_frames` / `pull_latest` → `decode_xex1`). See `toolbox/expose/README.md`.
 - **Raw protocol** in `docs/reference/ws-protocol.md`. The SDK is a convenience layer; if it gets in the way, talk to the WS directly.
 
 ## When the SDK is probably worth it

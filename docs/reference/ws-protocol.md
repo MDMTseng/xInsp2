@@ -120,7 +120,7 @@ Per-item fields:
   must restore the sentinel back to a real number**: a top-level `kind: "number"`
   string value, *and* — because a `Record` can hold a non-finite field at any
   depth — recursively inside a `kind: "record"` `data` object/array. The
-  reference implementation is `_restore_nonfinite` in `qa/lib/xex1.py`
+  reference implementation is `_restore_nonfinite` in `tools/xinsp2_py/xinsp2/xex1.py`
   (recursive; applied when decoding `expose` frames — see below). Any consumer
   that reads a non-finite field must apply the same restore itself; one that
   skips it reads the literal string `"NaN"`, so a threshold compare silently
@@ -479,7 +479,7 @@ The shipped SDK (`tools/xinsp2_py/xinsp2/client.py`) and the browser shim
 (`ui-components/src/ws-client.mjs`) are transport-generic and do **not** decode
 XEX1. The reference decoders are the `expose` plugin's own webUI
 (`toolbox/expose/ui/index.html`, `decodeXEX1` + `restoreNonFinite`) and
-`qa/lib/xex1.py` (`decode_xex1` + `_restore_nonfinite`); a consumer that
+`tools/xinsp2_py/xinsp2/xex1.py` (`decode_xex1` + `_restore_nonfinite`); a consumer that
 decodes expose frames itself owns the non-finite restore.
 
 The C++ encoder and both decoders are pinned against committed golden frames under

@@ -3,15 +3,15 @@ encoder's golden frames.
 
 The XEX1 frame is encoded in C++ (toolbox/expose/src/xex1_encode.hpp) and decoded,
 independently, by the expose plugin's webUI (toolbox/expose/ui/index.html) and by
-qa/lib/xex1.py — the decoder under test here. This loads every golden .bin
+xinsp2/xex1.py — the decoder under test here. This loads every golden .bin
 under protocol/fixtures/binary/ and asserts the decoded content matches the
 committed manifest, the same manifest the JS test (ui-components/test/xex1-golden.mjs)
 checks. Regenerate the goldens with the expose plugin's `xex1_fixtures_test --regen`.
 
     pytest tools/xinsp2_py/tests/test_xex1_frames.py
 
-Runs without a live backend or the xinsp2 package — it imports the standalone
-decoder from qa/lib/xex1.py directly.
+Runs without a live backend — it imports the stdlib-only `xinsp2.xex1` module
+(qa/lib/xex1.py is a by-path re-export of the same file).
 """
 from __future__ import annotations
 
@@ -26,9 +26,9 @@ import pytest
 # repo root is four levels up: tools/xinsp2_py/tests/test_xex1_frames.py -> repo root
 REPO = Path(__file__).resolve().parents[3]
 FIX = REPO / "protocol" / "fixtures" / "binary"
-sys.path.insert(0, str(REPO / "qa" / "lib"))
+sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
 
-from xex1 import decode_xex1, is_xex1, _mp  # noqa: E402
+from xinsp2.xex1 import decode_xex1, is_xex1, _mp  # noqa: E402
 
 MANIFEST = json.loads((FIX / "manifest.json").read_text(encoding="utf-8"))
 FRAMES = MANIFEST["frames"]
