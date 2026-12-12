@@ -49,6 +49,7 @@ sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
 sys.path.insert(0, str(REPO / "qa" / "lib"))
 from xinsp2 import Client  # noqa: E402
 from ports import free_port, backend_exe  # noqa: E402
+from backends import iso_tempdir  # noqa: E402
 
 BACKEND = backend_exe()
 PORT = int(os.environ.get("PORT", "0")) or free_port()
@@ -60,8 +61,7 @@ HEX32 = re.compile(r"^[0-9a-f]{32}$")
 
 
 def spawn(port, iso_name):
-    iso = Path(tempfile.gettempdir()) / iso_name
-    iso.mkdir(parents=True, exist_ok=True)
+    iso = iso_tempdir(iso_name)
     env = dict(os.environ); env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(iso)
     log = open(ROOT / f"backend_{port}.log", "w", encoding="utf-8")
     return subprocess.Popen([str(BACKEND), f"--port={port}"], stdout=log,

@@ -211,7 +211,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `ws_multi_file_script.test.mjs` | multi-file scripts via `#include`d headers |
 | `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |
 | `ws_adversarial.test.mjs` | malformed JSON, huge payload, rapid-fire, path injection, double-start |
-| `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc. |
+| `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc.; the `create_project` starter `inspect.cpp` uses `XI_INSPECT_ENTRY` and compiles + runs as written |
 | `ws_comprehensive.test.mjs` | compile fail, value verification, project open *(vars/JPEG-preview parts legacy)* |
 | `ws_run_vars.test.mjs` | *(legacy — removed behavior)* run → vars round-trip |
 | `ws_defect.test.mjs` | *(legacy — removed behavior)* `defect_detection.cpp` vars shape |
@@ -497,6 +497,27 @@ Tests run one at a time (each spawns its own backend on its own port and some
 share project-plugin DLL paths). Windows-first; drivers SKIP on non-`nt`. It is
 the **qa** stage of `tools/gate.py`; run it standalone when iterating on one
 example, run the gate before merging.
+
+**Private TEMP dirs — use `iso_tempdir()`.** A driver that points its backend's
+`TEMP`/`TMP`/`TMPDIR` at a private dir must get it from
+`qa/lib/backends.py: iso_tempdir("<fixed name>")` (`spawn_backend(tag=…)` does
+this for you as `<tag>_iso`). The backend builds scripts in
+`<dir>/xinsp2/<pid>/` — a ~210 MB `.pch` per backend — and only reaps the
+`<pid>` dirs of dead backends **under the same dir** on startup. So the name
+must be stable per driver/role, never per port or pid: `<tag>_iso_<port>` once
+leaked ~230 MB per run (27 GB in one night). `iso_tempdir()` also sweeps dead
+backends' build dirs at driver exit, so a normal run leaves nothing behind and a
+hard-killed one leaves at most one build dir per name; it also prunes
+`<dir>/xinsp2/crashdumps/` to the newest 10 files or the last 3 days. Two
+concurrent runs of the same driver can share the **iso dir** safely (each backend
+owns only its `<pid>` subdir; both reapers skip live pids). That does not make
+the drivers themselves concurrency-safe: `qa_run_result` (`xi_rr_slow`) and
+`qa_dispatch_groups` (`xi_dg_clampB`, ...) rmtree and rebuild fixed-name project
+dirs under `%TEMP%`, so two concurrent runs of either wipe each other's project
+mid-test (known limitation). Throwaway project copies under `%TEMP%` should be
+removed at exit too (`atexit.register(shutil.rmtree, dst, True)`; in
+`vscode-extension/test/*.mjs` use `tmpProject(prefix)` / `cleanupOnExit(dir)`
+from `helpers/tmp.mjs`).
 
 ## How to add a new test
 

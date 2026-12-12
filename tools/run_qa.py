@@ -165,8 +165,15 @@ def run_one(drv: Path, timeout: int, quarantine: dict[str, str]):
     t0 = time.time()
     r = None
     try:
-        r = subprocess.run([sys.executable, str(drv)], cwd=str(REPO),
-                           capture_output=True, text=True, timeout=timeout)
+        # Pin the pipe encoding on BOTH ends. Without it the driver writes and
+        # this process decodes in the locale codepage (cp950 on a zh-TW box):
+        # a driver printing a char the codepage lacks dies with
+        # UnicodeEncodeError, and backend UTF-8 echoed through it fails to
+        # decode here — either way a passing test reads as FAIL.
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        r = subprocess.run([sys.executable, str(drv)], cwd=str(REPO), env=env,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout)
         v = verdict_of((r.stdout or "") + (r.stderr or ""))
     except subprocess.TimeoutExpired:
         v = "TIMEOUT"
@@ -198,6 +205,11 @@ def run_one(drv: Path, timeout: int, quarantine: dict[str, str]):
 
 
 def main() -> int:
+    # FAIL tails echo driver output, which may hold chars this console's
+    # codepage cannot encode — escape them rather than crash the runner.
+    for stream in (sys.stdout, sys.stderr):
+        try: stream.reconfigure(errors="backslashreplace")
+        except Exception: pass
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     opts = {a.split("=")[0]: (a.split("=", 1)[1] if "=" in a else True)
             for a in sys.argv[1:] if a.startswith("--")}

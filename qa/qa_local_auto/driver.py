@@ -19,14 +19,14 @@ sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
 sys.path.insert(0, str(REPO / "qa" / "lib"))
 from xinsp2 import Client  # noqa: E402
 from ports import free_port  # noqa: E402
+from backends import iso_tempdir  # noqa: E402
 
 BACKEND = REPO / "backend" / "build" / "Release" / "xinsp-backend.exe"
 PORT = int(os.environ.get("PORT", "0")) or free_port()
 
 
 def spawn(port):
-    iso = Path(os.environ["LOCALAPPDATA"]) / "Temp" / "xi_local_auto_iso"
-    iso.mkdir(parents=True, exist_ok=True)
+    iso = iso_tempdir("xi_local_auto_iso")
     env = dict(os.environ); env["TEMP"] = env["TMP"] = str(iso)
     log = open(ROOT / f"backend_{port}.log", "w", encoding="utf-8")
     return subprocess.Popen([str(BACKEND), f"--port={port}"], stdout=log,

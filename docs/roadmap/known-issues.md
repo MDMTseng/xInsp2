@@ -13,7 +13,7 @@
 | Shared input image still reachable as a mutable pointer | **open (narrowed)** | `xi_abi.h` `image_data`; `xi_image.hpp:176` `data()` |
 | Non-finite numbers on the JSON control plane | **unverified** (data plane resolved) | def / exchange / WS text JSON |
 | Frame hint `int` wraps at 2^31 | **open** | `xi_script.hpp` entry signatures; `xi_crash_dump.hpp:87` |
-| New-project template emits the legacy v1 script entry | **open** (new) | `xi_pm_project.hpp:58-60` |
+| New-project template emits the legacy v1 script entry | **fixed** `29c994c` | `xi_pm_project.hpp:58-60` |
 | `extension.ts` `activate()` god-function | **open** | `vscode-extension/src/extension.ts:291-2639` |
 | ws-test `Client` boilerplate duplication | **open** (14 files) | `vscode-extension/test/*.test.mjs` |
 | OpenCV required at configure time, hard-coded fallback paths | **open (narrowed)** | `backend/CMakeLists.txt:186-199`, `sdk/cmake/xinsp2_plugin.cmake:44-66` |
@@ -235,14 +235,6 @@ load-bearing contract that lives only in a comment/convention.
   Diagnostic only — the wire `run_id` and the breadcrumb `last_run_id` are int64 and
   correct. Widen with the next script-entry ABI change (a new symbol, since the
   entry is versioned by symbol presence).
-- **New-project template writes the legacy v1 script entry** (new, 2026-12) —
-  **open.** `PluginManager::create_project` seeds `inspect.cpp` with
-  `XI_SCRIPT_EXPORT void xi_inspect_entry(int frame)`
-  (`backend/include/xi/xi_pm_project.hpp:58-60`), while the docs teach
-  `XI_INSPECT_ENTRY(t, frame)` as current and `tools/check_retired_terms.py` treats
-  `xi_inspect_entry(int` as a retired term on blessed doc surfaces. v1 still loads
-  (back-compat), so it works — but every new project starts on the demoted entry.
-  One-line template fix.
 
 ## Bounded-in-practice (audited 2026-06-27 tax-when-unused sweep — left as-is)
 
@@ -306,8 +298,6 @@ line re-verified at the pickup-2026-12 integration. Correctness first.
 
 **Correctness**
 
-- `hmi/demo/inspect.cpp:14-35` — still uses `VAR(...)` + the legacy `void xi_inspect_entry(int)`; `VAR` no longer exists, so the HMI demo script doesn't compile (the demo shows empty cards).
-- `backend/include/xi/xi_pm_project.hpp:57-61` — the new-project template writes the retired `void xi_inspect_entry(int frame)` instead of `XI_INSPECT_ENTRY(t, frame)` (also NEXT §4 item 1).
 - `toolbox/data_output/data_output.cpp:23-25` — `get_def` `snprintf`s `output_dir` into JSON unescaped (`C:\out` → invalid JSON); `:43-56` — `set_def`/`exchange` dispatch by substring `find` (any `"save"` token anywhere triggers `save`).
 - `toolbox/synced_stereo/synced_stereo.cpp:86` — `set_def` doesn't clamp `fps` (`set_fps` clamps 1..120 at `:57-58`), so `fps>1000` makes `1000/fps` = 0 ms at `:173` → busy loop; `set_fps` without `value` silently keeps the old fps (`:56`).
 - `toolbox/imgcodec/imgcodec.cpp:241-249` — a non-`u8` `xi/image` blob falls through to `missing_input` instead of `wrong_type`.

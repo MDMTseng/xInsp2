@@ -28,13 +28,6 @@ groups** — all fed from the backend event stream. (Windows; backend must be bu
 The HMI is the sole WS client — close any VS Code session on the same backend port
 first.)
 
-> **Known breakage (2026-12):** `hmi/demo/inspect.cpp` still uses the retired
-> `VAR(...)` macro and the legacy `void xi_inspect_entry(int)` entry. `VAR` no
-> longer exists in the SDK headers, so the demo script **fails to compile** and
-> the demo cards stay empty until the script is ported to
-> `XI_INSPECT_ENTRY(t, frame)` (its `xi::ok`/`xi::ng` verdict calls are already
-> current — they alone feed the verdict/yield/throughput cards).
-
 Point it at any backend instead:
 
 ```
@@ -49,7 +42,7 @@ index.html?ws=ws://<host>:<port>/&dashboard=./dashboard.json
 | `app.mjs` | WS host — connect, consume the generic event stream, lay out the grid, `feed()` cards |
 | `lib/xi-components.esm.js` | vendored ui-components bundle: the `xi-*` elements, cards, and layout engine |
 | `dashboard.json` | the layout: a **split-pane tree** of `{dir:"row"\|"col",weights,children}` nodes with `{card:{type,bind,config}}` leaves |
-| `demo/` | a source-less project whose script emits a synthetic verdict stream (see the breakage note above) |
+| `demo/` | a source-less project whose script emits a synthetic live stream: the OK/NG verdict (`xi::ok`/`xi::ng`, what the cards read) plus the metric + image pushed on the `expose` instance's `hmi_demo` channel |
 
 The cards, layout engine, and `XiClient` now live in the shared
 [`ui-components`](../ui-components/) library; the HMI vendors the built bundle.

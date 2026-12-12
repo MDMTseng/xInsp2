@@ -18,11 +18,12 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { withBackend } from './helpers/client.mjs';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const slash = (s) => s.split('\\').join('/');
 
@@ -61,7 +62,7 @@ async function waitRsp(c, id, ms = 90000) {
 }
 
 test('OpenMP cap >= 2: compile_and_load returns (no loader-lock deadlock) and runs', { timeout: 240000 }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'xi_omp_'));
+    const dir = tmpProject('xi_omp_');
     writeFileSync(join(dir, 'project.json'), PROJECT_JSON);
     const sp = join(dir, 'inspect.cpp');
     writeFileSync(sp, SCRIPT);

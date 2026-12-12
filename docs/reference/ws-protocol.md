@@ -1381,7 +1381,7 @@ in full detail above. One-line purpose per entry; args follow the same
 
 | Command | Purpose |
 |---|---|
-| `create_project` `args: { "path": "...", "name": "..." }` | Create a new empty project folder with a stub `project.json` and `inspect.cpp`. |
+| `create_project` `args: { "folder": "...", "name": "..." }` | Create a new empty project folder with a stub `project.json` and `inspect.cpp`. |
 | `close_project` | Tear down all instances and the dispatch lanes. Does not unload script or plugin DLLs. |
 | `create_instance` `args: { "plugin": "blob_analysis", "name": "det0" }` | Add a new instance to the open project (creates folder, calls `xi_plugin_create`, writes `instance.json`). |
 | `remove_instance` `args: { "name": "det0", "delete_folder"?: bool }` | Remove an instance from the registry and call `xi_plugin_destroy`. `"delete_folder": true` deletes the on-disk folder. Default (`false`) keeps the folder but moves its `instance.json` aside to `instance.json.removed` — open_project discovers instances by folder scan, so the removal still has to persist or the instance would resurrect on reopen; the tombstone keeps the config/assets recoverable. |

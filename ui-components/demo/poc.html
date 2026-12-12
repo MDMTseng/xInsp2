@@ -35,7 +35,9 @@
         log(`connected ${url}`, "ok");
 
         // A real instance to drive: config_swap_probe (def {value:0..255}).
-        await client.cmd("load_plugin", { name: "config_swap_probe" });
+        // load_plugin was retired (ABI v12): rescan_plugins refreshes the
+        // manifests and create_instance loads the plugin DLL on demand.
+        await client.cmd("rescan_plugins");
         await client.cmd("create_project", { folder: `xi_poc_${Date.now()}`, name: "poc" }).catch(() => {});
         await client.cmd("create_instance", { name: "bind0", plugin: "config_swap_probe" }).catch(() => {});
         await client.setInstanceDef("bind0", { value: Number($("s").value) });

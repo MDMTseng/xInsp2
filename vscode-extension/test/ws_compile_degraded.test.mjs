@@ -10,13 +10,13 @@ import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync, mkdtempSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import WebSocket from 'ws';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
-const goodScript = resolve(__dirname, '../../examples/record_demo.cpp');
 
 function randomPort() { return 30000 + Math.floor(Math.random() * 20000); }
 
@@ -85,9 +85,14 @@ async function compileStatus(c, id) {
 
 test('compile health marker: ok -> degraded -> recover', { timeout: 240000 }, async () => {
     // A deliberately-broken script (#error fails cl.exe immediately, no includes needed).
-    const dir = mkdtempSync(join(tmpdir(), 'xinsp2-p14-'));
+    const dir = tmpProject('xinsp2-p14-');
     const badScript = join(dir, 'broken.cpp');
     writeFileSync(badScript, '#error P1-4 deliberate compile failure\n');
+    // A minimal known-good script, written here so the test owns its fixture
+    // (it used to compile examples/record_demo.cpp, since deleted).
+    const goodScript = join(dir, 'good.cpp');
+    writeFileSync(goodScript, '#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n' +
+        'XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }\n');
 
     await withBackend(async (c, port) => {
         await c.nextText(); // hello

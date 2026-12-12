@@ -13,6 +13,8 @@ import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
+import { cleanupOnExit } from './helpers/tmp.mjs';
 import {
     withBackend, compileScript, runInspection, scriptPath
 } from './helpers/client.mjs';
@@ -77,7 +79,7 @@ test('list_instances shows created instance', { timeout: 10000 }, async () => {
         await c.nextText();
 
         // create_instance loads the plugin itself (v12: no load_plugin step).
-        const projDir = resolve(tmpdir(), `xi_listinst_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_listinst_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_list' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -102,13 +104,42 @@ test('list_instances shows created instance', { timeout: 10000 }, async () => {
 });
 
 // ---------------------------------------------------------------
+// 4b. create_project's starter inspect.cpp uses the current entry form and
+//     compiles + runs as written (it used to emit the retired
+//     `void xi_inspect_entry(int frame)` form)
+// ---------------------------------------------------------------
+test('create_project starter inspect.cpp compiles and runs', { timeout: 180000 }, async () => {
+    await withBackend(async (c) => {
+        await c.nextText();
+
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_starter_${Date.now()}`));
+        c.send({ type: 'cmd', id: 2, name: 'create_project',
+                 args: { folder: projDir, name: 'test_starter' } });
+        assert.equal((await c.nextNonLog()).ok, true);
+
+        const sp = resolve(projDir, 'inspect.cpp');
+        const src = readFileSync(sp, 'utf8');
+        assert.match(src, /XI_INSPECT_ENTRY\(t, frame\)/, 'starter uses XI_INSPECT_ENTRY');
+        assert.doesNotMatch(src, /void xi_inspect_entry\(int/, 'no retired entry form');
+
+        const rsp = await compileScript(c, sp.split('\\').join('/'));
+        assert.equal(rsp.ok, true, `starter compiles: ${JSON.stringify(rsp).slice(0, 400)}`);
+        // (not runInspection: it also waits for a `vars` frame, retired with VAR)
+        c.send({ type: 'cmd', id: 3, name: 'run' });
+        let run;
+        do { run = await c.nextNonLog(); } while (!(run.type === 'rsp' && run.id === 3));
+        assert.equal(run.ok, true, `starter runs: ${JSON.stringify(run).slice(0, 300)}`);
+    });
+});
+
+// ---------------------------------------------------------------
 // 5. set_instance_def changes config
 // ---------------------------------------------------------------
 test('set_instance_def updates instance definition', { timeout: 10000 }, async () => {
     await withBackend(async (c) => {
         await c.nextText();
 
-        const projDir = resolve(tmpdir(), `xi_setdef_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_setdef_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_setdef' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -140,7 +171,7 @@ test('get_instance_def round-trips set_instance_def', { timeout: 10000 }, async 
     await withBackend(async (c) => {
         await c.nextText();
 
-        const projDir = resolve(tmpdir(), `xi_getdef_${Date.now()}`);
+        const projDir = cleanupOnExit(resolve(tmpdir(), `xi_getdef_${Date.now()}`));
         c.send({ type: 'cmd', id: 2, name: 'create_project',
                  args: { folder: projDir, name: 'test_getdef' } });
         assert.equal((await c.nextNonLog()).ok, true);
@@ -176,7 +207,7 @@ test('get_instance_def round-trips set_instance_def', { timeout: 10000 }, async 
 // 8. save_project / load_project round-trip
 // ---------------------------------------------------------------
 test('save_project then load_project preserves instances and params', { timeout: 10000 }, async () => {
-    const projDir = resolve(tmpdir(), `xi_saveload_${Date.now()}`);
+    const projDir = cleanupOnExit(resolve(tmpdir(), `xi_saveload_${Date.now()}`));
 
     // Phase 1: create project, add instance, save
     await withBackend(async (c) => {

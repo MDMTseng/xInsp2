@@ -17,10 +17,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withBackend } from './helpers/client.mjs';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const slash = (s) => s.split('\\').join('/');
 
@@ -77,7 +78,7 @@ void xi_inspect_entry(int) {
 `;
 
 function makeProject() {
-    const dir = mkdtempSync(join(tmpdir(), 'xi_graph_'));
+    const dir = tmpProject('xi_graph_');
     mkdirSync(join(dir, 'plugins', 'img_clean', 'src'), { recursive: true });
     writeFileSync(join(dir, 'plugins', 'img_clean', 'plugin.json'), PLUGIN_JSON);
     writeFileSync(join(dir, 'plugins', 'img_clean', 'src', 'plugin.cpp'), PLUGIN_CPP);

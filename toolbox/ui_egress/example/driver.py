@@ -22,6 +22,7 @@ temp dir, so the driver never edits the example it is testing.
 Run:  python toolbox/ui_egress/example/driver.py
 """
 from __future__ import annotations
+import atexit
 import json, os, shutil, sys, tempfile, time
 from pathlib import Path
 
@@ -62,6 +63,7 @@ def project_without_egress(port: int) -> Path:
     dst = Path(tempfile.gettempdir()) / f"xi_uiegress_ex_none_{port}"
     shutil.rmtree(dst, ignore_errors=True)
     dst.mkdir(parents=True)
+    atexit.register(shutil.rmtree, dst, True)   # throwaway copy: don't leave it in %TEMP%
     shutil.copyfile(ROOT / "inspect.cpp", dst / "inspect.cpp")
     for inst in ("cam", "codec", "view"):
         shutil.copytree(ROOT / "instances" / inst, dst / "instances" / inst)

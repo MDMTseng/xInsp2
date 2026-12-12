@@ -53,10 +53,13 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
         std::string body =
             "// " + name + " — inspection script\n"
             "#include <xi/xi.hpp>\n"
+            "#include <xi/xi_use.hpp>\n"
             "// xi.hpp is OpenCV-free. For image ops add #include <xi/xi_cv.hpp>\n"
-            "// and call cv:: on xi::as_cv_mat(img) / Image::create_in_pool().\n\n"
-            "XI_SCRIPT_EXPORT\n"
-            "void xi_inspect_entry(int frame) {\n"
+            "// and call cv:: on xi::as_cv_mat(img) / Image::create_in_pool().\n"
+            "// Publish results through the `expose` plugin:\n"
+            "//   xi::use(\"expose\").push(pack)  (pack: <xi/xi_script_pack.hpp>)\n\n"
+            "XI_INSPECT_ENTRY(t, frame) {\n"
+            "    (void)t; (void)frame;  // t = this run's trigger: t.image(\"cam\")\n"
             "    // TODO: add inspection logic\n"
             "}\n";
         xi::atomic_write(project_.script_path, body);
@@ -334,12 +337,11 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     if (script_opt) project_.script_path = (std::filesystem::path(folder) / *script_opt).string();
     else            project_.script_path = (std::filesystem::path(folder) / "inspect.cpp").string();
 
-    // Parse trigger_policy block (optional; older project.json files
-    // have none and we default to Any). Use a JSON parser instead of
-    // substring search — the previous string-scan version assumed
-    // `"required":[` with no whitespace and silently dropped the
-    // list when a tool / human formatted the JSON with a space
-    // after the colon (Python's json.dumps default).
+    // Reset the dispatch knobs to their defaults, then parse project.json
+    // with yyjson below — never substring scans (a tool / human formatting
+    // the JSON with a space after the colon, Python's json.dumps default,
+    // used to drop fields silently). A legacy `trigger_policy` block is
+    // ignored: it was removed in the ABI-v6 dispatch cleanup (note below).
     project_.dispatch_threads  = 1;
     project_.queue_depth       = 100;
     project_.max_inflight      = 64;

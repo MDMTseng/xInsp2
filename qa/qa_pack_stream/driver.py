@@ -43,6 +43,7 @@ sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
 sys.path.insert(0, str(ROOT.parents[0] / "lib"))
 from xinsp2 import Client  # noqa: E402
 from ports import free_port, backend_exe  # noqa: E402
+from backends import iso_tempdir  # noqa: E402
 from xex1 import collect_frames, subscribe  # noqa: E402
 
 BACKEND = backend_exe()
@@ -50,8 +51,7 @@ PORT = int(os.environ.get("PORT", "0")) or free_port()
 
 
 def spawn(port):
-    iso = Path(tempfile.gettempdir()) / "xi_pack_stream_iso"
-    iso.mkdir(parents=True, exist_ok=True)
+    iso = iso_tempdir("xi_pack_stream_iso")
     env = dict(os.environ); env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(iso)
     log = open(ROOT / f"backend_{port}.log", "w", encoding="utf-8")
     return subprocess.Popen([str(BACKEND), f"--port={port}"], stdout=log,

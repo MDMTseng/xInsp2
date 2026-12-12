@@ -14,9 +14,10 @@ import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync, mkdtempSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import WebSocket from 'ws';
+import { tmpProject } from './helpers/tmp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
@@ -67,7 +68,7 @@ async function dispatchStats(c, id) {
 }
 
 test('dispatch dropped/high-watermark lifetime counters survive cmd:start (P1-8)', { timeout: 180000 }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'xinsp2-p18-'));
+    const dir = tmpProject('xinsp2-p18-');
     // queue_depth 1 + 1 worker + an 80ms inspect, fed by a 100fps (10ms) timer → drops.
     writeFileSync(join(dir, 'project.json'), JSON.stringify({
         name: 'p18_drops', script: 'inspect.cpp', params: [], instances: [],

@@ -103,7 +103,13 @@ def main() -> int:
     ro.mkdir(parents=True)
     ro.chmod(0o500)                      # exists, not writable
     try:
-        if os.geteuid() == 0:
+        # os.geteuid does not exist on Windows; there, chmod only toggles the
+        # read-only attribute, which Windows ignores for directories, so the
+        # "present but unwritable" case cannot be staged this way either.
+        if os.name == "nt":
+            print("[read-only TMPDIR] skipped: Windows does not enforce a "
+                  "directory's read-only attribute")
+        elif hasattr(os, "geteuid") and os.geteuid() == 0:
             print("[read-only TMPDIR] skipped: running as root, mode 500 is not "
                   "enforced")
         else:
