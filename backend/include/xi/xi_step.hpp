@@ -38,7 +38,10 @@
 //         in the reserved band is NA host-side and colours nothing);
 //       - "ng" + "x":1 for the step during which an exception escaped the entry.
 //     Markers that did not execute are absent (the extension greys them).
-//   * At run end XI_STEP_RUN's destructor pushes ONE small pack to the expose
+//   * At run end — ONLY while some client subscribes "xi.steps" on the sink
+//     (DEMAND GATING: expose's `subscribed` query, cached a few ms per DLL; no
+//     subscriber → the trace is neither built nor pushed) — XI_STEP_RUN's
+//     destructor pushes ONE small pack to the expose
 //     instance (XI_STEP_SINK, default "expose"): $channel "xi.steps",
 //     $seq = xi::run_id(), and str "trace" =
 //       {"v":1,"run":N,"steps":[{"p":"name","f":"inspect.cpp","l":17,"s":"ok"}]}
@@ -371,6 +374,50 @@ inline std::string build_json(const RunState& st, long long run, bool threw) {
     return j;
 }
 
+// ---- demand gating ----------------------------------------------------------
+// A normal run builds + pushes its trace ONLY while someone subscribes
+// "xi.steps" on the sink. The answer comes from expose's `subscribed` exchange
+// query and is cached per script DLL: "yes" for kSubYesTtlMs, "no" for
+// kSubNoTtlMs (a new subscriber waits at most that long for its first trace).
+// Cached hot path = one steady-clock read + two relaxed loads + a compare. One
+// thread refreshes at a time (CAS on the expiry); the others use the previous
+// answer. A sink that does not know the query (not expose / older expose) or a
+// missing instance answers without "subscribed":false -> fail OPEN (push, as
+// before; a missing instance is still warned once by use()).
+constexpr long long kSubYesTtlMs = 250;
+constexpr long long kSubNoTtlMs  = 50;
+inline std::atomic<int>       g_sub_state{0};       // 0 unknown, 1 subscribed, 2 not
+inline std::atomic<long long> g_sub_until_ms{0};    // cache expiry (steady clock, ms)
+inline std::atomic<long long> g_sub_probes{0};      // refreshes done (tests / diagnostics)
+
+inline long long mono_ms_() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline bool trace_wanted_() {
+    const long long now = mono_ms_();
+    const int st = g_sub_state.load(std::memory_order_relaxed);
+    long long until = g_sub_until_ms.load(std::memory_order_relaxed);
+    if (st != 0 && now < until) return st == 1;                  // cached (hot path)
+    if (!g_sub_until_ms.compare_exchange_strong(until, now + 1000, std::memory_order_relaxed))
+        return st != 2;                                           // another thread refreshes
+    g_sub_probes.fetch_add(1, std::memory_order_relaxed);
+    static UseProxy& sink = ::xi::use(XI_STEP_SINK);
+    const std::string r =
+        sink.exchange("{\"command\":\"subscribed\",\"channel\":\"" XI_STEP_CHANNEL "\"}");
+    const bool yes = r.find("\"subscribed\":false") == std::string::npos;
+    g_sub_state.store(yes ? 1 : 2, std::memory_order_relaxed);
+    g_sub_until_ms.store(now + (yes ? kSubYesTtlMs : kSubNoTtlMs), std::memory_order_relaxed);
+    return yes;
+}
+
+// Test / reload hook: forget the cached answer (next flush re-asks).
+inline void reset_sub_cache_() noexcept {
+    g_sub_state.store(0, std::memory_order_relaxed);
+    g_sub_until_ms.store(0, std::memory_order_relaxed);
+}
+
 inline bool push_trace_(const std::string& json, long long run) {
     ScriptPackBuilder b;
     if (!b.valid()) return false;                    // older host: no pack door
@@ -446,13 +493,14 @@ inline void log_crash_(const RunState& st, long long run, bool pushed) {
 
 inline void finish_(const RunState& st, bool threw) {
     long long run = ::xi::run_id();
-    std::string json = build_json(st, run, threw);
     if (threw) {                                     // this run's staged pushes will be dropped
-        const bool pushed = publish_crash_(json, run);   // ... so publish it NOW, unstaged
+        // Not gated by the cache: expose itself drops an unsubscribed diag.
+        const bool pushed = publish_crash_(build_json(st, run, true), run);   // ... so publish NOW
         log_crash_(st, run, pushed);
         return;
     }
-    push_trace_(json, run);
+    if (!trace_wanted_()) return;                    // nobody watching: build nothing
+    push_trace_(build_json(st, run, false), run);
 }
 
 class RunGuard {

@@ -27,6 +27,8 @@ Asserts:
      thread itself; the OpenMP multi-thread path is the ctest xi_step): markers and NG inside the body are never
      attributed — "pf_body" absent; a body NG as the run's last write leaves no
      red step; an NG after the region lands on the enclosing "pf_outer".
+  7. DEMAND GATING: expose's `subscribed` query answers; with xi.steps
+     unsubscribed no trace is pushed; re-subscribed, the next run's is.
   6. PARALLEL (dispatch_threads=4, `start` at a high fps, overlapping runs, each
      run doing a parallel_for): every trace's NG step matches run_id % 3 of ITS
      OWN $seq and the body marker never shows — per-run state never leaks.
@@ -54,7 +56,7 @@ sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
 sys.path.insert(0, str(REPO / "qa" / "lib"))
 from xinsp2 import Client  # noqa: E402
 from ports import free_port, backend_exe  # noqa: E402
-from xex1 import decode_xex1, is_xex1, subscribe  # noqa: E402
+from xex1 import decode_xex1, is_xex1, subscribe, unsubscribe  # noqa: E402
 
 BACKEND = backend_exe()
 PORT = int(os.environ.get("PORT", "0")) or free_port()
@@ -267,6 +269,28 @@ def main() -> int:
             fails.append(f"6: too few parallel-phase traces ({len(par)})")
         if bad:
             fails.append(f"6: {len(bad)} traces with wrong attribution, e.g. {bad[:3]}")
+
+        # 7. DEMAND GATING: unsubscribed -> no trace is built or pushed; the
+        #    script sees a new subscriber within its short cache TTL.
+        q = c.exchange_instance("expose", {"command": "subscribed", "channel": CHANNEL})
+        if not (q.get("subscribed") is True and isinstance(q.get("gen"), int)):
+            fails.append(f"7: expose subscribed query answer {q}")
+        unsubscribe(c, [CHANNEL])
+        time.sleep(0.4)                                   # > the script's 250 ms "yes" TTL
+        col.wait(lambda: False, timeout=0.5)
+        n0 = len(col.order)
+        gated = [c.call("run", {})["run_id"] for _ in range(5)]
+        col.wait(lambda: all(r in col.results for r in gated), timeout=10)
+        col.wait(lambda: False, timeout=0.5)
+        if len(col.order) != n0:
+            fails.append(f"7: {len(col.order) - n0} trace(s) pushed while unsubscribed")
+        subscribe(c, [CHANNEL])
+        time.sleep(0.1)                                   # > the script's 50 ms "no" TTL
+        rid = c.call("run", {})["run_id"]
+        if not col.wait(lambda: rid in col.traces, timeout=10):
+            fails.append("7: no trace after re-subscribing")
+        print(f"demand gating: 5 unsubscribed runs -> {len(col.order) - n0 - (1 if rid in col.traces else 0)} "
+              f"traces; resubscribed run {rid} traced: {rid in col.traces}")
 
         c.call("close_project")
         c.close()

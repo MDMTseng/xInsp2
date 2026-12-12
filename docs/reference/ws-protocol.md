@@ -353,6 +353,9 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
+- `subscribed` — `{ channel? }` → `{ ok, gen, channel, subscribed:<bool> }` (no
+  `channel`: `subscribed` is the list). `gen` bumps whenever the subscribed set
+  changes. Lets a producer skip building a pack nobody watches.
 - `publish_diag` — `{ channel, seq, values:{key: str|number|bool} }` → `{ ok,
   channel, pushed }`. Builds one pack from `values` and pushes it as a normal
   `XEX1` frame on `channel` **at once**, only if the channel is subscribed; it is

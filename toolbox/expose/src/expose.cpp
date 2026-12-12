@@ -189,8 +189,8 @@ public:
             p["channels"].for_each([&](const char*, const xi::Json& v) {
                 const std::string name = v.as_string();
                 if (name.empty()) return;
-                if (sub) { subscribed_.insert(name); }
-                else     { subscribed_.erase(name); controls_.erase(name); }  // drop stale controls
+                if (sub) { if (subscribed_.insert(name).second) ++sub_gen_; }
+                else     { if (subscribed_.erase(name)) ++sub_gen_; controls_.erase(name); }  // drop stale controls
             });
             auto arr = xi::Json::array();
             for (auto& s : subscribed_) arr.push(s);
@@ -237,6 +237,21 @@ public:
             }
             return xi::Json::object().set("ok", false).set("channel", channel)
                 .set("reason", "not subscribed").dump();
+        }
+        // Cheap subscription QUERY for script-side producers that want to skip
+        // BUILDING a pack nobody watches (xi_step.hpp caches the answer for a
+        // few ms per script DLL). `gen` bumps on every subscribe-set change.
+        //   {command:"subscribed", channel?} → {ok, gen, channel, subscribed:<bool>}
+        //                                     (no channel → {ok, gen, subscribed:[...]})
+        if (c == "subscribed") {
+            const std::string channel = p["channel"].as_string();
+            auto o = xi::Json::object();
+            o.set("ok", true).set("gen", (int64_t)sub_gen_);
+            if (!channel.empty())
+                return o.set("channel", channel).set("subscribed", subscribed_.count(channel) != 0).dump();
+            auto arr = xi::Json::array();
+            for (auto& s : subscribed_) arr.push(s);
+            return o.set("subscribed", arr).dump();
         }
         // DIAGNOSTICS push (Step Map crash path, xi_step.hpp): a script that is
         // unwinding a crashed run sends its step trace here through
@@ -586,6 +601,7 @@ private:
     uint64_t                        touch_ctr_ = 0;      // monotonic write order for bounded eviction
     static constexpr size_t         kMaxChannels = 256;  // cap on retained channels (F-B)
     std::set<std::string>           subscribed_;
+    uint64_t                        sub_gen_ = 0;   // bumps on every subscribed_ change
     // Upstream CONTROL relay (doc 37): channel -> {key -> value}, the browser's
     // latest control state for that channel, handed back verbatim in the
     // xi.ui.sink probe reply so the PRODUCER can react (crop to a viewport, change

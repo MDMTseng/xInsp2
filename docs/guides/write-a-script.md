@@ -403,7 +403,11 @@ XI_INSPECT_ENTRY(t, frame) {
 - **The name** must be a plain string literal `"…"` (UTF-8 is fine — scripts
   compile with `/utf-8`). `u8"…"` and non-literals do not compile: the panel's
   static scan reads the literal.
-- **Output.** At run end `XI_STEP_RUN()` pushes one pack to the `expose` instance.
+- **Output.** At run end `XI_STEP_RUN()` pushes one pack to the `expose` instance,
+  **only while some client subscribes `xi.steps`** on it (demand gating: the
+  guard asks expose's `subscribed` query and caches the answer per script DLL,
+  "yes" for 250 ms and "no" for 50 ms, so a new viewer gets traces within about
+  50 ms; with no subscriber the trace is neither built nor pushed).
   To pick another instance, `#define XI_STEP_SINK "name"` identically in every
   file, before the first include. The pack has `$channel` = `xi.steps`, `$seq` =
   `xi::run_id()`, and a str entry `trace`:
@@ -461,8 +465,10 @@ XI_INSPECT_ENTRY(t, frame) {
 - **Cost.** O(1) and allocation-free on every path. Each marker site gets a slot
   once, and a per-run stamp dedupes. Roughly 4–8 ns per armed marker (a
   `parallel_for`-depth load, plus `omp_in_parallel()` under `/openmp`), and about
-  2 ns for an ignored (unarmed) marker after its one warning. One small pack goes
-  out per run.
+  2 ns for an ignored (unarmed) marker after its one warning. Per run: with no
+  subscriber, the cached gate check is about 16 ns and nothing is allocated (a
+  whole gated run with 3 markers measured about 50 ns); with a subscriber, one
+  small pack goes out (about 1.2 µs to build and push in the unit test).
 - **Misuse fails loud.** `XI_STEP` without `XI_STEP_RUN()` in the run → ignored and
   warned once per marker. A second `XI_STEP_RUN()` in a helper or inside parallel
   code → ignored with a warning. A nested `XI_STEP_RUN()` inside an `xi::async`

@@ -16,8 +16,9 @@
 > NG colouring follows the host's last-write-wins verdict; review follow-ups and
 > the phase-2 backlog: [Phase 1 as built](#phase-1-as-built--review-follow-ups-and-phase-2-backlog).
 > Not built: `xi::each`/`show`/`check`, timing, auto verdict, layout sidecar,
-> route line, scrubber, CodeLens, HMI bindings, params/audit, the `expose`
-> `subscribed` query, every core addition.
+> route line, scrubber, CodeLens, HMI bindings, params/audit, every core
+> addition. (The `expose` `subscribed` query now exists; see the architecture
+> round.)
 >
 > Written 2026-12-11 in the NodeUXLab UX study as a proposal.
 > Checked against xInsp2 `master` at `cad2572` (2026-07-31). Every API name prefixed
@@ -572,6 +573,19 @@ and 10 LOW issues.
   The next-run carry is removed. With `dispatch_threads>1` the newest run id
   wins in both views (an older crash only updates the banner), and the web ⚠
   clears on the next good run. No core or ABI change.
+
+- **Demand gating.** A normal run builds and pushes its trace only while
+  `xi.steps` is subscribed. The script asks expose's new `subscribed` exchange
+  query (the design's "one expose addition"; it returns the flag plus a `gen`
+  counter) and caches the answer per script DLL: "yes" 250 ms, "no" 50 ms, one
+  refreshing thread at a time, fail-open for a sink that does not know the
+  query. The `xi.ui.sink` `$probe` was not reused because the cap plane is not
+  addressed by instance name (`XI_STEP_SINK` is). Measured (ctest `xi_step`,
+  Release): cached check 16 ns/run, a whole gated run with 3 markers 49 ns and
+  0 allocations, versus about 1.2 µs to build and push when subscribed. A
+  crashed run is not gated by the cache (expose gates `publish_diag` itself).
+  Caveat: the views never unsubscribe (no ref-count in expose yet), so once
+  any viewer has opened, the gate stays "yes" until the backend restarts.
 
 **Deferred: phase 2 / core decisions**
 - **Crash-safe delivery on the channel.** Resolved without a core change by

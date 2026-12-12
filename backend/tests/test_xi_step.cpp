@@ -142,17 +142,27 @@ static std::string the_log(const std::string& needle) {
     return n == 1 ? hit : std::string();
 }
 
-// use(sink).exchange() fake: records every command; answers like expose's
-// publish_diag (pushed iff "subscribed").
+// use(sink).exchange() fake, answering like expose: publish_diag (pushed iff
+// "subscribed") is recorded; the `subscribed` query (demand gating) is counted
+// and answered from g_steps_subscribed.
 static std::atomic<bool>        g_diag_subscribed{true};
+static std::atomic<bool>        g_steps_subscribed{true};
+static std::atomic<long long>   g_sub_queries{0};
 static std::vector<std::string> g_exchanged;
 static int fake_exchange(const char* name, const char* cmd, char* rsp, int rsplen) {
-    {
-        std::lock_guard<std::mutex> lk(g_push_mu);
-        g_exchanged.push_back(std::string(name ? name : "") + "|" + (cmd ? cmd : ""));
+    const char* r;
+    if (cmd && std::strstr(cmd, "\"command\":\"subscribed\"")) {
+        g_sub_queries.fetch_add(1);
+        r = g_steps_subscribed ? "{\"ok\":true,\"gen\":3,\"channel\":\"xi.steps\",\"subscribed\":true}"
+                               : "{\"ok\":true,\"gen\":4,\"channel\":\"xi.steps\",\"subscribed\":false}";
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(g_push_mu);
+            g_exchanged.push_back(std::string(name ? name : "") + "|" + (cmd ? cmd : ""));
+        }
+        r = g_diag_subscribed ? "{\"ok\":true,\"channel\":\"xi.steps\",\"pushed\":true}"
+                              : "{\"ok\":true,\"channel\":\"xi.steps\",\"pushed\":false}";
     }
-    const char* r = g_diag_subscribed ? "{\"ok\":true,\"channel\":\"xi.steps\",\"pushed\":true}"
-                                      : "{\"ok\":true,\"channel\":\"xi.steps\",\"pushed\":false}";
     int n = (int)std::strlen(r);
     if (rsplen < n + 1) return -n;
     std::memcpy(rsp, r, (size_t)n + 1);
@@ -642,6 +652,79 @@ static void test_cost() {
     CHECK(thread_allocs <= 2 * kThreads);             // markers themselves: 0
 }
 
+// Demand gating: no subscriber → no build, no push; the answer is cached
+// (one query per TTL, not per run); a new subscriber is seen within kSubNoTtlMs.
+static void test_demand_gating() {
+    SECTION("demand gating: trace built + pushed only while xi.steps is subscribed (cached query)");
+    using namespace xi::step_detail;
+    take_pushed();
+    g_steps_subscribed = false;
+    reset_sub_cache_();
+    long long q0 = g_sub_queries.load();
+    for (int i = 0; i < 100; ++i) { RunScope rs(800 + i); XI_STEP_RUN(); XI_STEP("g"); }
+    CHECK(take_pushed().empty());                               // nobody watching: nothing pushed
+    long long q = g_sub_queries.load() - q0;
+    std::printf("       100 unsubscribed runs: %lld subscribed-queries\n", q);
+    CHECK(q >= 1 && q <= 3);                                    // cached, not per run
+    // A subscriber appears: seen once the short "no" TTL lapses.
+    g_steps_subscribed = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(kSubNoTtlMs + 20));
+    { RunScope rs(950); XI_STEP_RUN(); XI_STEP("g"); }
+    auto p = take_pushed();
+    CHECK(p.size() == 1 && p[0].seq == 950);
+    // A sink that does not know the query (no "subscribed":false) fails OPEN.
+    CHECK(g_sub_state.load() == 1);
+    // A crash is published even when the cache says "no" (expose gates it).
+    g_steps_subscribed = false;
+    reset_sub_cache_();
+    { RunScope rs(951); XI_STEP_RUN(); XI_STEP("g"); }          // caches "no"
+    take_exchanged();
+    { RunScope rs(952); try { XI_STEP_RUN(); XI_STEP("g2"); throw 1; } catch (...) {} }
+    CHECK(take_exchanged().size() == 1);
+    CHECK(take_pushed().empty());
+
+    // Cost per RUN of the gate (cached "no"): guard arm + 3 markers + flush.
+    constexpr int kRuns = 1'000'000;
+    { RunScope rs(953); XI_STEP_RUN(); XI_STEP("c0"); }        // refresh the cache
+    const long long probes0 = g_sub_probes.load();
+    g_allocs = 0; g_count_allocs = true;
+    auto t0 = std::chrono::steady_clock::now();
+    {
+        RunScope rs(954);
+        for (int i = 0; i < kRuns; ++i) { XI_STEP_RUN(); XI_STEP("c0"); XI_STEP("c1"); XI_STEP("c2"); }
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    g_count_allocs = false;
+    long long allocs = g_allocs.load();
+    const long long refreshes = g_sub_probes.load() - probes0;   // one per kSubNoTtlMs
+    double ns_no = std::chrono::duration<double, std::nano>(t1 - t0).count() / kRuns;
+    // The probe alone: the cached check.
+    t0 = std::chrono::steady_clock::now();
+    int yes = 0;
+    for (int i = 0; i < kRuns; ++i) yes += trace_wanted_() ? 1 : 0;
+    t1 = std::chrono::steady_clock::now();
+    double ns_probe = std::chrono::duration<double, std::nano>(t1 - t0).count() / kRuns;
+    // Subscribed, for comparison: the same run builds + pushes its trace.
+    g_steps_subscribed = true;
+    reset_sub_cache_();
+    constexpr int kSubRuns = 100'000;
+    t0 = std::chrono::steady_clock::now();
+    {
+        RunScope rs(955);
+        for (int i = 0; i < kSubRuns; ++i) { XI_STEP_RUN(); XI_STEP("c0"); XI_STEP("c1"); XI_STEP("c2"); }
+    }
+    t1 = std::chrono::steady_clock::now();
+    double ns_yes = std::chrono::duration<double, std::nano>(t1 - t0).count() / kSubRuns;
+    take_pushed();
+    std::printf("       gate probe (cached):          %.1f ns/run (%d of %d said yes)\n", ns_probe, yes, kRuns);
+    std::printf("       run, NOT subscribed (gated):  %.1f ns/run, %lld heap allocations in %d runs\n",
+                ns_no, allocs, kRuns);
+    std::printf("       run, subscribed (build+push): %.1f ns/run\n", ns_yes);
+    std::printf("       (%lld cache refreshes in that window; allocations only there)\n", refreshes);
+    CHECK(allocs <= 2 * refreshes);                             // gated run itself: no JSON, no pack
+    CHECK(ns_probe < 200);
+}
+
 // A second observer must not replace the step map's (the old single slot did,
 // silently); registration is idempotent and bounded.
 static std::atomic<int> g_obs_calls{0};
@@ -681,6 +764,7 @@ int main() {
     CHECK(xi::step_detail::hook_installed_);                     // registered at load
     CHECK(xi::detail::g_result_observers[0].load() == &xi::step_detail::on_result);
     test_result_observers();
+    test_demand_gating();
 
     warm_cost_sites();
     test_basic();
