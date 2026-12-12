@@ -8,6 +8,7 @@
     "leader": ""
   },
   "instances": [
+    { "name": "codec", "plugin": "imgcodec" },
     { "name": "det", "plugin": "blob_analysis" },
     { "name": "expose", "plugin": "expose" }
   ],

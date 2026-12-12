@@ -575,8 +575,9 @@ handle's ref via its internal `shared_ptr` — storing it in a local or
 copy-constructing it does the right thing, and the ref drops when the last copy
 goes out of scope. The one manual step is on the blob path: `blob_mint()` hands
 you a handle carrying **your** ref; `adopt_blob()` makes the pack take its own
-`addref`, so you `host_->image_release(bh)` right after (exactly what
-`toolbox/blob_analysis` and `toolbox/mock_camera` do).
+`addref`, so you `host_->image_release(bh)` once finished with the buffer.
+See `toolbox/mock_camera` for a source pack and `toolbox/blob_analysis` for
+a mask borrowed by live-view through a synchronous publish.
 
 For the API contracts in detail, see
 [`docs/reference/c-abi.md`](../reference/c-abi.md).
@@ -636,8 +637,8 @@ public:
         }
         const int  thresh = (int)in.i64_or("threshold", 128);
         const bool invert = in.bool_or("invert", false); // reads BOOL, or legacy i64 0/1
-        // ... blob_mint the "binary" output, threshold into its payload,
-        //     out.adopt_blob("binary", bh); host_->image_release(bh); ...
+        // ... threshold into a pooled mask and count blobs. Let live-view
+        // borrow the mask for display, then release the mint reference. ...
         out.i64("blob_count", (int64_t)count);
         out.boolean("pass", count > 0);                  // a real BOOL entry
     }

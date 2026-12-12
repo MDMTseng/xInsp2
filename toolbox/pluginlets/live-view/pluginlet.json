@@ -1,6 +1,6 @@
 {
   "name": "live-view",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "doc": "docs/new_gen/37-pluginlet-model.md",
   "summary": "A plugin's self-owned live-preview egress: demand-gated, content-deduped, viewport-cropped JPEG streaming. Parasitic (doc 37) — no owner identity, no cap registration; bills the host plugin.",
   "halves": {

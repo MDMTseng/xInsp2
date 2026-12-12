@@ -39,7 +39,7 @@
         <h2>Blob Analysis</h2>
         <xi-badge id="blob-count-pill" variant="counter">no blobs</xi-badge>
     </div>
-    <div class="hint">Threshold + contour extraction. Tweak parameters and click Apply to re-run.</div>
+    <div class="hint">Apply changes to the next inspection. Live masks require expose and imgcodec.</div>
 
     <div class="card">
         <div class="card-title">Parameters</div>
@@ -60,7 +60,7 @@
             <xi-toggle id="invert" label="Invert threshold"></xi-toggle>
         </div>
         <div class="row" style="margin-top: 10px">
-            <xi-button onclick="onApply()">Apply &amp; Run</xi-button>
+            <xi-button onclick="onApply()">Apply</xi-button>
         </div>
     </div>
 
@@ -86,6 +86,7 @@
     const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
     const canvas = document.getElementById('canvas');
     const ctx = canvas.getContext('2d');
+    let projection, latestImage;
     let currentImage = null;
     let currentBlobs = null;
 
@@ -107,6 +108,7 @@
         const invert = document.getElementById('invert').value;
         sendCmd({ command: 'set_threshold', value: thresh });
         sendCmd({ command: 'set_min_area', value: minArea });
+        sendCmd({ command: 'set_max_area', value: maxArea });
         if (invert) sendCmd({ command: 'set_invert', value: true });
         else        sendCmd({ command: 'set_invert', value: false });
     }
@@ -121,6 +123,9 @@
 
         if (!currentBlobs || !currentBlobs.length) return;
 
+        const { crop, scale } = projection;
+        ctx.scale(scale, scale);
+        ctx.translate(-crop.x, -crop.y);
         for (let i = 0; i < currentBlobs.length; ++i) {
             const blob = currentBlobs[i];
             const color = COLORS[i % COLORS.length];
@@ -176,6 +181,7 @@
         const countEl = document.getElementById('blobCount');
         const listEl = document.getElementById('blobList');
 
+        document.getElementById('blob-count-pill').textContent = (blobs?.length || 0) + ' blobs';
         if (!blobs || !blobs.length) {
             panel.style.display = 'none';
             return;
@@ -211,22 +217,21 @@
             if (msg.min_area !== undefined) document.getElementById('minArea').value = msg.min_area;
             if (msg.max_area !== undefined) document.getElementById('maxArea').value = msg.max_area;
             if (msg.invert !== undefined) document.getElementById('invert').value = msg.invert;
-        } else if (msg.type === 'preview') {
-            // Received a JPEG image — render on canvas
-            const img = new Image();
+        } else if (msg.type === 'live_frame') {
+            const img = latestImage = new Image();
             img.onload = () => {
+                if (img !== latestImage) return;
                 currentImage = img;
+                projection = msg.projection;
+                currentBlobs = msg.values.blobs || [];
+                updateStats(currentBlobs);
                 drawOverlay();
             };
             img.src = 'data:image/jpeg;base64,' + msg.jpeg;
-        } else if (msg.type === 'process_result') {
-            // Received blob analysis results
-            currentBlobs = msg.blobs || [];
-            updateStats(currentBlobs);
-            drawOverlay();
         }
     });
 
+    vscode?.postMessage({ type: 'subscribe_live_view' });
     // Request initial status
     sendCmd({ command: 'get_status' });
 </script>

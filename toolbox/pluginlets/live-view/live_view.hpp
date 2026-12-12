@@ -38,7 +38,8 @@
 #include <xi/xi_reactive.hpp>
 #include <xi/xi_abi.h>
 #include <xi/xi_image.hpp>
-#include <xi/xi_jpeg_cap.hpp>       // xi::encode_via_capability
+#include "../../expose/src/xex1_encode.hpp"
+#include <algorithm>
 #include <xi/xi_pack_contract.hpp>  // xi::pack_contract::kChannel
 
 #include <cstdint>
@@ -73,34 +74,63 @@ class LiveView {
 public:
     using Frame = std::vector<uint8_t>;
 
+    LiveView(const LiveView&) = delete;  // callbacks capture this
+    LiveView& operator=(const LiveView&) = delete;
+
     // max_edge caps the LONGER encoded edge (downsample target) so a 20 MP source
     // never ships full-res to a thumbnail viewport; 0 disables downsampling.
     LiveView(const xi_host_api* host, std::string channel, int quality = 80, int max_edge = 1024)
         : channel_(std::move(channel)), quality_(quality), max_edge_(max_edge),
           cell_(channel_,
-                [this] { return demand_(); },
+                [this] { return snapshot_; },
                 [this](Frame& out) { return project_(out); },
                 [this](const Frame& f) { sink_(f); }) {
         if (host && host->get_interface) {
             cap_ = static_cast<const xi_cap_v1*>(host->get_interface("xi.cap", 1));
+            blobs_ = static_cast<const xi_pack_v4*>(host->get_interface("xi.pack", 4));
             pk_  = static_cast<const xi_pack_v1*>(host->get_interface("xi.pack", 1));
         }
     }
 
-    // Per processed frame. Retains the image, hashes its pixels as the dedup key,
-    // and runs one tick. The gate (subscription) and viewport are pulled inside
-    // demand_(); Demand::window (the viewport) folds into the cell's dedup key, so
-    // publish() only hashes the PIXELS. Returns true iff a frame was served
-    // (freshly encoded OR handed the last encode).
+    // All fields are borrowed synchronously through refresh. A minted
+    // xi/image handle must back exactly img. Extra is one named MP value.
+    struct Input {
+        Image img;
+        xi_image_handle blob = XI_IMAGE_NULL;
+        std::string_view key{};
+        const mp::Bytes* extra = nullptr;
+        std::string_view origin{};
+    };
+
     bool publish(const Image& img) {
-        if (!cap_ || !pk_ || img.empty() || !img.data()) return false;
-        pending_ = img;   // a view is cheap; a plugin whose pixels don't outlive
-                          // the call should hand an OWNING image (retain the pack,
-                          // not a dangling handle) — doc 37's caveat.
-        const uint64_t h = fnv1a(img.data(), (size_t)img.width * img.height * img.channels);
+        return publish_lazy([&] { return Input{img}; });
+    }
+
+    // Construct views and look up optional UI metadata only on demand.
+    template<class Source>
+    bool publish_lazy(Source source) {
+        snapshot_ = demand_();
+        if (!snapshot_.viewers) {
+            cell_.invalidate();  // resend unchanged pixels after suspension
+            return cell_.refresh(0).served();
+        }
+        const Input input = source();
+        const Image& img = input.img;
+        if (img.empty() || !img.read()) return false;
+        ++hashes_;
+        const int shape[] = {img.width, img.height, img.channels};
+        auto h = fnv1a(img.read(), img.size(), fnv1a(shape, sizeof shape));
+        if (input.extra) {
+            h = fnv1a(input.key.data(), input.key.size(), h);
+            h = fnv1a(input.extra->data(), input.extra->size(), h);
+        }
+        if (!input.origin.empty()) h = fnv1a(input.origin.data(), input.origin.size(), h);
+        pending_ = &input;
+        struct Reset { const Input*& p; ~Reset() { p = nullptr; } } reset{pending_};
         return cell_.refresh(h).served();
     }
 
+    uint64_t hashes() const { return hashes_; }
     const Derived<Frame>::Stats& stats() const { return cell_.stats(); }
     const Viewport&              viewport() const { return vp_; }
 
@@ -109,7 +139,7 @@ private:
     // plane / absent expose / unsubscribed => 0 viewers => gate shut, no encode.
     Demand demand_() {
         vp_ = Viewport{};
-        if (!cap_ || !pk_ || !cap_->available || !cap_->available("xi.ui.sink"))
+        if (!cap_ || !pk_ || !cap_->call || !cap_->available || !cap_->available("xi.ui.sink"))
             return Demand{};
         xi_pack_builder b = pk_->builder_new();
         pk_->builder_add_str(b, pack_contract::kChannel, channel_.c_str(), (int32_t)channel_.size());
@@ -121,7 +151,7 @@ private:
         int64_t sub = 0;
         pk_->get_i64(rsp, live_view_keys::kSubscribed, &sub);
         const char* vp = nullptr; int32_t vlen = 0;
-        if (pk_->get_str(rsp, live_view_keys::kViewport, &vp, &vlen) && vp && vlen > 0)
+        if (sub && pk_->get_str(rsp, live_view_keys::kViewport, &vp, &vlen) && vp && vlen > 0)
             vp_ = parse_viewport_(std::string(vp, (size_t)vlen));
         pk_->release(rsp);
         if (sub == 0) return Demand{};
@@ -131,11 +161,79 @@ private:
     // project: the expensive step, reached only past the gate + dedup. Crop to
     // the viewport (clamped), downsample to max_edge, encode via xi.jpeg.encode.
     bool project_(Frame& out) {
-        const Image& src = pending_;
-        Image roi = vp_.valid() ? crop_(src, vp_) : src;
-        if (roi.empty()) return false;
+        const Image& src = pending_->img;
+        Viewport crop{0, 0, src.width, src.height};
+        if (vp_.valid()) {
+            crop.x = std::max(0, vp_.x);
+            crop.y = std::max(0, vp_.y);
+            crop.w = int(std::min<int64_t>(src.width, int64_t(vp_.x) + vp_.w) - crop.x);
+            crop.h = int(std::min<int64_t>(src.height, int64_t(vp_.y) + vp_.h) - crop.y);
+            if (!crop.valid()) return false;
+        }
+        const bool full = crop.w == src.width && crop.h == src.height;
+        Image roi = full ? src : crop_(src, crop);
         Image scaled = downsample_(roi, max_edge_);
-        return encode_via_capability(scaled.empty() ? roi : scaled, quality_, out);
+        const Image& img = scaled.empty() ? roi : scaled;
+        const double scale = double(std::max(img.width, img.height)) / std::max(crop.w, crop.h);
+
+        // DLLs must use the host planes, not backend-local ImagePool slots.
+        if (!cap_->available("xi.jpeg.encode")) return false;
+        auto b = pk_->builder_new();
+        if (!(full && scaled.empty() && pending_->blob && blobs_ &&
+              blobs_->builder_adopt_blob(b, "image", pending_->blob)))
+            pk_->builder_add_image(b, "image", img.width, img.height, img.channels, img.read());
+        pk_->builder_add_i64(b, "quality", quality_);
+        auto req = pk_->builder_seal(b);
+        if (!req) return false;
+        xi_pack_handle reply = XI_PACK_NULL;
+        const auto rc = cap_->call("xi.jpeg.encode", req, &reply);
+        pk_->release(req);
+        if (!reply) return false;
+        const void* data = nullptr;
+        int32_t len = 0;
+        struct Release {
+            const xi_pack_v1* pk;
+            xi_pack_handle pack;
+            ~Release() { pk->release(pack); }
+        } release{pk_, reply};
+        if (rc == XI_CAP_OK && pk_->get_bin(reply, "jpeg", &data, &len) && len > 0) {
+            std::vector<xex1::V3Entry> entries(1);
+            auto& v = entries.front();
+            v.key = "img";
+            v.tag = XI_PACK_TAG_BLOB;
+            v.preview = true;
+            v.pv_w = img.width; v.pv_h = img.height; v.pv_c = img.channels; v.pv_q = quality_;
+            v.pv_jpeg = static_cast<const uint8_t*>(data);
+            v.pv_len = len;
+            auto add = [&](const char* key, uint8_t tag, auto write) {
+                mp::Writer wr;
+                write(wr);
+                auto& e = entries.emplace_back();
+                e.key = key;
+                e.tag = tag;
+                e.value = wr.take();
+            };
+            add("w", XI_PACK_TAG_I64, [&](auto& w) { w.int_(src.width); });
+            add("h", XI_PACK_TAG_I64, [&](auto& w) { w.int_(src.height); });
+            add("scale", XI_PACK_TAG_F64, [&](auto& w) { w.float_(scale); });
+            add("crop", XI_PACK_TAG_MP, [&](auto& w) {
+                w.map(4);
+                w.key("x"); w.int_(crop.x);
+                w.key("y"); w.int_(crop.y);
+                w.key("w"); w.int_(crop.w);
+                w.key("h"); w.int_(crop.h);
+            });
+            if (!pending_->origin.empty())
+                add("$origin", XI_PACK_TAG_STR, [&](auto& w) { w.str(pending_->origin); });
+            if (pending_->extra) {
+                auto& extra = entries.emplace_back();
+                extra.key = pending_->key;
+                extra.tag = XI_PACK_TAG_MP;
+                extra.value = *pending_->extra;
+            }
+            out = xex1::encode_frame_v3(channel_, ++seq_, entries);
+        }
+        return !out.empty();
     }
 
     // sink: hand the encoded bytes to expose's byte-blind transport.
@@ -169,12 +267,7 @@ private:
     // Copy the clamped ROI into a fresh PACKED image (xi::Image has no ROI stride,
     // so a crop is a compaction, not a view — cheap: the ROI is small by design).
     static Image crop_(const Image& src, Viewport v) {
-        int x = v.x < 0 ? 0 : v.x, y = v.y < 0 ? 0 : v.y;
-        if (x >= src.width || y >= src.height) return Image{};
-        int w = v.w, h = v.h;
-        if (x + w > src.width)  w = src.width  - x;
-        if (y + h > src.height) h = src.height - y;
-        if (w <= 0 || h <= 0) return Image{};
+        const int x = v.x, y = v.y, w = v.w, h = v.h;
         const int c = src.channels;
         Image dst(w, h, c);                       // fresh owned packed buffer
         const uint8_t* sp = src.read();
@@ -191,20 +284,19 @@ private:
         if (max_edge <= 0) return Image{};
         const int longer = src.width > src.height ? src.width : src.height;
         if (longer <= max_edge) return Image{};
-        const int dw = src.width  * max_edge / longer;
-        const int dh = src.height * max_edge / longer;
-        if (dw <= 0 || dh <= 0) return Image{};
+        const int dw = std::max(1, int(int64_t(src.width) * max_edge / longer));
+        const int dh = std::max(1, int(int64_t(src.height) * max_edge / longer));
         const int c = src.channels;
         Image dst(dw, dh, c);
         const uint8_t* sp = src.read();
         uint8_t* dp = dst.write();
         const size_t srow = (size_t)src.width * c;
         for (int y = 0; y < dh; ++y) {
-            const int sy = y * src.height / dh;
+            const int sy = std::min(src.height - 1, int((2LL * y + 1) * longer / (2LL * max_edge)));
             const uint8_t* srowp = sp + (size_t)sy * srow;
             uint8_t* drowp = dp + (size_t)y * dw * c;
             for (int x = 0; x < dw; ++x) {
-                const int sx = x * src.width / dw;
+                const int sx = std::min(src.width - 1, int((2LL * x + 1) * longer / (2LL * max_edge)));
                 const uint8_t* s = srowp + (size_t)sx * c;
                 uint8_t* d = drowp + (size_t)x * c;
                 for (int k = 0; k < c; ++k) d[k] = s[k];
@@ -218,7 +310,10 @@ private:
     int               max_edge_;
     const xi_cap_v1*  cap_ = nullptr;
     const xi_pack_v1* pk_  = nullptr;
-    Image             pending_;
+    const xi_pack_v4* blobs_ = nullptr;
+    const Input*          pending_ = nullptr;
+    Demand            snapshot_;
+    uint64_t          hashes_ = 0, seq_ = 0;
     Viewport          vp_;
     Derived<Frame>    cell_;
 };

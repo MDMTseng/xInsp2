@@ -8,20 +8,18 @@ mock_camera (PACK MODE) drives the pipeline. Per trigger the script (1) builds
 a white-square gray pack with xi::ScriptPackBuilder (image + scalars + a nested
 xi::mp::Writer entry, round-tripped byte-identical), (2) chains it into
 blob_analysis's xi.pack@1 door via xi::use("det").process(pack) and asserts on
-the door's result entries, (3) builds a RESULT pack carrying the derived binary
-image + the nested mp entry + $channel/$seq and xi::use("expose").push()es it,
+the door's result entries, (3) builds a RESULT pack carrying the nested mp entry + $channel/$seq and xi::use("expose").push()es it,
 plus a SECOND script-built pack (the synthetic gray) on channel "qa2"
 (multi-channel). expose runs the XEX1-v3 canonical wire, so this driver
 byte-checks the pushed pixels and decodes the nested entry.
 
 Asserts:
   1. >= 5 ok verdicts, each with a parseable "pdoor ..." message showing
-     built=1 mp=1 blobs=1 thr=128 bin=1 fault=0 pushed=1 pushed2=1; NO ng.
+     built=1 mp=1 blobs=1 thr=128 bin=0 fault=0 pushed=1 pushed2=1; NO ng.
   2. >= 5 XEX1-v3 frames on channel "qa": values blob_count==1, seq matches the
      frame's top-level seq (the $seq routing entry), the nested "meta" entry
-     decodes to {origin:"script", trigger_seq:seq}, and the pushed binary
-     image is 16x16x1 with EXACTLY the 25 thresholded white pixels (byte check
-     of the script-built, door-derived, script-pushed pixels).
+     decodes to {origin:"script", trigger_seq:seq}, with no mask. The detector
+     sends a JPEG plus full and clipped projections separately on ui/det.
   3. >= 5 frames on channel "qa2" carrying the script-built 16x16x1 gray with
      the 5x5 white square, byte-identical (multi-channel + synthetic preview).
   4. Wire seq strictly increasing per channel (sink-staged flush order).
@@ -40,7 +38,7 @@ sys.path.insert(0, str(ROOT.parents[0] / "lib"))
 from xinsp2 import Client  # noqa: E402
 from ports import free_port, backend_exe  # noqa: E402
 from backends import iso_tempdir  # noqa: E402
-from xex1 import collect_frames, subscribe  # noqa: E402
+from xex1 import collect_frames, jpeg_dims, subscribe  # noqa: E402
 
 BACKEND = backend_exe()
 PORT = int(os.environ.get("PORT", "0")) or free_port()
@@ -80,20 +78,20 @@ def drain_verdicts(c) -> list[dict]:
     return out
 
 
-def check_binary_image(img: dict) -> str | None:
+def check_source_image(img: dict) -> str | None:
     """The pushed door output: 16x16x1, exactly the 5x5 white square at (5,5)."""
     if not img:
-        return "no 'binary' image on the frame"
+        return "no source image on the frame"
     if (img.get("w"), img.get("h"), img.get("c")) != (16, 16, 1):
-        return f"binary dims wrong: {img.get('w')}x{img.get('h')}x{img.get('c')}"
+        return f"source dims wrong: {img.get('w')}x{img.get('h')}x{img.get('c')}"
     px = img.get("pixels") or b""
     if len(px) != 16 * 16:
-        return f"binary pixel length wrong: {len(px)}"
+        return f"source pixel length wrong: {len(px)}"
     for y in range(16):
         for x in range(16):
             want = 255 if (5 <= x < 10 and 5 <= y < 10) else 0
             if px[y * 16 + x] != want:
-                return f"binary pixel ({x},{y}) = {px[y*16+x]}, want {want}"
+                return f"source pixel ({x},{y}) = {px[y*16+x]}, want {want}"
     return None
 
 
@@ -108,7 +106,7 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        subscribe(c, ["qa", "qa2"])       # gate BOTH expose channels ON
+        subscribe(c, ["qa", "qa2", "ui/det"])
 
         c.call("start", {"fps": 0})       # enable the pipeline; the source drives it
         c.drain_binary()                  # zero the binary baseline
@@ -118,7 +116,7 @@ def main() -> int:
 
         oks: list[tuple] = []             # parsed pdoor tuples
         ngs: list[str] = []
-        frames: dict[str, list[dict]] = {"qa": [], "qa2": []}
+        frames: dict[str, list[dict]] = {"qa": [], "qa2": [], "ui/det": []}
         end = time.time() + 8.0
         while time.time() < end:
             for d in drain_verdicts(c):
@@ -132,7 +130,10 @@ def main() -> int:
             for fr in collect_frames(c):
                 if fr.get("channel") in frames:
                     frames[fr["channel"]].append(fr)
-            if len(oks) >= 12 and all(len(v) >= 12 for v in frames.values()):
+                    if fr["channel"] == "ui/det" and len(frames["ui/det"]) == 1:
+                        c.exchange_instance("expose", {"command": "viewport", "channel": "ui/det",
+                                                       "x": 4, "y": 2, "w": 20, "h": 10})
+            if min(len(oks), len(frames["qa"]), len(frames["qa2"])) >= 12 and len(frames["ui/det"]) >= 2:
                 break
             time.sleep(0.1)
 
@@ -150,7 +151,7 @@ def main() -> int:
             if built != 1 or mp != 1:
                 fails.append(f"ScriptPackBuilder leg broke: built={built} mp={mp}")
                 break
-            if blobs != 1 or thr != 128 or has_bin != 1 or fault != 0:
+            if blobs != 1 or thr != 128 or has_bin != 0 or fault != 0:
                 fails.append(f"use-door leg broke: blobs={blobs} thr={thr} "
                              f"bin={has_bin} fault={fault}")
                 break
@@ -179,16 +180,26 @@ def main() -> int:
             if meta != {"origin": "script", "trigger_seq": fr.get("seq")}:
                 fails.append(f"nested mp entry wrong on the wire: {meta!r}")
                 break
-            err = check_binary_image((fr.get("images") or {}).get("binary"))
-            if err:
-                fails.append(f"pushed binary image wrong: {err}")
+            if fr.get("images"):
+                fails.append("product contains an image")
                 break
+
+        if len(frames["ui/det"]) != 2:
+            fails.append(f"expected one preview per viewport, got {len(frames['ui/det'])}")
+        for fr, crop in zip(frames["ui/det"], [dict(x=0, y=0, w=16, h=16), dict(x=4, y=2, w=12, h=10)]):
+            projection = {key: fr["values"][key] for key in ("w", "h", "crop", "scale")}
+            if projection != dict(w=16, h=16, crop=crop, scale=1) or fr["values"]["blobs"][0]["area"] != 25:
+                fails.append(f"wrong projection: {fr['values']}")
+            pv = fr["images"]["img"]["preview"]
+            dims = (crop["w"], crop["h"])
+            if (pv["w"], pv["h"]) != dims or pv["enc"] != "jpeg" or jpeg_dims(pv["data"]) != dims:
+                fails.append("wrong mask JPEG or projected size")
 
         # 3. the second channel: the script-built synthetic gray, byte-identical.
         if len(frames["qa2"]) < 5:
             fails.append(f"too few frames on channel qa2 (got {len(frames['qa2'])}, want >=5)")
         for fr in frames["qa2"]:
-            err = check_binary_image((fr.get("images") or {}).get("frame"))
+            err = check_source_image((fr.get("images") or {}).get("frame"))
             if err:
                 fails.append(f"qa2 synthetic image wrong: {err}")
                 break

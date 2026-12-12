@@ -44,6 +44,7 @@
 #include <xi/xi_seh.hpp>
 #include <xi/xi_binary_sink.hpp>   // capture expose's broadcast (run-tag section)
 #include <xi/xi_mp.hpp>
+#include "../../pluginlets/live-view/live_view.hpp"
 
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for make_instance below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
@@ -185,6 +186,49 @@ int main() {
     expose->exchange("{\"command\":\"subscribe\",\"channels\":[\"ui/x\"]}");
 
     const std::vector<uint8_t> A = gen(1), X = gen(2), Y = gen(3);
+
+    SECTION("live-view unsubscribed publish cost");
+    {
+        xi::pluginlet::LiveView view(&host, "ui/nosub");
+        xi::Image img(1920, 1080, 1);
+        constexpr int runs = 100;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < runs; ++i) view.publish(img);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::printf("live-view 1080p unsubscribed %.3f us/run\n",
+                    std::chrono::duration<double, std::micro>(elapsed).count() / runs);
+        CHECK(view.stats().suspended == runs);
+        CHECK(view.hashes() == 0 && view.stats().derived == 0);
+        int reads = 0;
+        CHECK(!view.publish_lazy([&] {
+            ++reads;
+            return xi::pluginlet::LiveView::Input{img};
+        }));
+        CHECK(reads == 0);
+
+        static std::vector<uint8_t> frame;
+        xi::binary_sink() = [](const void* data, int len) {
+            auto bytes = static_cast<const uint8_t*>(data);
+            frame.assign(bytes, bytes + len);
+        };
+        xi::pluginlet::LiveView watched(&host, "ui/x", 80, 64);
+        CHECK(watched.publish(img));
+        CHECK(frame.size() > 4 && std::memcmp(frame.data(), "XEX1", 4) == 0);
+        if (frame.size() > 4) {
+            xi::mp::Reader r(frame.data() + 4, frame.size() - 4);
+            xi::mp::Element e;
+            bool scaled = false;
+            while (r.next(e) == xi::mp::Status::Ok) {
+                if (e.kind == xi::mp::Kind::Float && e.d == 64.0 / 1920) scaled = true;
+            }
+            CHECK(scaled);
+        }
+        frame.clear();
+        CHECK(watched.publish(img));
+        CHECK(frame.empty());
+        xi::binary_sink() = nullptr;
+        CHECK(watched.hashes() == 2 && watched.stats().derived == 1 && watched.stats().deduped == 1);
+    }
 
     SECTION("full path: a subscribed push is encoded ONCE and stored in expose");
     {

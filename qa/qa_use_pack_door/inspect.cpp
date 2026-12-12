@@ -13,13 +13,13 @@
 //      canonical input).
 //   2. USE-DOOR CHAIN (B1/B2) — xi::use("det").process(pack) drives
 //      blob_analysis's xi.pack@1 door and asserts on the result entries:
-//      blob_count==1, threshold_used==128, the binary image rides back.
+//      blob_count==1, threshold_used==128, no product mask.
 //   3. EXPOSE-FROM-SCRIPT (C1, C2, D2) — builds a RESULT pack (verdict
-//      scalars + the derived binary image + the nested mp entry + $channel/
+//      scalars + the nested mp entry + $channel/
 //      $seq routing entries) and xi::use("expose").push()es it; a SECOND pack
 //      (the synthetic input image) goes to channel "qa2" (multi-channel).
 //      The driver decodes the XEX1-v3 wire frames, byte-checks the pushed
-//      pixels on both channels, and decodes the nested mp entry.
+//      pixels on qa2, and decodes the nested mp entry.
 //
 // No xi::Record anywhere: input built script-side, chained script-side,
 // surfaced script-side — the loop the parity matrix calls the write half.
@@ -73,8 +73,7 @@ XI_INSPECT_ENTRY(t, frame) {
     auto bin = out.get_image("binary");
     const bool fault   = out.get_str("$fault").has_value();
     const bool door_ok = out.valid() && !fault && blobs == 1 && thr == 128 &&
-                         bin && bin->width == W && bin->height == H &&
-                         bin->channels == 1;
+                         !bin;
 
     // ---- 3. EXPOSE-FROM-SCRIPT: push a result pack to the sink -------------
     xi::ScriptPackBuilder rb;
@@ -84,9 +83,6 @@ XI_INSPECT_ENTRY(t, frame) {
     rbuilt = rb.add_i64("seq", seq) && rbuilt;
     rbuilt = rb.add_i64("blob_count", blobs) && rbuilt;
     rbuilt = rb.add_mp("meta", meta) && rbuilt;        // nested results on the wire (D2)
-    if (bin)
-        rbuilt = rb.add_image("binary", bin->width, bin->height, bin->channels,
-                              bin->pixels.data()) && rbuilt;
     auto result = rb.seal();
     const bool pushed = rbuilt && result.valid() && xi::use("expose").push(result);
 

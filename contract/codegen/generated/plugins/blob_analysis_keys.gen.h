@@ -9,7 +9,7 @@
 
 namespace xi::blob {
 
-inline constexpr int kSchemaVersion = 2;
+inline constexpr int kSchemaVersion = 3;
 
 namespace keys {
 
@@ -18,7 +18,6 @@ inline constexpr const char* kThreshold = "threshold";  // int (optional, defaul
 inline constexpr const char* kMinArea = "min_area";  // int (optional, default 10)
 inline constexpr const char* kMaxArea = "max_area";  // int (optional, default 999999)
 inline constexpr const char* kInvert = "invert";  // bool (optional, default false)
-inline constexpr const char* kBinary = "binary";  // image (thresholded)
 inline constexpr const char* kBlobCount = "blob_count";  // int
 inline constexpr const char* kThresholdUsed = "threshold_used";  // int
 inline constexpr const char* kBlobs = "blobs";  // array of blob objects

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { setupDom, tick } from "./_dom.mjs";
 
 const w = setupDom();
-await import("../dist/xi-components.esm.js"); // registers all xi-*
+const { mountLiveView } = await import("../dist/xi-components.esm.js"); // registers all xi-*
 
 async function mount(html) {
   w.document.body.innerHTML = html;
@@ -74,4 +74,30 @@ test("xi-badge projects host text through its slot", async () => {
   assert.ok(el.shadowRoot.querySelector("slot"), "has a slot");
   assert.equal(el.getAttribute("variant"), "counter", "variant reflects");
   assert.equal(el.textContent.trim(), "3 fields", "text lives in light DOM for the slot");
+});
+
+test("live-view zoom uses original crop coordinates on a downsampled first frame", async (t) => {
+  const host = await mount("<div></div>");
+  t.mock.method(w.HTMLCanvasElement.prototype, "getContext", () => ({ drawImage() {} }));
+  const oldImage = globalThis.Image;
+  t.after(() => { globalThis.Image = oldImage; });
+  globalThis.Image = class {
+    naturalWidth = 400;
+    naturalHeight = 300;
+    set src(url) { this.onload(); }
+  };
+  let receive, sent;
+  const dispose = mountLiveView(host, "ui/det", {
+    onFrame(channel, cb) { receive = cb; return () => {}; },
+    send(msg) { sent = msg; },
+  }, { viewportThrottleMs: 0 });
+  t.after(dispose);
+  receive(new Uint8Array([1]), {
+    w: 1920, h: 1080, crop: { x: 100, y: 50, w: 800, h: 600 }, scale: 0.5,
+  });
+  const canvas = host.querySelector("canvas");
+  Object.defineProperties(canvas, { clientWidth: { value: 400 }, clientHeight: { value: 300 } });
+  canvas.dispatchEvent(new w.WheelEvent("wheel", { deltaY: 1 }));
+  await tick(w);
+  assert.deepEqual(sent, { type: "viewport", channel: "ui/det", x: 100, y: 50, w: 880, h: 660 });
 });

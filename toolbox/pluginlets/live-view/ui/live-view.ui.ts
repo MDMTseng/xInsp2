@@ -15,6 +15,7 @@
 // and agnostic to how the webui speaks to expose (WS today).
 
 import {
+  Projection,
   Viewport,
   ViewportMessage,
   viewportMessage,
@@ -22,8 +23,8 @@ import {
 
 /** How the widget reaches expose. The webui supplies one backed by its WS. */
 export interface LiveViewTransport {
-  /** Subscribe to a channel's frames. Returns an unsubscribe fn. */
-  onFrame(channel: string, cb: (jpeg: Uint8Array) => void): () => void;
+  /** Pass images.img.preview.data and values from the same decoded XEX1 frame. */
+  onFrame(channel: string, cb: (jpeg: Uint8Array, projection?: Projection) => void): () => void;
   /** Send the widget's latest viewport upstream (contract.ts ViewportMessage). */
   send(msg: ViewportMessage): void;
 }
@@ -71,30 +72,39 @@ export function mountLiveView(
 
   // Draw a decoded JPEG frame. The native half already cropped+scaled to the
   // viewport, so the frame IS the viewport — stretch it to fill the canvas.
-  const drawFrame = (jpeg: Uint8Array) => {
+  let generation = 0;
+  const drawFrame = (jpeg: Uint8Array, projection?: Projection) => {
+    const id = ++generation;
     const blob = new Blob([jpeg], { type: "image/jpeg" });
     const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = () => {
-      // First frame with no viewport yet => the frame is the whole image.
-      if (imgW === 0) {
-        imgW = img.naturalWidth;
-        imgH = img.naturalHeight;
-        if (vp.w === 0) vp = { x: 0, y: 0, w: imgW, h: imgH };
+      URL.revokeObjectURL(url);
+      if (id !== generation) return;
+      // The first frame may already be cropped and downsampled. Legacy
+      // JPEG-only transports have no original dimensions.
+      const w = projection?.w ?? (imgW || img.naturalWidth);
+      const h = projection?.h ?? (imgH || img.naturalHeight);
+      if (imgW !== w || imgH !== h) {
+        imgW = w;
+        imgH = h;
+        vp = projection?.crop ?? { x: 0, y: 0, w, h };
+      } else if (projection && pending === null && !drag) {
+        vp = projection.crop;
       }
       canvas.width = img.naturalWidth;
       canvas.height = img.naturalHeight;
       ctx.drawImage(img, 0, 0);
-      URL.revokeObjectURL(url);
     };
+    img.onerror = () => URL.revokeObjectURL(url);
     img.src = url;
   };
 
   // Pan/zoom input -> update viewport (full-image px) -> throttled upstream send.
   const zoomAt = (cx: number, cy: number, factor: number) => {
     if (imgW === 0) return;
-    const nw = clamp(vp.w * factor, 16, imgW);
-    const nh = clamp(vp.h * factor, 16, imgH);
+    const nw = clamp(vp.w * factor, Math.min(16, imgW), imgW);
+    const nh = clamp(vp.h * factor, Math.min(16, imgH), imgH);
     // keep the point under the cursor stable
     const rx = cx / canvas.clientWidth;
     const ry = cy / canvas.clientHeight;
@@ -134,6 +144,7 @@ export function mountLiveView(
   const unsub = transport.onFrame(channel, drawFrame);
 
   return () => {
+    ++generation;
     if (pending !== null) window.clearTimeout(pending);
     canvas.removeEventListener("wheel", onWheel);
     canvas.removeEventListener("mousedown", onDown);

@@ -9,15 +9,21 @@ Convert to grayscale before calling the detector and retain the key `frame`.
 
 ## UI projection
 
-These fields specify the planned live-view projection. Today's viewer
-does not guarantee them. Keep them with the projected image in the same
-UI frame so an [overlay](overlay.md) can use full-resolution coordinates.
+Live-view 0.2 sends an XEX1-v3 frame on `ui/<instance>`. Its `img` blob
+uses the JPEG preview arm. The following sibling entries in the same
+frame describe the projection for [overlays](overlay.md). The preview's
+own width and height describe the delivered raster. Other producers,
+including plain ui_egress, may omit projection fields.
 
 | Field | Meaning |
 |---|---|
 | `w`, `h` | Original image width and height before projection |
 | `crop` | `{x,y,w,h}` in original pixels, top-left offset and extent before resizing |
 | `scale` | Positive uniform resize factor from crop pixels to delivered pixels, including downsampling |
+
+Live-view intersects the viewport with the source bounds. An empty
+intersection produces no frame. The long edge sets the uniform scale.
+Raster dimensions round down to whole pixels with a minimum of one.
 
 A full-size view uses crop `(0,0,w,h)` and scale 1. For a crop at
 `(100,50)` with extent `800 x 600` and scale 0.5 the delivered raster is

@@ -850,10 +850,21 @@ the sections above as describing shipped behaviour:
 - **prior-art landing route** (JSON-Forms skeleton + Tweakpane blades + Blender-style
   native declare) — a survey conclusion, not a commitment.
 
-The one known gap in what IS built: `ui/live-view.ui.ts` infers full-image
-dimensions from the first frame, but the native half may already have downsampled it
-(`max_edge`), so the widget's viewport coordinate basis can be the downsampled size
-rather than true full-image pixels. Fixing it means the producer reporting true
-full-image `w,h` alongside the frame. live-view's UI half is still an untested TS
-sketch (its widgets + viewport/tools libs now live in the plet and DO build); only
-its native half and the expose relay are compiled and tested.
+### Live-view 0.2 delivery
+
+Live-view 0.2 probes `xi.ui.sink` once per publish and reuses that demand
+snapshot for the Derived tick. With no viewer it skips the image factory,
+hash, projection, codec and push. Suspension invalidates the memo so the
+next viewer receives even unchanged pixels. Shape, pixels, optional
+metadata and viewport distinguish watched frames.
+
+The native half sends [xi.frame/1 projection fields](../contracts/frame.md)
+with the JPEG in one XEX1-v3 frame. Pass the decoded `img` preview bytes
+and `values` together to the widget callback. Its first viewport uses the
+original dimensions and crop even when the first JPEG was resized. The
+JPEG-only callback still supports synthetic sources. See
+`cap_ui_egress_test`, `qa_use_pack_door` and `ui-components/test/widgets.dom.mjs`.
+
+[blob_analysis](../../toolbox/blob_analysis/README.md) uses `publish_lazy`
+to borrow a minted mask and include its measurements in that same frame.
+The [VS Code panel bridge](../guides/plugin-ui.md) subscribes while visible.

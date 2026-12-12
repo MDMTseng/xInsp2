@@ -15,7 +15,6 @@
       {"key": "invert", "type": "bool", "required": false}
     ],
     "outputs": [
-      {"key": "binary", "type": "image"},
       {"key": "blob_count", "type": "int"},
       {"key": "threshold_used", "type": "int"},
       {"key": "blobs", "type": "array"}

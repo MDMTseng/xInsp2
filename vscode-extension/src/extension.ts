@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { decodeXEX1 } from '../../ui-components/src/xex1.mjs';
 import * as path from 'path';
 import * as net from 'net';
 import { spawn, ChildProcess } from 'child_process';
@@ -786,6 +787,26 @@ export function activate(context: vscode.ExtensionContext) {
     // to colour xi::use("…") references in the script and to resolve the plugin
     // when Ctrl/⌘+clicking an instance to open its webui.
     const instanceMap = new Map<string, string>();
+    const livePanels = new Map<string, vscode.WebviewPanel>();
+    function liveSubscription(channel: string, command: 'subscribe' | 'unsubscribe') {
+        const name = [...instanceMap].find(([, plugin]) => plugin === 'expose')?.[0];
+        if (!name || !client?.connected) return;
+        sendCmd('exchange_instance', { name, cmd: {
+            command, channels: [channel], owner: 'vscode.panel.' + channel, session: stepMap?.exposeSession,
+        } }).catch(() => undefined);
+    }
+    function routeLiveFrame(buf: Buffer) {
+        if (!livePanels.size) return;
+        const frame = decodeXEX1(buf);
+        if (frame?.v !== 3) return;
+        const panel = livePanels.get(frame.channel);
+        if (!panel) return;
+        const preview = frame.images.find(im => im.key === 'img')?.preview;
+        const { w, h, crop, scale, ...values } = frame.values;
+        if (preview?.enc !== 'jpeg' || !w || !h || !crop || !scale) return;
+        panel.webview.postMessage({ type: 'live_frame', projection: { w, h, crop, scale },
+            values, jpeg: Buffer.from(preview.data).toString('base64') });
+    }
     // pluginName -> manifest object (the free-form schema from plugin.json's
     // `manifest` block: params / inputs / outputs / exchange). Fed from
     // list_plugins; used by the hover provider to show a plugin's I/O contract.
@@ -1170,6 +1191,7 @@ export function activate(context: vscode.ExtensionContext) {
             // Keep the name->plugin map + script highlighting in sync.
             instanceMap.clear();
             for (const i of (msg.instances ?? [])) if (i.name && i.plugin) instanceMap.set(i.name, i.plugin);
+            for (const channel of livePanels.keys()) liveSubscription(channel, 'subscribe');
             refreshInstanceDecorations();
             setCtx('hasInstances', (msg.instances?.length ?? 0) > 0);
             lastInstanceCount = (msg.instances?.length ?? 0);
@@ -2482,15 +2504,23 @@ export function activate(context: vscode.ExtensionContext) {
             } else {
                 html = html.replace('<body>', `<body>\n${kitTags}`);
             }
-            panel.webview.html = html;
+            const channel = 'ui/' + instanceName;
+            const stopLive = () => {
+                if (livePanels.delete(channel)) liveSubscription(channel, 'unsubscribe');
+            };
+            panel.onDidChangeViewState(() => { if (!panel.visible) stopLive(); });
+            panel.onDidDispose(stopLive);
             pluginUIPanels.set(instanceName, panel);
             panel.onDidDispose(() => {
                 pluginUIPanels.delete(instanceName);
             });
 
-            // Wire postMessage ↔ exchange_instance + preview polling
+            // Wire panel messages before loading the page so the first subscription arrives.
             panel.webview.onDidReceiveMessage(async (msg: any) => {
-                if (isExchange(msg)) {
+                if (msg.type === 'subscribe_live_view' && panel.visible) {
+                    livePanels.set(channel, panel);
+                    liveSubscription(channel, 'subscribe');
+                } else if (isExchange(msg)) {
                     const rsp = await sendCmd('exchange_instance', {
                         name: instanceName,
                         cmd: msg.cmd,
@@ -2513,6 +2543,7 @@ export function activate(context: vscode.ExtensionContext) {
                 }
             });
 
+            panel.webview.html = html;
             // Request initial status
             const statusRsp = await sendCmd('exchange_instance', {
                 name: instanceName,
@@ -2754,6 +2785,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
         if (msg.type === 'rsp' && msg.data?.stopped)  g_continuous = false;
     });
+    client.on('binary', routeLiveFrame);
     client.on('binary', (buf: Buffer) => stepMap?.onBinary(buf));   // step map: xi.steps frames
 
     // --- Start backend ---
