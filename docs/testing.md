@@ -117,6 +117,9 @@ ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
 Toolbox origin coverage includes `record_replay_pack_test` (real replay and
 save DLLs, default skip and tagged opt-in), `record_save_pack_test`,
 `expose_pack_test` and `data_output_save_test` (config-only save refusal).
+`folder_source_test` drives the real folder_source and imgcodec DLLs over
+generated folder and testset fixtures. It checks `inject`, `$file` and
+`$label`, fault packs for bad items, the cursor, timed mode and concurrent use.
 `qa/qa_pack_record_replay` checks the marker on the rebuilt display pack.
 `qa/qa_cap_imgcodec_autoload` verifies frame-only injection with the real
 decoder. The station driver checks that ring replay leaves the archive count unchanged.

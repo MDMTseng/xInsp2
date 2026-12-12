@@ -1,0 +1,9 @@
+{
+  "plugin": "folder_source",
+  "config": {
+    "path": "assets/testsets/demo",
+    "pattern": "",
+    "loop": false,
+    "fps": 0
+  }
+}

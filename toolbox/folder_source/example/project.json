@@ -1,0 +1,9 @@
+{
+  "name": "folder_source_example",
+  "script": "inspect.cpp",
+  "instances": [
+    { "name": "src",   "plugin": "folder_source" },
+    { "name": "codec", "plugin": "imgcodec" }
+  ],
+  "plugins": {}
+}

@@ -32,6 +32,7 @@ restate it.
 | In-project plugins (incl. `"build":"cmake"`), hot reload, export-plugin, SDK scaffold, plugin webviews | [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) |
 | Working copy (transactional scratch + commit + crash-resume) | [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (`open_project` `working_copy`) |
 | Capture / replay / record as plugins (`cache`, `record_save`, `record_replay`) | [`../reference/plugin-cache.md`](../reference/plugin-cache.md), [`../internals/pack-plane.md`](../internals/pack-plane.md) |
+| Project assets + **testset** (`xi.testset/1`, S3) and the `folder_source` test-input source (`$origin:"inject"`, `$file` / `$label`) | [`../contracts/testset.md`](../contracts/testset.md), [`../../toolbox/folder_source/README.md`](../../toolbox/folder_source/README.md) |
 | Frame-perfect config swap verbs (`prepare`/`commit`, ABI v7) + `commit_group` drain barrier | [`../reference/c-abi.md`](../reference/c-abi.md), [`config-bundles-and-orchestration.md`](config-bundles-and-orchestration.md) (partially shipped) |
 | [Declared HMI cards](../reference/hmi-cards.md) | [Contribution points phase 2](../internals/contribution-points.md) |
 | Production HMI v1 + AOT export bundle (`--aot`, `tools/export_bundle.py`) | [`production-hmi.md`](production-hmi.md), [`../guides/deploy.md`](../guides/deploy.md) |

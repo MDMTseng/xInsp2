@@ -416,7 +416,7 @@ This is the same script that produced the file on the Releases page.
 | `backend/src/runner_main.cpp`  | `xinsp-runner.exe` — headless production runner    |
 | `fe/include/xi/`      | FE-side headers (crash report/history, respawn policy, BE health) |
 | `vscode-extension/`   | VS Code integration: TreeView, CodeLens, webviews, E2E      |
-| `toolbox/`            | Shipped plugins: `mock_camera`, `json_source`, `synced_stereo`, `blob_analysis`, `expose`, `ui_egress`, `imgcodec` (capability lib), `cache`, `record_save`, `record_replay`, `data_output`, `lut_owner`, `config_swap_probe`, `controls_demo`, plus `pluginlets/` and a runnable `example/` per plugin |
+| `toolbox/`            | Shipped plugins: `mock_camera`, `json_source`, `synced_stereo`, `blob_analysis`, `expose`, `ui_egress`, `imgcodec` (capability lib), `cache`, `record_save`, `record_replay`, `folder_source`, `data_output`, `lut_owner`, `config_swap_probe`, `controls_demo`, plus `pluginlets/` and a runnable `example/` per plugin |
 | `sdk/`                | Plugin SDK: `scaffold.mjs`, `cmake/` module, `template/`, `testing/` helpers, worked examples |
 | `qa/`                 | QA projects: `qa_*/` each a project + `driver.py` (run all with `python tools/run_qa.py`), plus `crash_tests/` |
 | `contract/`           | Plugin key contracts (`*.decl.json`) + the codegen that emits `_keys.gen.h` |
