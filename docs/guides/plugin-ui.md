@@ -48,6 +48,7 @@ Edit the HTML, refresh, see the change. These are your sandbox.
 | `xi-image-viewer` | image display: wheel-zoom / pan / pixel-probe | `.setFrame(src)` / `.fit()`; emits `pixelpick` `{x,y,rgb}`, `viewchange` |
 | `xi-image-editor` | teach editor: draw point / rect / polygon | `.setFrame(src)` / `.setTool(id)`; emits `commit` `{tool,result}`, `cancel` |
 | `xi-trace` | watch an output key across runs | `.update(items)`; `.latest` / `.history` |
+| `xi-step-map` | Step Map: one node per `XI_STEP` site, green/red/grey from the expose `xi.steps` channel | `.client = XiClient` (subscribes itself) or `.feedFrame(bytes)` / `.feedTrace(t)`; `.markers` seed; `.nodes` / `.state`; emits `xi-step-select` `{path,file,line}` |
 | `xi-card-*` | dashboard cards (value/image/verdict/spc/…) | fed by `mountDashboard` |
 
 Higher-level helpers (also exported): `mountPanel` (auto-UI from a descriptor),

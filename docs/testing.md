@@ -77,6 +77,10 @@ vscode-extension/test/
   ├── *.test.mjs        ← Node integration suites (`node --test`)
   ├── run*.mjs          ← E2E launchers (drive a real backend)
   └── e2e/              ← VS Code Extension Host suites (@vscode/test-electron)
+ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm test`;
+                         list in package.json). e.g. xi-step-map.dom.mjs: XEX1
+                         decoder copy == expose webUI's, a real xi.steps frame →
+                         rendered statuses, reconnect/stale, click event, HMI card
 ```
 
 ---

@@ -17,6 +17,12 @@ import "virtual:xi-pluginlet-ui";
 import "./components/xi-button.svelte";
 import "./components/xi-badge.svelte";
 import "./components/xi-trace.svelte";
+// Step Map (phase 1, docs/roadmap/step-map-and-hmi.md): vanilla element that
+// subscribes + decodes the expose "xi.steps" channel itself (client property).
+import "./components/xi-step-map.mjs";
+export { StepModel, STEPS_CHANNEL, parseStepTrace, traceFromFrame, splitPath } from "./step-map.mjs";
+// The expose plugin's XEX1 decoder (verbatim copy of toolbox/expose/ui/index.html's).
+export { decodeXEX1 } from "./xex1.mjs";
 
 // Shared generic WS client (no build needed; handy for `@xinsp2/components` users).
 export { XiClient, BUSY_CLOSE_CODE } from "./ws-client.mjs";
@@ -68,5 +74,5 @@ export { mountDashboard } from "./dashboard/dashboard.mjs";
 export const XI_COMPONENTS = [
   "xi-slider", "xi-number", "xi-toggle", "xi-radio", "xi-dropdown",
   "xi-text", "xi-button", "xi-badge",
-  "xi-trace", "xi-image-viewer", "xi-image-editor",
+  "xi-trace", "xi-image-viewer", "xi-image-editor", "xi-step-map",
 ];

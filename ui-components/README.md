@@ -17,8 +17,12 @@ src/
     xi-trace.svelte          watch an output key across runs (update(items); latest/history; sparkline)
     xi-image-viewer.svelte   canvas viewer: wheel-zoom/pan/pixel-probe; tap-out setFrame/fit + pixelpick/viewchange
     xi-image-editor.svelte   teach editor: draw point/rect/polygon (pull model); tap-out setFrame/setTool + commit/cancel
+    xi-step-map.mjs          Step Map (vanilla element): live green/red/grey step nodes from the expose "xi.steps" channel
+  step-map.mjs       pure Step Map model: decode an xi.steps frame, fold traces, code order + "a/b" groups
+  xex1.mjs           the expose plugin's XEX1 decoder, verbatim copy of toolbox/expose/ui/index.html's (drift-tested)
   dashboard/         the HMI dashboard, importable (one source, used by hmi/ + external apps)
-    cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats)
+    cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats;
+                     steps — hosts <xi-step-map>, handed the dashboard's client)
     layout.mjs       N-ary split/tabs layout engine (pure)
     dashboard.mjs    mountDashboard(host,{client,dashboard}) — render cards from a config + feed from WS
   lib/
@@ -37,7 +41,8 @@ test/                node tests (viewport invariants + jsdom element smoke + liv
 dist/                build output (git-ignored)
 ```
 
-`npm test` runs 8 checks: the viewport pan/zoom invariants (deterministic), the
+`npm test` runs the node suites listed in `package.json` (incl.
+`test/xi-step-map.dom.mjs`, which runs on the source modules). Originally 8 checks: the viewport pan/zoom invariants (deterministic), the
 built `<xi-slider>` jsdom smoke, and the WS-shim round-trip against a real backend.
 Open `demo/poc.html` against a running backend to exercise the browser-interactive
 parts (canvas render, drag/zoom, pixel probe, live preview) by hand.
@@ -176,6 +181,45 @@ renderer splits a **pure compute core** (`imageRGBA`, `heatmapRGBA`,
 `profilePoints`, `overlayOps`, `tableRows`, `readScalars`, `normalize`,
 `COLORMAPS` — all exported and unit-tested) from a thin canvas/DOM draw, so the
 geometry/color math is testable and reusable outside the canvas.
+
+## Step Map — `<xi-step-map>`
+
+The web/HMI view of the Step Map (phase 1,
+[`../docs/roadmap/step-map-and-hmi.md`](../docs/roadmap/step-map-and-hmi.md)). A
+script with `XI_STEP_RUN()` + `XI_STEP("…")` markers pushes one `xi.steps` trace
+per run to its `expose` instance. This element shows one node per step site:
+**green** = ran ok, **red** = the NG verdict's step or an exception, **grey** =
+not run in the latest run. Each status also has a glyph (✓ ✕ –) and a status word
+in the tooltip / `aria-label`, so colour is never the only cue.
+
+```js
+import "@xinsp2/components";                       // registers <xi-step-map>
+const map = document.querySelector("xi-step-map");  // <xi-step-map sink="expose">
+map.client = client;                                // a (connecting or open) XiClient
+map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, file, line}
+```
+
+- **Transport.** On every `open` the element sends
+  `exchange_instance(sink, {command:"subscribe", channels:["xi.steps"]})` (expose
+  forgets subscriptions on reconnect) and decodes the XEX1 frames on that channel
+  with `src/xex1.mjs`. It never unsubscribes: expose keeps one global
+  subscription set, so an unsubscribe would cut other viewers (same rule as the
+  VS Code panel). A host with its own transport calls `feedFrame(bytes)` or
+  `feedTrace(trace)` instead.
+- **Nodes.** A page has no source to scan, so the nodes are every site seen in a
+  trace since `reset()`, plus any seeded with `map.markers = [{p, f, l}]`. A step
+  that never ran in this session is not shown unless seeded. Order is code order
+  (file first seen, then line). A path `a/b` is shown as `b` under heading `a`.
+- **States.** `state` is `empty` (no trace yet; the element says what the script
+  needs), `live`, or `stale`: after a `close` the last map stays, dimmed and
+  dashed, until a trace arrives on the new connection. A carried crashed-run
+  trace marks its step `⚠` and adds a one-line "Run N threw in step …" notice;
+  the colours stay those of the newest run. A subscribe that no instance answers
+  is shown as a note.
+- **Click.** A node click emits `xi-step-select` `{path, file, line}` (bubbles,
+  composed). A web page has no editor; the host decides what a click means.
+- **HMI.** Card type `steps` (`{ "card": { "type": "steps", "config": { "title", "sink"? } } }`)
+  wraps the element; `mountDashboard` and `hmi/app.mjs` hand it their client.
 
 ## Import the whole HMI dashboard — `mountDashboard`
 
