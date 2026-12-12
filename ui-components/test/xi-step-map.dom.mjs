@@ -2,7 +2,7 @@
 //
 //   * src/xex1.mjs is a VERBATIM copy of the expose webUI decoder (drift guard);
 //   * a golden xi.steps frame (captured from a real backend run of qa/qa_steps)
-//     decodes → rendered statuses, code order, groups, non-colour cue;
+//     decodes → rendered statuses, code order (flat), non-colour cue;
 //   * later traces: absent site → grey, NG → red, crash trace → threw marker;
 //   * transport: subscribe on open, re-subscribe on reconnect, stale on close
 //     until a fresh trace, other channels ignored, listeners dropped on removal;
@@ -19,7 +19,7 @@ import { setupDom, tick } from "./_dom.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..", "..");
 const w = setupDom();
-const { StepModel, traceFromFrame, splitPath } = await import("../src/step-map.mjs");
+const { StepModel, traceFromFrame } = await import("../src/step-map.mjs");
 await import("../src/components/xi-step-map.mjs");
 const { mountDashboard } = await import("../src/dashboard/dashboard.mjs");
 
@@ -83,8 +83,6 @@ test("non-xi.steps frames are ignored (image golden, garbage, short)", () => {
   assert.equal(traceFromFrame(img), undefined);
   assert.equal(traceFromFrame(new Uint8Array([1, 2, 3])), undefined);
   assert.equal(traceFromFrame("XEX1 nope"), undefined);
-  assert.deepEqual(splitPath("slot[1]/seg/ONNX"), { group: "slot[1]/seg", name: "ONNX" });
-  assert.deepEqual(splitPath("flat"), { group: "", name: "flat" });
 });
 
 test("renders the golden frame: green + ✓ cue, grey for a site absent from the next run, red for NG", async () => {
@@ -119,17 +117,18 @@ test("renders the golden frame: green + ✓ cue, grey for a site absent from the
   assert.match(el.shadowRoot.querySelector(".run").textContent, /Run 2 · 2 step\(s\) ran · 1 NG/);
 });
 
-test("groups 'a/b' paths under a heading; seeded markers show grey before they run", async () => {
+test("flat: no name-based groups, full path as the label; seeded markers show grey before they run", async () => {
   const el = mount();
-  el.markers = [{ p: "teach/never", f: F, l: 99 }];
-  el.feedTrace(trace(7, [st("grab", 3), st("measure/edge", 10), st("measure/width", 12, "ng"), st("judge", 20)]));
+  el.markers = [{ p: "never", f: F, l: 99 }];
+  el.feedTrace(trace(7, [st("grab", 3), st("edge", 10), st("width", 12, "ng"), st("judge", 20)]));
   await settle();
   const secs = [...el.shadowRoot.querySelectorAll("section")];
-  assert.deepEqual(secs.map((s) => s.querySelector("h4")?.textContent ?? ""), ["", "measure", "teach"]);
-  assert.deepEqual(secs.map((s) => [...s.querySelectorAll(".nm")].map((n) => n.textContent)),
-    [["grab", "judge"], ["edge", "width"], ["never"]]);
-  assert.equal(el.nodes.find((n) => n.path === "teach/never").status, "none");
-  assert.equal(el.nodes.find((n) => n.path === "measure/width").status, "ng");
+  assert.equal(secs.length, 1, "one flat section");
+  assert.equal(el.shadowRoot.querySelectorAll("h4").length, 0, "no group headings");
+  assert.deepEqual([...secs[0].querySelectorAll(".nm")].map((n) => n.textContent),
+    ["grab", "edge", "width", "judge", "never"]);
+  assert.equal(el.nodes.find((n) => n.path === "never").status, "none");
+  assert.equal(el.nodes.find((n) => n.path === "width").status, "ng");
 });
 
 test("a crashed run is drawn as itself (threw mark); the next good run clears the mark, the crash stays a banner", async () => {
@@ -165,12 +164,12 @@ test("path is the identity: a moved line keeps the node; one path at two sites i
 
 test("click emits xi-step-select {path,file,line} (bubbles out of the shadow root)", async () => {
   const el = mount();
-  el.feedTrace(trace(1, [st("measure/edge", 10)]));
+  el.feedTrace(trace(1, [st("edge", 10)]));
   await settle();
   let got = null;
   w.document.body.addEventListener("xi-step-select", (e) => { got = e.detail; });
   btns(el)[0].click();
-  assert.deepEqual(got, { path: "measure/edge", file: F, line: 10 });
+  assert.deepEqual(got, { path: "edge", file: F, line: 10 });
 });
 
 test("reconnect: close → stale (map kept, dimmed); open → re-subscribe, still stale; fresh trace → live", async () => {

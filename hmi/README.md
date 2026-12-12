@@ -50,7 +50,7 @@ index.html?ws=ws://<host>:<port>/&dashboard=./dashboard.json
 the shared client, and it subscribes the `expose` instance's `xi.steps` channel
 and decodes those frames itself. Green = step ran ok, red = the NG verdict's step
 or an exception, grey = not run in the latest run (glyphs ✓ ✕ – as well). In the
-demo an in-band frame runs `judge/pass` and skips `measure/diagnose`; an
+demo an in-band frame runs `pass` and skips `diagnose`; an
 out-of-band frame does the reverse. A node click emits `xi-step-select`
 `{path,file,line}`; the HMI does nothing with it. Details:
 [`../ui-components/README.md`](../ui-components/README.md#step-map--xi-step-map).

@@ -18,7 +18,7 @@ src/
     xi-image-viewer.svelte   canvas viewer: wheel-zoom/pan/pixel-probe; tap-out setFrame/fit + pixelpick/viewchange
     xi-image-editor.svelte   teach editor: draw point/rect/polygon (pull model); tap-out setFrame/setTool + commit/cancel
     xi-step-map.mjs          Step Map (vanilla element): live green/red/grey step nodes from the expose "xi.steps" channel
-  step-map.mjs       pure Step Map model: decode an xi.steps frame, fold traces, code order + "a/b" groups
+  step-map.mjs       pure Step Map model: decode an xi.steps frame, fold traces, code order (flat)
   xex1.mjs           the expose plugin's XEX1 decoder, verbatim copy of toolbox/expose/ui/index.html's (drift-tested); the VS Code extension imports it too
   step-map.mjs       the Step Map model, shared by <xi-step-map> and the VS Code Step Map panel (types: step-map.d.mts)
   dashboard/         the HMI dashboard, importable (one source, used by hmi/ + external apps)
@@ -214,7 +214,7 @@ map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, 
   scan, so the nodes are every path seen in a trace since `reset()`, plus any
   seeded with `map.markers = [{p, f, l}]`. A step that never ran in this session
   is not shown unless seeded. Order is code order (file first seen, then line).
-  A path `a/b` is shown as `b` under heading `a`. The same path at two sites is
+  Nodes are flat (no name-based groups). The same path at two sites is
   one node: red if either site is, and its click target is the first site in
   code order (`StepModel.dupes()` lists such paths).
   Sites learned from traces are dropped (seeds stay) on a successful

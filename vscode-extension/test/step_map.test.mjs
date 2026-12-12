@@ -15,8 +15,8 @@
 //      sites = one node (+ the duplicate note).
 //   6. Crashed runs arrive on the channel (no log parsing); the newest run wins
 //      under parallel dispatch, an older crash only updates the banner.
-//   7. Step-path groups, cursor → step, the header/banner view model and the
-//      panel HTML (badges, groups, empty states, CSP nonce).
+//   7. Flat nodes (no name groups), cursor → step, the header/banner view model and the
+//      panel HTML (badges, empty states, CSP nonce).
 //
 // Run: node --experimental-strip-types --test test/step_map.test.mjs
 
@@ -29,7 +29,7 @@ import path from 'node:path';
 import {
     scanStepMarkers, scanQuotedIncludes, scanIncludes, collectStepSources, scanStepSources,
     parseStepTrace, traceFromFrame, StepModel, STEPS_CHANNEL, renderStepMapHtml,
-    groupMarkers, stepLeaf, stepPrefix, cursorStepIndex, buildStepView,
+    cursorStepIndex, buildStepView,
     stepNodes, stepSeeds, nodeStates, duplicateSteps, duplicateNote,
 } from '../src/stepMap.ts';
 
@@ -202,22 +202,16 @@ test('panel script never inserts a trace line number as raw HTML', () => {
     assert.match(html, /esc\(s\.f\) \+ ':' \+ \(Number\(s\.l\) \| 0\)/);
 });
 
-test('groups, leaf labels, cursor → step', () => {
+test('flat nodes (no name-based groups), cursor → step', () => {
     const ms = [
         { name: 'acquire',        file: '/p/inspect.cpp', line: 5 },
-        { name: 'measure/edges',  file: '/p/inspect.cpp', line: 9 },
-        { name: 'measure/width',  file: '/p/inspect.cpp', line: 14 },
+        { name: 'measure edges',  file: '/p/inspect.cpp', line: 9 },
+        { name: 'measure width',  file: '/p/inspect.cpp', line: 14 },
         { name: 'judge',          file: '/p/inspect.cpp', line: 20 },
-        { name: 'measure/redo',   file: '/p/inspect.cpp', line: 25 },   // not adjacent: own box
-        { name: '/odd/',          file: '/p/inspect.cpp', line: 30 },   // no real prefix
+        { name: 'measure redo',   file: '/p/inspect.cpp', line: 25 },
+        { name: 'a/b',            file: '/p/inspect.cpp', line: 30 },   // '/' is not a group (scan warns, P2a)
         { name: 'helper',         file: '/p/inspect_steps.hpp', line: 9 },
     ];
-    assert.deepEqual(groupMarkers(ms), [
-        { prefix: null, nodes: [0] }, { prefix: 'measure', nodes: [1, 2] }, { prefix: null, nodes: [3] },
-        { prefix: 'measure', nodes: [4] }, { prefix: null, nodes: [5] }, { prefix: null, nodes: [6] }]);
-    assert.equal(stepLeaf('a/b/c'), 'c');
-    assert.equal(stepPrefix('a/b/c'), 'a/b');
-    assert.equal(stepLeaf('/odd/'), '/odd/');
     assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 4), -1);    // above the first marker
     assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 5), 0);
     assert.equal(cursorStepIndex(ms, '/p/inspect.cpp', 13), 1);
@@ -225,9 +219,9 @@ test('groups, leaf labels, cursor → step', () => {
     assert.equal(cursorStepIndex(ms, '/p/inspect_steps.hpp', 10), 6);
     assert.equal(cursorStepIndex(ms, '/p/other.cpp', 10), -1);
     const html = renderStepMapHtml(ms, '/p', { script: '/p/inspect.cpp', nonce: 'N0NCE' });
-    assert.equal((html.match(/<section class="group"/g) || []).length, 2);
-    assert.ok(html.includes('>edges<') && html.includes('>width<'), 'grouped nodes show the leaf label');
-    assert.ok(html.includes('data-name="measure/edges"'));
+    assert.equal((html.match(/class="group"/g) || []).length, 0, 'no group boxes');
+    assert.ok(html.includes('>measure edges<') && html.includes('>a/b<'), 'the full name is the label');
+    assert.ok(html.includes('data-name="a/b"'));
     assert.ok(html.includes("script-src 'nonce-N0NCE'") && html.includes('<script nonce="N0NCE">'));
 });
 

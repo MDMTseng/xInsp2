@@ -188,9 +188,9 @@ without real mouse events:
 
 `xInsp2: Open Step Map` opens a `WebviewPanel` that shows the script's
 `XI_STEP("…")` markers as node cards on a vertical rail, in code order (two
-columns when the panel is wide), coloured from the last run. A step path
-`"measure/edges"` is drawn as node `edges` inside a `measure` group box
-(consecutive markers with the same prefix share one box). Status is never colour
+columns when the panel is wide), coloured from the last run. Steps are flat:
+a name is never split into groups (only `xi::each` scopes nest, see
+[`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md)). Status is never colour
 only: green **✓** filled circle = ran ok, red **✕** filled square = NG or
 exception (`!` + "threw here" on the throwing step), hollow **–** ring on a
 dashed card = did not run. Colours come from VS Code theme variables
@@ -219,7 +219,7 @@ scan** with a **live `expose` channel**:
     first site, and `duplicateNote()` says so in the panel. The nodes seed a
     `StepModel({learn:false})`: trace steps bind by path only (`f`, `l` never
     match), and a path no scanned marker carries is listed as unmatched.
-  - `groupMarkers()` / `cursorStepIndex()` give the group boxes and the cursor
+  - `cursorStepIndex()` gives the cursor
     node. `buildStepView()` builds the header, summary, banner and node states
     that are posted to the webview (`stepMapState().view` in the `__test__` API).
   - `renderStepMapHtml()` renders the panel (CSP with a script nonce).

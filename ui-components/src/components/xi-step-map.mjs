@@ -4,7 +4,7 @@
 // cards), no framework.
 //
 // One node per step path (the identity; see ../step-map.mjs, the model shared
-// with the VS Code panel), in code order, grouped by "a/b" path prefix; each
+// with the VS Code panel), in code order, flat (no name-based groups); each
 // coloured from the newest `xi.steps` trace: green = ran ok, red = NG verdict
 // step or an exception (⚠ = threw, in a crashed run's own trace), grey = not
 // run in that run. Every status also has a
@@ -63,8 +63,6 @@ const CSS = `
            border-left:3px solid var(--xi-ng); background:#ff5b5b1a; }
   .crash.on { display:block; }
   section + section { margin-top:10px; }
-  section.grp { border-left:2px solid #3a3a3a; padding-left:8px; }  /* ungrouped nodes sit outside any box */
-  h4 { margin:0 0 5px; font-size:11px; font-weight:600; letter-spacing:.04em; color:#999; }
   .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px; }
   .node { all:unset; box-sizing:border-box; cursor:pointer; display:grid;
           grid-template-columns:16px 1fr; column-gap:6px; align-items:center; min-width:0;
@@ -224,10 +222,10 @@ class XiStepMap extends HTMLElement {
 
   _render() {
     const m = this._model, t = m.shown;
-    const groups = m.groups();
-    if (this._builtVersion !== m.version) this._build(groups);
+    const nodes = m.nodes();
+    if (this._builtVersion !== m.version) this._build(nodes);
 
-    for (const g of groups) for (const n of g.nodes) {
+    for (const n of nodes) {
       const b = this._btns.get(n.key);
       if (!b) continue;
       b.className = `node ${n.status}` + (n.threw ? " threw" : "");
@@ -257,12 +255,12 @@ class XiStepMap extends HTMLElement {
       : `Last crash: run ${bc.run} threw` + (xs ? ` in step “${xs.p}” (${baseName(xs.f)}:${xs.l})` : " before any step") + ".";
   }
 
-  _build(groups) {
+  _build(nodes) {
     this._builtVersion = this._model.version;
     this._btns.clear();
     const doc = this.ownerDocument || document;
     this._body.replaceChildren();
-    if (!groups.length) {
+    if (!nodes.length) {
       const e = doc.createElement("div");
       e.className = "empty";
       e.innerHTML = `No steps yet. They appear with the first <code>${esc(this.channel)}</code> trace from the
@@ -270,22 +268,19 @@ class XiStepMap extends HTMLElement {
       this._body.appendChild(e);
       return;
     }
-    for (const g of groups) {
-      const sec = doc.createElement("section");
-      if (g.group) { sec.className = "grp"; const h = doc.createElement("h4"); h.textContent = g.group; sec.appendChild(h); }
-      const grid = doc.createElement("div"); grid.className = "grid";
-      for (const n of g.nodes) {
-        const b = doc.createElement("button");
-        b.type = "button"; b.dataset.key = n.key;
-        b.innerHTML = `<span class="ic"></span><span class="nm"></span><span class="loc"></span>`;
-        b.querySelector(".nm").textContent = n.name;
-        b.querySelector(".loc").textContent = `${n.base}:${n.line}`;
-        grid.appendChild(b);
-        this._btns.set(n.key, b);
-      }
-      sec.appendChild(grid);
-      this._body.appendChild(sec);
+    const sec = doc.createElement("section");
+    const grid = doc.createElement("div"); grid.className = "grid";
+    for (const n of nodes) {
+      const b = doc.createElement("button");
+      b.type = "button"; b.dataset.key = n.key;
+      b.innerHTML = `<span class="ic"></span><span class="nm"></span><span class="loc"></span>`;
+      b.querySelector(".nm").textContent = n.name;
+      b.querySelector(".loc").textContent = `${n.base}:${n.line}`;
+      grid.appendChild(b);
+      this._btns.set(n.key, b);
     }
+    sec.appendChild(grid);
+    this._body.appendChild(sec);
   }
 }
 

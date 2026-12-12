@@ -2,8 +2,9 @@
 // step-map.mjs — THE Step Map model (phase 1, docs/roadmap/step-map-and-hmi.md),
 // shared by both views: <xi-step-map> (web/HMI) and the VS Code Step Map panel
 // (vscode-extension/src/stepMap.ts imports this file; esbuild bundles it). No
-// DOM, no WS: decode an `xi.steps` frame, fold traces into a node list, order +
-// group it. Unit-tested on its own (test/xi-step-map.dom.mjs) and through the
+// DOM, no WS: decode an `xi.steps` frame, fold traces into a node list in code
+// order. Steps are flat: no name-based grouping (only xi::each scopes nest).
+// Unit-tested on its own (test/xi-step-map.dom.mjs) and through the
 // extension's test/step_map.test.mjs. Types: step-map.d.mts.
 //
 // Trace format (backend/include/xi/xi_step.hpp builds it; the "trace" str entry
@@ -93,12 +94,6 @@ const normFile = (f) => String(f || "").replace(/\\/g, "/").toLowerCase();
 export const baseName = (f) => { const s = String(f || "").replace(/\\/g, "/"); return s.slice(s.lastIndexOf("/") + 1); };
 const siteKey = (f, l) => `${normFile(f)}:${l | 0}`;
 
-/** Split a step path "a/b/c" → { group: "a/b", name: "c" }; flat → group "". */
-export function splitPath(p) {
-  const s = String(p || "");
-  const i = s.lastIndexOf("/");
-  return i <= 0 || i === s.length - 1 ? { group: "", name: s } : { group: s.slice(0, i), name: s.slice(i + 1) };
-}
 
 /** The step an exception escaped from in a crashed trace (or undefined). */
 export function threwStep(trace) {
@@ -227,19 +222,8 @@ export class StepModel {
     return [...this.paths.values()]
       .sort((a, b) => a.fileIdx - b.fileIdx || a.line - b.line)
       .map((s) => ({
-        key: s.path, path: s.path, ...splitPath(s.path), file: s.file, base: baseName(s.file), line: s.line,
+        key: s.path, path: s.path, name: s.path, file: s.file, base: baseName(s.file), line: s.line,
         sites: s.sites.size, status: status.get(s.path) || "none", threw: threw.has(s.path),
       }));
-  }
-
-  /** Nodes grouped by path prefix, groups in order of their first node. */
-  groups() {
-    const out = [], by = new Map();
-    for (const n of this.nodes()) {
-      let g = by.get(n.group);
-      if (!g) { g = { group: n.group, nodes: [] }; by.set(n.group, g); out.push(g); }
-      g.nodes.push(n);
-    }
-    return out;
   }
 }

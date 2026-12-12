@@ -52,7 +52,7 @@ test("HMI connects, renders the demo dashboard, streams live verdicts and step s
   // out-of-band frame's "diagnose" step is red and the skipped "pass" is grey.
   await expect.poll(async () => [await node("diagnose").getAttribute("class"), await node("pass").getAttribute("class")],
     { timeout: 30_000, intervals: [250] }).toEqual([expect.stringMatching(/\bng\b/), expect.stringMatching(/\bnone\b/)]);
-  await expect(map.locator("h4", { hasText: "measure" })).toHaveCount(1);   // "measure/…" grouped
+  await expect(map.locator("h4")).toHaveCount(0);   // flat: no name-based groups
 
   // Click → xi-step-select {path, file, line} (the HMI itself does nothing with it).
   const sel = map.evaluate((el) => new Promise((r) =>

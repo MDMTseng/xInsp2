@@ -232,31 +232,6 @@ export function nodeStates(nodes: StepMarker[], model: StepModel): NodeState[] {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Hierarchy: a step path "inspect/edges/left" is drawn as node "left" inside the
-// group box "inspect / edges". Consecutive markers (code order) with the same
-// prefix share one box; a marker without "/" is a top-level node.
-// ---------------------------------------------------------------------------
-export interface StepGroup { prefix: string | null; nodes: number[]; }
-
-export function stepPrefix(name: string): string | null {
-    const k = name.lastIndexOf('/');
-    return k > 0 && k < name.length - 1 ? name.slice(0, k) : null;
-}
-export function stepLeaf(name: string): string {
-    return stepPrefix(name) === null ? name : name.slice(name.lastIndexOf('/') + 1);
-}
-export function groupMarkers(markers: StepMarker[]): StepGroup[] {
-    const out: StepGroup[] = [];
-    markers.forEach((m, i) => {
-        const p = stepPrefix(m.name);
-        const last = out[out.length - 1];
-        if (last && p !== null && last.prefix === p) last.nodes.push(i);
-        else out.push({ prefix: p, nodes: [i] });
-    });
-    return out;
-}
-
 // The step whose code contains (file, line): the last marker at or above `line`
 // in that file (a step runs from its marker to the next executed one). -1 when
 // the file has no marker at or above the line.
@@ -335,7 +310,7 @@ export function buildStepView(inp: StepViewInput): StepView {
 
 // ---------------------------------------------------------------------------
 // Panel HTML. A vertical "rail" of node cards in code order (multi-column when
-// the panel is wide), group boxes for step paths, status by colour AND by badge
+// the panel is wide), status by colour AND by badge
 // shape + glyph (✓ filled circle / ✕ filled square / – hollow ring / ! threw), VS Code
 // theme variables throughout (light, dark, high contrast). Status arrives later
 // via postMessage({type:'status'|'note'|'cursor'}).
@@ -355,15 +330,13 @@ export function renderStepMapHtml(markers: StepMarker[], projectDir?: string, op
                 data-loc="${esc(path.basename(m.file))} line ${m.line}" title="${esc(rel(m.file))}:${m.line} — open in editor"
                 aria-label="${esc(m.name)}, not run, ${esc(path.basename(m.file))} line ${m.line}">
           <span class="badge" aria-hidden="true"></span>
-          <span class="nm">${esc(stepLeaf(m.name))}</span><span class="tag" aria-hidden="true"></span>
+          <span class="nm">${esc(m.name)}</span><span class="tag" aria-hidden="true"></span>
           <span class="loc">${esc(where)}</span>
         </button>`;
     };
-    const body = groupMarkers(markers).map(g => g.prefix === null ? g.nodes.map(card).join('') : `
-      <section class="group" aria-label="${esc(g.prefix)}">
-        <div class="ghead">${g.prefix.split('/').map(esc).join('<span class="sep">/</span>')}</div>
-        ${g.nodes.map(card).join('')}
-      </section>`).join('');
+    // Flat: steps never group by name (a name must not contain '/', '[' or ']';
+    // only xi::each scopes nest — docs/roadmap/step-map-ui/contract.md).
+    const body = markers.map((_, i) => card(i)).join('');
     const scriptName = opts.script ? path.basename(opts.script) : '';
     const empty = opts.script === undefined ? `
       <div class="empty"><h2>No project open</h2>
@@ -377,7 +350,7 @@ XI_INSPECT_ENTRY(t, frame) {
     XI_STEP_RUN();            // first line: arms the run's trace
     XI_STEP("acquire");
     …
-    XI_STEP("measure/edges"); // "a/b" groups steps under "measure"
+    XI_STEP("measure edges");
     …
     XI_STEP("judge");
 }</code></pre>
@@ -427,9 +400,6 @@ XI_INSPECT_ENTRY(t, frame) {
   .banner.on { display: flex; }
   .flow { columns: 2 330px; column-gap: 28px; }
   body.stale .flow { opacity: .55; filter: grayscale(.8); }
-  .group { break-inside: avoid; border: 1px dashed var(--line); border-radius: 8px; padding: 4px 6px 0; margin: 2px 0 8px; }
-  .ghead { font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--muted); padding: 0 0 4px 2px; }
-  .ghead .sep { opacity: .6; padding: 0 3px; }
   .node { all: unset; box-sizing: border-box; position: relative; break-inside: avoid; cursor: pointer;
           display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; column-gap: 10px;
           width: 100%; margin: 0 0 4px; padding: 5px 10px 5px 6px; border-radius: 6px;
