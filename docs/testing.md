@@ -81,6 +81,11 @@ ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm 
                          list in package.json). e.g. xi-step-map.dom.mjs: XEX1
                          decoder copy == expose webUI's, a real xi.steps frame →
                          rendered statuses, reconnect/stale, click event, HMI card
+ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
+                         (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
+                         verdict/yield/throughput/steps cards, live OK/NG, the
+                         Steps map coloured from xi.steps (ok / NG / not run),
+                         click → xi-step-select
 ```
 
 ---
