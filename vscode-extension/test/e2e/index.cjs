@@ -139,9 +139,6 @@ module.exports = {
         if (suite === 'graph_multi') {
             return require('./graph_multi.cjs').run();
         }
-        if (suite === 'step_map') {
-            return require('./step_map.cjs').run();
-        }
         if (suite === 'show_icon') {
             return require('./show_icon.cjs').run();
         }

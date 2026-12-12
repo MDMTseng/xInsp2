@@ -83,6 +83,9 @@ ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm 
                          rendered statuses, reconnect/stale, click event, HMI card,
                          subscription lifetime (owner per element, session per
                          socket, unsubscribe on removal / client swap)
+                         step-trace.mjs: the xi.trace/1 decoder against the shared
+                         step-map fixtures (protocol/fixtures/step-map/: nested
+                         each, crash, trunc key entries, #n per site, ~k, escaping)
 ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
                          (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
                          verdict/yield/throughput/steps cards, live OK/NG, the
@@ -168,7 +171,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
-| `step_map.test.mjs` | Step Map model (`--experimental-strip-types`, `npm run test:stepmap`): `XI_STEP` static scan across `#include`d headers (quoted / `<…>` / `include_dirs`, root-bounded; comments/strings ignored), the XEX1 decoder copy == the expose webUI's + v3 goldens, a real `xi.steps` frame from `qa_steps` mapped onto the scan, unambiguous-only trace matching (full path → unique longest path suffix, for a moved project / relative `__FILE__` → unique name), the crashed-run log line parser, flat nodes (no name-based groups), cursor → step, the header/banner view model, panel HTML (badges, empty states, CSP nonce) |
+| `step_map_sources.test.mjs` | Step map host-side source gathering (`src/stepMapSources.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order; lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes); include resolution (quoted / `<…>` / `include_dirs`, root-bounded). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
 | `ws_client_reconnect.test.mjs` | `WsClient` (`src/wsClient.ts`) against an in-process single-client WS stand-in: an explicit `connect()` racing the reconnect loop converges to ONE connection; a superseding `connect()` fails the old connection's in-flight cmds fast (hard close — also against a half-dead peer that never answers the close frame, each cmd rejected exactly once); superseding an OPEN connection emits `close` synchronously, so consumers see close → open (never open → open) and the old socket's late close stays swallowed; `dispose()` hard-closes too (in-flight cmds reject at once, no `close` after dispose); supersede / `dispose()` clear the pending reconnect timer; a malformed URL (constructor throw) still surfaces as `close`, so the loop keeps retrying until `setUrl()` fixes it; a `503 single-client-busy` reject surfaces as `close` (no wedged CONNECTING socket) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
@@ -243,7 +246,6 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
-| `step_map.cjs` | `runStepMap.mjs` — Step Map panel on `qa/qa_steps`: 15 markers scanned (incl. the `#include`d header), live `xi.steps` colouring (ok / NG), a crashed run drawn immediately from its log line (explode red + threw) then replaced by the next run with a "Last crash" banner, click → `inspect_steps.hpp:9` + cursor highlight following the editor, then: backend killed → map kept and labelled stale → auto-respawned (run ids restart lower) → cleared and recoloured; light-theme NG + crash shots; project switch → cleared + rescanned; closing the panel releases its `xi.steps` ref (expose `subscribed` → false) (10 screenshots) |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |

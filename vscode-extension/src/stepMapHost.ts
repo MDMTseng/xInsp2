@@ -1,0 +1,236 @@
+// stepMapHost.ts — the ONE place the step map touches the rest of the
+// extension (decision D8). extension.ts creates the host and forwards five
+// events to it (project, connection, compile, binary frame, editor); the work
+// packages attach to the host from their own files, so none of them edits
+// extension.ts:
+//   - P2b panel  → ./stepMapPanel.ts       registerStepMapPanel(host, context)
+//   - P2c editor → ./stepMapDecorations.ts registerStepMapEditor(host, context)
+//                  (+ instanceCodeLens.ts reads host.view / host.scan)
+//   - P2a scan   → ui-components/src/step-scan.mjs (host.rescan() calls it)
+// Contract: docs/roadmap/step-map-ui/contract.md (§4 messages, §6 ownership).
+//
+// Kept from phase 1 (exp/step-map-p1): the owner/session subscription of
+// `xi.steps` on the expose instance, released when the last viewer goes; a
+// disconnect keeps the last trace but marks it stale; a reconnect / recompile /
+// project switch drops the trace (run ids restart, sites move).
+//
+// Owner: P0' creates it; afterwards P2b (panel side) and P2c (editor side)
+// only add to it through review by the lead.
+
+import * as vscode from 'vscode';
+import * as path from 'path';
+import { collectStepSources, SourceText } from './stepMapSources';
+import { scanSources } from '../../ui-components/src/step-scan.mjs';
+import { rawTraceFromFrame, decodeTrace, STEPS_CHANNEL } from '../../ui-components/src/step-trace.mjs';
+import type { DecodedTrace } from '../../ui-components/src/step-trace.mjs';
+import type { ScanModel, TraceWire, ConnState, Focus, Playhead } from './stepMapContract';
+import { registerStepMapPanel } from './stepMapPanel';
+import { registerStepMapEditor } from './stepMapDecorations';
+
+export interface StepMapHostDeps {
+    sendCmd(name: string, args: Record<string, unknown>): Promise<any>;
+    isConnected(): boolean;
+    projectPath(): string | undefined;
+    scriptPath(): string | undefined;
+    log(line: string): void;
+}
+
+/** Shared view state: the panel writes it, CodeLens/decorations read it (and vice versa for select). */
+export interface StepView { sel: string | null; focus: Focus; playhead: Playhead | null; }
+
+export class StepMapHost implements vscode.Disposable {
+    static readonly SINK = 'expose';
+    static readonly OWNER = 'vscode.stepMap';
+
+    conn: ConnState = 'idle';
+    scan: ScanModel | undefined;
+    /** Latest live trace, raw (what the panel receives) and decoded (for CodeLens). */
+    trace: { wire: TraceWire; decoded: DecodedTrace } | undefined;
+    view: StepView = { sel: null, focus: {}, playhead: null };
+
+    private session = StepMapHost.newSession();
+    private viewers = new Set<string>();
+    private scanTimer: ReturnType<typeof setTimeout> | undefined;
+    private readonly subs: vscode.Disposable[] = [];
+
+    private readonly _onScan = new vscode.EventEmitter<ScanModel>();
+    private readonly _onTrace = new vscode.EventEmitter<TraceWire>();
+    private readonly _onConn = new vscode.EventEmitter<ConnState>();
+    private readonly _onReset = new vscode.EventEmitter<string>();
+    private readonly _onView = new vscode.EventEmitter<{ view: StepView; from: 'panel' | 'editor' }>();
+    private readonly _onSelectRequest = new vscode.EventEmitter<{ tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }>();
+    /** New scan (after an edit, debounced 300 ms, or a save / project change). */
+    readonly onDidScan = this._onScan.event;
+    /** New live trace (every one; the panel coalesces to ≤ 10 Hz). */
+    readonly onDidTrace = this._onTrace.event;
+    readonly onDidChangeConn = this._onConn.event;
+    /** Traces dropped (why: recompile, project switch, backend reconnect). */
+    readonly onDidReset = this._onReset.event;
+    /** sel / focus / playhead changed. */
+    readonly onDidChangeView = this._onView.event;
+    /** Editor side asks the panel to select a node (CodeLens click, cursor move). */
+    readonly onDidRequestSelect = this._onSelectRequest.event;
+
+    constructor(private readonly deps: StepMapHostDeps) {}
+
+    private static newSession() {
+        return 'vscode-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    }
+
+    // ---- viewers + the xi.steps subscription --------------------------------
+    /** A viewer (panel, CodeLens) wants live traces. Idempotent per id. */
+    async acquire(viewer: string): Promise<void> {
+        this.viewers.add(viewer);
+        await this.subscribe();
+    }
+    /** The viewer is gone; the subscription is released with the last one. */
+    release(viewer: string): void {
+        if (!this.viewers.delete(viewer) || this.viewers.size) return;
+        this.trace = undefined;
+        if (!this.deps.isConnected()) return;
+        this.deps.sendCmd('exchange_instance', { name: StepMapHost.SINK,
+            cmd: { command: 'unsubscribe', channels: [STEPS_CHANNEL], owner: StepMapHost.OWNER, session: this.session } })
+            .catch(() => { /* backend gone / no expose: nothing to release */ });
+    }
+    private async subscribe(): Promise<void> {
+        if (!this.viewers.size || !this.deps.isConnected() || !this.deps.projectPath()) return;
+        try {
+            const r = await this.deps.sendCmd('exchange_instance', { name: StepMapHost.SINK,
+                cmd: { command: 'subscribe', channels: [STEPS_CHANNEL], owner: StepMapHost.OWNER, session: this.session } });
+            if (!this.deps.isConnected()) return;
+            this.setConn(r?.ok ? 'live' : 'nosink',
+                r?.ok ? undefined : `No “${StepMapHost.SINK}” instance answered (${r?.error || 'error'}).`);
+        } catch (e: any) {
+            this.setConn('nosink', `subscribe failed: ${e?.message || e}`);
+        }
+    }
+    private connNote: string | undefined;
+    get note(): string | undefined { return this.connNote; }
+    private setConn(c: ConnState, note?: string) {
+        this.conn = c; this.connNote = note;
+        this._onConn.fire(c);
+    }
+
+    // ---- scan ----------------------------------------------------------------
+    /** Script-folder-relative, '/'-separated (contract §1). */
+    rel(file: string): string {
+        const dir = this.scriptDir();
+        const r = dir ? path.relative(dir, file) : '';
+        return !r || r.startsWith('..') || path.isAbsolute(r) ? path.basename(file) : r.split(path.sep).join('/');
+    }
+    /** Resolve a contract-relative file back to an absolute path. */
+    abs(file: string): string {
+        const dir = this.scriptDir();
+        return dir ? path.resolve(dir, file) : file;
+    }
+    private scriptDir(): string | undefined {
+        const s = this.deps.scriptPath();
+        return s ? path.dirname(s) : undefined;
+    }
+    /** The script + its project #include closure; unsaved editor text wins. */
+    sources(): SourceText[] {
+        const fs = require('fs') as typeof import('fs');
+        const script = this.deps.scriptPath();
+        if (!script) return [];
+        const proj = this.deps.projectPath();
+        const open = new Map(vscode.workspace.textDocuments.map(d => [path.resolve(d.uri.fsPath).toLowerCase(), d]));
+        const read = (f: string) => {
+            const d = open.get(path.resolve(f).toLowerCase());
+            if (d) return d.getText();
+            try { return fs.readFileSync(f, 'utf8'); } catch { return undefined; }
+        };
+        let includeDirs: string[] = [];
+        if (proj) {
+            try {
+                const pj = JSON.parse(fs.readFileSync(path.join(proj, 'project.json'), 'utf8'));
+                if (Array.isArray(pj.include_dirs))
+                    includeDirs = pj.include_dirs.filter((d: any) => typeof d === 'string').map((d: string) => path.resolve(proj, d));
+            } catch { /* no / unreadable project.json */ }
+        }
+        return collectStepSources([script], { read }, proj || path.dirname(script), includeDirs);
+    }
+    /** Rescan now (P2a's scanner) and tell every listener. */
+    rescan(): ScanModel {
+        const src = this.sources().map(s => ({ file: this.rel(s.file), text: s.text }));
+        this.scan = scanSources(src) as unknown as ScanModel;
+        this._onScan.fire(this.scan);
+        return this.scan;
+    }
+    /** Absolute paths of the scanned files (to decide whether an edit matters). */
+    isScanned(fsPath: string): boolean {
+        return !!this.scan?.files.some(f => path.resolve(this.abs(f)).toLowerCase() === path.resolve(fsPath).toLowerCase())
+            || path.resolve(fsPath).toLowerCase() === path.resolve(this.deps.scriptPath() || '').toLowerCase();
+    }
+    private scheduleScan() {
+        clearTimeout(this.scanTimer);
+        this.scanTimer = setTimeout(() => this.rescan(), 300);
+    }
+
+    // ---- view state (sel / focus / playhead) --------------------------------
+    setView(patch: Partial<StepView>, from: 'panel' | 'editor'): void {
+        this.view = { ...this.view, ...patch };
+        this._onView.fire({ view: this.view, from });
+    }
+    requestSelect(tpl: string | null, reveal: boolean, from: 'codelens' | 'cursor'): void {
+        this._onSelectRequest.fire({ tpl, reveal, from });
+    }
+
+    // ---- events forwarded by extension.ts -----------------------------------
+    onProject(folder: string | undefined): void {
+        if (!folder && this.conn === 'stale') return;   // disconnect already handled it
+        this.reset(folder ? 'project opened' : 'project closed');
+        this.rescan();
+        if (folder) this.subscribe();
+    }
+    onConnection(connected: boolean): void {
+        if (connected) {
+            this.session = StepMapHost.newSession();
+            this.setConn('idle');
+            this.reset('backend (re)connected');
+            return;
+        }
+        this.setConn('stale');      // keep the last trace, dimmed
+    }
+    onCompiled(ok: boolean): void {
+        if (!ok) return;
+        this.reset('script recompiled');
+        this.rescan();
+    }
+    /** Every binary WS frame; non-xi.steps frames are skipped cheaply. */
+    onBinary(buf: Uint8Array): void {
+        if (!this.viewers.size) return;
+        const wire = rawTraceFromFrame(buf, STEPS_CHANNEL) as TraceWire | undefined;
+        if (!wire) return;
+        this.trace = { wire, decoded: decodeTrace(wire) };
+        this._onTrace.fire(wire);
+    }
+    private reset(why: string) {
+        this.trace = undefined;
+        this.view = { ...this.view, playhead: null };
+        this._onReset.fire(why);
+    }
+
+    /** Wire the editor events (edit → debounced rescan, save → rescan). */
+    start(context: vscode.ExtensionContext): void {
+        this.subs.push(
+            vscode.workspace.onDidChangeTextDocument((e) => { if (this.isScanned(e.document.uri.fsPath)) this.scheduleScan(); }),
+            vscode.workspace.onDidSaveTextDocument((d) => { if (this.isScanned(d.uri.fsPath)) this.rescan(); }),
+        );
+        registerStepMapPanel(this, context);
+        registerStepMapEditor(this, context);
+    }
+
+    dispose(): void {
+        clearTimeout(this.scanTimer);
+        for (const d of this.subs) d.dispose();
+        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest]) e.dispose();
+    }
+}
+
+/** Called once from activate(). */
+export function createStepMapHost(context: vscode.ExtensionContext, deps: StepMapHostDeps): StepMapHost {
+    const host = new StepMapHost(deps);
+    context.subscriptions.push(host);
+    host.start(context);
+    return host;
+}

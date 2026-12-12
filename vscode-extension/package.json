@@ -12,8 +12,7 @@
     "Other"
   ],
   "activationEvents": [
-    "workspaceContains:project.json",
-    "onWebviewPanel:xinsp2.stepMap"
+    "workspaceContains:project.json"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -31,11 +30,6 @@
         "command": "xinsp2.openPipelineGraph",
         "title": "xInsp2: Open Pipeline Graph",
         "icon": "$(type-hierarchy)"
-      },
-      {
-        "command": "xinsp2.openStepMap",
-        "title": "xInsp2: Open Step Map",
-        "icon": "$(map)"
       },
       {
         "command": "xinsp2.compile",
@@ -407,7 +401,7 @@
     "test:outcome": "node --experimental-strip-types --test test/run_outcome.test.mjs",
     "test:compat": "node --experimental-strip-types --test test/version_compat.test.mjs",
     "test:health": "node --experimental-strip-types --test test/health_state.test.mjs",
-    "test:stepmap": "node --experimental-strip-types --test test/step_map.test.mjs",
+    "test:stepmap": "node --experimental-strip-types --test test/step_map_sources.test.mjs",
     "test:integration": "node --test test/ws_basic.test.mjs"
   },
   "devDependencies": {

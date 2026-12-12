@@ -1,213 +1,170 @@
 // stepMapContract.ts — the FROZEN interfaces of the step map work packages
-// (types only, no runtime code). Prose, examples and file ownership:
-// docs/roadmap/step-map-ui/contract.md. Golden data:
-// docs/roadmap/step-map-ui/fixtures/.
+// (types only, no runtime code). Prose, grammar, examples and file ownership:
+// docs/roadmap/step-map-ui/contract.md. Shared fixtures (C++ ctest + node):
+// protocol/fixtures/step-map/. Decoder (executable reference of §1):
+// ui-components/src/step-trace.mjs.
 //
 // Owner: P0' (lead). A work package that needs a change asks the lead; the
-// change lands here + in contract.md in one commit, before the code that uses it.
-//
-// Conventions used everywhere below:
-//   - "path"     concrete step path   `slot[1]/part[0]/量測`   (runtime)
-//   - "tpl"      template path        `slot/part/量測`          (scan, layout key)
-//   - "file"     script-folder-relative, '/' separators, never absolute
-//                (`inspect.cpp`, `inc/steps.hpp`); a file outside the script
-//                folder is its basename
-//   - lines are 1-based; ranges are inclusive
-//   - names are UTF-8; a step / scope name must not contain '/', '[' or ']'
+// change lands here + in contract.md (+ fixtures) in one commit, before the
+// code that uses it.
+
+export type { DecodedTrace, DStep, DCheck, DIter, DSite, DVerdict, StepStatus }
+    from '../../ui-components/src/step-trace.mjs';
 
 // ---------------------------------------------------------------------------
-// 1. Trace v1 — one per run; the "trace" string entry of the `xi.steps` pack
-//    (built by backend/include/xi/xi_step.hpp, P0/P1)
+// 1. Trace wire format `xi.trace/1` — the "trace" str entry of an expose pack
+//    on `xi.steps` (and of the product-path pack, D3). contract.md §2.
 // ---------------------------------------------------------------------------
 
-/** Step status. Precedence when merging: error > ng > ok > ran (> notrun, UI only). */
-export type StepStatus = 'ok' | 'ng' | 'ran' | 'error';
-
-export interface TraceStepV1 {
-    /** Concrete path. Duplicate executions in one scope instance get `#2`, `#3`… */
-    p: string;
-    /** File of the marker (see conventions). */
-    f: string;
-    /** Marker line (stale-scan check). */
-    l: number;
-    /** Start, integer µs since the XI_TRACE_RUN guard was constructed. */
-    t0: number;
-    /** Duration, integer µs (marker → close). */
-    dt: number;
-    s: StepStatus;
-    /** Worker lane, only for entries written inside xi::each_parallel (optional, P3). */
-    w?: number;
-}
-
+/** 0 ran · 1 ok · 2 ng · 3 error */
+export type StatusCode = 0 | 1 | 2 | 3;
 export type CheckOp = 'le' | 'ge' | 'lt' | 'gt' | 'eq' | 'in_range' | 'is_true';
+export type WireValue = number | string | boolean | number[];
 
-export interface TraceCheck {
-    /** Concrete path of the step the check ran in (`<root>` before the first step). */
-    p: string;
-    /** Check name (unique per step; a repeat gets `#2`). */
-    n: string;
-    v: number | boolean | string;
-    op: CheckOp;
-    /** Absent for `is_true`; `[lo, hi]` for `in_range`. */
-    lim?: number | string | [number, number];
-    ok: boolean;
-    /** NG sub-code; 1 when the script gave none. */
-    code: number;
-    unit?: string;
-}
+/** [name, parent scope index or -1] */
+export type WScope = [string, number];
+/** [file index, marker line, name (escaped), scope index or -1] */
+export type WSite = [number, number, string, number];
+/** [file index, line of xi::check, check name, code, unit?] */
+export type WCSite = [number, number, string, number, string?];
+/** [scope index, index chain (length = scope depth), label or null, status] */
+export type WIter = [number, number[], string | null, StatusCode];
+/** [site, index chain of the site's scope, occurrence k (1-based), t0 µs, dt µs, status] */
+export type WStep = [number, number[], number, number, number, StatusCode];
+/** [check site, step entry, value, op, limit or null, ok 0/1] */
+export type WCheck = [number, number, WireValue, CheckOp, number | string | [number, number] | null, 0 | 1];
+/** [step entry, key, value] */
+export type WVal = [number, string, WireValue];
+/** [step entry, key, 'image' | 'geom', w?, h?] */
+export type WShow = [number, string, 'image' | 'geom', number?, number?];
 
-export type TraceValue = number | string | boolean | number[];
-
-export interface TraceVal { p: string; k: string; v: TraceValue; }
-
-/** Index of a non-scalar show. The pixels/geometry travel on `xi.show:<p>`. */
-export interface TraceShow {
-    p: string;
-    k: string;
-    t: 'image' | 'geom';
-    w?: number;
-    h?: number;
-}
-
-/** First read per step template per run. */
-export interface TraceParam { id: string; p: string; v: TraceValue; }
-
-export interface TraceVerdict {
-    /** run_result code as the host stores it (1 = OK, -n = NG n). */
-    code: number;
-    msg: string;
-    /** Who decided: a failing check, the script's own xi::result, or auto OK. */
-    src: 'check' | 'script' | 'auto';
-}
-
-export interface TraceV1 {
-    v: 1;
+export interface TraceWire {
+    schema: 'xi.trace/1';
+    level: 'summary' | 'full';
+    /** xi::run_id() — restarts per backend process. */
     run: number;
-    /** The entry script (file of XI_TRACE_RUN). */
-    file: string;
-    /** Append order. Consumers sort by t0 (stable) to get the sequence. */
-    steps: TraceStepV1[];
-    checks: TraceCheck[];
-    vals: TraceVal[];
-    shows: TraceShow[];
-    params: TraceParam[];
-    /** null on a crashed run (the host's XI_SYS_CRASHED is the verdict). */
-    verdict: TraceVerdict | null;
-    /** 1 = the arena filled; later entries were dropped (earlier ones are kept). */
-    trunc?: 1;
-    /** 1 = the run threw; published at once via expose `publish_diag`. */
+    /** Unique across backend restarts: "<process start id hex>-<run>". */
+    run_uid: string;
+    /** Wall clock at guard construction, ms since the Unix epoch. */
+    ts: number;
+    /** Frame / record reference: what to re-run or open for this trace. */
+    ref: { rec?: string; frame?: number } | null;
+    /** Hash of the param values this run used (8 hex, FNV-1a 32); "" if unknown. */
+    phash: string;
+    /** Index into files of the entry script. */
+    file: number;
+    files: string[];
+    scopes: WScope[];
+    /** Step sites that executed in this run, each once. */
+    sites: WSite[];
+    csites: WCSite[];
+    /** Every iteration of every xi::each, with its verdict. Never truncated. */
+    iters: WIter[];
+    /** One entry per execution, append order (sort by t0 for the sequence). */
+    steps: WStep[];
+    checks: WCheck[];
+    vals: WVal[];
+    shows: WShow[];
+    verdict: {
+        code: number;
+        msg: string;
+        /** check = auto from the first failing check; script = the script wrote it;
+         *  auto = auto OK; none = nobody wrote (auto_verdict off, no script write). */
+        src: 'check' | 'script' | 'auto' | 'none';
+        /** Step entry active when the deciding write happened (NG attribution, D4). */
+        step: number | null;
+        /** Check entry of the first failing check (kept outside the arena). */
+        check: number | null;
+    } | null;
+    /** Dropped entry counts; absent when nothing was dropped. Key entries are never dropped. */
+    trunc?: { steps?: number; checks?: number; vals?: number; shows?: number };
+    /** The run threw; sent at once via expose publish_diag. verdict is null. */
     crashed?: 1;
 }
-// NOT in the trace: `notRun`. Consumers compute it as scan steps − trace templates.
 
 // ---------------------------------------------------------------------------
-// 2. Static scan model — P2a produces it (host side), P2b/P2c/P3 consume it
+// 2. Static scan model — P2a (ui-components/src/step-scan.mjs). contract.md §3
 // ---------------------------------------------------------------------------
 
 export interface ScanStep {
-    /** Name as written, plus `#k` for the k-th duplicate in its scope (source order). */
+    /** Name as written, plus `#n` for the n-th site with that name in its scope (source order). */
     name: string;
     tpl: string;
-    /** tpl of the enclosing xi::each scope, null at the root. */
     scope: string | null;
     file: string;
-    /** Marker line. */
+    /** Marker line — with `file`, the join key to the trace (site). */
     line: number;
-    /** Last line of the static range (spec §2.2). */
     endLine: number;
-    /** xi::use("…") instance names inside the range, first-appearance order, unique. */
     uses: string[];
-    /** Marker sits in a nested C++ block of its scope (if/else/switch body). */
     branch: boolean;
-    /** Index in code order across all files (0-based). */
+    /** Inside a non-each loop (for/while/do): may execute several times per iteration (`~k`). */
+    loop: boolean;
     ord: number;
 }
 
 export interface ScanScope {
-    name: string;
-    tpl: string;
-    parent: string | null;
-    file: string;
-    /** Line holding `xi::each(`. */
-    line: number;
-    /** Line of its block's closing `}`. */
-    endLine: number;
-    parallel: boolean;
+    name: string; tpl: string; parent: string | null;
+    file: string; line: number; endLine: number; parallel: boolean;
 }
 
 export interface ScanItem {
-    /** tpl of the owning step, `<root>` before the first step. */
-    step: string;
+    step: string;              // tpl of the owning step, or `<root>`
     kind: 'check' | 'show';
     name: string;
-    /** `.code = n` of a check, when given literally. */
     code?: number;
     file: string;
     line: number;
 }
 
-export interface ScanParam { key: string; file: string; line: number; }
-
 export interface ScanUse { instance: string; step: string | null; file: string; line: number; }
 
 export type ScanWarningCode =
-    | 'name-not-literal'    // XI_STEP / xi::each / xi::step with a non-literal name
-    | 'name-chars'          // '/', '[' or ']' in a step or scope name
-    | 'duplicate-name'      // second marker with the same name in one scope → `#2`
-    | 'duplicate-scope'     // two xi::each with the same name under one parent
-    | 'check-no-code'       // xi::check without `.code = n`
-    | 'no-trace-run'        // markers but no XI_TRACE_RUN / XI_STEP_RUN
-    | 'item-before-step'    // show/check before the first step (goes to `<root>`)
-    | 'each-no-brace'       // xi::each body without braces
-    | 'unsupported-syntax'  // raw string, digit separator, marker from a macro
-    | 'unbalanced-braces';
+    | 'name-not-literal' | 'name-chars' | 'duplicate-name' | 'duplicate-scope'
+    | 'check-no-code' | 'no-trace-run' | 'item-before-step' | 'each-form'
+    | 'marker-in-loop' | 'unsupported-syntax' | 'unbalanced-braces';
 
 export interface ScanWarning { code: ScanWarningCode; file: string; line: number; msg: string; }
 
 export interface ScanModel {
     v: 1;
-    /** The entry script. */
     file: string;
-    /** Every scanned file (entry first, then #include closure in first-seen order). */
     files: string[];
     steps: ScanStep[];
     scopes: ScanScope[];
     items: ScanItem[];
-    params: ScanParam[];
     uses: ScanUse[];
     warnings: ScanWarning[];
 }
 
 // ---------------------------------------------------------------------------
-// 3. Layout sidecar — `<script stem>.layout.json` next to the script (P2b)
+// 3. Layout sidecar `<script stem>.layout.json` — contract.md §5
 // ---------------------------------------------------------------------------
 
-export interface LayoutPos { x: number; y: number; }
-export interface LayoutNote { x: number; y: number; w: number; text: string; }
 export interface LayoutV1 {
     v: 1;
-    /** Keyed by tpl. A key with no scanned step is an orphan and is kept. */
-    nodes: Record<string, LayoutPos>;
-    notes: LayoutNote[];
+    /** tpl → position. Keys with no scanned step are orphans and are kept. */
+    nodes: Record<string, { x: number; y: number }>;
+    notes: { x: number; y: number; w: number; text: string }[];
 }
 
 // ---------------------------------------------------------------------------
-// 4. Webview message protocol (spec §11 + additions marked "+")
+// 4. Webview ↔ host messages — contract.md §4 (D8). Node identity = scan tpl.
 // ---------------------------------------------------------------------------
 
-export type Focus = Record<string, number | null>;   // scope tpl → iteration index
+/** scope tpl → focused iteration index (null = the scope has no iteration there). */
+export type Focus = Record<string, number | null>;
 export type ConnState = 'idle' | 'live' | 'nosink' | 'stale';
+export interface Playhead { pos: number; path: string; tpl: string; siteKey: string; }
 
 export type HostToPanel =
-    | { type: 'init'; file: string; scan: ScanModel; trace?: TraceV1; layout?: LayoutV1; conn: ConnState }
-    | { type: 'scan'; file: string; scan: ScanModel }
-    | { type: 'trace'; trace: TraceV1; origin: 'live' | 'recorded'; label?: string }
+    | { type: 'init'; file: string; scan: ScanModel; trace?: TraceWire; layout?: LayoutV1; conn: ConnState }
+    | { type: 'scan'; file: string; scan: ScanModel; stale: boolean }
+    | { type: 'trace'; trace: TraceWire; origin: 'live' | 'recorded'; label?: string }
     | { type: 'layout'; layout: LayoutV1 }
-    | { type: 'cursor'; file: string; line: number }
-    | { type: 'show'; path: string; key: string; w: number; h: number; image: string; overlays: unknown[] }
-    /* + */ | { type: 'select'; tpl: string; reveal: boolean }          // CodeLens click
-    /* + */ | { type: 'conn'; conn: ConnState; note?: string }          // stale / reset
-    /* + */ | { type: 'reset'; why: string };                           // recompile, project switch
+    | { type: 'select'; tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }
+    | { type: 'conn'; conn: ConnState; note?: string }
+    | { type: 'reset'; why: string }
+    | { type: 'show'; runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string };
 
 export type PanelToHost =
     | { type: 'ready'; file: string }
@@ -215,5 +172,7 @@ export type PanelToHost =
     | { type: 'saveLayout'; file: string; text: string }
     | { type: 'subscribe'; channels: string[] }
     | { type: 'openRecorded' }
-    | { type: 'rerun'; traceRun: number }
-    /* + */ | { type: 'view'; sel: string | null; focus: Focus; replay: { path: string; tpl: string } | null };
+    | { type: 'rerun'; ref: { rec?: string; frame?: number } }
+    | { type: 'focus'; focus: Focus }
+    | { type: 'select'; tpl: string | null }
+    | { type: 'playhead'; playhead: Playhead | null };
