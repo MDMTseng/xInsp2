@@ -25,6 +25,7 @@ export function mountDashboard(host, { client, dashboard, pollStatsMs = 200 }) {
     const el = doc.createElement(C ? `xi-card-${card.type}` : "div");
     if (!C) { el.textContent = `unknown card: ${card.type}`; el.style.cssText = "color:#f88;padding:8px"; }
     el.binding = card.bind || {}; el.config = card.config || {};
+    if (C && "client" in el) el.client = client;   // e.g. steps: reads its own expose channel
     el.style.minWidth = "0"; el.style.minHeight = "0"; el.style.overflow = "hidden";
     if (C) cards.push(el);
     return el;
@@ -41,7 +42,7 @@ export function mountDashboard(host, { client, dashboard, pollStatsMs = 200 }) {
     const tabEls = [], bodies = [];
     const restyle = () => {
       tabEls.forEach((t, k) => { const on = k === active; t.style.background = on ? "#1e1e1e" : "#121212"; t.style.color = on ? "#ddd" : "#888"; });
-      bodies.forEach((b, k) => { b.style.display = k === active ? "" : "none"; });
+      bodies.forEach((b, k) => { b.style.display = k === active ? (b.dataset.disp || "") : "none"; });
     };
     node.tabs.forEach((tb, i) => {
       const tab = doc.createElement("div");
@@ -51,6 +52,7 @@ export function mountDashboard(host, { client, dashboard, pollStatsMs = 200 }) {
       tabEls.push(tab); strip.appendChild(tab);
       const body = renderNode(tb.child);
       body.style.cssText += ";position:absolute;inset:0;min-width:0;min-height:0;border:1px solid #333;border-radius:0 6px 6px 6px;overflow:hidden";
+      body.dataset.disp = body.style.display;   // a split body is display:flex — restore it, not ""
       bodies.push(body); bodyHost.appendChild(body);
     });
     restyle();

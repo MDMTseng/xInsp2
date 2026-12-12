@@ -19,8 +19,8 @@
 
     // This app owns its dashboard config (could be fetched / composed elsewhere).
     const DASH = { title: "ext", layout: { dir: "row", weights: [1, 1], children: [
-      { card: { type: "value", bind: { var: "fg_pct" }, config: { title: "fg_pct", decimals: 3 } } },
-      { card: { type: "image", bind: { var: "result" }, config: { title: "Inspection" } } },
+      { card: { type: "verdict", bind: { result: true }, config: { title: "Result" } } },
+      { card: { type: "steps", config: { title: "Steps" } } },   // mountDashboard hands it the client
     ] } };
 
     (async () => {

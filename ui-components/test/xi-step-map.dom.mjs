@@ -1,0 +1,267 @@
+// xi-step-map.dom.mjs — <xi-step-map> (Step Map phase 1, web/HMI side).
+//
+//   * src/xex1.mjs is a VERBATIM copy of the expose webUI decoder (drift guard);
+//   * a golden xi.steps frame (captured from a real backend run of qa/qa_steps)
+//     decodes → rendered statuses, code order, groups, non-colour cue;
+//   * later traces: absent site → grey, NG → red, crash trace → threw marker;
+//   * transport: subscribe on open, re-subscribe on reconnect, stale on close
+//     until a fresh trace, other channels ignored, listeners dropped on removal;
+//   * click → `xi-step-select` {path,file,line}; empty state; the HMI `steps` card
+//     gets the dashboard's client.
+// Runs on the SOURCE modules (vanilla elements, no build needed).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { setupDom, tick } from "./_dom.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, "..", "..");
+const w = setupDom();
+const { StepModel, traceFromFrame, splitPath } = await import("../src/step-map.mjs");
+await import("../src/components/xi-step-map.mjs");
+const { mountDashboard } = await import("../src/dashboard/dashboard.mjs");
+
+const GOLDEN = readFileSync(path.join(HERE, "fixtures", "xi_steps_frame.bin"));
+const settle = async () => { await tick(w); await tick(w); };
+
+// Minimal XiClient stand-in: the surface <xi-step-map> uses (onBinary/onOpen/
+// onClose/exchange/ws.readyState), with emit helpers.
+class FakeClient {
+  constructor(open = true) {
+    this.ws = { readyState: open ? 1 : 3 };
+    this.l = { binary: new Set(), open: new Set(), close: new Set() };
+    this.exchanges = [];
+  }
+  _on(k, cb) { this.l[k].add(cb); return () => this.l[k].delete(cb); }
+  onBinary(cb) { return this._on("binary", cb); }
+  onOpen(cb) { return this._on("open", cb); }
+  onClose(cb) { return this._on("close", cb); }
+  async exchange(name, cmd) { this.exchanges.push({ name, cmd }); return { ok: true, subscribed: cmd.channels }; }
+  emit(k, v) { for (const cb of [...this.l[k]]) cb(v); }
+  count() { return this.l.binary.size + this.l.open.size + this.l.close.size; }
+}
+
+const F = "C:/proj/inspect.cpp";
+const trace = (run, steps, extra = {}) => ({ v: 1, run, steps, ...extra });
+const st = (p, l, s = "ok", f = F, x) => (x ? { p, f, l, s, x } : { p, f, l, s });
+
+function mount(attrs = "") {
+  w.document.body.innerHTML = `<xi-step-map ${attrs}></xi-step-map>`;
+  return w.document.body.firstElementChild;
+}
+const btns = (el) => [...el.shadowRoot.querySelectorAll(".node")];
+const view = (el) => btns(el).map((b) => `${b.querySelector(".nm").textContent}:${b.className.replace("node ", "")}:${b.querySelector(".ic").textContent}`);
+
+test("xex1.mjs is a verbatim copy of the expose webUI decoder (drift guard)", () => {
+  const cut = (t) => t.slice(t.indexOf("// <XEX1-DECODER>"), t.indexOf("// </XEX1-DECODER>"));
+  const shipped = cut(readFileSync(path.join(REPO, "toolbox", "expose", "ui", "index.html"), "utf8"));
+  const copy = cut(readFileSync(path.join(REPO, "ui-components", "src", "xex1.mjs"), "utf8"));
+  assert.ok(shipped.length > 1000, "decoder region found in index.html");
+  assert.equal(copy, shipped, "re-copy the XEX1-DECODER region from toolbox/expose/ui/index.html into src/xex1.mjs");
+});
+
+test("golden xi.steps frame → trace → nodes in code order", () => {
+  const t = traceFromFrame(GOLDEN);
+  assert.ok(t, "golden frame decodes to a v1 trace");
+  assert.equal(t.run, 1);
+  assert.deepEqual(t.steps.map((s) => s.p), ["acquire", "measure", "helper", "judge"], "trace is first-execution order");
+  const m = new StepModel();
+  m.apply(t);
+  // Code order: files by first appearance (inspect.cpp, then the header), then line.
+  assert.deepEqual(m.nodes().map((n) => `${n.name}@${n.base}:${n.line}:${n.status}`),
+    ["acquire@inspect.cpp:81:ok", "measure@inspect.cpp:86:ok", "judge@inspect.cpp:93:ok", "helper@inspect_steps.hpp:9:ok"]);
+  // Same bytes as an ArrayBuffer (what a browser WS delivers) decode identically.
+  const ab = GOLDEN.buffer.slice(GOLDEN.byteOffset, GOLDEN.byteOffset + GOLDEN.byteLength);
+  assert.deepEqual(traceFromFrame(ab), t);
+  assert.equal(traceFromFrame(GOLDEN, "other.channel"), undefined, "channel filter");
+});
+
+test("non-xi.steps frames are ignored (image golden, garbage, short)", () => {
+  const img = readFileSync(path.join(REPO, "protocol", "fixtures", "binary", "v3_blob_image.bin"));
+  assert.equal(traceFromFrame(img), undefined);
+  assert.equal(traceFromFrame(new Uint8Array([1, 2, 3])), undefined);
+  assert.equal(traceFromFrame("XEX1 nope"), undefined);
+  assert.deepEqual(splitPath("slot[1]/seg/ONNX"), { group: "slot[1]/seg", name: "ONNX" });
+  assert.deepEqual(splitPath("flat"), { group: "", name: "flat" });
+});
+
+test("renders the golden frame: green + ✓ cue, grey for a site absent from the next run, red for NG", async () => {
+  const el = mount();
+  const c = new FakeClient(true);
+  el.client = c;
+  await settle();
+  assert.deepEqual(c.exchanges, [{ name: "expose", cmd: { command: "subscribe", channels: ["xi.steps"] } }],
+    "subscribes xi.steps on the expose instance when already open");
+  assert.equal(el.state, "empty");
+  assert.match(el.shadowRoot.querySelector(".empty").textContent, /XI_STEP_RUN\(\)/, "empty state explains what is needed");
+
+  c.emit("binary", GOLDEN);
+  await settle();
+  assert.equal(el.state, "live");
+  assert.equal(el.run, 1);
+  assert.deepEqual(view(el), ["acquire:ok:✓", "measure:ok:✓", "judge:ok:✓", "helper:ok:✓"]);
+  assert.match(el.shadowRoot.querySelector(".run").textContent, /Run 1 · 4 step\(s\) ran · all ok/);
+  assert.match(btns(el)[0].getAttribute("aria-label"), /acquire: ran ok/, "status word for non-colour readers");
+
+  // Next run: measure NG, helper + judge did not run (sites remembered → grey).
+  const g = traceFromFrame(GOLDEN);
+  el.feedTrace(trace(2, [g.steps[0], { ...g.steps[1], s: "ng" }]));
+  await settle();
+  assert.deepEqual(view(el), ["acquire:ok:✓", "measure:ng:✕", "judge:none:–", "helper:none:–"]);
+  assert.match(btns(el)[2].getAttribute("aria-label"), /judge: not run/);
+  assert.match(el.shadowRoot.querySelector(".run").textContent, /Run 2 · 2 step\(s\) ran · 1 NG/);
+});
+
+test("groups 'a/b' paths under a heading; seeded markers show grey before they run", async () => {
+  const el = mount();
+  el.markers = [{ p: "teach/never", f: F, l: 99 }];
+  el.feedTrace(trace(7, [st("grab", 3), st("measure/edge", 10), st("measure/width", 12, "ng"), st("judge", 20)]));
+  await settle();
+  const secs = [...el.shadowRoot.querySelectorAll("section")];
+  assert.deepEqual(secs.map((s) => s.querySelector("h4")?.textContent ?? ""), ["", "measure", "teach"]);
+  assert.deepEqual(secs.map((s) => [...s.querySelectorAll(".nm")].map((n) => n.textContent)),
+    [["grab", "judge"], ["edge", "width"], ["never"]]);
+  assert.equal(el.nodes.find((n) => n.path === "teach/never").status, "none");
+  assert.equal(el.nodes.find((n) => n.path === "measure/width").status, "ng");
+});
+
+test("a carried crash trace marks the step that threw; the next run's trace colours the map", async () => {
+  const el = mount();
+  el.feedTrace(trace(3, [st("acquire", 5), st("explode", 9, "ng", F, 1)], { x: 1 }));
+  el.feedTrace(trace(4, [st("acquire", 5), st("judge", 12)]));
+  await settle();
+  assert.deepEqual(view(el), ["acquire:ok:✓", "explode:none threw:–", "judge:ok:✓"]);
+  const crash = el.shadowRoot.querySelector(".crash");
+  assert.ok(crash.classList.contains("on"));
+  assert.match(crash.textContent, /Run 3 threw in step “explode” \(inspect\.cpp:9\)/);
+  assert.equal(el.run, 4, "colours come from the newer run, not the crashed one");
+});
+
+test("click emits xi-step-select {path,file,line} (bubbles out of the shadow root)", async () => {
+  const el = mount();
+  el.feedTrace(trace(1, [st("measure/edge", 10)]));
+  await settle();
+  let got = null;
+  w.document.body.addEventListener("xi-step-select", (e) => { got = e.detail; });
+  btns(el)[0].click();
+  assert.deepEqual(got, { path: "measure/edge", file: F, line: 10 });
+});
+
+test("reconnect: close → stale (map kept, dimmed); open → re-subscribe, still stale; fresh trace → live", async () => {
+  const el = mount('sink="ex2"');
+  const c = new FakeClient(false);               // not yet connected: subscribes on open
+  el.client = c;
+  await settle();
+  assert.equal(c.exchanges.length, 0);
+  c.ws.readyState = 1; c.emit("open", {});
+  await settle();
+  assert.equal(c.exchanges.length, 1);
+  assert.equal(c.exchanges[0].name, "ex2", "sink attribute picks the expose instance");
+  c.emit("binary", GOLDEN);
+  await settle();
+  assert.equal(el.state, "live");
+
+  c.ws.readyState = 3; c.emit("close", { busy: false, code: 1006, reason: "" });
+  await settle();
+  assert.equal(el.state, "stale");
+  assert.ok(el.shadowRoot.querySelector(".wrap").classList.contains("stale"), "dimmed + dashed");
+  assert.match(el.shadowRoot.querySelector(".pill").textContent, /disconnected/);
+  assert.equal(btns(el).length, 4, "last map is kept while disconnected");
+
+  c.ws.readyState = 1; c.emit("open", {});
+  await settle();
+  assert.equal(c.exchanges.length, 2, "re-subscribed (expose forgets subscriptions on reconnect)");
+  assert.equal(el.state, "stale", "still stale until a trace arrives on the new connection");
+  assert.match(el.shadowRoot.querySelector(".pill").textContent, /stale — waiting/);
+
+  // A carried crash trace alone does not end staleness; the run's own trace does.
+  el.feedTrace(trace(1, [st("acquire", 5, "ng", F, 1)], { x: 1 }));
+  assert.equal(el.state, "stale");
+  c.emit("binary", GOLDEN);
+  await settle();
+  assert.equal(el.state, "live");
+  assert.ok(!el.shadowRoot.querySelector(".wrap").classList.contains("stale"));
+});
+
+test("subscribe failure is surfaced; removal drops client listeners, re-insert re-attaches", async () => {
+  const el = mount();
+  const c = new FakeClient(true);
+  c.exchange = async () => { throw new Error("no such instance"); };
+  el.client = c;
+  await settle();
+  assert.match(el.shadowRoot.querySelector(".note").textContent, /no “expose” instance answered/);
+  assert.equal(c.count(), 3);
+  el.remove();
+  assert.equal(c.count(), 0, "a removed element does not keep listening");
+  w.document.body.appendChild(el);
+  assert.equal(c.count(), 3, "re-attached on reconnect to the DOM");
+});
+
+test("HMI `steps` card: mountDashboard hands it the shared client", async () => {
+  const host = w.document.createElement("div");
+  w.document.body.replaceChildren(host);
+  const c = new FakeClient(true);
+  c.onEvent = () => () => {};
+  c.cmd = async () => ({});
+  const d = mountDashboard(host, { client: c, pollStatsMs: 60000,
+    dashboard: { layout: { card: { type: "steps", config: { title: "Steps" } } } } });
+  await settle();
+  const map = host.querySelector("xi-card-steps").shadowRoot.querySelector("xi-step-map");
+  assert.ok(map, "steps card hosts an <xi-step-map>");
+  assert.equal(c.exchanges.length, 1, "it subscribed through the dashboard's client");
+  c.emit("binary", GOLDEN);
+  await settle();
+  assert.equal(map.nodes.length, 4);
+  d.destroy();
+});
+
+test("dashboard tabs keep a split body's display:flex on the active tab (steps card gets its height)", async () => {
+  const host = w.document.createElement("div");
+  w.document.body.replaceChildren(host);
+  const c = new FakeClient(true);
+  c.onEvent = () => () => {};
+  c.cmd = async () => ({});
+  const d = mountDashboard(host, { client: c, pollStatsMs: 60000, dashboard: { layout: { active: 0, tabs: [
+    { name: "A", child: { dir: "col", weights: [1, 1], children: [
+      { card: { type: "verdict" } }, { card: { type: "steps" } }] } },
+    { name: "B", child: { card: { type: "yield" } } }] } } });
+  await settle();
+  const steps = host.querySelector("xi-card-steps");
+  assert.equal(steps.parentElement.style.display, "flex", "was reset to '' (block) → the 2nd row collapsed off-screen");
+  d.destroy();
+});
+
+test("stale sites: a successful recompile drops trace-learned sites (seeds stay); a backend restart (lower run id after reconnect) starts over", async () => {
+  const el = mount();
+  const c = new FakeClient(true);
+  let onEv = null, offs = 0;
+  c.onEvent = (cb) => { onEv = cb; return () => { offs++; onEv = null; }; };
+  el.client = c;
+  el.markers = [{ p: "seeded", f: F, l: 2 }];
+  el.feedTrace(trace(10, [st("a", 5), st("b", 9)]));
+  await settle();
+  assert.deepEqual(btns(el).map((b) => b.querySelector(".nm").textContent), ["seeded", "a", "b"]);
+
+  // The script is edited: "b" moved to line 12. Without the reset the old line-9
+  // site would linger forever as a phantom grey "b".
+  onEv({ type: "event", name: "compile_finished", data: { ok: true } });
+  el.feedTrace(trace(11, [st("a", 5), st("b", 12)]));
+  await settle();
+  assert.deepEqual(view(el), ["seeded:none:–", "a:ok:✓", "b:ok:✓"]);
+  onEv({ type: "event", name: "compile_finished", data: { ok: false } });   // failed compile: old DLL keeps running
+  await settle();
+  assert.equal(btns(el).length, 3);
+
+  // Disconnect, the backend restarts with another script: run ids restart lower.
+  c.ws.readyState = 3; c.emit("close", { busy: false, code: 1006, reason: "" });
+  c.ws.readyState = 1; c.emit("open", {});
+  el.feedTrace(trace(1, [st("other", 7)]));
+  await settle();
+  assert.equal(el.state, "live");
+  assert.deepEqual(view(el), ["seeded:none:–", "other:ok:✓"]);
+
+  el.remove();
+  assert.equal(offs, 1, "the event listener is dropped with the element");
+});

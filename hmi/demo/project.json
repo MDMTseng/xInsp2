@@ -1,4 +1,5 @@
 {
   "name": "hmi_demo",
-  "script": "inspect.cpp"
+  "script": "inspect.cpp",
+  "instances": [ { "name": "expose", "plugin": "expose" } ]
 }

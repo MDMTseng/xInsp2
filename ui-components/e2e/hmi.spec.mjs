@@ -1,8 +1,13 @@
 // hmi.spec.mjs — the HMI in a real browser, talking to a live backend (test 1).
 // Serves hmi/ and points it at a backend running the demo project (autostream),
-// via the HMI's ?ws= override. Verifies: connect, dashboard cards render, live
-// data flows (value card shows a number), and the image card is now backed by
-// the shared <xi-image-viewer>.
+// via the HMI's ?ws= override. Verifies the demo dashboard (hmi/dashboard.json):
+// connect; the Overview cards render (verdict / yield / throughput / steps);
+// live data flows (the verdict card leaves "—" for OK / NG); the `steps` card's
+// <xi-step-map> subscribes the demo's `expose` instance and colours its nodes
+// from the live xi.steps trace (green ok, red for the NG step of an out-of-band
+// frame, grey for the branch not taken); the card gets real height (the tab
+// body keeps its display:flex); a node click emits `xi-step-select`.
+// Needs backend/build/Release/xinsp-backend.exe and toolbox/expose built.
 import { test, expect } from "@playwright/test";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,21 +22,44 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { backend?.stop(); await site?.close(); });
 
-test("HMI connects, renders the dashboard, streams live data into cards", async ({ page }) => {
+test("HMI connects, renders the demo dashboard, streams live verdicts and step status", async ({ page }) => {
   await page.goto(`${site.url}/?ws=ws://127.0.0.1:${backend.port}/`);
 
   // Connected (the indicator stops saying "connecting…").
   await expect(page.locator("#conn")).not.toHaveText(/connecting/i, { timeout: 25_000 });
 
-  // The dashboard renders cards.
-  const cards = page.locator("#grid xi-card-value, #grid xi-card-image, #grid xi-card-verdict, #grid xi-card-spc, #grid xi-card-throughput, #grid xi-card-yield");
-  await expect(cards.first()).toBeVisible({ timeout: 15_000 });
+  // The Overview tab's cards render.
+  for (const t of ["verdict", "yield", "throughput", "steps"])
+    await expect(page.locator(`#grid xi-card-${t}`).first()).toBeVisible({ timeout: 15_000 });
 
-  // The image card is backed by the shared xi-image-viewer (adoption, #80).
-  await expect(page.locator("#grid xi-card-image xi-image-viewer")).toHaveCount(1, { timeout: 15_000 });
+  // Live data: the demo writes an OK / NG verdict every run.
+  // (cards render into an open shadow root: read its .body, not the host's innerText)
+  const verdict = page.locator("#grid xi-card-verdict").first().locator(".body");
+  await expect.poll(async () => (await verdict.innerText()).toUpperCase(), { timeout: 25_000, intervals: [500] })
+    .toMatch(/\bOK\b|\bNG\b/);
 
-  // Live data: the demo streams fg_pct (a number) → the value card leaves "—".
-  const valueCard = page.locator("#grid xi-card-value").first();
-  await expect.poll(async () => (await valueCard.innerText()).trim(), { timeout: 25_000, intervals: [500] })
-    .not.toBe("—");
+  // Steps card: one <xi-step-map>, with real height (split body stays flex).
+  const map = page.locator("#grid xi-card-steps xi-step-map");
+  await expect(map).toHaveCount(1);
+  expect((await map.boundingBox())?.height ?? 0).toBeGreaterThan(60);
+
+  // Live trace → nodes (CSS locators pierce the open shadow root).
+  const node = (name) => map.locator(".node", { has: page.locator(".nm", { hasText: new RegExp(`^${name}$`) }) });
+  await expect(node("report")).toHaveClass(/\bok\b/, { timeout: 25_000 });
+  await expect(node("synth")).toHaveClass(/\bok\b/);
+  expect(await map.evaluate((el) => el.state)).toBe("live");
+  // The sine drifts out of band within one period (~8 s at 6 fps): the
+  // out-of-band frame's "diagnose" step is red and the skipped "pass" is grey.
+  await expect.poll(async () => [await node("diagnose").getAttribute("class"), await node("pass").getAttribute("class")],
+    { timeout: 30_000, intervals: [250] }).toEqual([expect.stringMatching(/\bng\b/), expect.stringMatching(/\bnone\b/)]);
+  await expect(map.locator("h4", { hasText: "measure" })).toHaveCount(1);   // "measure/…" grouped
+
+  // Click → xi-step-select {path, file, line} (the HMI itself does nothing with it).
+  const sel = map.evaluate((el) => new Promise((r) =>
+    el.addEventListener("xi-step-select", (e) => r(e.detail), { once: true })));
+  await node("report").click();
+  const d = await sel;
+  expect(d.path).toBe("report");
+  expect(d.file).toMatch(/inspect\.cpp$/);
+  expect(d.line).toBeGreaterThan(0);
 });

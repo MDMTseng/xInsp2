@@ -21,12 +21,15 @@ test("external page: import mountDashboard → live HMI dashboard", async ({ pag
 
   await expect(page.locator("#status")).toHaveText("connected", { timeout: 25_000 });
 
-  // The dashboard rendered HMI cards…
-  await expect(page.locator("#dash xi-card-value")).toBeVisible({ timeout: 15_000 });
-  // …with the image card backed by the shared viewer (one library, top to bottom).
-  await expect(page.locator("#dash xi-card-image xi-image-viewer")).toHaveCount(1, { timeout: 15_000 });
+  // The dashboard rendered HMI cards (value/image cards are gone since v9; the
+  // page uses verdict + steps)…
+  await expect(page.locator("#dash xi-card-verdict")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("#dash xi-card-steps xi-step-map")).toHaveCount(1, { timeout: 15_000 });
 
-  // …and live data flows from the backend stream into the value card.
-  const value = page.locator("#dash xi-card-value").first();
-  await expect.poll(async () => (await value.innerText()).trim(), { timeout: 25_000, intervals: [500] }).not.toBe("—");
+  // …and live data flows: a verdict from the event stream, and step nodes from
+  // the expose xi.steps channel the steps card subscribed through the shared client.
+  const verdict = page.locator("#dash xi-card-verdict").first().locator(".body");
+  await expect.poll(async () => (await verdict.innerText()).toUpperCase(), { timeout: 25_000, intervals: [500] })
+    .toMatch(/\bOK\b|\bNG\b/);
+  await expect(page.locator("#dash xi-step-map .node.ok").first()).toBeVisible({ timeout: 25_000 });
 });

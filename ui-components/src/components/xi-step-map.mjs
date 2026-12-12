@@ -1,0 +1,259 @@
+//
+// xi-step-map.mjs — <xi-step-map>: the web/HMI view of the Step Map (phase 1,
+// docs/roadmap/step-map-and-hmi.md). Vanilla custom element (like the dashboard
+// cards), no framework.
+//
+// One node per XI_STEP site, in code order, grouped by "a/b" path prefix; each
+// coloured from the latest `xi.steps` trace: green = ran ok, red = NG verdict
+// step or an exception, grey = not run in the latest run. Every status also has a
+// non-colour cue (glyph ✓ ✕ – + the status word in the tooltip / aria-label).
+//
+// Data: set `el.client = <connected or connecting XiClient>`. The element then
+//   - subscribes the channel on the expose instance (exchange
+//     {command:"subscribe",channels:["xi.steps"]}) on every `open` — expose clears
+//     its subscriptions on reconnect — and never unsubscribes (expose keeps ONE
+//     global subscription set, no ref-count: unsubscribing would cut other
+//     viewers; the trace is tiny);
+//   - decodes XEX1 binary frames on that channel (src/xex1.mjs, the expose
+//     webUI's decoder verbatim);
+//   - on `close` keeps the last map but marks it STALE (dimmed, dashed, header
+//     says so) until a trace arrives on the new connection.
+// Hosts with their own transport call `feedFrame(bytes)` or `feedTrace(trace)`.
+//
+// Attributes: sink (expose instance, default "expose"), channel (default "xi.steps").
+// Properties: client (set), markers (set: seed sites [{p,f,l}] so never-run steps
+//   show grey), nodes / run / state (read).
+// Methods: feedFrame(bytes) → bool, feedTrace(trace), reset() (also drops seeds).
+// Event: `xi-step-select` {path, file, line} on node click (bubbles, composed).
+//   A web page has no editor; the host decides what a click means.
+//
+import { StepModel, STEPS_CHANNEL, traceFromFrame } from "../step-map.mjs";
+
+const CSS = `
+  :host { display:block; box-sizing:border-box; height:100%; overflow:auto;
+          --xi-ok:#3ad17a; --xi-ng:#ff5b5b; --xi-none:#8b949e;
+          background:var(--xi-bg,#1e1e1e); color:var(--xi-fg,#ddd);
+          font:13px/1.4 system-ui,sans-serif; }
+  .wrap { padding:8px 10px; }
+  .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+  .run { font-weight:600; }
+  .pill { font-size:11px; padding:1px 7px; border-radius:9px; border:1px solid currentColor; opacity:.85; }
+  .pill.live { color:var(--xi-ok); } .pill.waiting { color:#9ad; }
+  .pill.stale, .pill.down { color:#ffb454; }
+  .note { font-size:12px; color:#999; }
+  .crash { display:none; margin:0 0 8px; padding:4px 8px; font-size:12px;
+           border-left:3px solid var(--xi-ng); background:#ff5b5b1a; }
+  .crash.on { display:block; }
+  section + section { margin-top:10px; }
+  section.grp { border-left:2px solid #3a3a3a; padding-left:8px; }  /* ungrouped nodes sit outside any box */
+  h4 { margin:0 0 5px; font-size:11px; font-weight:600; letter-spacing:.04em; color:#999; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:8px; }
+  .node { all:unset; box-sizing:border-box; cursor:pointer; display:grid;
+          grid-template-columns:16px 1fr; column-gap:6px; align-items:center; min-width:0;
+          padding:7px 10px; border-radius:6px; border:1px solid #444; border-left-width:4px;
+          background:#262626; }
+  .node:hover, .node:focus-visible { outline:1px solid #6aa0ff; }
+  .ic { font-weight:700; text-align:center; }
+  .nm { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .loc { grid-column:2; font-size:11px; color:#999; font-family:ui-monospace,Consolas,monospace;
+         overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .node.ok   { border-left-color:var(--xi-ok); }   .node.ok .ic   { color:var(--xi-ok); }
+  .node.ng   { border-left-color:var(--xi-ng); background:#3a2222; } .node.ng .ic { color:var(--xi-ng); }
+  .node.none { border-left-color:var(--xi-none); opacity:.6; } .node.none .ic { color:var(--xi-none); }
+  .node.threw .nm::after { content:" ⚠"; color:var(--xi-ng); }
+  .wrap.stale .node { opacity:.45; border-style:dashed; }
+  .empty { color:#999; font-size:12px; padding:6px 0; }
+  code { font-family:ui-monospace,Consolas,monospace; }
+`;
+
+const GLYPH = { ok: "✓", ng: "✕", none: "–" };
+const WORD = { ok: "ran ok", ng: "NG", none: "not run" };
+
+class XiStepMap extends HTMLElement {
+  constructor() {
+    super();
+    this._model = new StepModel();
+    this._offs = [];
+    this._client = null;
+    this._conn = "none";     // none | open | closed
+    this._stale = false;     // last map is from a previous connection
+    this._note = "";
+    this._builtVersion = -1;
+    this._btns = new Map();  // site key → button
+    this._raf = 0;
+    const root = this.attachShadow({ mode: "open" });
+    root.innerHTML = `<style>${CSS}</style><div class="wrap">
+      <div class="bar"><span class="run"></span><span class="pill"></span><span class="note"></span></div>
+      <div class="crash"></div><div class="body"></div></div>`;
+    this._wrap = root.querySelector(".wrap");
+    this._runEl = root.querySelector(".run");
+    this._pill = root.querySelector(".pill");
+    this._noteEl = root.querySelector(".note");
+    this._crashEl = root.querySelector(".crash");
+    this._body = root.querySelector(".body");
+    this._body.addEventListener("click", (e) => {
+      const b = e.target.closest && e.target.closest(".node");
+      const n = b && this._nodeByKey(b.dataset.key);
+      if (n) this.dispatchEvent(new CustomEvent("xi-step-select",
+        { detail: { path: n.path, file: n.file, line: n.line }, bubbles: true, composed: true }));
+    });
+  }
+
+  get sink() { return this.getAttribute("sink") || "expose"; }
+  get channel() { return this.getAttribute("channel") || STEPS_CHANNEL; }
+
+  connectedCallback() {
+    // Re-attach after a move/re-insert (listeners are dropped on disconnect so a
+    // removed element — e.g. a re-rendered dashboard card — does not leak).
+    if (this._client && !this._offs.length) this.client = this._client;
+    this._render();
+  }
+  disconnectedCallback() {
+    this._offs.forEach((off) => off()); this._offs = [];
+    if (this._raf) { (globalThis.cancelAnimationFrame || clearTimeout)(this._raf); this._raf = 0; }
+  }
+
+  // ---- transport -----------------------------------------------------------
+  get client() { return this._client; }
+  set client(c) {
+    this._offs.forEach((off) => off()); this._offs = [];
+    this._client = c || null;
+    this._conn = "none";
+    if (!c || !this.isConnected) { this._schedule(); return; }   // attaches on connect
+    this._offs.push(
+      c.onBinary((data) => this.feedFrame(data)),
+      c.onOpen(() => { this._conn = "open"; this._subscribe(); this._schedule(); }),
+      c.onClose(() => { this._conn = "closed"; if (this._model.last) this._stale = true; this._schedule(); }),
+    );
+    // A recompiled script has new line numbers: what earlier traces taught is
+    // obsolete (the VS Code panel resets on the same event).
+    if (typeof c.onEvent === "function")
+      this._offs.push(c.onEvent((m) => {
+        if (m && m.name === "compile_finished" && m.data && m.data.ok !== false) { this._model.clearRuns(); this._stale = false; this._schedule(); }
+      }));
+    if (c.ws && c.ws.readyState === 1) { this._conn = "open"; this._subscribe(); }
+    this._schedule();
+  }
+
+  async _subscribe() {
+    const c = this._client;
+    if (!c) return;
+    try {
+      const r = await c.exchange(this.sink, { command: "subscribe", channels: [this.channel] });
+      if (c !== this._client) return;              // client swapped while awaiting
+      this._note = r && r.ok === false ? `subscribe refused by “${this.sink}”` : "";
+    } catch (e) {
+      if (c !== this._client) return;
+      this._note = `no “${this.sink}” instance answered (${(e && e.message) || e}) — add an expose instance named “${this.sink}”`;
+    }
+    this._schedule();
+  }
+
+  // ---- data ----------------------------------------------------------------
+  /** A raw binary frame; returns true when it was an xi.steps trace. */
+  feedFrame(data) {
+    const t = traceFromFrame(data, this.channel);
+    if (!t) return false;
+    this.feedTrace(t);
+    return true;
+  }
+
+  feedTrace(trace) {
+    if (!trace || !Array.isArray(trace.steps)) return;
+    // First trace after a reconnect with a LOWER run id: the backend restarted
+    // (run ids restart per process) — possibly with another script. Start over.
+    if (this._stale && this._model.last && Number(trace.run) < Number(this._model.last.run)) this._model.clearRuns();
+    // A carried crash trace is delivered just before the next run's own trace, so
+    // it does not end staleness on its own — the fresh run trace does.
+    if (this._model.apply(trace) === "run") this._stale = false;
+    this._schedule();
+  }
+
+  set markers(list) { this._model.seed(list); this._schedule(); }
+
+  reset() { this._model.reset(); this._stale = false; this._schedule(); }
+
+  get nodes() { return this._model.nodes(); }
+  get run() { return this._model.last ? this._model.last.run : null; }
+  /** "empty" (no trace yet) | "live" | "stale" (map from a dropped connection). */
+  get state() { return this._stale ? "stale" : this._model.last ? "live" : "empty"; }
+
+  _nodeByKey(k) { return this._model.nodes().find((n) => n.key === k); }
+
+  // ---- render --------------------------------------------------------------
+  _schedule() {
+    if (this._raf) return;
+    const raf = globalThis.requestAnimationFrame || ((cb) => setTimeout(cb, 16));
+    this._raf = raf(() => { this._raf = 0; this._render(); });
+  }
+
+  _render() {
+    const m = this._model, t = m.last;
+    const groups = m.groups();
+    if (this._builtVersion !== m.version) this._build(groups);
+
+    for (const g of groups) for (const n of g.nodes) {
+      const b = this._btns.get(n.key);
+      if (!b) continue;
+      b.className = `node ${n.status}` + (n.threw ? " threw" : "");
+      b.querySelector(".ic").textContent = GLYPH[n.status];
+      const word = WORD[n.status] + (n.threw ? ", threw (last crashed run)" : "");
+      b.title = `${n.path} — ${word}\n${n.file}:${n.line}`;
+      b.setAttribute("aria-label", `${n.path}: ${word}`);
+    }
+
+    const ng = t ? t.steps.filter((s) => s.s === "ng").length : 0;
+    this._runEl.textContent = t ? `Run ${t.run} · ${t.steps.length} step(s) ran · ${ng ? ng + " NG" : "all ok"}`
+                                : "No run yet";
+    const pill = this._stale ? (this._conn === "open" ? ["stale", "stale — waiting for a run"] : ["down", "disconnected — stale"])
+               : this._conn === "closed" ? ["down", "disconnected"]
+               : this._conn === "open" ? (t ? ["live", "live"] : ["waiting", "waiting for a run"])
+               : t ? ["live", "fed"] : ["waiting", this._client ? "connecting" : "no data source"];
+    this._pill.className = `pill ${pill[0]}`;
+    this._pill.textContent = pill[1];
+    this._wrap.classList.toggle("stale", this._stale);
+    this._noteEl.textContent = this._note + (t && t.trunc ? (this._note ? " · " : "") + "trace truncated (too many sites)" : "");
+
+    const xs = m.crashStep();
+    this._crashEl.classList.toggle("on", !!m.crash);
+    this._crashEl.textContent = !m.crash ? ""
+      : `Run ${m.crash.run} threw` + (xs ? ` in step “${xs.p}” (${xs.f.replace(/\\/g, "/").split("/").pop()}:${xs.l})` : " before any step")
+        + " — reported with the next successful run.";
+  }
+
+  _build(groups) {
+    this._builtVersion = this._model.version;
+    this._btns.clear();
+    const doc = this.ownerDocument || document;
+    this._body.replaceChildren();
+    if (!groups.length) {
+      const e = doc.createElement("div");
+      e.className = "empty";
+      e.innerHTML = `No steps yet. They appear with the first <code>${esc(this.channel)}</code> trace from the
+        <code>${esc(this.sink)}</code> instance — the script needs <code>XI_STEP_RUN()</code> + <code>XI_STEP("…")</code> markers.`;
+      this._body.appendChild(e);
+      return;
+    }
+    for (const g of groups) {
+      const sec = doc.createElement("section");
+      if (g.group) { sec.className = "grp"; const h = doc.createElement("h4"); h.textContent = g.group; sec.appendChild(h); }
+      const grid = doc.createElement("div"); grid.className = "grid";
+      for (const n of g.nodes) {
+        const b = doc.createElement("button");
+        b.type = "button"; b.dataset.key = n.key;
+        b.innerHTML = `<span class="ic"></span><span class="nm"></span><span class="loc"></span>`;
+        b.querySelector(".nm").textContent = n.name;
+        b.querySelector(".loc").textContent = `${n.base}:${n.line}`;
+        grid.appendChild(b);
+        this._btns.set(n.key, b);
+      }
+      sec.appendChild(grid);
+      this._body.appendChild(sec);
+    }
+  }
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+if (!customElements.get("xi-step-map")) customElements.define("xi-step-map", XiStepMap);
+export { XiStepMap };
