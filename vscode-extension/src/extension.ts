@@ -836,226 +836,6 @@ export function activate(context: vscode.ExtensionContext) {
         }
         return out;
     }
-    // ---- Pipeline graph (stage 1: nodes from use() scan, click → webui) -----
-    // Collect the script's instance nodes in first-appearance order across the
-    // script + its inspect_* sibling files. STAGE 1 IS NODES ONLY — edges (data
-    // flow) need a runtime trace and aren't inferred statically (the script's
-    // wiring is imperative C++: data is pulled out of Records, computed on, and
-    // fed back in, so a byte-accurate dataflow can't be parsed out). Clicking a
-    // node opens that instance's webui — the primary goal here.
-    type PipelineNode = { kind: 'node'; name: string; plugin?: string; inputs: number; outputs: number; known: boolean };
-
-    // The script + its inspect_* sibling files (script first). Falls back to the
-    // active cpp editor when no project is open.
-    function gatherScriptFiles(): string[] {
-        const fsmod = require('fs') as typeof import('fs');
-        const files: string[] = [];
-        if (currentScriptPath) {
-            files.push(currentScriptPath);
-            const dir  = path.dirname(currentScriptPath);
-            const stem = path.basename(currentScriptPath, path.extname(currentScriptPath)).toLowerCase();
-            try {
-                for (const f of fsmod.readdirSync(dir).sort()) {
-                    const ext = path.extname(f).toLowerCase();
-                    if (!f.toLowerCase().startsWith(stem + '_') || !SCRIPT_SRC_EXTS.includes(ext)) continue;
-                    files.push(path.join(dir, f));
-                }
-            } catch {}
-        }
-        return files;
-    }
-    function gatherScriptTexts(): string[] {
-        const fsmod = require('fs') as typeof import('fs');
-        const texts: string[] = [];
-        for (const f of gatherScriptFiles()) {
-            try { texts.push(fsmod.readFileSync(f, 'utf8')); } catch {}
-        }
-        if (!texts.length) {
-            const ed = vscode.window.activeTextEditor;
-            if (ed?.document.languageId === 'cpp') texts.push(ed.document.getText());
-        }
-        return texts;
-    }
-    // Plugin nodes (use("…")) in SOURCE order. (The graph used to interleave
-    // "chips" parsed from the retired VAR/EMIT script macros between nodes;
-    // those macros are hard-deleted from the framework, so the chips could
-    // never surface again and the whole arm was removed.)
-    function extractPipelineNodes(): PipelineNode[] {
-        const useRe = new RegExp(USE_RE.source, 'g');                    // m[2] = instance name
-        const nodes: PipelineNode[] = [];
-        const seen = new Set<string>();
-        for (const text of gatherScriptTexts()) {
-            for (let m; (m = useRe.exec(text)); ) {
-                const name = m[2];
-                if (seen.has(name)) continue; seen.add(name);
-                const plugin = instanceMap.get(name);
-                const manifest = plugin ? pluginManifests.get(plugin) : undefined;
-                nodes.push({ kind: 'node', name, plugin,
-                    inputs:  Array.isArray(manifest?.inputs)  ? manifest.inputs.length  : 0,
-                    outputs: Array.isArray(manifest?.outputs) ? manifest.outputs.length : 0,
-                    known: !!plugin });
-            }
-        }
-        return nodes;
-    }
-
-    let pipelineGraphPanel: vscode.WebviewPanel | undefined;
-    type GraphEdge = { from: string; to: string; keys?: string[] };
-    function renderPipelineGraphHtml(items: PipelineNode[], edges: GraphEdge[] = []): string {
-        const esc = (s: string) => s.replace(/[&<>"]/g, c =>
-            ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
-        const cards = items.map(it => `
-      <div class="node ${it.known ? '' : 'unknown'}" data-name="${esc(it.name)}" data-plugin="${esc(it.plugin || '')}">
-        <div class="nm">${esc(it.name)}</div>
-        <div class="pl">${it.plugin ? esc(it.plugin) : '(not a known instance)'}</div>
-        ${it.known ? `<div class="io">${it.inputs} in · ${it.outputs} out</div>` : ''}
-      </div>`).join('\n');
-        const hasEdges = edges.length > 0;
-        return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
-      body { font-family: var(--vscode-font-family); color: var(--vscode-foreground);
-             background: var(--vscode-editor-background); padding: 16px; }
-      .hint { color: var(--vscode-descriptionForeground); font-size: 12px; margin-bottom: 16px; }
-      .col { display: flex; flex-direction: column; align-items: center; }
-      .node { min-width: 220px; border: 1px solid var(--vscode-widget-border, #8884);
-              border-radius: 8px; padding: 10px 16px; cursor: pointer; text-align: center;
-              background: var(--vscode-editorWidget-background); }
-      .node:hover { border-color: var(--vscode-focusBorder); }
-      .node.unknown { opacity: 0.6; border-style: dashed; }
-      .nm { font-weight: 600; }
-      .pl { color: var(--vscode-descriptionForeground); font-size: 12px; margin-top: 2px; }
-      .io { color: var(--vscode-descriptionForeground); font-size: 11px; margin-top: 4px; }
-      .col > * { margin: 4px 0; }
-      .empty { color: var(--vscode-descriptionForeground); }
-      .bar { margin-bottom: 12px; }
-      button { font: inherit; padding: 4px 10px; cursor: pointer;
-               background: var(--vscode-button-background); color: var(--vscode-button-foreground);
-               border: none; border-radius: 4px; }
-      #wrap { position: relative; }
-      #edges { position: absolute; inset: 0; pointer-events: none; z-index: 5; overflow: visible; }
-      .elabel { fill: var(--vscode-descriptionForeground); font-size: 10px; }
-      .eline { stroke: var(--vscode-charts-blue, #4daafc); stroke-width: 1.5; fill: none; }
-    </style></head><body>
-      <div class="hint">Plugin nodes (click → webui) in source order.
-        <br>${hasEdges
-          ? 'Arrows = observed image dataflow (last capture).'
-          : 'Click <b>Capture dataflow</b> to run once and overlay image-dataflow edges.'}</div>
-      <div class="bar"><button id="cap">⟳ Capture dataflow</button></div>
-      <div id="wrap">
-        <svg id="edges"></svg>
-        <div class="col">
-          ${items.length ? cards : '<div class="empty">No xi::use("…") instances found in the script.</div>'}
-        </div>
-      </div>
-      <script>
-        const vscode = acquireVsCodeApi();
-        const EDGES = ${JSON.stringify(edges)};
-        for (const el of document.querySelectorAll('.node')) {
-          el.addEventListener('click', () => vscode.postMessage({
-            type: 'openUI', name: el.dataset.name, plugin: el.dataset.plugin }));
-        }
-        document.getElementById('cap').addEventListener('click', () => {
-          document.getElementById('cap').textContent = '⟳ Capturing…';
-          vscode.postMessage({ type: 'capture' });
-        });
-        // Draw edges as SVG connectors between node centers (positions measured
-        // after layout, so it's robust to wrapping/spacing).
-        function draw() {
-          const svg = document.getElementById('edges');
-          const wrap = document.getElementById('wrap').getBoundingClientRect();
-          const at = (name) => {
-            const el = document.querySelector('.node[data-name="' + name + '"]');
-            if (!el) return null;
-            const r = el.getBoundingClientRect();
-            return { x: r.left - wrap.left + r.width / 2, top: r.top - wrap.top, bot: r.bottom - wrap.top };
-          };
-          let html = '';
-          for (const e of EDGES) {
-            const a = at(e.from), b = at(e.to); if (!a || !b) continue;
-            const y1 = a.bot, y2 = b.top, mx = (a.x + b.x) / 2, my = (y1 + y2) / 2;
-            html += '<path class="eline" marker-end="url(#arr)" d="M ' + a.x + ' ' + y1 +
-                    ' C ' + a.x + ' ' + my + ' ' + b.x + ' ' + my + ' ' + b.x + ' ' + y2 + '"/>';
-            const lbl = (e.keys || []).join(', ');
-            if (lbl) html += '<text class="elabel" x="' + (mx + 6) + '" y="' + my + '">' + lbl + '</text>';
-          }
-          svg.innerHTML = '<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">' +
-                          '<path d="M0,0 L6,3 L0,6 Z" fill="var(--vscode-charts-blue,#4daafc)"/></marker></defs>' + html;
-        }
-        draw(); window.addEventListener('resize', draw);
-      </script>
-    </body></html>`;
-    }
-
-    // Run one inspection with dataflow capture on, then return the reconstructed
-    // edges. OFF by default in the backend, so this enables → runs → snapshots →
-    // disables. framePath is optional (frame-driven projects need it; source /
-    // continuous projects don't).
-    // First image file under <project>/frames — a sample frame so the capture
-    // button works for frame-driven projects (the script reads the per-run
-    // xi::current_frame_path() set by cmd:run's frame_path arg) without the
-    // user wiring one up.
-    function firstProjectFrame(): string | undefined {
-        if (!currentProjectPath) return undefined;
-        try {
-            const fsmod = require('fs') as typeof import('fs');
-            const dir = path.join(currentProjectPath, 'frames');
-            const f = fsmod.readdirSync(dir).filter(x => /\.(png|jpe?g|bmp|tiff?)$/i.test(x)).sort()[0];
-            if (f) return path.join(dir, f).split('\\').join('/');
-        } catch { /* no frames dir */ }
-        return undefined;
-    }
-    async function captureGraphEdges(framePath?: string): Promise<{ ran: string[]; edges: GraphEdge[] }> {
-        await sendCmd('graph_capture', { enable: true });
-        try {
-            if (g_continuous) {
-                // Source / continuous-driven: frames are already flowing — just
-                // observe a window of live dispatches, don't issue our own run.
-                await new Promise(r => setTimeout(r, 900));
-            } else {
-                // Single-shot: run once. cmd:run returns immediately (ms:0) and
-                // inspects on a detached thread, so wait before snapshotting.
-                const fp = framePath || firstProjectFrame();
-                await sendCmd('run', fp ? { frame_path: fp } : undefined);
-                await new Promise(r => setTimeout(r, 700));
-            }
-            const snap = await sendCmd('graph_snapshot');
-            return { ran: snap?.data?.ran ?? [], edges: snap?.data?.edges ?? [] };
-        } finally {
-            await sendCmd('graph_capture', { enable: false });
-        }
-    }
-
-    // Capture a dataflow run and repaint the open graph panel with the edges
-    // (what the webview's "⟳ Capture dataflow" button does). Returns the edges.
-    async function captureAndRenderGraph(): Promise<GraphEdge[]> {
-        let edges: GraphEdge[] = [];
-        try { edges = (await captureGraphEdges()).edges; }
-        catch (e: any) { output.appendLine(`[graph] capture failed: ${e?.message || e}`); }
-        if (pipelineGraphPanel)
-            pipelineGraphPanel.webview.html = renderPipelineGraphHtml(extractPipelineNodes(), edges);
-        return edges;
-    }
-
-    context.subscriptions.push(
-        vscode.commands.registerCommand('xinsp2.openPipelineGraph', () => {
-            if (!pipelineGraphPanel) {
-                pipelineGraphPanel = vscode.window.createWebviewPanel(
-                    'xinsp2.pipelineGraph', 'Pipeline Graph',
-                    vscode.ViewColumn.Beside, { enableScripts: true });
-                pipelineGraphPanel.onDidDispose(() => { pipelineGraphPanel = undefined; });
-                pipelineGraphPanel.webview.onDidReceiveMessage(async (msg: any) => {
-                    if (msg?.type === 'openUI' && msg.name) {
-                        const plugin = msg.plugin || instanceMap.get(msg.name);
-                        vscode.commands.executeCommand('xinsp2.openInstanceUI', msg.name, plugin);
-                    } else if (msg?.type === 'capture') {
-                        await captureAndRenderGraph();
-                    }
-                });
-            }
-            pipelineGraphPanel.webview.html = renderPipelineGraphHtml(extractPipelineNodes());
-            pipelineGraphPanel.reveal(vscode.ViewColumn.Beside);
-        }),
-    );
-
     // ---- Step map ------------------------------------------------------------
     // Everything lives in stepMapHost.ts (+ the work packages' own files); this
     // file only forwards project / connection / compile / binary events to it.
@@ -1136,11 +916,13 @@ export function activate(context: vscode.ExtensionContext) {
         context.subscriptions.push({ dispose: () => clearInterval(feIv) });
     }
 
-    // CodeLens for instance/param declarations
+    // CodeLens for instance/param declarations, plus the registered sources
+    // (the step map's XI_STEP / xi::each run-summary lenses, stepMapDecorations.ts).
     const codeLensProvider = new InstanceCodeLensProvider();
     context.subscriptions.push(
+        codeLensProvider,
         vscode.languages.registerCodeLensProvider(
-            { language: 'cpp', scheme: 'file' },
+            [{ language: 'cpp', scheme: 'file' }, { language: 'c', scheme: 'file' }],
             codeLensProvider
         )
     );
@@ -2763,17 +2545,11 @@ export function activate(context: vscode.ExtensionContext) {
         // is this path the script or one of its #included project files (and not a
         // plugin source)? Path-based — does not stat the file.
         isProjectScriptFile: (p: string) => isProjectScriptFile(p),
-        // Pipeline graph (stage 1) node list — script instances in source order.
-        extractPipelineNodes: () => extractPipelineNodes(),
-        // Pipeline graph (stage 2) — run once with capture, return reconstructed edges.
-        captureGraphEdges: (framePath?: string) => captureGraphEdges(framePath),
-        captureAndRenderGraph: () => captureAndRenderGraph(),
-        firstProjectFrame: () => firstProjectFrame(),
         // Step map host state (scan, conn, latest trace, shared view).
         stepMapState: () => ({ conn: stepMap?.conn, scan: stepMap?.scan,
                                run: stepMap?.trace?.wire.run, view: stepMap?.view }),
-        renderPipelineGraphHtml: (items: PipelineNode[], edges?: GraphEdge[]) =>
-            renderPipelineGraphHtml(items, edges),
+        // The host itself (E2E only: inject fixture scans / traces, drive the view).
+        stepMapHost: () => stepMap,
         waitConnected: async (timeoutMs = 10000) => {
             const t0 = Date.now();
             while (!client?.connected && Date.now() - t0 < timeoutMs) {

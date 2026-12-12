@@ -103,8 +103,9 @@ test surface: [`../testing.md`](../testing.md).
 ## Decision log (locked-in)
 
 - **Everything over WS framing** (no BPG). Backend is a standalone exe (no N-API).
-- **No graph-authoring editor.** The script is the source of truth; a read-only
-  pipeline graph view exists for visualization only.
+- **No graph-authoring editor.** The script is the source of truth. (The
+  read-only Pipeline Graph view was removed with step-map P2c; the step map's
+  code map is read-only for structure, decision D6.)
 - **C++ via MSVC `cl.exe`**, versioned DLL naming for Windows lock survival. No
   Cling/ClangREPL.
 - **Stable C ABI; no C++ types cross the boundary.**

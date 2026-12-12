@@ -59,6 +59,7 @@ export class StepMapHost implements vscode.Disposable {
     private readonly _onReset = new vscode.EventEmitter<string>();
     private readonly _onView = new vscode.EventEmitter<{ view: StepView; from: 'panel' | 'editor' }>();
     private readonly _onSelectRequest = new vscode.EventEmitter<{ tpl: string | null; reveal: boolean; from: 'codelens' | 'cursor' }>();
+    private readonly _onRevealRequest = new vscode.EventEmitter<{ file: string; line: number; endLine: number; preserveFocus: boolean }>();
     /** New scan (after an edit, debounced 300 ms, or a save / project change). */
     readonly onDidScan = this._onScan.event;
     /** New live trace (every one; the panel coalesces to ≤ 10 Hz). */
@@ -70,6 +71,8 @@ export class StepMapHost implements vscode.Disposable {
     readonly onDidChangeView = this._onView.event;
     /** Editor side asks the panel to select a node (CodeLens click, cursor move). */
     readonly onDidRequestSelect = this._onSelectRequest.event;
+    /** Panel asks the editor side to reveal + decorate a range (`reveal` message; P2c handles it). */
+    readonly onDidRequestReveal = this._onRevealRequest.event;
 
     constructor(private readonly deps: StepMapHostDeps) {}
 
@@ -83,6 +86,8 @@ export class StepMapHost implements vscode.Disposable {
         this.viewers.add(viewer);
         await this.subscribe();
     }
+    /** Is this viewer (e.g. 'panel') currently holding the subscription? */
+    hasViewer(viewer: string): boolean { return this.viewers.has(viewer); }
     /** The viewer is gone; the subscription is released with the last one. */
     release(viewer: string): void {
         if (!this.viewers.delete(viewer) || this.viewers.size) return;
@@ -174,6 +179,10 @@ export class StepMapHost implements vscode.Disposable {
     requestSelect(tpl: string | null, reveal: boolean, from: 'codelens' | 'cursor'): void {
         this._onSelectRequest.fire({ tpl, reveal, from });
     }
+    /** Panel `reveal` message (contract §4): `file` is script-relative. */
+    requestReveal(file: string, line: number, endLine: number, preserveFocus: boolean): void {
+        this._onRevealRequest.fire({ file, line, endLine, preserveFocus });
+    }
 
     // ---- events forwarded by extension.ts -----------------------------------
     onProject(folder: string | undefined): void {
@@ -223,7 +232,7 @@ export class StepMapHost implements vscode.Disposable {
     dispose(): void {
         clearTimeout(this.scanTimer);
         for (const d of this.subs) d.dispose();
-        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest]) e.dispose();
+        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest]) e.dispose();
     }
 }
 
