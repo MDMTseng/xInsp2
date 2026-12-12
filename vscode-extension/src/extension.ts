@@ -1246,7 +1246,14 @@ export function activate(context: vscode.ExtensionContext) {
         // No unsubscribe on close: expose keeps ONE global subscription set
         // (no ref-count), so unsubscribing would cut every other client
         // (expose webUI, HMI). The trace is tiny; it stays subscribed.
-        panel.onDidDispose(() => { if (stepMapPanel === panel) stepMapPanel = undefined; });
+        // Traces are not tracked while no panel is open (onStepFrame / onStepLog
+        // return early), so forget the last one: a reopened panel must not draw a
+        // run from before it was closed as if it were the latest ("Live").
+        panel.onDidDispose(() => {
+            if (stepMapPanel !== panel) return;
+            stepMapPanel = undefined;
+            stepShown = undefined; stepLastCrash = undefined; stepCrashAt = undefined;
+        });
         panel.webview.onDidReceiveMessage(async (msg: any) => {
             if (msg?.type === 'reveal') await revealStep(Number(msg.i));
             else if (msg?.type === 'ready') { postStepStatus(); stepCursor = -1; updateStepCursor(); }

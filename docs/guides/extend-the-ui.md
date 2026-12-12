@@ -245,7 +245,8 @@ scan** with a **live `expose` channel**:
   - **Disconnect** keeps the last map, greys it out and labels it *stale*
     (`Run N (stale)`, pill *Disconnected — stale*). Everything is dropped on
     reconnect (incl. crash + respawn, where run ids restart lower), project
-    open / close / switch, and a successful recompile.
+    open / close / switch, a successful recompile, and closing the panel (no
+    traces are tracked while it is closed, so a reopened panel waits for a run).
   - **Reload**: a `WebviewPanelSerializer` (activation event
     `onWebviewPanel:xinsp2.stepMap`) restores the panel after a window reload. It
     rescans and resubscribes.
