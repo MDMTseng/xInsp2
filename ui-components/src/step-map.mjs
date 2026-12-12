@@ -14,6 +14,9 @@
 // node set here is every site SEEN in a trace since the last reset, plus any the
 // host seeds via `seed()`. A site absent from the latest trace is "none" (grey,
 // not run). A site that never ran in this session is unknown unless seeded.
+// `clearRuns()` drops what traces taught (sites + runs) but keeps the seeds — the
+// element calls it on a successful recompile and on a backend restart, so an
+// edited script's old line numbers never linger as phantom grey nodes.
 //
 import { decodeXEX1 } from "./xex1.mjs";
 
@@ -73,7 +76,14 @@ export function splitPath(p) {
 }
 
 export class StepModel {
-  constructor() { this.reset(); }
+  constructor() { this.seeds = []; this.reset(); }
+
+  /** Forget everything seen in traces; seeded sites stay (re-applied). */
+  clearRuns() {
+    this.reset();
+    const seeds = this.seeds; this.seeds = [];
+    this.seed(seeds);
+  }
 
   reset() {
     this.sites = new Map();   // key → { path, file, line, fileIdx }
@@ -95,7 +105,10 @@ export class StepModel {
 
   /** Seed known sites (e.g. a host-side static scan): [{p|path, f|file, l|line}]. */
   seed(markers) {
-    for (const m of markers || []) this._site(m.p ?? m.path, m.f ?? m.file, m.l ?? m.line);
+    for (const m of markers || []) {
+      this.seeds.push(m);
+      this._site(m.p ?? m.path, m.f ?? m.file, m.l ?? m.line);
+    }
   }
 
   /** Fold one trace in. Returns "crash" for a carried crashed-run trace, else "run". */

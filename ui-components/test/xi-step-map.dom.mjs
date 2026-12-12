@@ -232,3 +232,36 @@ test("dashboard tabs keep a split body's display:flex on the active tab (steps c
   assert.equal(steps.parentElement.style.display, "flex", "was reset to '' (block) → the 2nd row collapsed off-screen");
   d.destroy();
 });
+
+test("stale sites: a successful recompile drops trace-learned sites (seeds stay); a backend restart (lower run id after reconnect) starts over", async () => {
+  const el = mount();
+  const c = new FakeClient(true);
+  let onEv = null, offs = 0;
+  c.onEvent = (cb) => { onEv = cb; return () => { offs++; onEv = null; }; };
+  el.client = c;
+  el.markers = [{ p: "seeded", f: F, l: 2 }];
+  el.feedTrace(trace(10, [st("a", 5), st("b", 9)]));
+  await settle();
+  assert.deepEqual(btns(el).map((b) => b.querySelector(".nm").textContent), ["seeded", "a", "b"]);
+
+  // The script is edited: "b" moved to line 12. Without the reset the old line-9
+  // site would linger forever as a phantom grey "b".
+  onEv({ type: "event", name: "compile_finished", data: { ok: true } });
+  el.feedTrace(trace(11, [st("a", 5), st("b", 12)]));
+  await settle();
+  assert.deepEqual(view(el), ["seeded:none:–", "a:ok:✓", "b:ok:✓"]);
+  onEv({ type: "event", name: "compile_finished", data: { ok: false } });   // failed compile: old DLL keeps running
+  await settle();
+  assert.equal(btns(el).length, 3);
+
+  // Disconnect, the backend restarts with another script: run ids restart lower.
+  c.ws.readyState = 3; c.emit("close", { busy: false, code: 1006, reason: "" });
+  c.ws.readyState = 1; c.emit("open", {});
+  el.feedTrace(trace(1, [st("other", 7)]));
+  await settle();
+  assert.equal(el.state, "live");
+  assert.deepEqual(view(el), ["seeded:none:–", "other:ok:✓"]);
+
+  el.remove();
+  assert.equal(offs, 1, "the event listener is dropped with the element");
+});

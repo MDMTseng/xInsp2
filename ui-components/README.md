@@ -210,6 +210,10 @@ map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, 
   trace since `reset()`, plus any seeded with `map.markers = [{p, f, l}]`. A step
   that never ran in this session is not shown unless seeded. Order is code order
   (file first seen, then line). A path `a/b` is shown as `b` under heading `a`.
+  Sites learned from traces are dropped (seeds stay) on a successful
+  `compile_finished` event and when the first trace after a reconnect has a
+  lower run id (the backend restarted), so an edited script's old line numbers
+  never linger as phantom grey nodes.
 - **States.** `state` is `empty` (no trace yet; the element says what the script
   needs), `live`, or `stale`: after a `close` the last map stays, dimmed and
   dashed, until a trace arrives on the new connection. A carried crashed-run

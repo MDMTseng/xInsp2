@@ -23,7 +23,7 @@
 // Attributes: sink (expose instance, default "expose"), channel (default "xi.steps").
 // Properties: client (set), markers (set: seed sites [{p,f,l}] so never-run steps
 //   show grey), nodes / run / state (read).
-// Methods: feedFrame(bytes) → bool, feedTrace(trace), reset().
+// Methods: feedFrame(bytes) → bool, feedTrace(trace), reset() (also drops seeds).
 // Event: `xi-step-select` {path, file, line} on node click (bubbles, composed).
 //   A web page has no editor; the host decides what a click means.
 //
@@ -125,6 +125,12 @@ class XiStepMap extends HTMLElement {
       c.onOpen(() => { this._conn = "open"; this._subscribe(); this._schedule(); }),
       c.onClose(() => { this._conn = "closed"; if (this._model.last) this._stale = true; this._schedule(); }),
     );
+    // A recompiled script has new line numbers: what earlier traces taught is
+    // obsolete (the VS Code panel resets on the same event).
+    if (typeof c.onEvent === "function")
+      this._offs.push(c.onEvent((m) => {
+        if (m && m.name === "compile_finished" && m.data && m.data.ok !== false) { this._model.clearRuns(); this._stale = false; this._schedule(); }
+      }));
     if (c.ws && c.ws.readyState === 1) { this._conn = "open"; this._subscribe(); }
     this._schedule();
   }
@@ -134,8 +140,10 @@ class XiStepMap extends HTMLElement {
     if (!c) return;
     try {
       const r = await c.exchange(this.sink, { command: "subscribe", channels: [this.channel] });
+      if (c !== this._client) return;              // client swapped while awaiting
       this._note = r && r.ok === false ? `subscribe refused by “${this.sink}”` : "";
     } catch (e) {
+      if (c !== this._client) return;
       this._note = `no “${this.sink}” instance answered (${(e && e.message) || e}) — add an expose instance named “${this.sink}”`;
     }
     this._schedule();
@@ -152,6 +160,9 @@ class XiStepMap extends HTMLElement {
 
   feedTrace(trace) {
     if (!trace || !Array.isArray(trace.steps)) return;
+    // First trace after a reconnect with a LOWER run id: the backend restarted
+    // (run ids restart per process) — possibly with another script. Start over.
+    if (this._stale && this._model.last && Number(trace.run) < Number(this._model.last.run)) this._model.clearRuns();
     // A carried crash trace is delivered just before the next run's own trace, so
     // it does not end staleness on its own — the fresh run trace does.
     if (this._model.apply(trace) === "run") this._stale = false;
