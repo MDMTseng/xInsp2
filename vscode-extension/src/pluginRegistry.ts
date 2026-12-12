@@ -1,7 +1,8 @@
+import { contributionListing, type PluginDeclarations } from './contributions';
 import * as path from 'path';
 
 // One discovered plugin as the backend reports it.
-export interface PluginInfo {
+export interface PluginInfo extends PluginDeclarations {
     name: string;
     description: string;
     folder: string;
@@ -25,7 +26,10 @@ export interface PluginInfo {
 // Kept as the one home for: the discovered plugin list, per-plugin instance use
 // counts, and which scan folders the user may remove.
 export class PluginRegistry {
+    constructor(private readonly log?: (message: string) => void) {}
+
     private plugins: PluginInfo[] = [];
+    private lastListing = new Map<string, string>();
     private instanceUseCounts = new Map<string, number>();
     // Folders the extension added (user-editable). The built-in plugins dir is NOT in here.
     private removableFolders: Set<string> = new Set();
@@ -45,6 +49,17 @@ export class PluginRegistry {
     uses(name: string): number { return this.instanceUseCounts.get(name) || 0; }
 
     update(plugins: PluginInfo[], instanceUseCounts?: Map<string, number>) {
+        const listing = new Map<string, string>();
+        for (const plugin of plugins) {
+            if (!plugin.contributes) continue;
+            const items = contributionListing(plugin.contributes).join(', ');
+            if (!items) continue;
+            listing.set(plugin.name, items);
+            if (items !== this.lastListing.get(plugin.name)) {
+                this.log?.('[' + plugin.name + '] contributions: ' + items);
+            }
+        }
+        this.lastListing = listing;
         this.plugins = plugins.slice();
         if (instanceUseCounts) this.instanceUseCounts = instanceUseCounts;
     }

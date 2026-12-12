@@ -39,6 +39,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 ## How it works inside (`internals/`) — SHIPPED design-of-record
 | File | Subsystem |
 |---|---|
+| [`internals/contribution-points.md`](./internals/contribution-points.md) | Plugin UI declarations, instance panels and built-in renderers. |
 | [`internals/data-layer.md`](./internals/data-layer.md) | The sealed keyed-buffer Pack as the data layer (ABI v12): memory == wire == disk, cross-ABI refcount; what THE CUT removed (Record / yyjson doc / γ-4). |
 | [`internals/pack-plane.md`](./internals/pack-plane.md) | The v3 Pack data currency: container memory model, seal/registry/owner sweep, `$fault`/provenance contract, dual-carry dispatch, ingress, XEX1-v3. |
 | [`internals/dispatch.md`](./internals/dispatch.md) | How an emit becomes a run: the pack dispatch funnel (`emit_pack` → one `TriggerEvent` → `current_trigger()`), dispatch groups, ordered output (`result_order` + staged sinks). |

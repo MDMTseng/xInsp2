@@ -399,6 +399,7 @@ inline std::string PluginManager::to_json() {
         // Optional `manifest` block from plugin.json — passed through
         // verbatim. Clients (AI agents, doc tools) parse the body
         // themselves; the backend doesn't validate or reshape it.
+        out += v.declarations.json_fields;
         if (!v.manifest_json.empty()) {
             out += ",\"manifest\":" + v.manifest_json;
         }

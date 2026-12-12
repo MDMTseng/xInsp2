@@ -88,6 +88,15 @@ static void test_parse_manifest_reentrant() {
         CHECK(pi.reentrant == false);   // the #22 fix
     }
 
+    write(R"({"name":"demo","contributes":{"cards":[{"source":{"key":"a","extra":[1,true]}}]},"provides":[],"requires":["xi.ui.egress@1",{"iface":"xi.pack","min":1}]})");
+    {
+        auto pi = xi::parse_manifest((dir / "plugin.json").string(), dir.string());
+        CHECK(pi.declarations.json_fields == R"(,"contributes":{"cards":[{"source":{"key":"a","extra":[1,true]}}]},"provides":[],"requires":["xi.ui.egress@1",{"iface":"xi.pack","min":1}])");
+        CHECK(pi.declarations.required_caps == std::vector<std::string>{"xi.ui.egress@1"});
+        CHECK(pi.required_ifaces.size() == 1);
+        CHECK(xi::parse_declarations("{}").json_fields.empty());
+    }
+
     // Genuine top-level reentrant — enabled.
     write("{ \"name\": \"deburr\", \"reentrant\": true }");
     {

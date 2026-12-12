@@ -664,7 +664,9 @@ script lacks them and the host degrades as noted (canonical list:
 | `lib` | `true` marks a **capability provider** with no data plane (§6.2) — nothing routes to it; consumers reach it by capability name. |
 | `autoload` | Lib-provider *eligibility* for one machine-level instance at service boot; takes effect only when the deployment opts in (`--autoload-lib` / `XINSP2_AUTOLOAD_LIB`). A project-declared instance displaces it. See `toolbox/imgcodec/plugin.json`. |
 | `on_fault` | Per-plugin post-fault default: `reuse` (default) / `reinit` / `refuse`; an `instance.json` `on_fault` overrides it per instance. See `guides/write-a-plugin.md` → "After a caught crash". |
-| `requires` / `optional` | Capability handshake: arrays of `{"iface": "<id>", "min": N}`. A `requires` entry the host's `get_interface` can't satisfy refuses the load with a reason; `optional` never gates (null-check at runtime). (`xi_cabi_adapter.hpp`, `plugin_caps_compatible`.) |
+| `contributes` | Optional UI declarations. See section 7.1. |
+| `provides` / `requires` strings | Advertised and requested capabilities. Missing strings only warn at load time. |
+| `requires` / `optional` objects | Host interface handshake using `{"iface": "<id>", "min": N}`. A `requires` entry the host's `get_interface` can't satisfy refuses the load with a reason; `optional` never gates (null-check at runtime). (`xi_cabi_adapter.hpp`, `plugin_caps_compatible`.) |
 | `manifest` (object) | Machine-readable tunables + IO surface (`params`/`inputs`/`outputs`/`exchange`), passed through verbatim for tooling/agents. |
 
 > **Flags are top-level only, and re-read on every reload.** `reentrant`/
@@ -683,6 +685,56 @@ script lacks them and the host degrades as noted (canonical list:
 `out_of_range` / `not_in_enum`). Warnings-only — the bad value still flows to
 `set_def` (which defaults it); a typo never blocks project load. Plugins without
 `manifest.params` skip validation.
+
+### 7.1 Contribution points and capability declarations
+
+These optional top-level fields are covered by the [SDK schema](../../sdk/plugin.schema.json).
+The schema checks this subset of `plugin.json` for authoring tools. The backend
+forwards the JSON values without interpreting renderer parameters.
+
+```json
+{
+  "name": "inspection",
+  "has_ui": true,
+  "contributes": {
+    "panel": { "entry": "ui/settings.html", "title": "Inspection settings" },
+    "cards": [
+      { "id": "score", "title": "Score", "kind": "value",
+        "source": { "key": "score" }, "contract": "xi.report/1" },
+      { "id": "live", "title": "Preview", "kind": "image",
+        "source": { "channel": "preview" } }
+    ],
+    "layers": [{ "id": "boxes", "title": "Defects", "contract": "xi.overlay/1" }],
+    "assistants": [{ "id": "teach", "title": "Teach", "kind": "guide" }],
+    "tools": [{ "id": "measure", "title": "Measure" }]
+  },
+  "provides": ["inspection.score@1"],
+  "requires": ["xi.ui.egress@1", { "iface": "xi.pack", "min": 1 }]
+}
+```
+
+Each contribution point is optional. `panel.entry` is an HTML path relative
+to the directory containing `plugin.json`. A declared panel works on its own.
+Keep `has_ui: true` for legacy clients, which open `ui/index.html`. That is
+also the fallback when no panel is declared and `has_ui` is true. Without
+`panel.title`, the tab shows the instance and plugin names.
+
+The other points take arrays of objects with string `id` and `title`.
+Cards require a built-in `kind` (`value`, `image` or `table`) and a `source`
+with a string `key` or `channel` plus any renderer parameters. Their optional
+`contract` is `xi.report/1`. Layers require `contract: "xi.overlay/1"`.
+Assistants require a string `kind`. Tools need only the common fields.
+See [Contribution points](../internals/contribution-points.md) for rollout.
+
+`provides` and string entries in `requires` use `name@version`. On successful
+DLL load or reload the manager checks exact declarations on loaded plugins
+(including the plugin being loaded), host interfaces at the requested numeric
+version, and live capability registrations. The registry exposes names only,
+so a live registration satisfies the name without verifying payload versions.
+A missing capability logs a warning. Providers loaded later can satisfy it.
+Declarations neither register handlers nor cause providers to load. Existing
+`{ "iface": "...", "min": 1 }` entries in the same `requires` array retain
+their mandatory host interface checks.
 
 ---
 

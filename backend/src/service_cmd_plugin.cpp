@@ -71,6 +71,7 @@ void cmd_list_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // see docs/reference/c-abi.md). AI agents and doc
             // tools read this to discover params / inputs / outputs /
             // exchange surface without grepping plugin source.
+            out += p.declarations.json_fields;
             if (!p.manifest_json.empty()) {
                 out += ",\"manifest\":" + p.manifest_json;
             }
@@ -278,9 +279,11 @@ void cmd_get_plugin_ui_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         auto plugin = xp::get_string_field(parsed->args_json, "plugin");
         if (!plugin) { send_rsp_err(srv, id, "missing plugin"); return; }
         auto* pi = g_eng.plugin_mgr().find_plugin(*plugin);
-        if (pi && pi->has_ui) {
+        if (pi && (pi->has_ui || pi->declarations.has_contributes)) {
             std::string data = "{\"ui_path\":";
             xp::json_escape_into(data, pi->ui_path);
+            data += pi->declarations.json_fields;
+            if (!pi->has_ui) data += ",\"has_ui\":false";
             data += "}";
             send_rsp_ok(srv, id, data);
         } else {

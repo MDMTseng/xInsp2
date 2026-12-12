@@ -37,6 +37,8 @@
 #include "xi_quiesce_token.hpp" // QuiesceToken — proof-of-quiesce capability for destructive methods
 #include <cctype>
 #include <cassert>            // door_matches_fields freeze-guard (default_host_api)
+#include <algorithm>
+#include <charconv>
 #include "xi_pm_parse.hpp"     // parse_manifest / extract_string / detail_find_key
 #include "xi_plugin_export.hpp" // export_project_plugin_impl (deploy packaging, extracted leaf)
 #include "xi_cmake_build.hpp"  // xi::cmake_build:: host-side cmake invocation (extracted leaf)
@@ -312,10 +314,37 @@ private:
     static void precertify_folder_(const std::string& folder, const PluginInfo& info,
                                    const std::string& certify_exe);
 
+    // CapRegistry is name-only. Never call a provider to probe its versions.
+    bool cap_available_(const PluginInfo& pi, const std::string& cap) const {
+        auto declares = [&](const PluginInfo& provider) {
+            const auto& names = provider.declarations.provided_caps;
+            return std::find(names.begin(), names.end(), cap) != names.end();
+        };
+        if (declares(pi)) return true;
+        for (const auto& [name, provider] : plugins_) {
+            if (provider.handle && declares(provider)) return true;
+        }
+        const auto at = cap.rfind('@');
+        if (at == std::string::npos) return false;
+        auto id = cap.substr(0, at);
+        if (CapRegistry::instance().lookup(id.c_str(), nullptr)) return true;
+        uint32_t version = 0;
+        const auto end = cap.data() + cap.size();
+        auto parsed = std::from_chars(cap.data() + at + 1, end, version);
+        auto& host = default_host_api();
+        return parsed.ec == std::errc{} && parsed.ptr == end && host.get_interface &&
+               host.get_interface(id.c_str(), version);
+    }
+
     // Record the on-disk write-time of the DLL we just loaded, so
     // reload_changed_plugins() can later tell whether a rebuild produced a new
     // DLL (and only hot-swap the ones that actually moved).
-    static void stamp_loaded_dll_(PluginInfo& pi, const std::string& dll_path) {
+    void finish_plugin_load_(PluginInfo& pi, const std::string& dll_path) {
+        for (const auto& cap : pi.declarations.required_caps) {
+            if (!cap_available_(pi, cap))
+                std::fprintf(stderr, "[xinsp2] WARNING: plugin '%s' requires missing capability '%s'\n",
+                             pi.name.c_str(), cap.c_str());
+        }
         std::error_code ec;
         auto wt = std::filesystem::last_write_time(dll_path, ec);
         pi.loaded_dll_mtime = ec ? 0 : (uint64_t)wt.time_since_epoch().count();
@@ -347,6 +376,7 @@ private:
                                              OnFault::Reuse);
         // Refresh the LV2-style capability handshake too, so a rebuilt plugin that
         // newly declares (or drops) a required interface is re-gated on reload.
+        pi.declarations = parse_declarations(mc);
         pi.required_ifaces = parse_iface_reqs(mc, "requires");
         pi.optional_ifaces = parse_iface_reqs(mc, "optional");
     }
@@ -359,6 +389,7 @@ private:
         std::ifstream mf(mpath.string());
         std::stringstream ms; ms << mf.rdbuf();
         apply_manifest_flags_from_content_(pi, ms.str());
+        if (pi.declarations.has_contributes) pi.ui_path = (mpath.parent_path() / "ui").string();
     }
 
     // The one DLL-load primitive every load site routes through, so a plugin

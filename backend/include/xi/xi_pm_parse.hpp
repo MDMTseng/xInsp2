@@ -147,6 +147,36 @@ inline std::vector<std::string> parse_pluginlets(const std::string& json) {
     return out;
 }
 
+// Preserve complete values, including unknown renderer parameters and legacy
+// interface objects in requires. Only string entries feed load diagnostics.
+inline PluginInfo::Declarations parse_declarations(const std::string& json) {
+    PluginInfo::Declarations result;
+    auto* doc = yyjson_read(json.data(), json.size(), 0);
+    if (!doc) return result;
+    auto* root = yyjson_doc_get_root(doc);
+    auto capture = [&](const char* key, std::vector<std::string>* caps) {
+        auto* value = yyjson_obj_get(root, key);
+        if (!value) return false;
+        if (char* raw = yyjson_val_write(value, 0, nullptr)) {
+            result.json_fields += std::string(",\"") + key + "\":" + raw;
+            std::free(raw);
+        }
+        if (caps && yyjson_is_arr(value)) {
+            size_t i, n;
+            yyjson_val* item;
+            yyjson_arr_foreach(value, i, n, item) {
+                if (yyjson_is_str(item)) caps->emplace_back(yyjson_get_str(item));
+            }
+        }
+        return true;
+    };
+    result.has_contributes = capture("contributes", nullptr);
+    capture("provides", &result.provided_caps);
+    capture("requires", &result.required_caps);
+    yyjson_doc_free(doc);
+    return result;
+}
+
 inline std::vector<IfaceReq> parse_iface_reqs(const std::string& json,
                                               const char* key) {
     std::vector<IfaceReq> out;
@@ -304,7 +334,8 @@ inline PluginInfo parse_manifest(const std::string& path, const std::string& fol
     // each plet's half (the runtime consumer of the one declaration).
     pi.pluginlets = parse_pluginlets(content);
     pi.folder_path = folder;
-    if (pi.has_ui) {
+    pi.declarations = parse_declarations(content);
+    if (pi.has_ui || pi.declarations.has_contributes) {
         pi.ui_path = (std::filesystem::path(folder) / "ui").string();
     }
     // Optional manifest block — preserved verbatim. Empty if absent.
