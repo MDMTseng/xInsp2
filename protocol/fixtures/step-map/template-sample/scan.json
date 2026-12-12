@@ -70,9 +70,7 @@
       "scope": null,
       "line": 41,
       "endLine": 42,
-      "uses": [
-        "comm"
-      ],
+      "uses": ["comm"],
       "branch": false
     }
   ],

@@ -365,9 +365,11 @@ per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 > `EXPERIMENTAL` banner. This section describes the phase-1 header as built.
 > Coming: `XI_TRACE_RUN(opts)` (with `XI_STEP_RUN` kept as an alias for one
 > release), `xi::each` scopes, `xi::check`/`xi::show`, a per-execution trace with
-> timing, and a worst-wins auto verdict. Design:
-> [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md); frozen trace
-> v1: [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md).
+> timing (`xi.trace/1`, replacing the `v:1` trace below), and an auto verdict that
+> writes only when the script wrote none. The VS Code panel described below was
+> removed; its replacement is being built. Design:
+> [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md); frozen
+> interfaces: [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md).
 
 Mark regions of the script as named **steps**; the VS Code **Step Map** panel
 (`xInsp2: Open Step Map`) shows one node per marker and colours it from the last

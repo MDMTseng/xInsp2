@@ -1,0 +1,12 @@
+{
+  "name": "trunc",
+  "about": "The sample with an 8-entry step arena: entries 0..7 plus the key entries (the step of the first failing check / the verdict). iters[] and the verdict are complete.",
+  "source": "../template-sample/scenario.cpp",
+  "compile": false,
+  "scan": "../template-sample/scan.json",
+  "trace": "trace.json",
+  "expect": {
+    "notRun": "suppressed (trunc)",
+    "verdictPath": "slot[1]/part[1]/判定零件"
+  }
+}

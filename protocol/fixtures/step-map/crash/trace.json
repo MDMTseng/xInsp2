@@ -1,0 +1,21 @@
+{
+  "schema": "xi.trace/1",
+  "level": "full",
+  "run": 0,
+  "run_uid": "",
+  "ts": 0,
+  "ref": null,
+  "phash": "",
+  "file": 0,
+  "files": ["inspect.cpp"],
+  "scopes": [["slot",-1],["part",0]],
+  "sites": [[0,10,"取像",-1],[0,20,"定位口袋",0],[0,24,"找零件",0],[0,29,"量測",1]],
+  "csites": [],
+  "iters": [[0,[0],"A1",3],[1,[0,0],null,3]],
+  "steps": [[0,[],1,0,0,0],[1,[0],1,0,0,0],[2,[0],1,0,0,0],[3,[0,0],1,0,0,3]],
+  "checks": [],
+  "vals": [[0,"exposure_us",1200],[1,"score",0.94],[2,"n",2]],
+  "shows": [[0,"img","image",1280,960]],
+  "verdict": null,
+  "crashed": 1
+}

@@ -1,0 +1,11 @@
+{
+  "name": "crash",
+  "about": "An exception leaves slot[0]/part[0]/量測: s=error, crashed=1, verdict null, iterations slot[0] and part[0] = error; published via publish_diag.",
+  "source": "../template-sample/scenario.cpp",
+  "compile": false,
+  "scan": "../template-sample/scan.json",
+  "trace": "trace.json",
+  "expect": {
+    "notRun": "suppressed (crashed: nodes after the throw are unknown, not not-run)"
+  }
+}

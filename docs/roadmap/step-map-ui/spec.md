@@ -158,19 +158,23 @@ string literals `R"(...)"`; digit separators `1'000`; markers produced by other 
 Trace schema v1 from the design doc ([Trace schema](../step-map-and-hmi.md#trace-schema)).
 The panel uses:
 
-| Field | Use |
-|---|---|
-| `steps[] {p, f, l, t0, dt, s}` | the sequence (one entry per execution), status, timing; `f`/`l` for the stale check and multi-file mapping |
-| (not-run) | not in the trace: scan steps with no instance → dimmed nodes, route stubs |
-| `checks[] {p, n, v, op, lim, ok, code}` | node rows, details, iteration verdicts |
-| `vals[] {p, k, v}` | node rows, details |
-| `shows[] {p, k, t, w, h}` | which concrete paths have images (viewer subscriptions) |
-| `params[] {id, p, v}` | details: parameters read by this step template |
-| `verdict {code, msg, src}` | toolbar; initial focus (§5.3); `null` on a crashed run |
-| `trunc`, `crashed` | toolbar warning; crash banner |
+The wire format is `xi.trace/1` (compact tables + index-encoded entries); the
+panel decodes it with `ui-components/src/step-trace.mjs` and uses the decoded
+fields:
 
-Proposed optional addition for parallel scopes: `w` (worker lane, integer) on each
-`steps[]` entry written inside `xi::each_parallel` (§8.7).
+| Decoded field | Use |
+|---|---|
+| `steps[] {path, tpl, siteKey, f, l, chain, k, t0, dt, s}` | the sequence (one entry per execution), status, timing; **`siteKey` joins to the scan** (decision D1), `l` for the stale check |
+| (not-run) | not in the trace: scan sites with no entry → dimmed nodes, route stubs; suppressed (unknown / stale) when `trunc`, `crashed` or the scan is stale |
+| `checks[] {path, step, name, v, op, lim, ok, code}` | node rows, details |
+| `iters[] {tpl, prefix, label, s}` | frame chips, grids and time-bar groups (iteration verdicts, labels) |
+| `vals[] {path, k, v}` | node rows, details |
+| `shows[] {path, k, t, w, h}` | which concrete paths have images (viewer subscriptions) |
+| `verdict {code, msg, src, step, check, path}` | toolbar; initial focus and selection (§5.3, `verdict.path`); `null` on a crashed run |
+| `trunc`, `crashed`, `runUid`, `ts`, `ref` | toolbar warning; crash banner; run label; re-run |
+
+There is no `params[]` in v1 (decision D2); the details panel shows no params.
+Parallel lanes (`w`) are deferred (D10).
 
 ### 2.4 Layout (sidecar → panel)
 
@@ -285,8 +289,8 @@ template in the chosen iteration if it exists, else to the iteration's first ent
 
 ### 5.3 Initial state
 
-On the first trace: focus = the chain of the verdict's failing check (first failing
-check in execution order); selection = that check's step. On OK runs: focus = all
+On the first trace: focus = the chain of `verdict.step` (the failing check's step,
+or the step open when the script wrote its NG); selection = that step. On OK runs: focus = all
 zeros, no selection. A new live trace keeps the current focus and selection
 (reconciled), so the view does not jump while the line runs.
 
@@ -302,7 +306,7 @@ editor cursor), or by the replay position. Shown on the node (accent), in the ed
 |---|---|---|
 | click node | reveal and highlight the step range in the editor; do not move the cursor or take focus | `editor.revealRange(range, InCenterIfOutsideViewport)` + a decoration |
 | details `在編輯器開啟` | as above, plus put the cursor on the marker line and focus the editor | `window.showTextDocument(doc, {selection, preserveFocus: false})` |
-| editor cursor moves | select the step whose range holds the line (debounced 100 ms); a line outside every step range clears nothing | `onDidChangeTextEditorSelection` → `cursor` message |
+| editor cursor moves | select the step whose range holds the line (debounced 100 ms); a line outside every step range clears nothing | `onDidChangeTextEditorSelection` → the host maps line → site → `select` message |
 | CodeLens above a marker | select that node, scroll the map to it | `InstanceCodeLensProvider` (extend) |
 | CodeLens above `xi::each` | `↻ part ×2（slot[1] 之下）· NG：1`. Click → frame into view | same |
 | replay position | amber range decoration + gutter mark; editor scrolls only if the range is outside the viewport | decoration type `cur` |
@@ -500,9 +504,11 @@ not know are listed in the warning and skipped on the map, but kept in the time 
 
 ## 11. Webview message protocol
 
-The tables below are the template's subset. The implemented protocol, with the
-additions `select`, `conn`, `reset` (host → panel) and `view` (panel → host), is
-[contract §4](./contract.md#4-webview-message-protocol).
+The tables below are the template's original subset, kept for reference. The
+**frozen** protocol (decision D8) is [contract §4](./contract.md#4-webview--host-protocol):
+the host maps cursor moves to `select` (no `cursor` message), adds `conn` and
+`reset`, and the panel reports `focus`, `select` and `playhead` back so CodeLens
+and decorations follow it. All extension traffic goes through `stepMapHost.ts`.
 
 Host → panel:
 
@@ -599,6 +605,7 @@ Navigation
 
 - [ ] Node click reveals the range without stealing editor focus.
 - [ ] Moving the editor cursor selects the owning node.
+- [ ] A marker in a helper / `#include`d header joins by site and is never shown as not run when it ran.
 
 Route
 
@@ -610,6 +617,14 @@ Replay
 - [ ] Future nodes dim; values shown as of the position.
 - [ ] Group zoom works and resets when the playhead leaves it.
 - [ ] Chip clicks during replay move the playhead to the same step in that iteration.
+
+Added by the plan review (D11)
+
+- [ ] Light, dark and high-contrast themes: per-theme status tokens, text contrast ≥ 4.5:1; status never colour only.
+- [ ] Fit-to-view and zoom; iteration grids capped with "+N more"; the time bar is virtualized or clamped (no page overflow).
+- [ ] Auto layout fans `if`/`else`/`switch` branches out side by side.
+- [ ] Keyboard: arrows = replay navigation, Alt+arrows = move node, Tab reaches every node.
+- [ ] 50+ steps × 30 slots stays usable; helper-function markers; stale scan; an aborted (crashed) run; parallel `<async>` entries.
 
 Layout
 

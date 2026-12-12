@@ -1,221 +1,278 @@
 # Step map — work-package contract
 
 > **Status: frozen for P0 → P3 on `feat/step-map` (2026-12-12).** This page is
-> what the parallel work packages code against. The types are also in code:
-> [`vscode-extension/src/stepMapContract.ts`](../../../vscode-extension/src/stepMapContract.ts)
-> (types only). Golden data: [`fixtures/`](./fixtures/). To change anything here,
-> ask the lead; the change lands in this page, the `.ts` file and the fixtures in
-> one commit, before the code that depends on it.
-
-Background: [`../step-map-and-hmi.md`](../step-map-and-hmi.md) (design,
-[decisions of 2026-12-12](../step-map-and-hmi.md#decisions-2026-12-12)),
-[`spec.md`](./spec.md) (panel UI), [`template.html`](./template.html) (reference
-implementation).
+> what the parallel work packages code against. It implements the lead's plan
+> decisions D1–D12 (after the six-lens review) on top of the
+> [2026-12-12 decisions](../step-map-and-hmi.md#decisions-2026-12-12).
+>
+> - Types in code: [`vscode-extension/src/stepMapContract.ts`](../../../vscode-extension/src/stepMapContract.ts)
+>   (types only).
+> - Executable reference of the trace format: [`ui-components/src/step-trace.mjs`](../../../ui-components/src/step-trace.mjs)
+>   (decoder, `normalizeTrace`, `escapeName`).
+> - Shared fixtures, used by both the C++ ctest and the node tests:
+>   [`protocol/fixtures/step-map/`](../../../protocol/fixtures/step-map/).
+>
+> To change anything here, ask the lead. The change lands in this page, the `.ts`
+> file, the decoder and the fixtures in one commit, before the code that depends
+> on it.
 
 ## Contents
 
-1. [Conventions](#1-conventions)
-2. [Trace v1](#2-trace-v1)
+1. [Identity and path grammar](#1-identity-and-path-grammar)
+2. [Trace `xi.trace/1`](#2-trace-xitrace1)
 3. [Static scan output](#3-static-scan-output)
-4. [Webview message protocol](#4-webview-message-protocol)
+4. [Webview ↔ host protocol](#4-webview--host-protocol)
 5. [Layout file](#5-layout-file)
 6. [Work packages and file ownership](#6-work-packages-and-file-ownership)
-7. [Fixtures](#7-fixtures)
+7. [Shared fixtures](#7-shared-fixtures)
 
-## 1. Conventions
+## 1. Identity and path grammar
+
+**The site is the identity (D1).** A step is the marker *site*: its file and
+line. The trace and the scan are joined by `siteKey = "<file>:<line>"`, never by
+path. A path is a display and binding name. This keeps a marker in a helper or an
+`#include`d header joined correctly, and compares route-edge direction only
+within one file.
 
 | Term | Form | Example |
 |---|---|---|
-| concrete path (`p`, `path`) | scope chain with indices + step name | `slot[1]/part[0]/量測` |
-| template path (`tpl`) | scope names + step name; the layout key | `slot/part/量測` |
 | file | relative to the script folder, `/` separators, never absolute; a file outside the script folder is its basename | `inspect.cpp`, `inc/steps.hpp` |
 | line | 1-based; ranges inclusive | |
-| time | integer µs | |
+| time | integer µs (`t0`, `dt`); wall clock `ts` in ms since the Unix epoch | |
+| concrete step path | `scope[i]/…/name[#n][~k]` | `slot[1]/part[0]/量測` |
+| template path (`tpl`) | `scope/…/name[#n]`; the layout key and the panel's node id | `slot/part/量測` |
+| check path | `<step path>:<check name>` | `slot[1]/part[1]/判定零件:寬度` |
+| binding pattern | `[*]` for any iteration | `slot[*]/判定零件:寬度` |
 
-- **Steps are flat.** Only `xi::each` / `xi::each_parallel` create a level. A step
-  or scope name must not contain `/`, `[` or `]`; the scan warns (`name-chars`)
-  and the runtime keeps the name as written (no splitting, no grouping).
-- Names are UTF-8 from plain `"…"` literals (scripts compile with `/utf-8`).
+- **Reserved characters.** Step, scope and check names must not contain
+  `/ [ ] # : ~ |`. The scan warns (`name-chars`). The runtime never fails on
+  them: it escapes each reserved character and `%` as `%XX` (upper-case hex,
+  `escapeName()`).
+- **Flat steps.** Only `xi::each` / `xi::each_parallel` create a level.
+- **`#n` (duplicate names).** Assigned **per site, in source order** by the
+  consumer, never per execution: the n-th site (n ≥ 2) with the same name in the
+  same scope template is `name#n`. Source order = file path (code-unit order), then
+  line. The scan is authoritative; a consumer without a scan (HMI) numbers the
+  sites the trace lists, which can differ when an earlier duplicate did not run.
+- **`~k` (occurrence).** A site that executes again inside the same iteration
+  (a plain `for`/`while` retry loop, or a helper called twice from one scope) has
+  occurrence `k` (1-based) in the trace; the path shows `~k` for k ≥ 2. The scan
+  warns on markers inside non-`each` loops (`marker-in-loop`).
+- **Reserved scopes and steps.** `<async>`: markers, shows and checks on a worker
+  thread without an installed scope (outside `xi::each_parallel` / `xi::StepScope`);
+  its path segment has no index (`<async>/name`). `<root>`: a check or show before
+  the first step.
+- **Names are UTF-8** from plain `"…"` literals (scripts compile with `/utf-8`).
   `u8"…"` is `char8_t[]` in C++20 and does not compile in `XI_STEP`.
-- **Duplicates get `#k`.**
-  - Scan: the k-th marker with the same name in the same scope template, in
-    source order, gets `name#k` (k ≥ 2), with a `duplicate-name` warning.
-  - Runtime: the k-th execution of the same name inside one scope instance gets
-    `name#k` (k ≥ 2). This also covers a helper called twice from one scope.
-  - The two agree for straight-line code. When they can differ (a skipped first
-    duplicate), a consumer maps a trace entry to a scan step by
-    `(scope tpl, base name, f, l)`; otherwise by `tpl`.
-- **`<async>`.** A marker, show or check on a worker thread with no installed
-  scope (outside `xi::each_parallel` / `xi::StepScope`) goes under the reserved
-  scope `<async>`: `p = "<async>/name"`. A show or check before the first step
-  goes to the step `<root>`.
-- **`notRun` is not in the trace.** Consumers compute it: scan step templates
-  that have no instance in the trace. (A function-local static registers only
-  on first execution, so the library cannot know unexecuted markers.)
+- **Not run** is computed by the frontend **per site**: scan sites with no trace
+  entry. It is **suppressed** (the node shows `unknown`, or `stale`) when the
+  trace is truncated, the run crashed (`crashed`), or the scan is stale (a scanned
+  file changed since the last compile).
 
-## 2. Trace v1
+## 2. Trace `xi.trace/1`
 
-One JSON object per run, the `"trace"` string entry of the expose pack on channel
-`xi.steps` (`$seq` = `xi::run_id()`). Built by `backend/include/xi/xi_step.hpp`.
-This schema replaces the unreleased phase-1 `v:1` (per-site, deduplicated, no
-time, `x:1`).
+### 2.1 Envelope
 
-| Field | Type | Meaning |
+One JSON object per run, the `"trace"` string entry of an expose pack on channel
+`xi.steps` (`$seq` = `xi::run_id()`), and of the product-path pack (§2.5). The
+`"schema": "xi.trace/1"` field replaces the unreleased phase-1 `"v": 1`; the
+phase-1 parsers reject it (no silent collision), and the phase-1 consumers in the
+extension were deleted (D12).
+
+### 2.2 Fields
+
+Compact: tables (files, scopes, sites, check sites) plus index-encoded entries.
+Types: `TraceWire` in `stepMapContract.ts`.
+
+| Field | Form | Meaning |
 |---|---|---|
-| `v` | `1` | schema version |
-| `run` | int | `xi::run_id()` |
-| `file` | string | the entry script (file of `XI_TRACE_RUN`) |
-| `steps[]` | `{p, f, l, t0, dt, s, w?}` | **one entry per execution**, in append order; consumers sort by `t0` (stable) to get the sequence |
-| `steps[].f` / `.l` | string / int | marker file and line (jump target, stale-scan check) |
-| `steps[].t0` / `.dt` | int µs | start since the guard was constructed / duration |
-| `steps[].s` | `ok｜ng｜ran｜error` | see below |
-| `steps[].w` | int | worker lane inside `xi::each_parallel` (optional, P3) |
-| `checks[]` | `{p, n, v, op, lim?, ok, code, unit?}` | `op` ∈ `le ge lt gt eq in_range is_true`; `lim` is `[lo, hi]` for `in_range`, absent for `is_true`; `code` defaults to 1 |
-| `vals[]` | `{p, k, v}` | scalar shows (number, string, bool, small number array) |
-| `shows[]` | `{p, k, t, w?, h?}` | index of non-scalar shows, `t` ∈ `image｜geom`; the payload travels on `xi.show:<p>` only while subscribed |
-| `params[]` | `{id, p, v}` | first read per step **template** per run (`p` is a tpl) |
-| `verdict` | `{code, msg, src}` or `null` | the final verdict; `src` ∈ `check｜script｜auto`; `null` on a crashed run |
-| `trunc` | `1` | the arena filled; later entries were dropped, earlier kept |
-| `crashed` | `1` | the run threw; this trace was published at once via expose `publish_diag` |
+| `schema` | `"xi.trace/1"` | |
+| `level` | `summary｜full` | §2.5 |
+| `run` | int | `xi::run_id()` (restarts per backend process) |
+| `run_uid` | string | unique across restarts: `<process start id hex>-<run>` |
+| `ts` | int ms | wall clock at guard construction |
+| `ref` | `{rec?, frame?}｜null` | frame / record reference (what to open or re-run) |
+| `phash` | string | FNV-1a 32 (8 hex) of the param values this run used; `""` if unknown |
+| `file` | int | index into `files` of the entry script |
+| `files` | `string[]` | file table |
+| `scopes` | `[name, parent]` | scope table, `parent` -1 at the root |
+| `sites` | `[file, line, name, scope]` | step sites that **executed** in this run, each once; `scope` -1 at the root |
+| `csites` | `[file, line, name, code, unit?]` | check sites (`line` of the `xi::check` call); `code` defaults to 1 |
+| `iters` | `[scope, chain, label, s]` | every iteration of every `xi::each` with its verdict; `chain` = indices from the outermost scope; `label` = the iteration label or `null`. **Never truncated.** |
+| `steps` | `[site, chain, k, t0, dt, s]` | **one entry per execution**, append order (sort by `t0`, stable, for the sequence); `chain` = indices of the site's scope chain (`[]` at the root); `k` = occurrence |
+| `checks` | `[csite, step, v, op, lim, ok]` | `step` = entry index; `op` ∈ `le ge lt gt eq in_range is_true`; `lim` `[lo, hi]` for `in_range`, `null` for `is_true`; `ok` 0/1 |
+| `vals` | `[step, key, v]` | scalar shows (number, string, bool, small number array) |
+| `shows` | `[step, key, t, w?, h?]` | index of non-scalar shows, `t` ∈ `image｜geom`; the payload travels on `xi.show:<path>` (§2.6) |
+| `verdict` | `{code, msg, src, step, check}｜null` | §2.4; `null` on a crashed run |
+| `trunc` | `{steps?, checks?, vals?, shows?}` | dropped counts; absent when nothing was dropped |
+| `crashed` | `1` | the run threw; sent at once through expose `publish_diag` |
 
-**Step status.**
+Status codes `s`: `0 ran · 1 ok · 2 ng · 3 error`.
 
-| `s` | When |
-|---|---|
-| `error` | an exception left the step (unwinding passed through it) |
-| `ng` | a check in this step failed, or the script wrote an NG `xi::result` while the step was open |
-| `ok` | the step has checks and all passed |
-| `ran` | executed, no checks, no NG |
+| Status | Step | Iteration |
+|---|---|---|
+| `error` | an exception left the step | a step under it errored |
+| `ng` | a check in the step failed, or the verdict's NG was written while it was open | a step under it is `ng` |
+| `ok` | it has checks and all passed | a step under it is `ok` |
+| `ran` | executed, no checks, no NG | otherwise |
 
-Merge precedence (iteration verdicts, heat strips): `error > ng > ok > ran`
-(`> notrun` in the UI).
+Merge precedence: `error > ng > ok > ran`. There is **no `params[]`** in v1 (it
+needs a core `Param::get` hook no phase builds); `phash` identifies the param set.
 
-**Verdict (auto_verdict, default on, worst-wins).** At guard exit:
+### 2.3 Truncation
 
-| Script's own `xi::result` (read via the `xi::detail` result observer) | Failing check | Written | `src` | Log |
-|---|---|---|---|---|
-| none | none | `xi::ok(1, "OK")` | `auto` | — |
-| none | first failing, execution order | `xi::ng(code, msg)` | `check` | — |
-| OK | none | nothing (script's OK stays) | `script` | — |
-| OK | yes | `xi::ng(code, msg)` | `check` | WARN: conflict |
-| NG | none | nothing (script's NG stays) | `script` | WARN: conflict |
-| NG | yes | nothing (script's NG stays) | `script` | — |
+The guard's arena has fixed capacity (§2.7). When it is full, ordinary entries are
+dropped (the earlier ones are kept) and counted in `trunc`. These are **never
+dropped**, from a reserved tail:
 
-`msg` of a check verdict: `<p>#<n> <v> <failed rule>`, the rule as in the
-template's `ruleText(op, lim, false)`: `> 0.22`, `∉ [5.80, 6.20]`, `≠ 2`.
-`XI_TRACE_RUN({.auto_verdict = false})` writes nothing; `verdict` then reports
-the script's result (`src: "script"`) or `null`. A crashed run writes no verdict
-(the host records `XI_SYS_CRASHED`).
+- the first failing check (also kept outside the arena, D4) and its step;
+- every `error` step;
+- the step the verdict points to;
+- every iteration verdict (`iters` is a separate, uncapped-in-practice table).
 
-**Runtime state.** The guard owns a preallocated arena; a `thread_local` pointer
-holds the current arena + scope. `xi::each_parallel` / `xi::StepScope` set it on
-workers, which append with an atomic index. No allocation on the steady-state
-path; no subscriber → no trace build and no pixel copy.
+### 2.4 Verdict (D4)
 
-**Transport and expose.** Unchanged from phase 1 and kept: `subscribed` (with a
-generation `gen`) gates the build; subscriptions are ref-counted per `owner` with
-a `session` id; a crashed run's trace goes out through `publish_diag`, because
-the host drops a crashed run's staged pushes. The design doc records these as a
-deviation from "one expose addition".
+- The guard counts **every** verdict write of the run (`xi::ok/ng/result`,
+  including on worker threads) through the `xi::detail` result observer. No hash
+  table, no lost writes.
+- `auto_verdict` (default on) writes **only if the script made zero verdict
+  writes**:
+  - a failing check → `xi::ng(code, msg)` from the **first failing check in
+    execution order**, `src: "check"`;
+  - no failing check → `xi::ok(1, "OK")`, `src: "auto"`.
+- If the script wrote anything, the guard never writes (not even OK);
+  `src: "script"`, `code`/`msg` = the script's last write. A mismatch with the
+  first failing check (script OK + failing check, or script NG + all passed) is
+  **logged** (WARN), not changed.
+- `auto_verdict = false` and no script write → `src: "none"`, `code` 0, `msg` "".
+- `verdict.step` = the step entry that was open when the deciding write happened
+  (for `src: "check"`, the failing check's step). The UI selects that node, so an
+  explicit NG from the script still points at a step. `verdict.check` = the first
+  failing check's entry, if any.
+- `msg` of a check verdict: `<check path> <v> <failed rule>`, the rule as in the
+  template's `ruleText(op, lim, false)`: `> 0.22`, `∉ [5.80, 6.20]`, `≠ 2`. Example:
+  `slot[1]/part[1]/判定零件:寬度 6.31 ∉ [5.80, 6.20]`.
+- A crashed run writes no verdict (the host records `XI_SYS_CRASHED`) and runs no
+  auto verdict on unwind.
 
-### Example: nested `xi::each` (excerpt of `fixtures/trace.sample.json`)
+### 2.5 Levels, rate, product path (D3)
+
+`XI_TRACE_RUN({...})` options (P0/P1):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `.auto_verdict` | `true` | §2.4 |
+| `.level` | `xi::trace::summary` | `off｜summary｜full` for an OK run |
+| `.full_on_fail` | `true` | an NG or error run is always `full` |
+| `.ok_max_hz` | `10` | producer-side rate limit for OK runs; NG and error runs are always sent |
+| `.product_sink` | none | an instance name: the guard also pushes the trace pack there every run (respecting level and rate), so `record_save` and the HMI NG log receive traces with nobody watching |
+
+`summary` = the full header and tables, `iters`, `verdict`, the first failing
+check and its step, every `error`/`ng` step. `full` = everything. The `xi.steps`
+expose push stays subscription-gated; `level: off` sends nothing but still writes
+the verdict. P3 recorded replay reads the product-path packs; per-iteration images
+for replay are out of scope for v1 (values only).
+
+### 2.6 Transport, images, expose
+
+- Gating: expose publishes an atomic **generation** through its interface; the
+  script re-queries `subscribed` only when the generation changes (no exchange per
+  probe). Subscriptions are ref-counted per `owner` with a `session` id (phase 1).
+- `xi.show:<concrete step path>` image shows reuse the ui-egress path, gated by
+  interned site ids and an integer matcher; `[*]` wildcards are supported in P1.
+  Every image carries the `run_uid` and `seq` of its trace; a viewer never shows an
+  image under another run's values. expose evicts a show channel's retained frame
+  on unsubscribe.
+- Crash path: `publish_diag` sends a preformatted buffer; no allocation on unwind.
+- These expose additions (`subscribed` + generation, owner ref-count,
+  `publish_diag`) are a recorded deviation from "one expose addition".
+
+### 2.7 Runtime state (P0, for reference)
+
+Arenas come from a DLL-global pool, claimed atomically and capped; a
+`thread_local` pointer names the current arena + scope. Every append checks a
+run-generation stamp, so late async writes are dropped. An iteration opens in
+`operator*` (no phantom `slot[N]`); `xi::each` owns rvalue ranges. No allocation on
+the steady-state path; no subscriber → no build and no pixel copy.
+
+### 2.8 Examples
+
+`protocol/fixtures/step-map/template-sample/trace.json` (nested `xi::each`,
+normalized: `run`, `run_uid`, `ts`, `t0`, `dt` zeroed), abridged:
 
 ```jsonc
 {
-  "v": 1, "run": 1042, "file": "inspect.cpp",
-  "steps": [
-    { "p": "取像",                    "f": "inspect.cpp", "l": 10, "t0": 0,     "dt": 380,  "s": "ran" },
-    { "p": "slot[0]/定位口袋",        "f": "inspect.cpp", "l": 20, "t0": 395,   "dt": 2100, "s": "ran" },
-    { "p": "slot[0]/找零件",          "f": "inspect.cpp", "l": 24, "t0": 2510,  "dt": 1380, "s": "ran" },
-    { "p": "slot[0]/part[0]/量測",    "f": "inspect.cpp", "l": 29, "t0": 3905,  "dt": 600,  "s": "ran" },
-    { "p": "slot[0]/part[0]/判定零件", "f": "inspect.cpp", "l": 33, "t0": 4520,  "dt": 40,   "s": "ok" },
-    // … 15 more …
-    { "p": "回報",                    "f": "inspect.cpp", "l": 41, "t0": 14770, "dt": 180,  "s": "ran" }
-  ],
-  "checks": [
-    { "p": "slot[1]/part[1]/判定零件", "n": "寬度", "v": 6.31, "op": "in_range",
-      "lim": [5.8, 6.2], "ok": false, "code": 2 }
-  ],
-  "vals":   [ { "p": "slot[0]/定位口袋", "k": "score", "v": 0.94 } ],
-  "shows":  [ { "p": "取像", "k": "img", "t": "image", "w": 1280, "h": 960 } ],
-  "params": [ { "id": "part.w_min", "p": "slot/part/判定零件", "v": 5.8 } ],
-  "verdict": { "code": -2, "msg": "slot[1]/part[1]/判定零件#寬度 6.31 ∉ [5.80, 6.20]", "src": "check" }
+  "schema": "xi.trace/1", "level": "full", "run": 0, "run_uid": "", "ts": 0,
+  "ref": null, "phash": "", "file": 0,
+  "files": ["inspect.cpp"],
+  "scopes": [["slot",-1],["part",0]],
+  "sites": [[0,10,"取像",-1],[0,20,"定位口袋",0],[0,24,"找零件",0],[0,29,"量測",1],
+            [0,33,"判定零件",1],[0,37,"數量檢查",0],[0,41,"回報",-1]],
+  "csites": [[0,34,"寬度",2],[0,38,"零件數",3]],
+  "iters": [[0,[0],"A1",1],[1,[0,0],null,1],[1,[0,1],null,1],[0,[1],"A2",2], …],
+  "steps": [[0,[],1,0,0,0],[1,[0],1,0,0,0],[2,[0],1,0,0,0],[3,[0,0],1,0,0,0],[4,[0,0],1,0,0,1], …],
+  "checks": [[0,4,6.01,"in_range",[5.8,6.2],1], …, [0,13,6.31,"in_range",[5.8,6.2],0], …],
+  "vals": [[0,"exposure_us",1200],[1,"score",0.94], …],
+  "shows": [[0,"img","image",1280,960]],
+  "verdict": { "code": -2, "msg": "slot[1]/part[1]/判定零件:寬度 6.31 ∉ [5.80, 6.20]",
+               "src": "check", "step": 13, "check": 4 }
 }
 ```
 
-`補光重拍` has no entry: it is not-run (scan − trace).
+Decoded (`decodeTrace`): step 3 is `slot[0]/part[0]/量測`, `tpl` `slot/part/量測`,
+`siteKey` `inspect.cpp:29`. `補光重拍` (line 15) has no entry: not run.
 
-### Example: an exception (`fixtures/trace.error.json`)
+`crash/trace.json`: four steps, the last `[3,[0,0],1,0,0,3]` (`error`),
+`"crashed": 1`, `"verdict": null`, iterations `slot[0]` and `part[0]` = error.
 
-```json
-{
-  "v": 1, "run": 1043, "file": "inspect.cpp", "crashed": 1,
-  "steps": [
-    { "p": "取像", "f": "inspect.cpp", "l": 10, "t0": 0, "dt": 380, "s": "ran" },
-    { "p": "slot[0]/定位口袋", "f": "inspect.cpp", "l": 20, "t0": 395, "dt": 2100, "s": "ran" },
-    { "p": "slot[0]/找零件", "f": "inspect.cpp", "l": 24, "t0": 2510, "dt": 1380, "s": "ran" },
-    { "p": "slot[0]/part[0]/量測", "f": "inspect.cpp", "l": 29, "t0": 3905, "dt": 212, "s": "error" }
-  ],
-  "checks": [], "vals": [], "shows": [], "params": [],
-  "verdict": null
-}
-```
+`trunc/trace.json`: an 8-entry step arena. Entries 0–7 plus the first failing
+check's step (the verdict step) survive, `"trunc": {"steps": 12, "vals": 7,
+"checks": 4}`, all 8 iterations kept.
 
-The phase-1 `x:1` (per step and top level) is gone: the step is `s:"error"`, the
-run is `crashed:1`.
-
-### Example: truncated (`fixtures/trace.trunc.json`)
-
-```json
-{
-  "v": 1, "run": 1044, "file": "inspect.cpp", "trunc": 1,
-  "steps": [ { "p": "取像", "f": "inspect.cpp", "l": 10, "t0": 0, "dt": 380, "s": "ran" } ],
-  "checks": [], "vals": [], "shows": [], "params": [],
-  "verdict": { "code": 1, "msg": "OK", "src": "auto" }
-}
-```
-
-The verdict is still computed from every check, including those whose entries were
-dropped.
+**Size (measured, template sample, 21 executions):** expanded per-entry JSON
+3,478 B; `xi.trace/1` 1,557 B (`gen-fixtures.mjs` prints both). P0 re-measures on
+the real encoder (150 entries) and records the number here.
 
 ## 3. Static scan output
 
-Produced on the host by P2a from `inspect.cpp` plus its `#include` closure
-(phase-1 `collectStepSources`: quoted, `<…>` via `include_dirs`, bounded by the
-project root), after `maskSource` (comments and strings blanked). Types:
-`ScanModel` in `stepMapContract.ts`.
+**One scanner (D7):** `ui-components/src/step-scan.mjs`, used by the extension
+host, the webview and the export lint. Input: the sources from
+`stepMapSources.ts` `collectStepSources()` (entry script + project `#include`
+closure: quoted, `<…>` via `include_dirs`, bounded by the project root), with
+files already made script-relative. Output: `ScanModel` (`stepMapContract.ts`).
 
 ```ts
 interface ScanModel {
   v: 1; file: string; files: string[];
-  steps:  { name; tpl; scope: string | null; file; line; endLine; uses: string[]; branch: boolean; ord: number }[];
+  steps:  { name; tpl; scope: string | null; file; line; endLine; uses: string[]; branch: boolean; loop: boolean; ord: number }[];
   scopes: { name; tpl; parent: string | null; file; line; endLine; parallel: boolean }[];
   items:  { step: string /* tpl or "<root>" */; kind: 'check' | 'show'; name; code?: number; file; line }[];
-  params: { key; file; line }[];
   uses:   { instance; step: string | null; file; line }[];
   warnings: { code: ScanWarningCode; file; line; msg }[];
 }
 ```
 
+- **Lexer:** based on phase-1 `maskSource` (comments and string contents blanked),
+  aware of parentheses and the preprocessor; `#if 0` regions are ignored.
+- **`xi::each`** is accepted only as `for (… : xi::each("name", …)) {`; any other
+  form is a warning (`each-form`) and creates no scope.
 - `line`/`endLine` of a step follow [spec §2.2](./spec.md#22-static-line-range-the-rule);
-  of a scope, the `xi::each(` line to its block's closing `}`.
-- Steps and scopes in code order (entry file first, then includes in first-seen
-  order); `ord` is the index in `steps`.
+  a scope runs from its `for` line to its block's closing `}`.
+- `(file, line)` of a step is its site: the join key to the trace.
+- `name` carries `#n` (§1); `tpl` likewise.
 - `uses`: `xi::use("…")` instances inside the step's range, unique, first-appearance
-  order. These replace the Pipeline Graph (badges on nodes).
-- `branch`: the marker sits in a nested C++ block of its scope (auto layout only).
-- A marker in an `#include`d header that is called from several scopes is
-  scanned once, in the scope where its text sits; runtime paths may differ (the
-  trace's `f`/`l` still map it).
+  order (they replace the Pipeline Graph, as node badges).
+- `branch`: the marker sits in a nested C++ block of its scope (auto layout fans
+  branches out side by side). `loop`: inside a non-`each` loop.
 - Warning codes: `name-not-literal`, `name-chars`, `duplicate-name`,
   `duplicate-scope`, `check-no-code`, `no-trace-run`, `item-before-step`,
-  `each-no-brace`, `unsupported-syntax` (raw strings, digit separators, markers from
-  other macros), `unbalanced-braces`. They go to the Problems panel
-  (`xinsp2.steps` collection) and to the panel toolbar count.
+  `each-form`, `marker-in-loop`, `unsupported-syntax` (raw strings, digit
+  separators, markers from other macros), `unbalanced-braces`. They go to the
+  Problems panel (collection `xinsp2.steps`) and the panel's toolbar count.
 
-**Expected result for the template's sample** (`fixtures/inspect.cpp` →
-`fixtures/scan.expected.json`; P2a's test must match these fields exactly, extra
-fields allowed):
+**Expected result for the template's sample** (`template-sample/scenario.cpp` →
+`template-sample/scan.json`; P2a must match these fields exactly, extra fields
+allowed):
 
 | tpl | scope | line–endLine | branch | uses |
 |---|---|---|---|---|
@@ -233,26 +290,26 @@ fields allowed):
 | `slot` | — | 19–39 |
 | `slot/part` | `slot` | 28–35 |
 
-No warnings. (The why-column for each range is in spec §2.2.)
+No warnings. (The why-column is spec §2.2.)
 
-## 4. Webview message protocol
+## 4. Webview ↔ host protocol
 
-Spec §11, plus the additions marked **+** (host robustness kept from phase 1, and
-editor sync for CodeLens/decorations). Types: `HostToPanel`, `PanelToHost`.
+All extension-side traffic goes through `StepMapHost` (`stepMapHost.ts`, D8). The
+panel never talks to the backend. Node identity in messages = the scan `tpl`
+(unique per site). Types: `HostToPanel`, `PanelToHost`.
 
 Host → panel:
 
 | `type` | Payload | When |
 |---|---|---|
 | `init` | `{file, scan, trace?, layout?, conn}` | after `ready` |
-| `scan` | `{file, scan}` | document changed (debounced 300 ms) or saved |
-| `trace` | `{trace, origin: "live"｜"recorded", label?}` | new run (coalesced to ≤ 10 Hz), recorded run opened |
+| `scan` | `{file, scan, stale}` | edit (debounced 300 ms), save, recompile; `stale` = a scanned file changed since the last compile |
+| `trace` | `{trace: TraceWire, origin: live｜recorded, label?}` | new run (the panel coalesces to ≤ 10 Hz), recorded run opened; the panel decodes with `step-trace.mjs` |
 | `layout` | `{layout}` | sidecar changed outside the panel |
-| `cursor` | `{file, line}` | editor cursor moved (debounced 100 ms) |
-| `show` | `{path, key, w, h, image, overlays}` | subscribed image arrived; `image` is a data URL |
-| **+** `select` | `{tpl, reveal}` | CodeLens click: select the node, scroll it into view |
-| **+** `conn` | `{conn: "idle"｜"live"｜"nosink"｜"stale", note?}` | connection state; `stale` keeps the map, dimmed |
-| **+** `reset` | `{why}` | recompile, project switch, backend respawn: drop trace state |
+| `select` | `{tpl｜null, reveal, from: codelens｜cursor}` | CodeLens click (`reveal` true: scroll the node into view) or editor cursor move (the host maps the line to a site through the scan, debounced 100 ms) |
+| `conn` | `{conn: idle｜live｜nosink｜stale, note?}` | connection / subscription state; `stale` keeps the map, dimmed |
+| `reset` | `{why}` | recompile, project switch, backend reconnect: drop trace state |
+| `show` | `{runUid, seq, path, key, w, h, image}` | subscribed image arrived; `image` is a data URL; dropped unless `runUid` matches the shown trace |
 
 Panel → host:
 
@@ -261,74 +318,92 @@ Panel → host:
 | `ready` | `{file}` | send `init` |
 | `reveal` | `{file, line, endLine, preserveFocus}` | reveal + decorate the range |
 | `saveLayout` | `{file, text}` | write the sidecar (text already formatted, §5) |
-| `subscribe` | `{channels: ["xi.show:<path>", …]}` | replace this panel's expose subscriptions (owner-keyed), debounced 120 ms |
-| `openRecorded` | `{}` | recorded-run picker |
-| `rerun` | `{traceRun}` | re-run the stored frame |
-| **+** `view` | `{sel, focus, replay: {path, tpl} ｜ null}` | throttled 10 Hz; drives CodeLens text, the selection decoration and the replay decoration |
+| `subscribe` | `{channels: ["xi.show:<path>", …]}` | replace the panel's `xi.show` subscriptions (owner-keyed), debounced 120 ms |
+| `openRecorded` | `{}` | recorded-run picker (after D3's product path) |
+| `rerun` | `{ref}` | re-run the trace's frame (`ref` from the trace) |
+| `focus` | `{focus: {scopeTpl: index｜null}}` | `host.setView({focus})`: CodeLens text follows the focused iteration |
+| `select` | `{tpl｜null}` | `host.setView({sel})`: selection decoration |
+| `playhead` | `{playhead: {pos, path, tpl, siteKey}｜null}` | `host.setView({playhead})`: replay decoration + CodeLens; `null` leaves replay |
 
-`file` in every message uses the file convention (§1); the host resolves it.
-The `xi.steps` subscription itself is the host's (owner `vscode-stepmap`), not the
-panel's.
+Panel → host view messages are throttled to 10 Hz during playback. The
+`xi.steps` subscription is the host's (owner `vscode.stepMap`), acquired while any
+viewer is open.
 
 ## 5. Layout file
 
 `<script stem>.layout.json` next to the script (`inspect.layout.json`). Types:
-`LayoutV1`.
+`LayoutV1`. Example: `template-sample/layout.json`.
 
-```json
-{
-  "nodes": {
-    "slot/定位口袋": { "x": 276, "y": 96 },
-    "取像": { "x": 24, "y": 64 }
-  },
-  "notes": [ { "text": "…", "w": 200, "x": 24, "y": 610 } ],
-  "v": 1
-}
-```
-
-- Keys sorted at every level (code-unit order, as `Object.keys(...).sort()`),
-  integers only (round on write), 2-space indent, UTF-8 without BOM, raw
-  characters (no `\u` escapes), trailing newline.
-- `nodes` keyed by `tpl`, including `#k` suffixes. Frames are never stored.
-- A key with no scanned step is an **orphan**: kept in the file until
-  re-attached or discarded in the panel.
-- A step with no key: placed below its code-order predecessor (+150 px), dotted
-  until moved, written on the next save.
+- Keys sorted at every level (code-unit order), integers only (round on write),
+  2-space indent, UTF-8 without BOM, raw characters (no `\u` escapes), trailing
+  newline.
+- `nodes` keyed by `tpl` (with `#n`). Frames are never stored.
+- A key with no scanned step is an **orphan**: kept in the file. (The re-attach
+  UI and sticky notes are deferred, D10; `notes` is kept as read.)
+- A step with no key: placed by auto layout, dotted until moved, written on the
+  next save.
 - Written 500 ms after the last drag; the host ignores the change event it caused.
-- Missing file → auto layout (spec §9.3); the file is created on the first drag.
+- Missing file → auto layout (spec §9.3; `if/else/switch` branches side by side);
+  the file is created on the first drag.
 
 ## 6. Work packages and file ownership
 
 One owner per file. A package that must touch a file it does not own asks the
-owner (or the lead). Each package updates the docs for what it changes in the same
-commit.
+owner or the lead. Each package updates the docs for its work in the same commit,
+and its `docs/testing.md` rows. Generated bundles (`hmi/lib/`,
+`vscode-extension/media/xi-components.esm.js`) are never hand-merged: rerun
+`npm run build` in `ui-components/` after a merge.
 
-| WP | Scope | Owns (create / edit) | Must not touch |
-|---|---|---|---|
-| **P0** header | arena + `thread_local` state, `t0/dt`, scope stack, `xi::each`/`each_index`, `step_end`, `xi::step(name, fn)`, `#k`, `check`/`show` (index only), `XI_TRACE_RUN(opts)` + `XI_STEP_RUN` alias (one release), auto verdict (§2), `ran/error`, `<async>`, `each_parallel`/`StepScope` | `backend/include/xi/xi_step.hpp`; `backend/include/xi/xi_result.hpp` (observer table only); `backend/tests/test_xi_step.cpp` + its CMake lines; `docs/guides/write-a-script.md` § Step markers; design doc § Script API, Semantics, Verdict, Async, Trace schema, Hot path cost | anything under `vscode-extension/`, `ui-components/` |
-| **P1** transport | trace v1 on `xi.steps`, `xi.show:<path>` packs (gated), `run_result` carries the verdict, crashed-run path, E2E | `toolbox/expose/**` (only if needed); `qa/qa_steps/**` (becomes the P1 E2E); `hmi/demo/inspect.cpp`; the golden frames `ui-components/test/fixtures/xi_steps_frame.bin` + `vscode-extension/test/fixtures/xi_steps_frame.bin`; in `ui-components/src/step-map.mjs` **only** `parseTraceJson` / `parseStepTrace` / `traceFromFrame` / `threwStep` + the minimal `StepModel.apply`/`nodes` compat so the phase-1 views stay green on the new trace | the panel, the new model file |
-| **P2a** scan | §3: tokenizer/brace matching after `maskSource`, §2.2 ranges, scopes, items, params, uses, `#k`, warnings, Problems diagnostics | new `vscode-extension/src/stepMapScan.ts` (moves `maskSource`, `scanIncludes`, `collectStepSources`, … out of `stepMap.ts`; `stepMap.ts` keeps re-exports until P2b deletes it); new `vscode-extension/src/stepMapDiagnostics.ts`; new `vscode-extension/test/step_map_scan.test.mjs` | `extension.ts` (P2c wires the diagnostics) |
-| **P2b** panel + layout | webview from `template.html` minus the code pane, §4 protocol, §5 layout read/write + orphans, the shared model (template § 3), host panel wiring (keep phase-1 robustness: owner subscribe, unsubscribe on close, stale on disconnect, reset on recompile/project switch, serializer) | new `vscode-extension/media/step-map/` (panel `html`/`js`/`css`); new `vscode-extension/src/stepMapPanel.ts` (moves the Step Map host block out of `extension.ts`, which keeps one `registerStepMap(...)` call); new `vscode-extension/src/stepMapLayout.ts`; new `ui-components/src/step-model.mjs` (+ `.d.mts`, pure, shared with the HMI later); `vscode-extension/src/stepMap.ts` (non-scan part; delete when done); `vscode-extension/test/step_map.test.mjs`; `vscode-extension/test/e2e/step_map.cjs`; `docs/guides/extend-the-ui.md` § Step Map | header, scan internals, CodeLens |
-| **P2c** editor | CodeLens in `InstanceCodeLensProvider` (spec §6), decorations (selected, replay), cursor → `cursor` message, Problems wiring, **remove Pipeline Graph** (`xinsp2.openPipelineGraph`, `extractPipelineNodes`, `renderPipelineGraphHtml`, `captureGraphEdges`, their `__test__` API entries and `package.json` contributions; `scanUses`/`USE_RE` stay if still used by the instance hover) | `vscode-extension/src/instanceCodeLens.ts`; new `vscode-extension/src/stepMapEditor.ts`; `extension.ts` **except** the Step Map block P2b moves; `vscode-extension/package.json`; docs for the removed Pipeline Graph | webview files, scan internals |
-| **P3** route + replay | spec §7/§8, recorded traces (`toolbox/record_*`) | after P2b merges: the P2b webview files and `ui-components/src/step-model.mjs` (edges, sequence nav) pass to P3 | — |
-| **P0′** (lead) | this contract | `docs/roadmap/step-map-ui/contract.md`, `vscode-extension/src/stepMapContract.ts`, `docs/roadmap/step-map-ui/fixtures/**` | — |
-
-Merge order into `feat/step-map`: P0 → P1 → P2a → P2c → P2b → P3 (the
-integrator rebases where needed). P2a/P2b/P2c develop against the fixtures, not
-against a live P0.
-
-Shared docs (`docs/roadmap/step-map-and-hmi.md`, `spec.md`, `docs/testing.md`):
-each package edits only the sections about its own work; `docs/testing.md` rows
-belong to whoever adds the test.
-
-## 7. Fixtures
-
-| File | What | Used by |
+| WP | Scope | Owns (create / edit) |
 |---|---|---|
-| `fixtures/inspect.cpp` | the template's sample script | P2a scan test |
-| `fixtures/scan.expected.json` | template `scanSource` output on it | P2a (exact on listed fields) |
-| `fixtures/trace.sample.json` | 21 executions, `slot` × `part`, NG -2 | P2b/P2c/P3 |
-| `fixtures/trace.error.json` | crashed run, `s:"error"` | P2b (crash banner), P1 |
-| `fixtures/trace.trunc.json` | `trunc:1` | P2b |
-| `fixtures/inspect.layout.json` | the template's default layout, written per §5 | P2b |
-| `fixtures/gen-fixtures.mjs` | regenerates the first four from `template.html` | — |
+| **P0′** (lead, done) | this contract; D12 deletions; `stepMapHost.ts` | `docs/roadmap/step-map-ui/contract.md`, `vscode-extension/src/stepMapContract.ts`, `protocol/fixtures/step-map/**` (P0 adds compile cases, §7), `vscode-extension/src/stepMapHost.ts` (later edits: P2b panel side, P2c editor side, reviewed by the lead) |
+| **P0** header | §1 runtime rules, §2.3–2.5, §2.7: arena pool, `t0/dt`, scope stack, `xi::each`/`each_index`, `step_end`, `xi::step(name, fn)`, `~k`, escaping, `check`/`show` (index only), `XI_TRACE_RUN(opts)` + `XI_STEP_RUN` alias (one release), verdict counting + auto verdict, `ran/error`, `<async>`, `each_parallel`/`StepScope`, the C++ encoder of `xi.trace/1` | `backend/include/xi/xi_step.hpp`; `backend/include/xi/xi_result.hpp` (observer); `backend/tests/test_xi_step.cpp` + its CMake lines (incl. the fixture runner, §7); `docs/guides/write-a-script.md` § Step markers; design doc § Script API … Hot path cost |
+| **P1** transport | §2.5 levels/rate/product path, §2.6 (generation gating, `xi.show` via ui-egress, wildcards, `run_uid`/`seq` on images, eviction), crash path, E2E | `toolbox/expose/**`; `toolbox/ui_egress/**` (show path); `qa/qa_steps/**` (the P1 E2E); `hmi/demo/inspect.cpp`; `ui-components/src/step-trace.mjs` (+ `.d.mts`) from here on |
+| **P2a** scan | §3 | `ui-components/src/step-scan.mjs` (+ `.d.mts`); `vscode-extension/src/stepMapSources.ts` (move the lexer out to `step-scan.mjs`); new `vscode-extension/src/stepMapDiagnostics.ts` (called from `stepMapHost.ts` `rescan()`, one line, lead review); `vscode-extension/test/step_map_sources.test.mjs`; new scan tests over `protocol/fixtures/step-map/*` |
+| **P2b** panel + layout | webview from `template.html` minus the code pane, §4 panel side, §5, the shared model (template § 3, join by site, not-run per site with the §1 suppression), D11 (themes, fit/zoom, capped grids, keyboard) | `vscode-extension/src/stepMapPanel.ts` (re-adds `xinsp2.openStepMap`, view type `xinsp2.stepMap`, serializer, `package.json` contribution for those two only); new `vscode-extension/media/step-map/**`; new `vscode-extension/src/stepMapLayout.ts`; new `ui-components/src/step-model.mjs` (+ `.d.mts`; pure, shared with the HMI later); panel tests + E2E; `docs/guides/extend-the-ui.md` § Step map |
+| **P2c** editor + Pipeline Graph | CodeLens in `InstanceCodeLensProvider` (spec §6), decorations (selected, replay), cursor → `select`, Problems wiring; **remove the Pipeline Graph** with **D9's fallback**: a script with no `XI_STEP` markers gets an instance overview (the `xi::use` instances as plain nodes, no wires) in the step map panel (P2c supplies the node list from `scan.uses`, P2b renders it); dataflow edges are dropped; a separate core-minimization commit deletes the `graph_capture` / `graph_snapshot` core commands + docs | `vscode-extension/src/stepMapDecorations.ts`; `vscode-extension/src/instanceCodeLens.ts`; `vscode-extension/src/extension.ts` (Pipeline Graph removal; the step map lines stay as P0′ left them); `vscode-extension/package.json` (except P2b's two contributions); backend `graph_capture`/`graph_snapshot` code + tests + `docs/reference/ws-protocol.md` rows; Pipeline Graph docs |
+| **P3** route + replay | spec §7/§8 (route lines, in-memory replay of live runs); recorded replay only after P1's product path | after P2b merges: the P2b webview files and `ui-components/src/step-model.mjs` (edges, sequence nav) pass to P3 |
+
+Kept unchanged: `<xi-step-map>` (`ui-components/src/components/xi-step-map.mjs`)
+and its phase-1 model `ui-components/src/step-map.mjs`, as the seed of the P4
+`flow` card (rewritten on the new model in P4). Until then it shows nothing for
+`xi.trace/1` traces (its parser accepts only the phase-1 `v:1`).
+
+Deferred (D10): `each_parallel` lanes on the time bar (`<async>` only), geometry
+overlays, §14 perf targets beyond a measured budget, orphan re-attach UI and
+sticky notes, P4 HMI.
+
+Merge order into `feat/step-map`: P0 → P1 → P2a → P2c → P2b → P3 (the integrator
+rebases where needed). P2a/P2b/P2c develop against the fixtures, not a live P0.
+
+## 7. Shared fixtures
+
+`protocol/fixtures/step-map/<case>/` (D7). The same files drive the C++ ctest
+(`xi_step`) and the node tests, so both sides of the contract are tested against
+one truth.
+
+| File | Content |
+|---|---|
+| `case.json` | `{name, about, source, compile, input?, scan?, trace?, layout?, expect?}` |
+| `scenario.cpp` | the script text. With `compile: true` it must compile in the ctest harness (only `xi_step.hpp` API + plain C++, data from `input`); with `compile: false` it is scan-only |
+| `scan.json` | expected scan (fields of §3; extra fields allowed in the actual) |
+| `trace.json` | expected `xi.trace/1`, stored **normalized**: `normalizeTrace()` zeroes `run`, `run_uid`, `ts`, `t0`, `dt` (order is in the arrays) |
+| `layout.json` | a layout file in the §5 format |
+
+- C++ side: P0's runner compiles every `compile: true` case into the test binary,
+  runs it with `input`, normalizes and compares to `trace.json` byte for byte
+  after a JSON parse.
+- Node side: `ui-components/test/step-trace.mjs` decodes every case's trace; P2a
+  compares its scan to `scan.json`; P2b feeds `trace.json` + `scan.json` to the
+  model.
+- `gen-fixtures.mjs` regenerates `template-sample`, `crash` and `trunc` from
+  `template.html` (`compile: false`; the template's helpers are not real C++).
+  P0 adds `compile: true` cases (at least: nested each with a skipped first
+  duplicate, a retry loop `~k`, an exception, `<async>`, a verdict written by the
+  script).
+
+| Case | What |
+|---|---|
+| `template-sample` | `slot` × `part`, `補光重拍` not run, NG -2 on `slot[1]/part[1]` |
+| `crash` | exception in `slot[0]/part[0]/量測` |
+| `trunc` | an 8-entry arena; key entries kept |

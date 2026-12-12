@@ -286,7 +286,7 @@ function sampleTrace(scan) {
     { id: 'part.w_max', p: 'slot/part/判定零件', v: W_MAX },
   ];
   const f = tr.checks.find((c) => !c.ok);
-  tr.verdict = f ? { code: -f.code, msg: `${f.p}#${f.n} ${fmt(f.v)} ${ruleText(f.op, f.lim, false)}`, src: 'check' } : { code: 1, msg: 'OK', src: 'auto' };
+  tr.verdict = f ? { code: -f.code, msg: `${f.p}:${f.n} ${fmt(f.v)} ${ruleText(f.op, f.lim, false)}`, src: 'check' } : { code: 1, msg: 'OK', src: 'auto' };
   return tr;
 }
 
