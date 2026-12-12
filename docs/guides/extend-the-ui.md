@@ -72,7 +72,7 @@ Existing examples to mimic:
   `xinsp2.stopRecording` toggle).
 - The Instances title overflow groups `1_plugins` / `2_project` —
   non-`navigation` groups collapse into the view's `⋯` menu, keeping only
-  the high-frequency icons (add instance, run/stop, pipeline graph) inline.
+  the high-frequency icons (add instance, run/stop, step map) inline.
 
 ---
 
@@ -185,7 +185,8 @@ without real mouse events:
 
 > **Experimental — branch `feat/step-map` only, being built (P2/P3).** The
 > phase-1 rail panel was deleted (step-map decision D12); the new code map
-> panel replaces it and the Pipeline Graph. Interfaces and file ownership:
+> panel replaces it and the Pipeline Graph (deleted in P2c, decision D9).
+> Interfaces and file ownership:
 > [`../roadmap/step-map-ui/contract.md`](../roadmap/step-map-ui/contract.md).
 > Script side: [`write-a-script.md` → Step markers](./write-a-script.md#step-markers-xi_step).
 
@@ -215,6 +216,43 @@ All step-map code talks to the rest of the extension through one object,
 The panel (`stepMapPanel.ts`) and the editor side (`stepMapDecorations.ts`) are
 registered from `host.start()`, so their work packages never edit
 `extension.ts`. The webview message protocol is contract §4.
+
+### Editor side (`stepMapDecorations.ts` + `stepMapLens.ts`)
+
+What the editor shows for a script with `XI_STEP` markers (spec §6), on by
+default, off with the setting `xinsp2.stepMap.codeLens`:
+
+| Element | What |
+|---|---|
+| CodeLens above `XI_STEP` | the instance at focus: `◉ 0.65 ms · OK · slot[1] › part[0]`; `NG（寬度）` names the first failing check; `○ 本次未執行`, `– 此輪無（slot[2] › part[1]）`, `? 未知 · …` (truncated trace / crashed run), `~ 程式已修改 · 重新編譯後更新` (stale scan), `◌ 步驟 · 尚無執行結果` (no trace yet); replay: `▶` on the playhead's instance, `◌ 重播：尚未執行到此` after it |
+| CodeLens above `xi::each` | `↻ part ×2（slot[1] 之下）· NG：1` (iterations under the focused parent, NG / 例外 counts) |
+| CodeLens click | `xinsp2.stepMap.selectStep(tpl)`: opens the panel if it is closed, sets `view.sel`, sends `select {reveal: true, from: 'codelens'}` |
+| Gutter | a status mark per marker line, shape + colour (● ok / ran, ◆ NG, ▲ 例外, ○ not run or not yet in replay, – none, dashed ○ unknown / stale); not-run marker lines dimmed |
+| Selected step | whole-line `#4c9dff1f` + 3 px left bar over its static range |
+| Replay playhead | whole-line `#ffad3b26` + amber bar; the editor scrolls only when the range is outside the viewport |
+| Cursor | while the panel is open, the step whose range holds the cursor line becomes the selection (debounced 100 ms, `select {from: 'cursor'}`); a line outside every range changes nothing |
+| Panel `reveal` | `host.requestReveal(file, line, endLine, preserveFocus)` → the editor reveals and bars the range |
+
+The CodeLens is a viewer too: while a scanned script with markers is visible
+the editor holds the `xi.steps` subscription (viewer id `editor`), so lenses
+update without the panel. Focus = the panel's `view.focus`, else the verdict
+step's chain (spec §5.3), reconciled per §5.1; while stale (a scanned file
+changed since the last compile) the trace is joined through the compile-time
+scan, so steps that ran keep their status (`· ~ 已修改`).
+
+`InstanceCodeLensProvider` (`instanceCodeLens.ts`) renders these through its
+lens-source registry (`registerLensSource`), so the instance / param lenses and
+the step lenses share one provider. The pure half (`stepMapLens.ts`: texts,
+focus, line → step, the D9 `instanceOverview(scan)` node list and
+`useBadges(scan)` for the panel) is unit-tested by
+`test/step_map_editor.test.mjs`; `test/e2e/step_map_editor.cjs` covers the live
+editor and writes `docs/screenshots/step_map/editor_*.png`.
+
+**Pipeline Graph → instance overview (D9).** The old Pipeline Graph
+(`xinsp2.openPipelineGraph`) and its dataflow capture are gone. A script with no
+markers gets the panel's instance overview instead: `instanceOverview(scan)`
+lists its `xi::use("…")` instances (first appearance, no wires); with markers
+the instances are badges on the owning step nodes (`scan.steps[].uses`).
 
 ## Sending diagnostics (squiggles)
 

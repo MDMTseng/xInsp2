@@ -1,6 +1,6 @@
 //
-// service_sinks.cpp — the script host_api callback surface: pipeline graph
-// capture glue, ordered output sinks (stage/drain/flush), trigger-loop state,
+// service_sinks.cpp — the script host_api callback surface: ordered output
+// sinks (stage/drain/flush), trigger-loop state,
 // trigger-access script callbacks, image-pool owner thunks, watchdog-slot
 // arm/disarm, and script_host_api_. Split from service_main.cpp
 // (behavior-preserving; see service_state.hpp / service_cmds.hpp).
@@ -18,11 +18,6 @@
 #include "service_guard.hpp"          // guarded_plugin_call (the plugin-entry fault boundary)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_use.hpp>
-
-// ---- Pipeline graph capture (stage 2) ----------------------------------
-// Opt-in dataflow-graph capture lives in xi_graph_capture.hpp (xi::GraphCapture
-// singleton). OFF by default → the hot path below pays only a relaxed atomic
-// load. The ws handlers (graph_capture / graph_snapshot) drive it.
 
 // Records a per-instance process() crash (via g_eng.plugin_mgr()) so a crash loop
 // is visible via get_state. note_instance_crash_ declared in service_cmds.hpp,

@@ -3,7 +3,8 @@
 // service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp).
 // The read-only introspection verbs: cmd:get_state / status / metrics /
 // image_pool_stats / dispatch_stats / recent_errors / crash_reports (+ clear),
-// graph_capture / graph_snapshot, set_watchdog_ms and open_project_warnings.
+// set_watchdog_ms and open_project_warnings. (graph_capture / graph_snapshot
+// were deleted with the Pipeline Graph, step-map decision D9.)
 //
 // Deliberately NOT here: the health/state contract reply (cmd:get_health) lives in
 // service_health.cpp.
@@ -18,7 +19,6 @@
 #include <yyjson.h>
 #include <xi/xi_metrics.hpp>
 #include <xi/xi_cap_abi.hpp>   // R2: cap_abi_detail::CapMetrics for cmd:metrics "capabilities"
-#include <xi/xi_graph_capture.hpp>
 
 #include "service_cmds.hpp"
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -125,40 +125,6 @@ void cmd_set_watchdog_ms_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
 
 /* [cmd_watchdog_status_ RETIRED at THE CUT (v12) — app-team confirmed, doc 11.
  * set_watchdog_ms still returns the same {ms,trips} snapshot on set.] */
-
-void cmd_graph_capture_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        // Toggle pipeline-graph dataflow capture (stage 2). Default off → no
-        // hot-path cost. Enabling clears any prior recording.
-        bool enable = xp::get_bool_field(parsed->args_json, "enable");
-        xi::GraphCapture::instance().set(enable);
-        send_rsp_ok(srv, id, std::string("{\"capturing\":") + (enable ? "true" : "false") + "}");
-}
-
-void cmd_graph_snapshot_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        // Reconstruct dataflow EDGES (xi::GraphCapture owns the algorithm) and
-        // format the result to wire JSON. Returns the instances that actually
-        // ran + the edges.
-        auto snap = xi::GraphCapture::instance().snapshot();
-        std::string out = "{\"capturing\":";
-        out += snap.capturing ? "true" : "false";
-        out += ",\"ran\":[";
-        for (size_t i = 0; i < snap.ran.size(); ++i) {
-            if (i) out += ",";
-            out += xp::json_escape(snap.ran[i]);     // json_escape() already wraps in quotes
-        }
-        out += "],\"edges\":[";
-        bool first = true;
-        for (auto& e : snap.edges) {
-            if (!first) out += ","; first = false;
-            out += "{\"from\":" + xp::json_escape(e.from) +
-                   ",\"to\":"   + xp::json_escape(e.to) + ",\"keys\":[";
-            bool k1 = true;
-            for (auto& k : e.keys) { if (!k1) out += ","; k1 = false; out += xp::json_escape(k); }
-            out += "]}";
-        }
-        out += "]}";
-        send_rsp_ok(srv, id, out);
-}
 
 void cmd_get_state_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // Orchestrator read (task #67): the host-tracked instance state machine

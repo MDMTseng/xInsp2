@@ -26,7 +26,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
 | `service_main.cpp` | xinsp-backend.exe entry point (M2 skeleton). |
 | `service_result.cpp` | the status registry (set_status_internal / status_cb) and the per-run Result surface (result_cb, trigger_id_hex, outcome_class_for_code, emit_run_result). |
-| `service_sinks.cpp` | the script host_api callback surface: pipeline graph capture glue, ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks,… |
+| `service_sinks.cpp` | the script host_api callback surface: ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks, watchdog-slot arm/disarm, and… |
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
 | `xi_image_io.cpp` | Out-of-line installer of the backend's internal image-decode function. |
@@ -62,7 +62,6 @@ First sentence of each file's top comment (its responsibility).
 | `xi_emit_gate.hpp` | ordered-emit gate for the dispatch lanes. |
 | `xi_expose_gate.hpp` | the expose subscription GENERATION WORD (Step Map D5). |
 | `xi_fault_policy.hpp` | the per-instance POST-FAULT policy vocabulary (adoption-map item 14). |
-| `xi_graph_capture.hpp` | opt-in pipeline dataflow-graph capture (stage 2). |
 | `xi_health.hpp` | the core-owned health / state contract (schema xi.health/1). |
 | `xi_health_mirror.hpp` | the FE health-mirror file write, factored out so it is (a) concurrency-safe and (b) unit-testable without the Engine. |
 | `xi_image.hpp` | the Image type for xInsp2 inspection routines. |
@@ -150,8 +149,6 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `get_instance_def` | `cmd_get_instance_def_` | `backend/src/service_cmd_project.cpp` |
 | `get_plugin_ui` | `cmd_get_plugin_ui_` | `backend/src/service_cmd_plugin.cpp` |
 | `get_state` | `cmd_get_state_` | `backend/src/service_cmd_observability.cpp` |
-| `graph_capture` | `cmd_graph_capture_` | `backend/src/service_cmd_observability.cpp` |
-| `graph_snapshot` | `cmd_graph_snapshot_` | `backend/src/service_cmd_observability.cpp` |
 | `image_pool_stats` | `cmd_image_pool_stats_` | `backend/src/service_cmd_observability.cpp` |
 | `list_instances` | `cmd_list_instances_` | `backend/src/service_cmd_project.cpp` |
 | `list_params` | `cmd_list_params_` | `backend/src/service_cmd_project.cpp` |

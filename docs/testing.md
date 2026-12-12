@@ -182,8 +182,8 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
-| `step_map_sources.test.mjs` | Step map host-side source gathering (`src/stepMapSources.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d headers collected in code order; lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes); include resolution (quoted / `<…>` / `include_dirs`, root-bounded). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
 | `step_map_sources.test.mjs` | Step map host side, P2a (`src/stepMapSources.ts` + `src/stepMapDiagnostics.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order and scanned by site with the shared scanner (`ui-components/src/step-scan.mjs`); lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes → UTF-8, `u8`, concatenation); include resolution (quoted / `<…>` / `include_dirs`, root-bounded, `#if 0`); stale check (edited / unsaved / added / removed file since the last compile); Problems diagnostics (`xinsp2.steps`, per file, cleared on rescan). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
+| `step_map_editor.test.mjs` | Step map editor side, pure half (`src/stepMapLens.ts`, `npm run test:stepmap`), on the shared fixtures: CodeLens texts (status, ms, focused iteration, first failing check), default focus = verdict chain, §5.1 reconcile, `xi::each` lens counts, idle / stale / truncated / crashed, replay current + future, line → step, the D9 `instanceOverview` and `useBadges`. |
 | `ws_client_reconnect.test.mjs` | `WsClient` (`src/wsClient.ts`) against an in-process single-client WS stand-in: an explicit `connect()` racing the reconnect loop converges to ONE connection; a superseding `connect()` fails the old connection's in-flight cmds fast (hard close — also against a half-dead peer that never answers the close frame, each cmd rejected exactly once); superseding an OPEN connection emits `close` synchronously, so consumers see close → open (never open → open) and the old socket's late close stays swallowed; `dispose()` hard-closes too (in-flight cmds reject at once, no `close` after dispose); supersede / `dispose()` clear the pending reconnect timer; a malformed URL (constructor throw) still surfaces as `close`, so the loop keeps retrying until `setUrl()` fixes it; a `503 single-client-busy` reject surfaces as `close` (no wedged CONNECTING socket) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
@@ -204,7 +204,6 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 | `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc. |
 | `ws_comprehensive.test.mjs` | compile fail, value verification, JPEG preview, project open |
 | `ws_fixturing.test.mjs` | test-fixture helpers and backend-lifecycle helpers |
-| `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |
 | `ws_io_field.test.mjs` | typed I/O field extraction and NA propagation per-field |
 | `ws_io_mutate.test.mjs` | typed I/O mutation: `set_param` + `exchange_instance` wiring |
 | `ws_io_stress.test.mjs` | high-volume typed I/O round-trips under concurrency |
@@ -257,10 +256,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `ux_states.cjs` | `runUxStates.mjs` |
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
-| `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
-| `graph_capture.cjs` | `runGraphCapture.mjs` |
-| `graph_multi.cjs` | `runGraphMulti.mjs` |
-| `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
+| `step_map_editor.cjs` | `runStepMapEditor.mjs` |
 | `viewer_run.cjs` | opens the viewer panel and asserts the rendered layout |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
 
@@ -278,25 +274,23 @@ for the `det` instance, asserts the webview panel tab actually opened (via
 `vscode.window.tabGroups`), and PrintWindow's the dev-host into
 `screenshot/webui_*.png` for a human spot-check. Also read-only.
 
-`pipeline_graph.cjs` covers the stage-1 pipeline graph: asserts
-`extractPipelineNodes()` finds the script's `xi::use("…")` instances (with
-plugin + manifest I/O counts), opens the `xinsp2.openPipelineGraph` webview,
-and screenshots it. Nodes only — clicking a node opens its webui.
+`step_map_editor.cjs` covers the step map's editor side (P2c) without a
+backend: the launcher makes a throwaway workspace with the template sample
+(`protocol/fixtures/step-map/template-sample/scenario.cpp` as `inspect.cpp`) and a
+`remoteUrl` on a dead port, so nothing is spawned or attached. Through
+`__test__.stepMapHost()` it feeds the fixture scan (until the P2a scanner finds
+steps) and the fixture traces, and asserts: a CodeLens per `XI_STEP` and
+`xi::each` with the spec §6 texts (idle, NG, not run, focus, replay, crash,
+stale after an edit); CodeLens click → `select {reveal: true}`; cursor → select
+while the panel holds a viewer, and no change on a line outside every range;
+the panel `reveal` path. It screenshots six states × Dark Modern / Light Modern /
+High Contrast at 1400 px, plus NG and replay at 960 px, into
+`docs/screenshots/step_map/editor_<state>_<theme>_<width>.png`
+(`STEP_MAP_SHOTS_DIR` overrides, `STEP_MAP_NO_SHOTS=1` skips).
 
-`pipeline_graph.cjs` also covers the VAR "script-glue" chips interleaved with
-plugin nodes by source order, and the capture button's sample-frame auto-pick
-(`<project>/frames`) so a frame-driven project's capture actually runs.
-
-`graph_capture.cjs` covers the stage-2 dataflow edges: builds a temp project
-with two chained `blob_centroid_detector` instances, captures one run with
-dataflow recording on (`captureGraphEdges`), and asserts the reconstructed
-a→b edge (via the `cleaned` image) plus that `renderPipelineGraphHtml` emits
-the SVG connector. The backend half is also covered headless by
-`ws_graph_capture.test.mjs`. Capture is OFF by default (no hot-path cost).
-
-`graph_multi.cjs` is a 3-node connected pipeline (a→b→c, chained by the
-`cleaned` image): it captures, repaints the open graph panel with edges
-(`captureAndRenderGraph`), and screenshots the connection lines.
+The Pipeline Graph suites (`pipeline_graph.cjs`, `graph_capture.cjs`,
+`graph_multi.cjs`, `show_icon.cjs`) were deleted with the Pipeline Graph
+(step-map P2c, decision D9).
 
 ---
 

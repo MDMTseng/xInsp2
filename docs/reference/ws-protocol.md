@@ -478,7 +478,7 @@ XINSP2_FIXTURES=protocol/fixtures ./plugins/build/Release/xex1_fixtures_test --r
 
 ## Commands
 
-The backend implements 50 commands (the `doc_coverage` gate extracts the exact
+The backend implements 48 commands (the `doc_coverage` gate extracts the exact
 set from the `g_cmd_table` dispatch table in `service_main.cpp` and fails if any
 is undocumented — see `docs/testing.md`). The core commands are documented in
 detail below; additional commands are listed at the end of this section.
@@ -1359,6 +1359,12 @@ The following commands are implemented in `service_main.cpp` but not documented
 in full detail above. One-line purpose per entry; args follow the same
 `cmd`/`rsp` envelope.
 
+> **REMOVED (2026-12-12, step-map P2c, decision D9):** `graph_capture` and
+> `graph_snapshot` (Pipeline Graph dataflow capture). Their recorder had no call
+> site since v12, so `graph_snapshot` was always empty; the Pipeline Graph view
+> that used them was replaced by the step map. An old client sending them gets the
+> unknown-command error.
+
 #### Crash diagnostics
 
 | Command | Purpose |
@@ -1378,13 +1384,6 @@ in full detail above. One-line purpose per entry; args follow the same
 |---|---|
 | `set_process_priority` `args: { "class": "high" }` | Set the live OS process priority class: `high` \| `above` \| `normal` \| `below` \| `realtime`. Mirrors the `--priority` flag / `project.json` `runtime.process_priority`. Reply: `{ "process_priority": "<class>" }`. |
 | `set_timer_fps` `args: { "fps": N }` | Set the live synthetic-tick rate for continuous mode (`fps <= 0` = trigger-only, no ticks). Takes effect on the next timer loop while running; the UI persists it to `project.json` `runtime.timer_fps`. |
-
-#### Pipeline graph capture
-
-| Command | Purpose |
-|---|---|
-| `graph_capture` `args: { "enable": bool }` | Toggle dataflow edge recording (default off — no hot-path cost). Clears any prior recording on enable. Reply: `{ "capturing": bool }`. |
-| `graph_snapshot` | Reconstruct dataflow edges from the recorded calls by image-handle identity (instance A produced handle H; instance B consumed H → A→B edge). Reply: `{ "capturing": bool, "ran": ["inst", ...], "edges": [{ "from": "A", "to": "B", "keys": ["mask"] }, ...] }`. The `ran` list is in call order; `keys` lists the output-image names that crossed the edge. |
 
 #### Params (out-of-band operations)
 

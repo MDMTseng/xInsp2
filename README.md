@@ -103,10 +103,9 @@ Three primitives do all the heavy lifting:
 
 Parallelism is `xi::async(fn, args...)` + `Future<T>` with implicit
 await. Trigger-correlated multi-camera capture is
-`xi::current_trigger()`. **Script-first authoring.** A read-only
-pipeline graph view (`xinsp2.openPipelineGraph`) is available, but the
-script is the source of truth — there is no graph-based authoring
-editor.
+`xi::current_trigger()`. **Script-first authoring.** The script is the
+source of truth — there is no graph-based authoring editor. (The read-only
+Pipeline Graph view was removed; the step map's code map replaces it.)
 
 ---
 
