@@ -1,0 +1,581 @@
+# Step map + HMI binding — design
+
+> **Status: proposal, not started.** Written 2026-12-11 from the NodeUXLab UX study.
+> Checked against xInsp2 `master` at `cad2572` (2026-07-31). Every API name prefixed
+> `XI_STEP` / `xi::step*` / `xi::each` / `xi::show` / `xi::check` is **new and
+> proposed**; everything else (`xi::ScriptPackBuilder`, `xi::use("expose").push`,
+> `xi::ok/ng/result`, `xi::Param`, `xi::run_id`, `xi::async`, `dashboard.json`) is
+> existing API, cited as it is today.
+>
+> Interactive mockups of every option discussed (A–H) are on the NodeUXLab design
+> canvas: board **G** (code map) and board **H** (HMI). See [Appendix B](#appendix-b--ux-options-studied).
+
+## Summary
+
+Keep the script the single source of truth (locked decision: *no graph-authoring
+editor*). Add **one marker** to the script language and derive three views from it:
+
+1. **`XI_STEP("name")`** marks a region of `inspect.cpp`. `xi::each("slot", rois)`
+   marks a loop scope. `xi::show` / `xi::check` attach values, images and pass/fail
+   checks to the current step.
+2. **Code map** (VS Code panel): every step is a node on a free 2D canvas. Nodes are
+   **not wired**; they show status, ms, values, thumbnails from the last run. Click a
+   node → jump to code; move the cursor → the node lights up. An optional hidden
+   **route line** shows execution order, and a **scrubber** replays the run step by
+   step. Positions live in a sidecar `inspect.layout.json`.
+3. **HMI**: `dashboard.json` cards bind to **step paths** (`slot[*]/判定#瑕疵2`)
+   instead of hand-named expose channels. NG reasons, per-slot statistics, the flow
+   page and the role-gated parameter page all come from the same trace.
+
+v1 needs **no core change**: a script-side header, the existing `expose` plugin, the
+existing `xi::result` verdict, and extension/HMI work. Two optional core additions
+(RunContext step slot, `run_result.details`) are listed as later phases.
+
+## Why
+
+### The gap today
+
+- The script is opaque while it runs. The viewer shows expose channels; the pipeline
+  graph (`extractPipelineNodes`, a regex over `xi::use("…")`) shows which instances
+  exist, not *what ran where, with what values, and how long it took*.
+- The production HMI lost per-run values/images when `VAR` was removed. Today only
+  the verdict / yield / throughput / groups cards work; everything else needs a
+  hand-named `"$channel"` pack and the plugin's own webUI
+  ([`production-hmi.md`](./production-hmi.md), [`../../hmi/README.md`](../../hmi/README.md)).
+- There is no shared address between "a block of code", "a number on the operator
+  screen", "an NG reason in MES" and "a tunable parameter".
+
+### Evidence from a real VisionMaster project
+
+A real VisionMaster export (4 procedures, B5S part, 3 machine copies) was analyzed
+from 10 angles ([Appendix A](#appendix-a--visionmaster-export-findings)). The short
+version:
+
+- Of 37 script modules only ~12 are image algorithms (~8 distinct). The rest are
+  JSON report packing (8), config parsing (7), plumbing (7), one-liners (3).
+- ~72% of the 1,964 wires decompose composite values (an image = 4 wires, a pose =
+  10, an ROI = 5) or route graphics. The node graph was mostly busywork.
+- Loop "groups" are mostly not loops (9 of 12 are just containers). Results come
+  back as parallel arrays matched by index; NULLs silently fall out.
+- mm/px, OK/NG encodings and report formats are hard-coded per script and drift
+  between copies. Five real bugs were found by reading the graph.
+
+What the engineer actually lacked was **structure you can see**, **a config layer**
+and **a reporting contract**, not a dataflow editor. A code-first framework already
+removes the decomposition and plumbing; this design adds the visibility.
+
+## Decisions (proposed)
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | **Markers, not blocks.** `XI_STEP("name")` starts a step; it ends at the next step marker in the same scope or when the scope ends. | `{ }` blocks trap variables; markers add one line and change no C++ semantics. |
+| D2 | **Steps are flat within a scope.** C++ blocks (`if`, helper `{}`) do not nest steps. Only `xi::each` creates a child scope. | Simple, predictable paths; a skipped `if` branch is just a step that did not run. |
+| D3 | **The step name is the ID.** Path = scope chain + name, e.g. `slot[1]/分割 ONNX`. Names are UTF-8 literals. | Stable across edits; readable in HMI, MES and logs. |
+| D4 | **Layout in a sidecar** (`inspect.layout.json`), keyed by template path (`slot/分割 ONNX`, no index). | Code stays clean; delete the file and nodes fall back to code order. |
+| D5 | **Static scan + runtime trace.** The extension finds steps and line ranges by scanning source; values, timing and status come from the last run. | Nodes exist before the first run; not-run branches still show. |
+| D6 | **Code map is read-only for structure.** Dragging moves nodes; it never edits code. | Honors "no graph-authoring editor". |
+| D7 | **HMI binds step paths.** `dashboard.json` stays the split-pane tree (kiosk: no overlap). Only the flow page reuses the free layout, read-only. | One address space for engineer view, operator view and reports. |
+| D8 | **No core change in v1.** Header + expose + `xi::result` + extension + HMI. | Ships without touching the host; core additions wait until v1 shows they are needed (P5). |
+
+## Concepts
+
+| Term | Meaning |
+|---|---|
+| **Step** | A marked code region. Has a name, a file, a line range, a scope. |
+| **Scope** | The run root, or one iteration of an `xi::each`. Scopes nest. |
+| **Path** | `scope/…/step`, concrete (`slot[1]/判定`) or template (`slot/判定`, `slot[*]/判定`). |
+| **Item** | Something attached to a step: `#check` (`slot[1]/判定#瑕疵2`) or `:show` (`slot[1]/分割 ONNX:mask`). |
+| **Trace** | Per-run record: steps entered (t0, dt, status), checks, shows index, param reads. |
+| **Layout** | Node positions, frame positions and sticky notes for the code map. |
+
+## Script API (proposed)
+
+```cpp
+#include <xi/xi_step.hpp>
+
+xi::Param<double> d1Max{"slot.d1_max", 0.20, {0.15, 0.25}};
+xi::Param<double> d2Max{"slot.d2_max", 0.22, {0.15, 0.25}};
+
+// slotRois, locate, segment, classRatio, black_like: the script's own data and helpers.
+XI_INSPECT_ENTRY(t, frame) {
+  XI_TRACE_RUN();                       // first line: owns the run's trace + verdict
+  auto f = t.pack();
+
+  XI_STEP("取像");
+  auto sl = f.get_image("SL");
+  auto dl = f.get_image("DL");
+  xi::show("SL", sl);  xi::show("DL", dl);
+
+  if (!dl) {
+    XI_STEP("DL 缺幀補黑");            // a step that may not run
+    dl = black_like(sl);
+  }
+
+  for (auto& slot : xi::each("slot", slotRois)) {   // scope: slot[0], slot[1], …
+    XI_STEP("定位口袋");
+    auto pocket = locate("pocket", sl, slot);
+    xi::show("pocket", pocket.frame);   // geometry → overlay in the viewer/HMI
+
+    XI_STEP("定位零件 SL");
+    auto partSL = locate("part", sl, pocket);
+    XI_STEP("定位零件 DL");
+    auto partDL = locate("part", dl, pocket);
+
+    XI_STEP("分割 ONNX");
+    auto seg = segment("topSeg", dl, partDL);
+    xi::show("mask", seg.color);
+
+    XI_STEP("類別面積");
+    auto ratio = classRatio(seg.label);
+    xi::show("ratio", ratio);
+
+    XI_STEP("判定");
+    xi::check("有零件", partSL && partDL,          {.code = 3});
+    xi::check("瑕疵1",  ratio[1], xi::le(d1Max),   {.code = 1});
+    xi::check("瑕疵2",  ratio[2], xi::le(d2Max),   {.code = 2});
+  }
+
+  XI_STEP("回報");
+  xi::use("comm").push(xi::step_summary("slot"));   // per-slot verdicts as a pack
+}
+```
+
+### Reference
+
+| API | Semantics |
+|---|---|
+| `XI_TRACE_RUN(opts?)` | RAII guard, first statement of the entry. Resets the per-run state; at scope exit closes the open step, flushes the trace and (if `auto_verdict`, default on) writes the verdict. Options: `{.auto_verdict = true, .level = xi::trace::summary}`. |
+| `XI_STEP("name")` | Expands to `::xi::step_mark(u8"name", __FILE__, __LINE__)`. Closes the current step of the current scope, opens a new one. The literal is required (the static scan reads it). |
+| `xi::step_end()` | Optional explicit close (time after it is attributed to the scope, not a step). |
+| `auto v = xi::step("name", [&]{ … return x; })` | Scoped form for a step that returns a value or must end exactly. Same path rules. |
+| `xi::each("name", range)` | Range adaptor. `operator++` closes iteration *i* (its open step) and opens *i+1*. The range temporary's destructor closes the last iteration (covers `break` and exceptions). Yields elements by reference; `xi::each_index()` gives *i*. |
+| `xi::each_parallel("name", range, fn)` | Like `xi::parallel_for`, but each task runs with its iteration scope installed (see [Async](#async-and-workers)). |
+| `xi::show("key", value)` | Attaches to the current step. Types: image, number, string, bool, small vector, geometry (pose/frame, box, polyline, points: rendered as overlays in image coordinates). Cheap when nobody watches (see [Cost](#hot-path-cost)). |
+| `xi::check("name", value, rule?, opts?)` | Records value, limit, pass. `rule`: `xi::le/ge/lt/gt/eq/in_range/is_true`; a bare bool needs no rule. `opts`: `{.code = n, .unit = "mm"}`. Returns the pass bool. |
+| `xi::step_summary("scope")` | Pack with one row per iteration: verdict, first failing check, values of checks. For comm/MES. |
+| `xi::step_context()` / `xi::StepScope s(ctx)` | Capture the current scope and install it on another thread (manual async). |
+
+### Semantics details
+
+- **Boundaries.** A step covers from its marker to the next marker *executed* in the
+  same scope, `xi::step_end()`, or the scope end. C++ blocks do not matter. The
+  static scan uses the same rule over source lines to compute line ranges.
+- **Not-run steps.** A step whose marker did not execute this run has status
+  `not_run`. The static scan knows it exists, so the node shows as dimmed.
+- **Duplicates.** Two markers with the same name in one scope: the static scan warns;
+  at runtime the second becomes `name#2`. Layout keys use the same suffix.
+- **Helper functions.** A marker inside a helper called from two places gets two
+  paths (the caller's scope differs). Two calls from the same scope → `#2`.
+- **Exceptions.** On unwind, the open step is marked `error`, and `XI_TRACE_RUN`
+  still flushes a partial trace from its destructor. SEH-translated crashes end as
+  `XI_SYS_CRASHED` in `run_result` as today. The partial trace is best effort.
+- **Hot reload.** Paths are names, not line numbers, so layout and HMI bindings
+  survive edits. The trace carries `file:line` per step so the extension can detect
+  a stale scan and rescan.
+
+### Verdict mapping (auto_verdict)
+
+At flush:
+
+- all checks passed → `xi::ok(1, "OK")`;
+- otherwise the **first failing check in execution order** →
+  `xi::ng(code, "<path>#<check> <value> <op> <limit>")`, e.g.
+  `xi::ng(2, "slot[1]/判定#瑕疵2 0.31 > 0.22")` → `run_result` code `-2`.
+- `.code` is the stable NG sub-class that PLC/MES see. A check without `.code`
+  gets `1` and a static-scan warning ("NG code not declared").
+- `auto_verdict` writes **last** (at scope exit), so it overrides any `xi::result`
+  the script called earlier (last-write-wins). To decide the verdict yourself, set
+  `XI_TRACE_RUN({.auto_verdict = false})`.
+
+### Async and workers
+
+The host already propagates one `RunContext` onto `xi::async` / `xi::parallel_for`
+/ `xi::spawn_worker` workers, so `xi::run_id()` is correct on any thread
+([`../../backend/include/xi/xi_async.hpp`](../../backend/include/xi/xi_async.hpp)).
+The step library keeps its per-run state in a table keyed by `run_id`. On workers it
+needs the **current scope**, which the RunContext does not carry:
+
+- **v1 (no core change):** `xi::each_parallel` creates the tasks itself and installs
+  each iteration's scope. For ad-hoc `xi::async`, capture with `xi::step_context()`
+  and install with `xi::StepScope`. Shows or checks on a worker that has no scope
+  attach to `<root>/<async>` and the static scan flags them.
+- **Phase 5 (core):** add one opaque "user slot" pointer to `RunContext` that
+  `RunCtxScope` already copies. The step library stores its scope there and every
+  `xi::async` inherits it automatically.
+
+## Data out
+
+### Channels (over the existing `expose` plugin)
+
+- **Trace channel** `xi.steps`: one pack per run, built with `xi::ScriptPackBuilder`,
+  `"$channel" = "xi.steps"`, `"$seq" = xi::run_id()`, and a compact JSON `trace`
+  string ([schema below](#trace-schema)). Small: well under 2 KB for 50 steps × 3
+  iterations.
+- **Show channels** `xi.show:<concrete path>` (e.g. `xi.show:slot[1]/分割 ONNX`): one
+  pack per executed step that has shows, holding that step's shows (images +
+  values). Consumers subscribe to the concrete paths they display (the code map: the
+  focused iteration; HMI: the bound ones).
+- **Subscription-gated building.** Building a pack copies image pixels, so the
+  library must know whether anyone listens *before* building. Needed from `expose`:
+  a cheap `subscribed` query (exchange command returning the subscribed channel set
+  + a generation counter; the library caches it per run). This is the one `expose`
+  addition in v1.
+
+### Trace schema
+
+```jsonc
+{
+  "v": 1, "run": 1042, "file": "inspect.cpp",
+  "steps": [
+    { "p": "取像",               "l": 17, "t0": 0,    "dt": 410,  "s": "ok"  },
+    { "p": "slot[0]/定位口袋",   "l": 28, "t0": 420,  "dt": 2100, "s": "ok"  },
+    { "p": "slot[1]/判定",       "l": 46, "t0": 31050,"dt": 95,   "s": "ng"  },
+    { "p": "回報",               "l": 52, "t0": 47100,"dt": 180,  "s": "ok"  }
+  ],                                   // t0/dt in µs from XI_TRACE_RUN; s: ok|ng|ran|error
+  "notRun": ["DL 缺幀補黑"],           // from the static set the library registered
+  "checks": [
+    { "p": "slot[1]/判定", "n": "瑕疵2", "v": 0.31, "op": "le", "lim": 0.22, "ok": false, "code": 2 }
+  ],
+  "shows": [ { "p": "slot[1]/分割 ONNX", "k": "mask", "t": "image", "w": 214, "h": 176 } ],
+  "vals":  [ { "p": "slot[1]/類別面積", "k": "ratio", "v": [0.64, 0.05, 0.31, 0, 0] } ],
+  "params": [ { "id": "slot.d2_max", "p": "slot/判定", "v": 0.22 } ],   // first read per step template
+  "verdict": { "code": -2, "msg": "slot[1]/判定#瑕疵2 0.31 > 0.22" }
+}
+```
+
+Scalar shows (`vals`) are always in the trace (cheap); images are only in show
+channels. `notRun` needs the library to know every marker. `XI_STEP` registers its
+literal in a static table at load time (a function-local static per marker), so the
+set is known without a run.
+
+### Hot path cost
+
+Budget, to be measured with [`hotpath-perf.md`](./hotpath-perf.md) style
+microbenchmarks:
+
+| Operation | Target |
+|---|---|
+| `XI_STEP` (close + open, steady_clock read, arena append) | < 100 ns |
+| `xi::check` | < 150 ns |
+| `xi::show` scalar | < 100 ns |
+| `xi::show` image, not subscribed | < 50 ns (index entry only, no copy) |
+| Trace flush, no subscriber | build skipped; verdict only |
+| Trace flush, subscribed | < 50 µs for 150 step entries |
+
+Per-run storage is a preallocated arena reset by `XI_TRACE_RUN`; no allocation on the
+steady-state path.
+
+## Static scan (extension)
+
+- Tokenize `inspect.cpp` and project sources that `gatherScriptTexts()` already
+  returns, skipping comments. Then find:
+  - `XI_STEP("…")`, `xi::step("…"`, `xi::each("…"`, `xi::each_parallel("…"`;
+  - `xi::show("…"`, `xi::check("…"` and the `.code = n` that follows;
+  - `xi::Param<…> name{"key", …}`;
+  - `xi::use("…")` (the existing `USE_RE`).
+- Scope regions: an `xi::each` scope is the `for` statement's brace block (brace
+  matching on the token stream).
+- Step line range: marker line → line before the next marker in the same scope or
+  the scope's closing brace.
+- Output model per file: `steps[{name, scope, line, endLine}]`,
+  `scopes[{name, line, endLine, parent}]`, `items[{step, kind, name, code, line}]`,
+  `params[{key, line}]`, `uses[{instance, step}]`.
+- `xi::use("x")` calls inside a step's range become **badges on that step's node**.
+  That keeps everything the old pipeline graph showed (instances and their
+  plugins), now placed where it is used.
+- Warnings in the Problems panel:
+  - non-literal step name;
+  - duplicate name in a scope;
+  - `xi::check` without `.code`;
+  - step markers without `XI_TRACE_RUN`;
+  - shows or checks before the first step (attributed to `<root>`).
+
+## Layout sidecar
+
+`inspect.layout.json` next to the script, written by the code map, sorted keys,
+integers only (diff-friendly):
+
+```json
+{
+  "v": 1,
+  "nodes": {
+    "取像": { "x": 14, "y": 60 },
+    "DL 缺幀補黑": { "x": 14, "y": 232 },
+    "slot/定位口袋": { "x": 206, "y": 84 },
+    "slot/判定": { "x": 558, "y": 250 },
+    "回報": { "x": 558, "y": 466 }
+  },
+  "notes": [ { "x": 206, "y": 466, "w": 300, "text": "SL / DL 兩路平行。" } ]
+}
+```
+
+- Scope frames are not stored: a frame is the bounding box of its members (+ padding),
+  so dragging a frame moves its members.
+- New steps get a position after their code-order predecessor.
+- Orphans (a key with no step after a rename) are listed in the panel with
+  "re-attach to…" suggestions (same scope, nearest line, most similar name).
+
+## Code map panel (VS Code webview)
+
+Replaces the current Pipeline Graph panel (`xinsp2.openPipelineGraph`). Mockup:
+board **G**.
+
+**Layout:** the editor stays VS Code's own editor; the panel opens beside it with the
+canvas on top, image viewer and details below.
+
+**Nodes** (one per step template):
+
+- name, status dot (ok / ng / ran / not run / error), ms for the focused iteration;
+- 1–3 key values (first shows/checks), a thumbnail from a subscribed image show;
+- an iteration strip (one square per iteration, colored by verdict);
+- instance badges from `xi::use` in the step.
+
+**Scope frames:** `xi::each` scopes are dashed frames around their member nodes, with
+iteration chips (`0 1 2`, NG in red) and per-iteration ms. Nested `xi::each` gives
+nested frames.
+
+**Focus path:** a single focus (e.g. `slot[1]`, or `slot[1] › part[0]` when nested)
+drives the values on every node, the image overlays and the details panel.
+
+**Navigation, both ways:**
+
+- click a node → `revealRange` on its line range and highlight it;
+- move the editor cursor → the node owning that line lights up;
+- CodeLens above each marker: `◉ 2.3 ms · OK · slot 1`, clicking it selects the
+  node. Extend the existing `InstanceCodeLensProvider`.
+- The viewer legend lists each overlay with the step that drew it (`口袋框 ← 定位口袋`);
+  clicking it selects that step.
+
+**Details panel:** path, ms, the step's shows and checks with values for the focus,
+and the params read in this step (from the trace) with their source layer
+(default / product / machine). Engineers can edit inline.
+
+**Layout tools:** drag nodes, drag a frame (moves members), sticky notes, "reset
+to code order".
+
+**Route line (hidden by default).** A toggle (and on hover of a frame label) overlays
+the execution order without making it a wire:
+
+- a thin line through node centers in the order the last run executed them, with an
+  arrow at each segment's middle and the order number on each node;
+- a dashed loop-back arc per `xi::each` (`next slot ×3`);
+- a dashed stub to not-run steps from the step before them (`if (!dl)`);
+- drawn above the nodes, pointer-events off, nodes dimmed slightly while it shows.
+
+**Scrubber (run replay).** A slider under the canvas over the run's flattened step
+sequence. For the example: `取像`, 6 steps × 3 slots, `回報` = 20 positions.
+
+- A Gantt strip above the slider: one segment per position, width ∝ ms, colored by
+  status, iteration boundaries labeled.
+- Dragging highlights the current node (ring), dims steps not reached yet, and shows
+  the route line up to here.
+- It also sets the focus to that position's iteration, highlights the code range,
+  and shows the image and overlays as of that step.
+- ▶ plays at a fixed interval; ←/→ step one position; Esc leaves replay.
+- Clicking a Gantt segment jumps there.
+- Works on the live run and on recorded runs (below).
+
+**Recorded runs:** load the `xi.steps` trace kept by the record/replay plugins
+(`toolbox/record_save`, `toolbox/record_replay`) or by the HMI's NG log, and replay
+it the same way. Re-running the stored frame with current params uses the existing
+replay path.
+
+## HMI integration
+
+Mockup: board **H**. Builds on [`production-hmi.md`](./production-hmi.md); the
+split-pane tree, Run/Compose modes and card web-component contract stay.
+
+### Binding schema (additions to a card's `bind`)
+
+```jsonc
+{ "card": { "type": "image",
+            "bind": { "show": "取像:DL" },
+            "overlays": [ { "show": "slot[*]/定位口袋:pocket" },
+                          { "show": "slot[*]/分割 ONNX:mask" },
+                          { "check": "slot[*]/判定", "style": "verdict-box" } ] } }
+
+{ "card": { "type": "step-value", "bind": { "check": "slot[*]/判定#瑕疵2" } } }
+{ "card": { "type": "step-value", "bind": { "val": "slot[*]/類別面積:ratio", "index": 2 } } }
+{ "card": { "type": "pareto",     "bind": { "result": true }, "config": { "window": "shift" } } }
+{ "card": { "type": "scope-rate", "bind": { "scope": "slot", "check": "slot[*]/判定" } } }
+{ "card": { "type": "ng-log",     "bind": { "result": true } } }
+{ "card": { "type": "flow",       "bind": { "layout": "inspect.layout.json" } } }
+{ "card": { "type": "params",     "config": { "roles": true } } }
+```
+
+`[*]` = every iteration; `[1]` = a fixed one. The HMI subscribes to `xi.steps`
+(always, small) and to the `xi.show:*` channels for bound shows only.
+
+### New cards
+
+| Card | Source | Shows |
+|---|---|---|
+| `step-value` | trace `checks` / `vals` | per-iteration values, limit, pass color; rebindable in Compose via a picker listing every path with its live value (images greyed out: they belong on image cards) |
+| `pareto` | `run_result` code + message | NG count by check name over a window; system fails (`≤ -990000`) in their own bar; click → `ng-log` filtered |
+| `scope-rate` | trace `checks` per iteration | NG count/rate per iteration index (slot 0/1/2). Finds fixture/position problems. |
+| `ng-log` | `run_result` + stored trace/frames | list of NG runs (time, run, slot, reason, value/limit); detail shows that run's step values; "replay" (technician+), "open in code map" (engineer) |
+| `flow` | static scan + layout + trace | the code map, read-only, no code links for operators |
+| `params` | trace `params` + param metadata | params grouped by the step that reads them; role-gated edit; pending → apply to machine layer; audit list |
+
+The existing `verdict`, `yield`, `throughput`, `groups` cards are unchanged.
+`yield` excludes system fails (as [`run-result.md`](./run-result.md) recommends).
+
+### Compose and roles
+
+- Roles: **operator** (view, operator-level params), **technician** (+ exposure and
+  thresholds, replay), **engineer** (+ Compose, code links, every param).
+- Only engineers enter Compose. Authentication is out of scope for v1 (open
+  question).
+- **Lint at export:** `tools/export_bundle.py` resolves every `dashboard.json` binding
+  against the static scan of the bundled script. An unknown path fails the export,
+  so a renamed step cannot ship as a blank card.
+
+## Parameters and recipe layers
+
+- **Metadata.** Extend `xi::Param` with an optional meta block, backward compatible:
+  `xi::Param<double> d2Max{"slot.d2_max", 0.22, {0.15, 0.25}, {.label = "瑕疵2 上限",
+  .unit = "", .step = 0.01, .role = xi::role::operator_}};`. The fallback is the same
+  fields in `project.json` per param key, if touching the core `Param` header is
+  unwanted.
+- **Where it is used.** `Param::get()` records `(key, current step template)` once per
+  run into the trace. The HMI and code map show params next to the steps that read
+  them, so nobody has to remember where `slot.d2_max` matters.
+- **Layers.** default (code) → product → machine (station) → run override, the
+  instrument × product model of
+  [`config-bundles-and-orchestration.md`](./config-bundles-and-orchestration.md).
+  HMI edits write the **machine** layer through the same prepare/commit path, and
+  take effect on the next run.
+- **Audit.** `audit.jsonl` in the project: time, role (+ user if available), key,
+  old → new, layer, reason. Shown in the HMI params page and the code map details.
+
+## Implementation plan
+
+| Phase | Deliverable | Touches | Done when |
+|---|---|---|---|
+| **P0** | `xi_step.hpp` header + unit tests, no transport (trace to an in-memory sink) | new header (location: see Q1), `qa/qa_steps/` | tests in [Test plan](#test-plan) 1–8 pass; microbench meets the table above |
+| **P1** | Transport + verdict | header, `toolbox/expose` (`subscribed` query) | `xi.steps` trace visible in the existing expose webUI; `run_result` carries the auto verdict |
+| **P2** | Static scan + code map panel (nodes, frames, focus, navigation, CodeLens, layout sidecar, instance badges) | `vscode-extension/src/` (new `stepMap*.ts`, extend `instanceCodeLens.ts`, retire `extractPipelineNodes` graph) | click node ↔ code works both ways; layout survives hot reload and rename-with-reattach |
+| **P3** | Route line + scrubber + recorded-run replay | extension | scrubbing a 20-position run highlights nodes/code/image in sync; recorded trace replays |
+| **P4** | HMI: path bindings, new cards, Compose picker, roles, params page, audit, export lint | `hmi/`, `ui-components/`, `tools/export_bundle.py` | board H flows work against a live backend; export fails on an unknown path |
+| **P5** (optional core) | RunContext user slot (auto scope on `xi::async`); `run_result.details` (structured failed checks instead of message parsing) | core | `xi::async` inside a step attributes correctly without `StepScope`; pareto/scope-rate stop parsing messages |
+
+## Test plan
+
+1. Flat steps: boundaries, `step_end`, scoped `xi::step(name, fn)` returning a value.
+2. Not-run branch appears in `notRun`; runs on the next frame flip it.
+3. Nested `xi::each` paths (`slot[1]/part[0]/…`), `break` mid-loop, empty range.
+4. Duplicate names (`#2`), helper function called from two scopes.
+5. Exception inside a step → `error` + partial trace flushed; verdict = framework's.
+6. Auto verdict: first failing check in execution order; no `.code` → 1 + warning;
+   `auto_verdict=false` leaves `xi::result` to the script.
+7. `xi::each_parallel` and `StepScope` attribute correctly; unscoped async → `<async>`.
+8. Cost: no subscriber → no pixel copy (allocation counter), microbench targets.
+9. Static scan vs runtime: line ranges equal; comments/strings ignored; non-literal
+   name warned.
+10. Layout: hot reload keeps positions; rename → orphan → reattach.
+11. HMI export lint: unknown binding path fails `export_bundle.py`.
+12. Unicode names round-trip through JSON, channels, `run_result` message, layout keys.
+
+## Open questions for CT
+
+1. **Where does `xi_step.hpp` live?** It is a header-only script library over
+   public API (pack builder, `use().push`, `xi::result`, `run_id`), not a plugin
+   contract. Options: next to the other script headers in `backend/include/xi/`
+   (recommended: scripts already include from there), or plugin-owned under the
+   layering rule (`plugins/<x>/include/xi/`), which ties it to `expose`.
+2. Flat steps (D2) vs C++-scope nesting. Flat is proposed; nesting only via `xi::each`.
+3. `auto_verdict` default on? (Proposed on; off for scripts with custom verdict logic.)
+4. Require `.code` on every check (error instead of warning) for production bundles?
+5. `expose` changes: the `subscribed` query; prefix/wildcard subscribe
+   (`xi.show:slot[*]/…`) instead of subscribing each concrete path.
+6. Async: is the v1 `each_parallel` + `StepScope` enough until the P5 core slot?
+7. `run_result.details` (P5) vs a fixed message format parsed by the HMI.
+8. Param metadata in code (extend `xi::Param`) vs `project.json`.
+9. HMI roles: PIN per role, OS user, or out of scope?
+10. Trace retention for the NG log: how many NG frames + traces, where stored
+    (record_save?), retention policy.
+
+## How to start on the dev machine
+
+1. Decide Q1–Q3 (the roadmap README already lists this sketch under "Not scheduled").
+2. P0 first: write `xi_step.hpp` + `qa/qa_steps/` against an in-memory sink. It
+   is self-contained and settles the trace schema the rest depends on.
+3. Then P1 (one `expose` command) and P2 (extension), which give the first visible
+   result: the code map of a real script.
+
+---
+
+## Appendix A — VisionMaster export findings
+
+Source: `workflow_export_20261212` (B5S, procedures 側視1 / 底檢 / 柔震定位 / 頂檢處理,
+three `M_頂部檢驗` machine copies, a 208 KB / 3,983-line global script). Analyzed by
+ten passes: per-procedure (4) and per-angle (6).
+
+**Size**
+
+| Procedure | Processing modules | Script modules | Share |
+|---|---|---|---|
+| 側視1 | 75 | 9 | 12% |
+| 底檢 | 25 | 4 | 16% |
+| 柔震定位 | 38 | 6 | 16% |
+| 頂檢處理 | 59 | 12 | 20% |
+
+(14 global modules per procedure excluded: camera, queue, comms, globals, trigger.)
+
+**What the scripts do:** 37 scripts incl. machine copies. 12 image algorithms (~8
+distinct), 8 JSON report builders, 7 config parsers, 7 data plumbing, 3 one-line
+logic.
+
+**Wires:** 1,964 total. ~975 decompose existing composite values (image → 4, pose
+→ 10, ROI → 5). 439 route graphics field by field. Array indexing is native (67
+uses), so scripts were not needed for "pick a field".
+
+**Recurring needs → where this design answers them**
+
+| Need seen in the export | Answer |
+|---|---|
+| Composite values flow whole (image, pose, ROI, line, match) | C++ values; `xi::show` geometry |
+| Pose with a coordinate frame; ROI relative to a part (側視 has 6 nested frames, 20+ nodes each storing a reference snapshot) | script-side types; overlays carry image coordinates |
+| Expression ops (conditional, midpoint, projection, signed distance, filter, argmax, group-sum, `??`, format) | plain C++ |
+| Group exit: one record per element, order kept, failures as explicit missing values; auto-clear per run | `xi::each` scopes + per-iteration trace + `step_summary` |
+| Config layers (product / machine / run), units, no hard-coded mm/px | param metadata + recipe layers |
+| Reuse instead of copies (3 corner copies, 2 line-point copies, 3 `M_` copies drifted) | functions; machine layer instead of copying procedures |
+| Typed report, one OK/NG encoding, px→mm at the boundary | auto verdict + `step_summary` + `run_result` |
+| Built-ins: ONNX seg + class stats, burr/contour deviation, point set → line extremes, flat-field, Sobel | plugins (out of scope here) |
+| In-editor debugging: test images, replay, per-step results, iteration focus, run only item k | code map + scrubber + recorded runs |
+
+**Suspected bugs (verified against the export source)**
+
+1. `M_頂部檢驗` (all three copies): `CAM = "top"` but `MMPP_DEFAULT = 0.012407f`,
+   the bottom camera's value. The same procedure's report script uses `0.00632`.
+   Dormant today (the parsed MMPP feeds nothing), wrong once wired.
+2. 頂檢 "inspect only slot k": guard is `inspOnly > 3`, so k = 3 passes, but slots
+   are 0–2.
+3. 頂檢 data set 1: clear condition `isIdx0` is `[0] == 3`, never true in a 0..2
+   loop; it only works because of the per-run auto-clear.
+4. 底檢 display: the Y-distance text color is bound to `XDist_OK` although `YDist_OK`
+   exists. X OK + Y NG shows Y as OK (display only; the report is right).
+5. 柔震定位: the fixture's scale is bound to constant 1 while the match searches
+   scale, so ROIs do not follow part size (may be intentional).
+
+Reported by sub-passes but not line-verified: "only slot k" writes into report slot 0;
+22 links read disabled modules; "光源勻化" returns immediately (image passes through
+unchanged). One reported Sobel-width bug was a misnamed variable, not a bug.
+
+## Appendix B — UX options studied
+
+All are interactive boards on the NodeUXLab design canvas.
+
+| Board | Option | Verdict |
+|---|---|---|
+| A | Auto-lifting arrays (Aurora-style `T[]` ports, `×12 › ×2` badges) | Fine for one or two levels; depth becomes counting brackets. |
+| B | Scope frames (`for each` regions with exit modes: collect, all, count, =2) | Clear structure and reduction points; costs canvas space. |
+| C | Sub-program drill-in (rectified object view per level) | Good for reuse; hides the whole. |
+| D | Object tree (find → measure → judge per level) | Closest to a spec sheet; weak for cross-object math. |
+| E | Scope wires + dropdown binding + enterable groups (VisionMaster-style) | Tidy canvas; hidden dependencies break silently. |
+| F | Input adaptors (pick field / compose fields / fx expression, save as var) | Solves the decomposition pain of E; unnecessary once the flow is code. |
+| **G** | **Code map: `XI_STEP` = node, unwired, values/images, click ↔ code** | **Chosen for xInsp2** (this doc). Keeps 2D spatial memory without maintaining wires. |
+| **H** | **HMI bound to step paths, roles, NG log, params** | **Chosen**; the same trace as G. |
+
+Route line and scrubber (this doc, code map section) came after G was built and are
+specified here, not yet mocked.
