@@ -25,6 +25,11 @@ import { instanceOverview, useBadges } from '../../src/stepMapLens.ts';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const isBad = (s) => s === 'ng' || s === 'error';
+/** Follow NG (spec §5.3): after the user touches the map / its keys / the editor
+ *  cursor, a failing live run does not move the view for this long. Not a setting. */
+const FOLLOW_PAUSE_MS = 5000;
+/** Verdict kinds that follow NG jumps to (OK, none and idle never move the view). */
+const FOLLOW_KINDS = new Set(['ng', 'amber', 'crashed']);
 
 // ---------- 1. State ------------------------------------------------------------------
 const S = {
@@ -34,6 +39,8 @@ const S = {
   sel: null, focus: {}, route: false, cur: null, timer: null, tzoom: '', wmode: 'time',
   zoom: 1, fitted: false, held: null, images: new Map(), details: true, badges: new Map(),
   lang: document.body.dataset.lang === 'en' ? 'en' : 'zh-TW',
+  // follow NG (§5.3): on = setting xinsp2.stepMap.followNg; pausedUntil = Date.now() ms
+  followNg: true, followPausedUntil: 0, followed: 0,
 };
 // ---- language (D14) ----
 let ST = statusWords(S.lang);                       // status → word
@@ -72,22 +79,60 @@ function rebuild({ keepView = true } = {}) {
   else S.focus = reconcileFocus(S.M, S.focus);
   if (S.sel && !S.scan.byTpl.has(S.sel) && !isOverviewTpl(S.sel)) S.sel = null;
 }
-/** §5.3: focus = the chain of verdict.step, selection = its node; OK runs: zeros, none. */
-function initialView() {
-  const M = S.M, v = M.trace && M.trace.verdict;
+/** The failing site of the shown run (§5.3), or null on an OK run: an amber run's
+ *  failing check (not the OK write), else the verdict step of an NG, else a crashed
+ *  run's error step. */
+function failTarget(M) {
+  const v = M.trace && M.trace.verdict;
   // amber (check failed but the script wrote OK): open on the failing check, not on the OK write
   const ck = M.verdict.kind === 'amber' && v.check != null && M.trace.checks[v.check] ? M.byWire[M.trace.checks[v.check].step] : null;
   const e = ck || (v && v.step != null ? M.byWire[v.step] : null);
   const err = !e && M.trace && M.trace.crashed ? M.seq.find((x) => x.s === 'error') : null;
   const at = e || err;
-  if (at && (v ? v.code <= 0 || M.verdict.kind === 'amber' : true)) {
-    S.focus = focusFromEntry(M, at, {});
+  return at && (v ? v.code <= 0 || M.verdict.kind === 'amber' : true) ? at : null;
+}
+/** §5.3: focus = the chain of verdict.step, selection = its node; OK runs: zeros, none. */
+function initialView() {
+  const at = failTarget(S.M);
+  if (at) {
+    S.focus = focusFromEntry(S.M, at, {});
     S.sel = at.node || S.sel;
     S.revealSel = true;
   } else {
-    S.focus = reconcileFocus(M, {});
+    S.focus = reconcileFocus(S.M, {});
   }
   postView();
+}
+// ---- follow NG (§5.3) ----
+const followPaused = () => Date.now() < S.followPausedUntil;
+let followTimer = null;
+/** A manual interaction: no follow jump for FOLLOW_PAUSE_MS (the toolbar shows it). */
+function pauseFollow() {
+  const was = followPaused();
+  S.followPausedUntil = Date.now() + FOLLOW_PAUSE_MS;
+  clearTimeout(followTimer);
+  followTimer = setTimeout(() => { followTimer = null; renderFollow(); }, FOLLOW_PAUSE_MS + 20);
+  if (!was) renderFollow();
+}
+/** A live run just became the shown one: jump to its failing site when following. */
+function maybeFollow() {
+  if (!S.followNg || followPaused() || S.cur != null || S.origin !== 'live') return false;
+  if (!FOLLOW_KINDS.has(S.M.verdict.kind)) return false;
+  return followFail();
+}
+/** Move focus + selection to the failing site; the editor follows (reveal, D8). */
+function followFail() {
+  const at = failTarget(S.M);
+  if (!at) return false;
+  const focus = focusFromEntry(S.M, at, {});
+  const sel = at.node || S.sel;
+  const moved = sel !== S.sel || JSON.stringify(focus) !== JSON.stringify(S.focus);
+  S.focus = focus; S.sel = sel; S.revealSel = true; S.followed++;
+  const st = sel && S.scan.byTpl.get(sel);
+  if (moved && st) post({ type: 'reveal', file: st.file, line: st.line, endLine: st.endLine, preserveFocus: true });
+  postView();
+  if (moved) announce(`${st ? st.name : at.path}${SEP()}${ST[at.s] || ''}`);
+  return true;
 }
 const chainText = (e) => focusLabel(e.chain) || (e.async ? '<async>' : '');
 const isOverviewTpl = (t) => typeof t === 'string' && t.startsWith('xi::use/');
@@ -114,11 +159,21 @@ function renderBar() {
     <span class="pill ${conn[0]}" title="${esc(conn[2])}">${esc(conn[1])}</span>${rec}
     <span class="sp"></span>
     <span id="focusbar">${focusBarHTML()}</span>
+    ${followHTML()}
     <button id="btnRoute" aria-pressed="${S.route}" title="${esc(T('bar.routeTip'))}">${esc(T('bar.route'))}</button>
     <button id="btnAuto" title="${esc(T('bar.autoTip'))}">${esc(T('bar.auto'))}</button>
     <button id="btnDetails" aria-pressed="${S.details}" title="${esc(T('bar.detailsTip'))}">${esc(T('bar.details'))}</button>
     <button id="btnData" title="${esc(T('bar.dataTip'))}">${esc(T('bar.data'))}</button>`;
 }
+
+function followHTML() {
+  const s = FOLLOW_PAUSE_MS / 1000;
+  const paused = S.followNg && followPaused()
+    ? `<span id="followPaused" class="pill muted" title="${esc(T('bar.followPausedTip', { s }))}">⏸ ${esc(T('bar.followPaused'))}</span>` : '';
+  return `<span id="follow">${paused}<button id="btnFollow" aria-pressed="${S.followNg}" title="${esc(T('bar.followTip', { s }))}">${esc(T('bar.follow'))}</button></span>`;
+}
+/** Re-draw only the follow toggle + paused pill (the pause timer fires outside a render). */
+function renderFollow() { const el = $('#follow'); if (el) el.outerHTML = followHTML(); }
 
 function focusBarHTML() {
   const M = S.M;
@@ -608,6 +663,7 @@ function onMapUp() {
 
 function onKey(ev) {
   if ($('#dlg').open) return;
+  if (!['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) pauseFollow();   // reading: don't yank (§5.3)
   const t = ev.target;
   if (t.closest && t.closest('input,textarea,select')) return;
   const k = ev.key, mod = ev.ctrlKey || ev.metaKey;
@@ -705,7 +761,12 @@ function wire() {
   }
   document.addEventListener('click', (ev) => {
     const b = ev.target.closest('button'); if (!b) return;
-    if (b.id === 'btnRoute') { S.route = !S.route; render(); saveUi(); }
+    if (b.id === 'btnFollow') {
+      S.followNg = !S.followNg; S.followPausedUntil = 0;
+      post({ type: 'followNg', on: S.followNg });
+      if (S.followNg && S.M.trace && FOLLOW_KINDS.has(S.M.verdict.kind) && S.cur == null && S.origin === 'live') followFail();
+      render();
+    } else if (b.id === 'btnRoute') { S.route = !S.route; render(); saveUi(); }
     else if (b.id === 'btnAuto') {
       const size = (tpl) => { const el = nodeEl(tpl); return { w: el ? el.offsetWidth : 196, h: el ? el.offsetHeight : 96 }; };
       S.layout = { ...S.layout, nodes: { ...S.layout.nodes, ...autoLayout(S.scan, size).nodes } };
@@ -727,6 +788,9 @@ function wire() {
   split.addEventListener('pointerup', spEnd);
   split.addEventListener('pointercancel', spEnd);
   document.addEventListener('keydown', onKey);
+  // any pointer on the panel (map, chips, replay bar, details …) pauses follow NG,
+  // except the follow toggle itself (§5.3)
+  document.addEventListener('pointerdown', (ev) => { if (!(ev.target.closest && ev.target.closest('#btnFollow'))) pauseFollow(); }, true);
   let rt = null;
   window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { renderReplay(); applyZoom(S.zoom, true); }, 60); });
 }
@@ -786,7 +850,9 @@ function applyTrace() {
   if (S.cur != null && m.origin === 'live') { S.held = m.trace; renderBanner(); return; }   // §8.6
   S.wire = m.trace; S.origin = m.origin || 'live'; S.label = m.label || '';
   if (S.images.size) for (const k of [...S.images.keys()]) if (S.images.get(k).runUid !== m.trace.run_uid) S.images.delete(k);
+  const hadTrace = !!S.M.trace;
   rebuild();
+  if (hadTrace) maybeFollow();      // the first trace already opened on it (initialView)
   render();
 }
 
@@ -798,6 +864,7 @@ function onMessage(ev) {
       S.file = m.file || ''; setScan(m.scan, !!m.stale);
       S.layout = m.layout ? parseLayout(m.layout) : emptyLayout(); S.layoutFromFile = !!m.layout; S.userMoved = false; S.autoKeys.clear();
       S.conn = m.conn || 'idle'; S.wire = m.trace || null; S.origin = 'live'; S.held = null; S.fitted = false;
+      if (typeof m.followNg === 'boolean') S.followNg = m.followNg;
       rebuild({ keepView: false }); render();
       // a CodeLens click that opened the panel (contract §4: init carries view.sel)
       if (m.sel && S.scan.byTpl.has(m.sel)) { select(m.sel, { fromHost: true, reveal: false }); scrollNodeIntoView(m.sel); }
@@ -810,7 +877,10 @@ function onMessage(ev) {
       setScan(m.scan, !!m.stale); rebuild(); render(); break;
     case 'trace': onTrace(m); break;
     case 'layout': S.layout = parseLayout(m.layout); S.layoutFromFile = true; S.autoKeys.clear(); render(); break;
+    case 'followNg': if (S.followNg !== !!m.on) { S.followNg = !!m.on; S.followPausedUntil = 0; renderFollow(); } break;
+    case 'activity': pauseFollow(); break;   // the editor cursor moved by hand
     case 'select':
+      if (m.from === 'codelens' || m.from === 'cursor') pauseFollow();
       if (m.tpl == null) { if (S.cur == null) { S.sel = null; render(); } break; }
       if (S.cur != null && m.from === 'cursor') break;      // cursor moves never move the playhead (F15)
       // CodeLens during replay moves the playhead (select() does it); otherwise just select
@@ -855,4 +925,4 @@ loadUi();
 render();
 post({ type: 'ready', file: S.file });
 // test hook (screenshots / DOM tests): the current state, read-only
-window.__stepMap = { S, render, goto, nav, select, setFocus, exitReplay, fitZoom, applyZoom, scrollNodeIntoView };
+window.__stepMap = { S, render, goto, nav, select, setFocus, exitReplay, fitZoom, applyZoom, scrollNodeIntoView, pauseFollow, FOLLOW_PAUSE_MS };

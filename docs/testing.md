@@ -317,7 +317,10 @@ and asserts: a live viewer gets `full` although `.level` is `summary`; NG, amber
 (`verdict.warn`) and crash (`publish_diag`) traces reach host + panel; the
 panel's `subscribe` reaches expose and step images come back as `show` with
 `run_uid` + `site`; stale = `host.stale` (an unsaved edit, cleared by undo); the
-D9 overview and `openInstance`. Screenshots (panel + CodeLens + gutter, the whole
+D9 overview and `openInstance`; follow NG (spec §5.3): OK, OK, NG moves
+`host.view.sel` / `focus` to the failing step, a keyboard cursor move pauses it,
+and it resumes after 5 s (`follow_{before,after,paused}_<lang>_<theme>.png`:
+zh-TW dark, en light; `STEP_MAP_FOLLOW_COPY=<dir>` copies them). Screenshots (panel + CodeLens + gutter, the whole
 window) for ok / ng / replay / amber / crash / stale / overview × dark / light /
 high contrast → `docs/screenshots/step_map/live_<state>_<theme>.png`
 (`STEP_MAP_SHOTS_DIR` overrides, `STEP_MAP_NO_SHOTS=1` skips). The HMI half:

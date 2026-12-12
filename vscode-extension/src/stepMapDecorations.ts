@@ -299,6 +299,10 @@ export class StepMapEditor implements vscode.Disposable {
         // Every kind drives it (keyboard, mouse, Go to Definition …); our own
         // reveal puts the cursor on the selected marker, which is a no-op here.
         clearTimeout(this.cursorTimer);
+        // A hand on the cursor (not our own reveal / an API selection) pauses the
+        // panel's "follow NG" (spec §5.3), even inside the same step.
+        if (e.kind === vscode.TextEditorSelectionChangeKind.Keyboard || e.kind === vscode.TextEditorSelectionChangeKind.Mouse)
+            this.host.noteActivity('cursor');
         const line = e.selections[0].active.line + 1;
         this.cursorTimer = setTimeout(() => {
             const scan = this.host.scan;

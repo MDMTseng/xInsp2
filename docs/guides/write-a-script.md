@@ -369,6 +369,10 @@ per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 > (panel, CodeLens, step-scan warnings in Problems) is the setting
 > `xinsp2.stepMap.language` (`auto` follows VS Code: Chinese → 繁體中文, else
 > English); your step, scope and check names are always shown as written.
+> While the line runs, the panel jumps to each NG run's failing step and
+> iteration (`跟隨 NG` / `Follow NG` toolbar toggle, setting
+> `xinsp2.stepMap.followNg`, default on); it waits 5 s after you click the map
+> or move the editor cursor, and never jumps during replay.
 
 Mark regions of the script as named **steps**, loops as **iteration scopes**, and
 attach values and pass/fail **checks** to the step that is running. Each run

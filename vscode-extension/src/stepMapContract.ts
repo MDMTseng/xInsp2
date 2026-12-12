@@ -175,7 +175,9 @@ export type HostToPanel =
         /** host.view.sel — a CodeLens click that opened the panel is not lost */
         sel: string | null;
         /** UI language (D14): `xinsp2.stepMap.language`, auto → VS Code's display language */
-        lang: 'zh-TW' | 'en' }
+        lang: 'zh-TW' | 'en';
+        /** `xinsp2.stepMap.followNg` (default true): a live NG / amber / crashed run moves focus + selection to the failing site (spec §5.3) */
+        followNg: boolean }
     | { type: 'scan'; file: string; scan: ScanModel; stale: boolean }
     | { type: 'trace'; trace: TraceWire; origin: 'live' | 'recorded'; label?: string }
     | { type: 'layout'; layout: LayoutV1 }
@@ -184,6 +186,10 @@ export type HostToPanel =
     | { type: 'reset'; why: string }
     /** D14: the UI language changed; the panel re-renders every string (user names untouched) */
     | { type: 'lang'; lang: 'zh-TW' | 'en' }
+    /** `xinsp2.stepMap.followNg` changed (settings UI, another window, the panel's own toggle) */
+    | { type: 'followNg'; on: boolean }
+    /** the user moved the editor cursor in a scanned file (keyboard / mouse): pause follow NG (spec §5.3) */
+    | { type: 'activity'; from: 'cursor' }
     | { type: 'show'; runUid: string; seq: number; path: string; key: string; w: number; h: number; image: string;
         /** `file:line` of the step site that produced it ("" if unknown): the runtime cannot tell `#n`,
          *  so a viewer drops an image whose site is not the node's */
@@ -202,4 +208,6 @@ export type PanelToHost =
     /** D9 instance overview: open that instance's webUI (xinsp2.openInstanceUI) */
     | { type: 'openInstance'; instance: string }
     /** D14: answer to `init` / `lang`: the language the webview rendered + a few rendered labels (E2E probe) */
-    | { type: 'lang'; lang: 'zh-TW' | 'en'; probe: Record<string, string> };
+    | { type: 'lang'; lang: 'zh-TW' | 'en'; probe: Record<string, string> }
+    /** the toolbar's follow-NG toggle: the host writes `xinsp2.stepMap.followNg` */
+    | { type: 'followNg'; on: boolean };

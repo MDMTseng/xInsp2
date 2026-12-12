@@ -226,11 +226,23 @@ the code pane: VS Code's editor is the code view.
 
 | Piece | File | What it does |
 |---|---|---|
-| Host side | `src/stepMapPanel.ts` | creates the panel, holds `host.acquire('panel')` while open, forwards host events as `init` / `scan` / `trace` / `conn` / `reset` / `select` / `layout` messages, and turns `focus` / `select` / `playhead` into `host.setView(…, 'panel')`. `reveal` goes to `host.requestReveal` (the editor side reveals and bars the range), `subscribe` to `host.setShowChannels` (expose `xi.show:<path>`; the images that arrive come back as `show`), `openInstance` to `xinsp2.openInstanceUI`. `scan.stale` / `init.stale` = `host.stale` (P2a's `StaleTracker`). |
+| Host side | `src/stepMapPanel.ts` | creates the panel, holds `host.acquire('panel')` while open, forwards host events as `init` / `scan` / `trace` / `conn` / `reset` / `select` / `layout` messages, and turns `focus` / `select` / `playhead` into `host.setView(…, 'panel')`. `reveal` goes to `host.requestReveal` (the editor side reveals and bars the range), `subscribe` to `host.setShowChannels` (expose `xi.show:<path>`; the images that arrive come back as `show`), `openInstance` to `xinsp2.openInstanceUI`. `scan.stale` / `init.stale` = `host.stale` (P2a's `StaleTracker`). Follow NG: `init.followNg` = setting `xinsp2.stepMap.followNg`, a `followNg` message on every change; the toolbar toggle's `followNg` writes the setting back; `host.onDidUserActivity` (keyboard / mouse cursor moves, from `stepMapDecorations.ts`) → `activity`. |
 | Layout sidecar | `src/stepMapLayout.ts` | `<script stem>.layout.json` next to the script: read on `init` and on a script change, written on `saveLayout` (re-canonicalised, atomic tmp + rename), and watched; an external change (git checkout, hand edit) is sent as `layout`, the host's own write is ignored. |
 | Webview | `media/step-map/shell.mjs` (HTML + CSP), `panel.css`, `panel.mjs` | bundled by `esbuild.mjs` into `out/step-map/panel.js` (run `npm run build`). |
 | Model | `ui-components/src/step-model.mjs` | pure, shared with the HMI later: joins trace → scan by site, the sequence, iterations, focus, grids, chips, edges, replay navigation, the clamped time bar, auto layout and the layout formatter. |
 | Strings | `ui-components/src/step-i18n.mjs` | every step-map UI string, one table per locale (zh-TW, en); see [UI language](#ui-language-d14) below. |
+
+#### Follow NG
+
+The toolbar's `跟隨 NG` / `Follow NG` toggle (default on, setting
+`xinsp2.stepMap.followNg`) makes a failing **live** run (NG, amber, crashed)
+move the panel to its failing site: select the node, focus the failing
+iteration, show its checks in the details, scroll it into view, and `reveal` it
+in the editor. Never on OK runs, never in replay or on a recorded run, and not
+for 5 s (`FOLLOW_PAUSE_MS` in `panel.mjs`, deliberately not a setting) after a
+pointer press or key in the panel, a CodeLens click, or a keyboard / mouse
+cursor move in the script; a `已暫停跟隨` / `Follow paused` pill shows the pause.
+Off = spec §5.3's keep-focus behaviour. Rules: spec §5.3; messages: contract §4.
 
 #### UI language (D14)
 

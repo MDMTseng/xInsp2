@@ -250,3 +250,119 @@ test('D14: init.lang=en renders English; a `lang` message re-words everything li
     await q.send({ type: 'lang', lang: 'zh-TW' });
     assert.match(q.w.document.querySelector('#banner').textContent, /掃描已過期.*L12 步驟「量測」在一般迴圈裡/s);
 });
+
+// ---- follow NG (spec §5.3) ----------------------------------------------------
+const NG_NODE = 'slot/part/判定零件';
+const ngTrace = (run) => ({ ...SC.sample().trace, run, run_uid: `z-${run}` });
+const okTrace = (run) => ({ ...SC.sampleOk().trace, run, run_uid: `z-${run}` });
+const live = (trace) => ({ type: 'trace', trace, origin: 'live' });
+const click = async (p, el) => {
+    for (const t of ['pointerdown', 'pointerup']) el.dispatchEvent(new p.w.MouseEvent(t, { bubbles: true, button: 0 }));
+    await tick();
+};
+
+test('follow NG: an NG after OK runs jumps to the failing site (select, iteration, details, editor reveal)', async () => {
+    const p = boot();
+    await p.send(init(SC.sampleOk()));
+    await tick(150);
+    assert.equal(p.sm.S.sel, null, 'an OK run selects nothing');
+    assert.deepEqual({ ...p.sm.S.focus }, { slot: 0, 'slot/part': 0 });
+    assert.equal(p.w.document.querySelector('#btnFollow').getAttribute('aria-pressed'), 'true', 'on by default');
+    await p.send(live(okTrace(2001)));
+    await tick(150);
+    assert.equal(p.sm.S.sel, null, 'OK runs never move the view');
+    const reveals = p.of('reveal').length;
+    await p.send(live(ngTrace(2002)));
+    await tick(150);
+    assert.equal(p.sm.S.sel, NG_NODE);
+    assert.deepEqual({ ...p.sm.S.focus }, { slot: 1, 'slot/part': 1 }, 'the failing iteration');
+    assert.equal(p.of('select').at(-1).tpl, NG_NODE, 'host told (CodeLens / decorations follow)');
+    assert.deepEqual(p.of('focus').at(-1).focus, { slot: 1, 'slot/part': 1 });
+    const rv = p.of('reveal');
+    assert.equal(rv.length, reveals + 1, 'the editor follows');
+    assert.deepEqual([rv.at(-1).line, rv.at(-1).preserveFocus], [33, true]);
+    assert.ok(p.w.document.querySelector(`.node[data-tpl="${NG_NODE}"]`).classList.contains('sel'));
+    const det = p.w.document.querySelector('#details').textContent;
+    assert.match(det, /寬度/); assert.match(det, /✗ NG/);
+    assert.equal(p.sm.S.followed, 1);
+    // the same failing site again: no second editor reveal
+    await p.send(live(ngTrace(2003)));
+    await tick(150);
+    assert.equal(p.of('reveal').length, reveals + 1);
+    // an OK run after it keeps the view where it is
+    await p.send(live(okTrace(2004)));
+    await tick(150);
+    assert.equal(p.sm.S.sel, NG_NODE);
+});
+
+test('follow NG: a manual click pauses it (indicator), then it resumes', async () => {
+    const p = boot();
+    await p.send(init(SC.sampleOk()));
+    await tick(150);
+    await click(p, p.w.document.querySelector('.node[data-tpl="取像"]'));
+    assert.equal(p.sm.S.sel, '取像');
+    const pill = p.w.document.querySelector('#followPaused');
+    assert.ok(pill, 'paused indicator shown');
+    assert.match(pill.textContent, /已暫停跟隨/);
+    assert.ok(p.sm.S.followPausedUntil - Date.now() > p.sm.FOLLOW_PAUSE_MS - 500, '~5 s');
+    await p.send(live(ngTrace(2002)));
+    await tick(150);
+    assert.equal(p.sm.S.sel, '取像', 'not yanked while reading');
+    assert.equal(p.sm.S.followed, 0);
+    // the pause runs out (simulated) → the next NG follows, the pill is gone
+    p.sm.S.followPausedUntil = 0;
+    await p.send(live(ngTrace(2003)));
+    await tick(150);
+    assert.equal(p.sm.S.sel, NG_NODE);
+    assert.equal(p.w.document.querySelector('#followPaused'), null);
+    // the editor cursor (host `activity`) and a CodeLens click pause it too
+    await p.send({ type: 'activity', from: 'cursor' });
+    assert.ok(p.w.document.querySelector('#followPaused'));
+    p.sm.S.followPausedUntil = 0;
+    await p.send({ type: 'select', tpl: '回報', reveal: true, from: 'codelens' });
+    assert.ok(p.sm.S.followPausedUntil > Date.now());
+    // a key in the panel pauses it
+    p.sm.S.followPausedUntil = 0;
+    await p.key('+');
+    assert.ok(p.sm.S.followPausedUntil > Date.now());
+});
+
+test('follow NG: replay mode never jumps (the NG is held)', async () => {
+    const p = boot();
+    await p.send(init(SC.sampleOk()));
+    await tick(150);
+    await p.key('ArrowRight');
+    assert.equal(p.sm.S.cur, 0);
+    p.sm.S.followPausedUntil = 0;          // isolate replay from the key's pause
+    const sel = p.sm.S.sel;
+    await p.send(live(ngTrace(2002)));
+    await tick(150);
+    assert.equal(p.sm.S.held.run, 2002);
+    assert.equal(p.sm.S.sel, sel);
+    assert.equal(p.sm.S.cur, 0);
+    assert.equal(p.sm.S.followed, 0);
+});
+
+test('follow NG: OFF keeps today\'s behaviour; toggle posts the setting; `followNg` from the host', async () => {
+    const p = boot();
+    await p.send(init(SC.sampleOk(), { followNg: false, lang: 'en' }));
+    await tick(150);
+    const btn = () => p.w.document.querySelector('#btnFollow');
+    assert.equal(btn().getAttribute('aria-pressed'), 'false');
+    assert.equal(btn().textContent, 'Follow NG');
+    await p.send(live(ngTrace(2002)));
+    await tick(150);
+    assert.equal(p.sm.S.sel, null, 'OFF: focus kept (spec §5.3)');
+    assert.deepEqual({ ...p.sm.S.focus }, { slot: 0, 'slot/part': 0 });
+    // the toggle: on → posts the setting and jumps to the NG on screen
+    btn().click();
+    await tick(150);
+    assert.deepEqual(p.of('followNg').at(-1), { type: 'followNg', on: true });
+    assert.equal(p.sm.S.sel, NG_NODE);
+    assert.equal(btn().getAttribute('aria-pressed'), 'true');
+    // the setting changed elsewhere → host `followNg`
+    await p.send({ type: 'followNg', on: false });
+    assert.equal(p.sm.S.followNg, false);
+    assert.equal(btn().getAttribute('aria-pressed'), 'false');
+    assert.equal(p.of('followNg').length, 1, 'no echo back to the host');
+});

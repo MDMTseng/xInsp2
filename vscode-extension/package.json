@@ -396,6 +396,11 @@
           "default": true,
           "description": "Step map in the editor: a run-summary CodeLens above every XI_STEP / xi::each, gutter status marks and the selected-step bar. While a script with step markers is visible this subscribes to the step trace (xi.steps)."
         },
+        "xinsp2.stepMap.followNg": {
+          "type": "boolean",
+          "default": true,
+          "description": "Step Map panel: when a live run is NG (or a check failed, or the script crashed), move the map to the failing step: select it, focus the failing iteration and show its checks; the editor follows. Pauses for 5 s after you click the map, use its keys or move the editor cursor. Never during replay. Also the panel's toolbar toggle."
+        },
         "xinsp2.stepMap.language": {
           "type": "string",
           "enum": ["auto", "zh-TW", "en"],

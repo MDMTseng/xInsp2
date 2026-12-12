@@ -87,7 +87,7 @@ Words used below:
 | Verdict | `OK` or `NG -2` + message, colored. Hover shows the full message. |
 | Warnings | stale scan (§10.3), steps in the trace that the scan does not know, scan warnings count |
 | Focus chips | one chip row per scope: `焦點 slot [0][1][2] › part [0][1]` (§5) |
-| Buttons | `執行路徑` (toggle, §7) · `依程式排版` (§9.3) · `版面 JSON` · `資料` (debug: scan + trace) |
+| Buttons | `跟隨 NG` (toggle, §5.3; `已暫停跟隨` pill while paused) · `執行路徑` (toggle, §7) · `依程式排版` (§9.3) · `版面 JSON` · `資料` (debug: scan + trace) |
 | Recorded runs | `開啟紀錄…` (§10.2) and a `LIVE` / `REC <name>` badge |
 
 ## 2. Inputs and derived model
@@ -312,7 +312,28 @@ template in the chosen iteration if it exists, else to the iteration's first ent
 On the first trace: focus = the chain of `verdict.step` (the failing check's step,
 or the step open when the script wrote its NG); selection = that step. On OK runs: focus = all
 zeros, no selection. A new live trace keeps the current focus and selection
-(reconciled), so the view does not jump while the line runs.
+(reconciled), so the view does not jump while the line runs — except under
+**follow NG** below.
+
+**Follow NG** (`跟隨 NG` / `Follow NG`, toolbar toggle, default on, setting
+`xinsp2.stepMap.followNg`). When on, a new **live** trace whose verdict is NG,
+amber (a check failed but the script wrote OK) or crashed moves the view to its
+failing site — the same target as the first trace above: the failing check's
+step (amber), else `verdict.step`, else the crashed run's error step. It selects
+that node, sets focus to its chain (the failing iteration / slot), so the details
+show its values and the failing check, scrolls the node into view, and posts
+`reveal` (editor follows, D8) when the site changed. It does not move the view:
+
+- on OK runs (`none` / idle verdicts included);
+- in replay (the trace is held, §8.6) or while a recorded run is shown (§10.2);
+- for **5 s** (a constant, not a setting) after a manual interaction: any
+  pointer press or key in the panel, a CodeLens click, or a keyboard / mouse
+  move of the editor cursor in a scanned file (host `activity`). The toolbar then
+  shows a subtle `已暫停跟隨` / `Follow paused` pill next to the toggle. A failing
+  run during the pause is not caught up later; the next one follows.
+
+Turning the toggle on while a failing live run is shown jumps to it at once.
+Off = the keep-focus behaviour above.
 
 ### 5.4 Selection
 
@@ -526,8 +547,9 @@ not know are listed in the warning and skipped on the map, but kept in the time 
 
 The tables below are the template's original subset, kept for reference. The
 **frozen** protocol (decision D8) is [contract §4](./contract.md#4-webview--host-protocol):
-the host maps cursor moves to `select` (no `cursor` message), adds `conn` and
-`reset`, and the panel reports `focus`, `select` and `playhead` back so CodeLens
+the host maps cursor moves to `select` (no `cursor` message; a keyboard / mouse
+move also sends `activity`, which only pauses follow NG, §5.3), adds `conn`,
+`reset` and `followNg`, and the panel reports `focus`, `select` and `playhead` back so CodeLens
 and decorations follow it. All extension traffic goes through `stepMapHost.ts`.
 
 Host → panel:

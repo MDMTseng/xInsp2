@@ -81,6 +81,7 @@ export class StepMapHost implements vscode.Disposable {
     private readonly _onRevealRequest = new vscode.EventEmitter<{ file: string; line: number; endLine: number; preserveFocus: boolean }>();
     private readonly _onShow = new vscode.EventEmitter<StepShow>();
     private readonly _onLang = new vscode.EventEmitter<Lang>();
+    private readonly _onActivity = new vscode.EventEmitter<'cursor'>();
     /** `xi.show:<path>` channels the backend currently has for us (owner OWNER, this session). */
     private showSubs = new Set<string>();
     private showWanted: string[] = [];
@@ -103,6 +104,9 @@ export class StepMapHost implements vscode.Disposable {
     /** `xinsp2.stepMap.language` changed: the panel re-renders, CodeLens refreshes
      *  (diagnostics are already re-emitted in the new language when this fires). */
     readonly onDidChangeLang = this._onLang.event;
+    /** The user moved the cursor in a scanned file (keyboard / mouse): the panel pauses
+     *  "follow NG" for a few seconds (spec §5.3) so a reader is not yanked away. */
+    readonly onDidUserActivity = this._onActivity.event;
 
     constructor(private readonly deps: StepMapHostDeps) {}
 
@@ -237,6 +241,7 @@ export class StepMapHost implements vscode.Disposable {
         this.view = { ...this.view, ...patch };
         this._onView.fire({ view: this.view, from });
     }
+    noteActivity(from: 'cursor'): void { this._onActivity.fire(from); }
     requestSelect(tpl: string | null, reveal: boolean, from: 'codelens' | 'cursor'): void {
         this._onSelectRequest.fire({ tpl, reveal, from });
     }
@@ -317,7 +322,7 @@ export class StepMapHost implements vscode.Disposable {
         clearTimeout(this.showTimer);
         this.diagnostics.dispose();
         for (const d of this.subs) d.dispose();
-        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest, this._onShow, this._onLang]) e.dispose();
+        for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest, this._onRevealRequest, this._onShow, this._onLang, this._onActivity]) e.dispose();
     }
 }
 

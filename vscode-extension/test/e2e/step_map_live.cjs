@@ -209,6 +209,65 @@ async function run() {
     assert.strictEqual(host.trace.wire.verdict, null);
     console.log('  ✓ crash run: crashed:1 via publish_diag, verdict null');
 
+    // ---- follow NG (spec §5.3): OK runs, then an NG → the selection moves -----------
+    // follow_<before|after|paused>_<lang>_<theme>.png: zh-TW in dark, en in light.
+    {
+        const NG = 'slot/part/判定零件';
+        const fTheme = L.LANG === 'en' ? ['light', 'Default Light Modern'] : ['dark', 'Default Dark Modern'];
+        await setTheme(fTheme[1]);
+        await sleep(1200);
+        const fshot = (state) => shotAs(`follow_${state}_${L.LANG}_${fTheme[0]}`);
+        const sel = () => host.view.sel;
+        const focusOf = () => JSON.stringify(host.view.focus);
+        assert.strictEqual((await hook()).followNg, true, 'xinsp2.stepMap.followNg defaults to on');
+        await toPanel('exitReplay');
+        // park the editor cursor outside every step (an API selection: no pause)
+        ed.selection = new vscode.Selection(0, 0, 0, 0);
+        await runMode(0);
+        await toPanel('setFocus', 'slot', 0);
+        await toPanel('select', '取像', { reveal: false });
+        await toPanel('scrollNodeIntoView', '取像');
+        await runMode(0);
+        await waitFor(() => sel() === '取像', 3000, 'OK runs keep the selection');
+        assert.notStrictEqual(sel(), NG);
+        top(8);
+        await fshot('before');
+        await runMode(1, { twice: false });
+        await waitFor(() => sel() === NG && focusOf() === JSON.stringify({ slot: 1, 'slot/part': 1 }), 4000,
+            'follow NG: selection + focus jump to slot[1]/part[1]/判定零件');
+        console.log('  ✓ follow NG: OK, OK, NG → selected', sel(), 'focus', focusOf());
+        await sleep(600);
+        await fshot('after');
+        // a hand on the editor cursor pauses it: back on 取像, move the cursor, NG again → stays
+        await toPanel('select', '取像', { reveal: false });
+        await toPanel('setFocus', 'slot', 0);
+        await waitFor(() => sel() === '取像', 3000, 'reselect 取像');
+        await vscode.window.showTextDocument(doc, { viewColumn: ed.viewColumn, preserveFocus: false });
+        await vscode.commands.executeCommand('cursorDown');
+        await sleep(250);
+        await runMode(1, { twice: false });
+        await sleep(300);
+        assert.strictEqual(sel(), '取像', 'paused after a cursor move: not yanked to the NG');
+        console.log('  ✓ follow NG paused after an editor cursor move');
+        await toPanel('pauseFollow');          // keep the indicator up for the shot
+        await toPanel('scrollNodeIntoView', '取像');
+        await fshot('paused');
+        // the pause runs out → the next NG follows again
+        await sleep(5300);
+        await runMode(1, { twice: false });
+        await waitFor(() => sel() === NG, 4000, 'follow NG resumes after the pause');
+        console.log('  ✓ follow NG resumes after', '5 s');
+        if (SHOOT) for (const st of ['before', 'after', 'paused']) {
+            const f = path.join(OUT, `follow_${st}_${L.LANG}_${fTheme[0]}.png`);
+            if (process.env.STEP_MAP_FOLLOW_COPY && fs.existsSync(f)) {
+                fs.mkdirSync(process.env.STEP_MAP_FOLLOW_COPY, { recursive: true });
+                fs.copyFileSync(f, path.join(process.env.STEP_MAP_FOLLOW_COPY, path.basename(f)));
+            }
+        }
+        await setTheme('Default Dark Modern');
+        await sleep(800);
+    }
+
     // ---- the visual states --------------------------------------------------------
     const replayPos = (d) => {
         const seq = [...d.steps].sort((a, b) => a.t0 - b.t0);

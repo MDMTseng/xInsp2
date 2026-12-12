@@ -16,6 +16,10 @@
 //   - `subscribe` → host.setShowChannels (expose `xi.show:<path>`), and the
 //     images that arrive → `show` messages.
 //   - `openInstance` (D9 overview node) → xinsp2.openInstanceUI.
+//   - follow NG (spec §5.3): `init.followNg` = setting `xinsp2.stepMap.followNg`,
+//     `followNg` on every change of it; the panel's toggle posts `followNg` and
+//     this writes the setting (workspace when a folder is open, else user).
+//     Keyboard / mouse cursor moves in a scanned file → `activity` (pauses it).
 //   - the UI language (D14): `init.lang`, then `lang` on every change of
 //     `xinsp2.stepMap.language` (the tab title follows); the webview answers
 //     `lang` with what it rendered (E2E checks it).
@@ -34,6 +38,8 @@ export { renderStepMapHtml };
 
 export const STEP_MAP_VIEW_TYPE = 'xinsp2.stepMap';
 const vs = () => require('vscode') as typeof VS;
+/** Setting `xinsp2.stepMap.followNg` (default on). */
+export const followNgSetting = (): boolean => vs().workspace.getConfiguration('xinsp2.stepMap').get<boolean>('followNg', true) !== false;
 
 class StepMapPanel {
     static current: StepMapPanel | undefined;
@@ -92,6 +98,10 @@ class StepMapPanel {
                 this.post({ type: 'lang', lang });
                 if (host.note) this.post({ type: 'conn', conn: host.conn, note: host.note });
             }),
+            host.onDidUserActivity((from) => this.post({ type: 'activity', from })),
+            vscode.workspace.onDidChangeConfiguration((e) => {
+                if (e.affectsConfiguration('xinsp2.stepMap.followNg')) this.post({ type: 'followNg', on: followNgSetting() });
+            }),
             panel.onDidDispose(() => this.dispose()),
         );
         host.acquire('panel').catch(() => { /* conn message reports it */ });
@@ -121,7 +131,7 @@ class StepMapPanel {
         this.store.bind(this.scriptOf(scan));
         const layout = this.store.read();
         this.post({ type: 'init', file: scan.file || file, scan, trace: this.host.trace?.wire, layout, conn: this.host.conn,
-            stale: this.host.stale, sel: this.host.view.sel, lang: this.host.lang });
+            stale: this.host.stale, sel: this.host.view.sel, lang: this.host.lang, followNg: followNgSetting() });
         if (this.host.note) this.post({ type: 'conn', conn: this.host.conn, note: this.host.note });
     }
 
@@ -151,6 +161,13 @@ class StepMapPanel {
                 vs().window.showInformationMessage(t(this.host.lang, 'host.recordedLater'));
                 break;
             case 'lang': this.log.lang = m.lang; this.log.probe = m.probe; break;
+            case 'followNg': {
+                if (typeof m.on !== 'boolean' || m.on === followNgSetting()) break;
+                const vscode = vs();
+                const target = vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+                await vscode.workspace.getConfiguration('xinsp2.stepMap').update('followNg', m.on, target);
+                break;
+            }
         }
     }
 
@@ -159,7 +176,8 @@ class StepMapPanel {
     testState() {
         return { open: true, ready: this.ready, stale: this.host.stale, out: this.log.out.slice(), in: this.log.in.slice(),
             subscribe: this.log.subscribe.slice(), layoutFile: this.store.boundTo, shows: this.log.out.filter((x) => x === 'show').length,
-            lang: this.host.lang, panelLang: this.log.lang, probe: this.log.probe, title: this.panel.title };
+            lang: this.host.lang, panelLang: this.log.lang, probe: this.log.probe, title: this.panel.title,
+            followNg: followNgSetting() };
     }
 
     dispose(): void {

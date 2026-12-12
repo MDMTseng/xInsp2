@@ -131,6 +131,9 @@ button:disabled { opacity: .45; cursor: default; }
 .pill { font: 11px var(--sans); padding: 0 6px; border-radius: 9px; border: 1px solid var(--line2); color: var(--ink2); white-space: nowrap; }
 .pill.live { color: var(--ok-ink); border-color: color-mix(in srgb, var(--ok) 55%, transparent); }
 .pill.warn { color: var(--unk-ink); border-color: color-mix(in srgb, var(--unk) 55%, transparent); }
+/* follow NG (§5.3): the toggle and its subtle "paused" note sit together */
+#follow { display: inline-flex; align-items: center; gap: 6px; }
+#followPaused { font-style: italic; border-style: dashed; }
 #focusbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; color: var(--ink2); }
 #focusbar .sc { display: inline-flex; align-items: center; gap: 3px; }
 #focusbar .sc > b { font-weight: 600; color: var(--ink); margin-right: 1px; }
