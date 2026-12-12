@@ -124,8 +124,12 @@ def main() -> int:
         if tail and not all(cd == 1 for cd in tail):
             fails.append(f"grading did not recover after the recycle: {tail}")
 
-        c.call("stop")
+        c.call("stop")         # joins the lanes: every run_result is sent before its rsp
         c.call("close_project")
+        # Runs keep landing between the drain above and `stop` (the stats
+        # exchange, a loaded box): drop those graded leftovers, or the
+        # no-provider leg below counts them as its own (code 1 → flaky FAIL).
+        c._drain(c._inbox_events)
 
         # ---- THE PROVIDER IS OPTIONAL ------------------------------------
         noowner = project_without_owner()
