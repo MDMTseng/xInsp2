@@ -295,6 +295,12 @@ const ZH = {
   "hmi.crash": "上次中止：執行 #{run} {where}。",
   "hmi.crashIn": "在步驟「{step}」（{file}:{line}）丟出例外",
   "hmi.empty": "還沒有步驟。收到 <code>{sink}</code> 實例的第一筆 <code>{channel}</code> 紀錄後就會出現 — 腳本需要 <code>XI_STEP_RUN()</code> 和 <code>XI_STEP(\"…\")</code> 標記。",
+  "seat.control": "控制",
+  "seat.observer": "觀察",
+  "seat.take": "取得控制",
+  "seat.confirm": "另一個連線目前持有控制權。仍要強制取得嗎？對方會變成唯讀。",
+  "seat.tip.control": "本連線持有控制權，可變更設定。",
+  "seat.tip.observer": "觀察模式：唯讀，無法變更設定（請先取得控制）。",
 };
 
 const EN = {
@@ -545,6 +551,12 @@ const EN = {
   "hmi.crash": "Last crash: run {run} {where}.",
   "hmi.crashIn": "threw in step “{step}” ({file}:{line})",
   "hmi.empty": "No steps yet. They appear with the first <code>{channel}</code> trace from the <code>{sink}</code> instance — the script needs <code>XI_STEP_RUN()</code> + <code>XI_STEP(\"…\")</code> markers.",
+  "seat.control": "Control",
+  "seat.observer": "Observer",
+  "seat.take": "Take control",
+  "seat.confirm": "Another connection holds control. Take it anyway? It becomes read-only.",
+  "seat.tip.control": "This connection holds control and can change settings.",
+  "seat.tip.observer": "Observer: read-only — settings cannot be changed until you take control.",
 };
 
 export const STRINGS = { "zh-TW": ZH, en: EN };

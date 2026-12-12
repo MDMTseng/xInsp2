@@ -2,7 +2,8 @@
 import { exposeSink, projectCards, appendedCards, CARDS, XiClient,
          isLeaf, isSplit, isTabs, weightsOf, validate,
          getNode, addSibling, setCard, setWeights, removePane,
-         wrapInTabs, addTab, removeTab, renameTab, setActive } from "./lib/xi-components.esm.js";
+         wrapInTabs, addTab, removeTab, renameTab, setActive,
+         SeatModel, xiT, langOf } from "./lib/xi-components.esm.js";
 
 const qs = new URLSearchParams(location.search);
 // Default to a same-origin /ws (served by serve.mjs's proxy) so one HTTP tunnel
@@ -451,6 +452,42 @@ client.onEvent((m) => {
   else if (m.name === "health_changed" && healthSupported) { setHealth(m.data); }
 });
 
+// ---- seat indicator (multi-client backend seats) ----------------------------------
+// The chip shows whether THIS connection is the observer or the controller; an observer
+// gets a "Take control" button (confirming first when another connection holds the
+// seat, then claiming with force). While observing, write controls are inert + titled.
+const seat = new SeatModel();
+const SEAT_LANG = langOf(qs.get("lang") || navigator.language);
+const WRITE_TAGS = new Set(["xi-slider", "xi-number", "xi-toggle", "xi-radio", "xi-dropdown", "xi-text", "xi-button"]);
+function applyWriteTitles(tip) {
+  for (const el of document.querySelectorAll([...WRITE_TAGS].join(","))) {
+    if (tip) { if (el.dataset.seatTitle === undefined) el.dataset.seatTitle = el.title || ""; el.title = tip; }
+    else if (el.dataset.seatTitle !== undefined) { el.title = el.dataset.seatTitle; delete el.dataset.seatTitle; }
+  }
+}
+function renderSeat() {
+  const v = seat.view(SEAT_LANG);
+  const chip = document.getElementById("seat"), btn = document.getElementById("seat-take");
+  document.documentElement.dataset.seat = v.visible ? v.kind : "";
+  if (chip) { chip.hidden = !v.visible; chip.textContent = v.label; chip.title = v.tooltip; chip.dataset.kind = v.kind; }
+  if (btn) { btn.hidden = !v.button; btn.textContent = v.buttonText; }
+  applyWriteTitles(seat.readOnly ? v.tooltip : "");
+}
+// Cards mount after the seat is known (and on tab switches): keep their titles current.
+new MutationObserver(() => { if (seat.readOnly) renderSeat(); }).observe(document.getElementById("grid"), { childList: true, subtree: true });
+// A write control must not fire while observing (the backend would refuse it anyway).
+for (const type of ["click", "input", "change", "pointerdown", "keydown"])
+  document.addEventListener(type, (e) => {
+    if (seat.readOnly && e.composedPath().some((n) => n.localName && WRITE_TAGS.has(n.localName))) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+document.getElementById("seat-take")?.addEventListener("click", async () => {
+  const v = seat.view(SEAT_LANG);
+  if (v.confirm && !confirm(v.confirm)) return;
+  try { await client.claimControl(seat.heldByOther); }
+  catch (e) { dlog(`claim_control: ${e.message}`); }       // the control_changed event updates the chip
+});
+client.onEvent((m) => { if (m.type === "event" && seat.onEvent(m)) renderSeat(); });
+
 client.onOpen(() => { dlog("WS OPEN ✓"); setConn("● live", "#1e6a3a"); requestDashboard(); requestHealth(); });
 client.onClose((info) => {
   ready = false;
@@ -461,6 +498,7 @@ client.onClose((info) => {
   // Health is per-connection; drop the pill + re-pull on reconnect (a stale
   // "running" from a dead backend would mislead).
   resetHealth();
+  seat.reset(); renderSeat();
   if (info.busy) {
     // Connection-limit reject: the backend is up and healthy but out of connection
     // slots (ws-protocol.md "Seats"). Say so instead of a generic "disconnected" —

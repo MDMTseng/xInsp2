@@ -26,6 +26,8 @@ export { decodeXEX1 } from "./xex1.mjs";
 
 // Shared generic WS client (no build needed; handy for `@xinsp2/components` users).
 export { XiClient, BUSY_CLOSE_CODE } from "./ws-client.mjs";
+export { SeatModel } from "./seat-model.mjs";
+export { t as xiT, langOf } from "./step-i18n.mjs";
 // The official acquireVsCodeApi→XiClient shim (FR-3): run a plugin's VS Code-
 // webview ui/index.html unchanged in a plain browser over WS.
 export { createVsCodeApi, installVsCodeShim } from "./vscode-shim.mjs";

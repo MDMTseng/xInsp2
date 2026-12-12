@@ -241,7 +241,9 @@ export class XiClient {
     if (msg.name === "hello" && typeof d.conn === "number") {
       this.conn = d.conn;
       this.role = d.role === "control" ? "control" : "observer";
+      this.controller = typeof d.controller === "number" ? d.controller : 0;
     } else if (msg.name === "control_changed" && this.conn !== null) {
+      this.controller = typeof d.controller === "number" ? d.controller : this.controller;
       this.role = d.controller === this.conn ? "control" : "observer";
     }
   }

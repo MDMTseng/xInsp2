@@ -130,7 +130,14 @@ cd ../WebTunnelHub
   past the 16-connection cap does the backend reply `503 connection-limit`, which
   `serve.mjs` relays as a distinct WS close code so the badge shows **"backend
   connection limit reached"** (not a generic "disconnected") while it keeps
-  retrying (review 10 #6). (A browser connecting **directly** can't read the 503
+  retrying (review 10 #6).
+  **Seat indicator:** the header shows a chip — **觀察 / Observer** (amber) or **控制 /
+  Control** (green); language follows `?lang=` / the browser. An observer also gets a
+  **取得控制 / Take control** button: it sends `claim_control` (after a confirm dialog
+  when another connection holds the seat, then with `force:true`; a free seat is claimed
+  plainly) and the chip follows the backend's `control_changed` events. While
+  observing, write controls (`xi-slider`, `xi-number`, …) are dimmed and inert with a
+  read-only tooltip. State model: `ui-components/src/seat-model.mjs`. (A browser connecting **directly** can't read the 503
   HTTP status, a platform limit, so that path shows a generic retry.)
 - **Browser ESM runtime errors are invisible to `node --check`.** A stale
   call-site after a rename (`buildGrid()` → `buildLayout()`) threw a *ReferenceError*
