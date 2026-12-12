@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xInsp2 step map — UI template</title>
+<!--
+  xInsp2 step map: UI template (reference only, not production code).
+  Spec:   ./spec.md          Design: ../step-map-and-hmi.md
+  Open this file directly in a browser. No build step, no dependencies, no network.
+
+  What is real here: the data formats (scan model, trace schema v1, layout sidecar),
+  the static-scan range rule, focus/iteration logic, route rules and replay navigation.
+  What is a stand-in: the left code pane (VS Code's own editor in the real panel), the
+  sample trace (generated below), no image viewer, no HMI.
+-->
+<style>
+:root{
+  --bg:#0d1014; --panel:#151a20; --panel2:#1a2028; --line:#252d37; --line2:#323c49;
+  --ink:#e1e7ee; --ink2:#a3aebb; --ink3:#8a95a4;
+  --acc:#4c9dff; --ok:#3ddc84; --ng:#ff6b78; --ran:#6f9bd1; --skip:#6f7b8b; --err:#c58cff; --cur:#ffad3b;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, "Noto Sans Mono CJK TC", monospace;
+  --sans: system-ui, "Segoe UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:13px/1.45 var(--sans)}
+button{font:inherit;font-size:12px;color:var(--ink);background:var(--panel2);border:1px solid var(--line2);border-radius:5px;padding:2px 9px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:var(--acc)}
+button[aria-pressed="true"]{background:#1d3150;border-color:var(--acc)}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+#app{display:grid;grid-template-columns:400px minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100vh}
+
+/* ---- code pane (stand-in for the VS Code editor) ---- */
+#code{border-right:1px solid var(--line);overflow:auto;background:#0b0e12;font:12px/18px var(--mono)}
+#code .hd{position:sticky;top:0;z-index:1;background:var(--panel);border-bottom:1px solid var(--line);padding:6px 10px;font:12px var(--sans);color:var(--ink2)}
+.ln{display:flex;white-space:pre;cursor:pointer;min-height:18px}
+.ln .no{width:40px;flex:none;text-align:right;padding-right:10px;color:#4b5563;user-select:none}
+.ln:hover{background:#ffffff08}
+.ln.sel{background:#14243a}.ln.sel .no{color:var(--acc)}
+.ln.cur{background:#3a2a10}.ln.cur .no{color:var(--cur)}
+.lens{padding-left:50px;font:11px/17px var(--sans);color:var(--ink3);cursor:pointer;white-space:nowrap}
+.lens:hover{color:var(--ink)}
+.lens b{font-weight:600}
+.tk-s{color:#e6b673}.tk-c{color:#5c6773;font-style:italic}.tk-x{color:#7ab6ff}
+
+/* ---- right column ---- */
+main{display:grid;grid-template-rows:auto minmax(0,1fr) auto 230px;min-width:0;min-height:0}
+#bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--line);background:var(--panel)}
+#bar .ttl{font-weight:600}
+#bar .vd{font:12px var(--mono);padding:1px 6px;border-radius:4px}
+#bar .vd.ng{background:#3a1d22;color:var(--ng)}#bar .vd.ok{background:#173226;color:var(--ok)}
+#bar .sp{flex:1}
+#focusbar{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2)}
+.warn{color:#ffcf70;font-size:12px}
+
+#mapwrap{overflow:auto;position:relative;background:
+  radial-gradient(circle at 1px 1px,#ffffff10 1px,transparent 0) 0 0/20px 20px}
+#map{position:relative}
+#frames,#nodes,#notes{position:absolute;inset:0}
+#nodes,#notes{pointer-events:none}
+.node,.note{pointer-events:auto}
+#route{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+#route text{font:11px var(--sans);paint-order:stroke;stroke:var(--bg);stroke-width:3px;fill:var(--ink2)}
+
+.frame{position:absolute;border:1px dashed #3d4b5e;border-radius:10px;background:#4c9dff07}
+.frame .fh{position:absolute;left:0;right:0;top:0;height:28px;display:flex;align-items:center;gap:5px;padding:0 8px;font-size:12px;color:var(--ink2);cursor:grab;white-space:nowrap;overflow:hidden}
+.frame .fn{font-weight:600;color:var(--ink)}
+.chip{font:11px/16px var(--mono);min-width:20px;text-align:center;border-radius:3px;padding:0 4px;background:#222a35;color:var(--ink2);cursor:pointer;border:1px solid transparent}
+.chip.ng{color:var(--ng);background:#3a1d22}
+.chip.f{border-color:var(--ink);color:var(--ink)}
+.chip.cur{border-color:var(--cur)}
+
+.node{position:absolute;width:196px;background:var(--panel);border:1px solid var(--line2);border-radius:8px;padding:6px 8px 7px;cursor:grab;user-select:none;box-shadow:0 1px 0 #0008}
+.node.sel{border-color:var(--acc);box-shadow:0 0 0 2px #4c9dff55}
+.node.cur{border-color:var(--cur);box-shadow:0 0 0 3px #ffad3b66}
+.node.dim{filter:grayscale(1) brightness(.5)}
+.node.notrun{border-style:dashed;background:#12161b}
+.node .t{display:flex;align-items:center;gap:6px;font-weight:600}
+.node .t .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.node .t .l{font:10.5px var(--mono);color:var(--ink3);font-weight:400}
+.dot{width:9px;height:9px;border-radius:50%;flex:none}
+.ord{flex:none;min-width:16px;height:16px;border-radius:8px;font:10px/16px var(--mono);text-align:center;color:#0d1014;padding:0 3px}
+.node .sub{font:11px var(--mono);color:var(--ink3);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kv{display:flex;justify-content:space-between;gap:6px;font:11.5px var(--mono);margin-top:2px}
+.kv .k{color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kv.bad .v{color:var(--ng)}.kv.good .v{color:var(--ok)}
+.badges{display:flex;gap:4px;margin-top:4px}
+.badge{font:10px var(--sans);border:1px solid var(--line2);border-radius:3px;padding:0 4px;color:var(--ink2)}
+.it{display:grid;gap:2px;margin-top:6px;align-items:center}
+.it .rl{font:9.5px var(--mono);color:var(--ink3);text-align:right;padding-right:2px}
+.cell{width:12px;height:12px;border-radius:2px;cursor:pointer}
+.cell.none{background:transparent;border:1px dashed var(--line2);cursor:default}
+.cell.f{outline:2px solid var(--ink);outline-offset:0}
+.cell.cur{outline:2px solid var(--cur)}
+.note{position:absolute;background:#2a2616;color:#e9dcae;border:1px solid #4a4325;border-radius:6px;padding:6px 8px;font-size:12px}
+
+/* ---- replay ---- */
+#replay{border-top:1px solid var(--line);background:var(--panel);padding:6px 10px 8px}
+#replay .ctl{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-bottom:6px;font-size:12px}
+#replay .ctl b{margin-right:4px}
+#pos{font:12px var(--mono);color:var(--ink2);margin-left:6px}
+#replay .sep{width:1px;height:16px;background:var(--line2);margin:0 3px}
+#track{overflow-x:auto;padding:2px 2px 4px;border-radius:4px;cursor:pointer;touch-action:none}
+#track:focus-visible{outline:2px solid var(--acc)}
+.row{display:flex;align-items:flex-end;gap:3px}
+.grp{display:flex;flex-direction:column;flex:none}
+.gl{font:10.5px/14px var(--mono);color:var(--ink3);height:15px;margin-bottom:2px;padding:0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border:1px solid var(--line2);border-bottom:none;border-radius:3px 3px 0 0;cursor:zoom-in}
+.grp.ng>.gl{color:var(--ng);border-color:#5a2a31}
+.grp.hascur>.gl{color:var(--cur);border-color:#6a4a16}
+.gk{display:flex;align-items:flex-end;gap:1px}
+.bar{height:18px;border-radius:2px;flex:none}
+.bar.fut{opacity:.3}
+.bar.cur{box-shadow:0 0 0 2px var(--cur);position:relative;z-index:1}
+
+/* ---- details ---- */
+#details{border-top:1px solid var(--line);overflow:auto;padding:8px 12px;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:18px;align-content:start}
+#details h4{margin:8px 0 3px;font-size:11.5px;color:var(--ink3);font-weight:600}
+#details .hd{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+#details .hd .p{font:13px var(--mono);font-weight:600}
+table{border-collapse:collapse;width:100%;font:12px var(--mono)}
+td,th{text-align:left;padding:2px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--ink3);font:11px var(--sans)}
+tr.click{cursor:pointer}tr.click:hover{background:#ffffff08}
+tr.f{background:#14243a}tr.cur td:first-child{box-shadow:inset 2px 0 var(--cur)}
+.muted{color:var(--ink3)}
+.st{font:11px var(--sans);padding:0 5px;border-radius:3px}
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line2);border-radius:8px;width:min(860px,92vw);max-height:84vh;padding:0}
+dialog .dh{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line)}
+dialog pre{margin:0;padding:10px 12px;max-height:70vh;overflow:auto;font:12px/1.45 var(--mono)}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="code" aria-label="程式碼（真實面板中是 VS Code 編輯器）"></aside>
+  <main>
+    <header id="bar"></header>
+    <section id="mapwrap" aria-label="程式地圖">
+      <div id="map">
+        <div id="frames"></div>
+        <div id="notes"></div>
+        <div id="nodes"></div>
+        <svg id="route" aria-hidden="true"></svg>
+      </div>
+    </section>
+    <section id="replay" aria-label="執行重播">
+      <div class="ctl">
+        <b>重播</b>
+        <button id="play" title="播放 / 暫停（空白鍵）">▶</button>
+        <button data-nav="prev" title="上一步（←）">‹</button>
+        <button data-nav="next" title="下一步（→）">›</button>
+        <span class="sep"></span>
+        <button data-nav="iterPrev" title="上一輪的開頭（Ctrl+←）">⇤ 輪</button>
+        <button data-nav="iterNext" title="下一輪的開頭（Ctrl+→）">輪 ⇥</button>
+        <button data-nav="samePrev" title="同一步驟的上一輪（Shift+←）">◁ 同步驟</button>
+        <button data-nav="sameNext" title="同一步驟的下一輪（Shift+→）">同步驟 ▷</button>
+        <button data-nav="ngPrev" title="上一個 NG（Shift+N）">◁ NG</button>
+        <button data-nav="ngNext" title="下一個 NG（N）">NG ▷</button>
+        <span id="pos"></span>
+        <span style="flex:1"></span>
+        <span id="zoom" class="muted"></span>
+        <button id="wmode" title="時間條寬度：依耗時或等寬">寬度：時間</button>
+        <button id="exit" title="結束重播（Esc）">結束重播</button>
+      </div>
+      <div id="track" tabindex="0" role="slider" aria-label="重播位置" aria-valuemin="1"></div>
+    </section>
+    <section id="details" aria-live="polite"></section>
+  </main>
+</div>
+<dialog id="dlg"><div class="dh"><b id="dlgT"></b><span style="flex:1"></span><button id="dlgX">關閉</button></div><pre id="dlgP"></pre></dialog>
+
+<!-- 1a. Sample script. In the real panel the host sends the scan model instead. -->
+<script type="text/plain" id="sample-source">
+#include <xi/xi_step.hpp>
+
+xi::Param<double> wMin{"part.w_min", 5.80, {5.0, 6.5}};
+xi::Param<double> wMax{"part.w_max", 6.20, {5.5, 7.0}};
+
+XI_INSPECT_ENTRY(t, frame) {
+  XI_TRACE_RUN();
+  auto f = t.pack();
+
+  XI_STEP("取像");
+  auto img = f.get_image("CAM");
+  xi::show("img", img);
+
+  if (!img) {
+    XI_STEP("補光重拍");                       // not run in the sample trace
+    img = retake(t);
+  }
+
+  for (auto& slot : xi::each("slot", slotRois)) {   // scope: slot[0..2]
+    XI_STEP("定位口袋");
+    auto pocket = locate("pocket", img, slot);
+    xi::show("score", pocket.score);
+
+    XI_STEP("找零件");
+    auto parts = findParts(img, pocket);           // 0..n parts per slot
+    xi::show("n", (int)parts.size());
+
+    for (auto& part : xi::each("part", parts)) {   // nested scope: part[0..n-1]
+      XI_STEP("量測");
+      double w = caliper(img, part.frame);
+      xi::show("w", w);
+
+      XI_STEP("判定零件");
+      xi::check("寬度", w, xi::in_range(wMin, wMax), {.code = 2});
+    }
+
+    XI_STEP("數量檢查");
+    xi::check("零件數", (int)parts.size(), xi::eq(2), {.code = 3});
+  }
+
+  XI_STEP("回報");
+  xi::use("comm").push(xi::step_summary("slot"));
+}
+</script>
+
+<script>
+'use strict';
+// =====================================================================================
+// Sections: 1 inputs · 2 static scan · 3 model · 4 render · 5 interaction · 6 host bridge
+// =====================================================================================
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const COLOR = { ok: '#3ddc84', ng: '#ff6b78', ran: '#6f9bd1', error: '#c58cff', notrun: '#6f7b8b', none: '#323c49', cur: '#ffad3b', route: '#7ab6ff' };
+const STATUS_TEXT = { ok: 'OK', ng: 'NG', ran: '已執行', error: '錯誤', notrun: '本次未執行', none: '此輪無' };
+const PAD = 18, HEAD = 28;
+
+// ---------- 1. Inputs ----------------------------------------------------------------
+const FILE = 'inspect.cpp';
+let SOURCE = $('#sample-source').textContent.replace(/^\n/, '');
+
+// inspect.layout.json (sidecar). Keys are template paths. Integers only.
+const DEFAULT_LAYOUT = {
+  v: 1,
+  nodes: {
+    '取像': { x: 24, y: 64 }, '補光重拍': { x: 24, y: 236 }, '回報': { x: 24, y: 470 },
+    'slot/定位口袋': { x: 276, y: 96 }, 'slot/找零件': { x: 276, y: 280 },
+    'slot/part/量測': { x: 520, y: 300 }, 'slot/part/判定零件': { x: 740, y: 300 },
+    'slot/數量檢查': { x: 740, y: 520 },
+  },
+  notes: [{ x: 24, y: 610, w: 200, text: '每個 slot 找到的零件數不同：slot 2 只找到 1 個。' }],
+};
+
+// Trace schema v1 (see ../step-map-and-hmi.md#trace-schema). Generated here for the
+// sample; the real panel receives it on the `xi.steps` channel or from a recorded run.
+function sampleTrace(scan) {
+  const DATA = [
+    { score: 0.94, parts: [6.01, 5.98] },
+    { score: 0.93, parts: [6.02, 6.31] },   // part 1 too wide → NG code 2
+    { score: 0.95, parts: [5.97] },         // one part only   → NG code 3
+  ];
+  const W_MIN = 5.8, W_MAX = 6.2;
+  const tr = { v: 1, run: 1042, file: FILE, steps: [], notRun: ['補光重拍'], checks: [], shows: [], vals: [], params: [], verdict: null };
+  let t = 0;
+  const step = (p, tpl, dt, s = 'ran') => { tr.steps.push({ p, l: scan.byTpl[tpl].line, t0: t, dt, s }); t += dt + 15; };
+  const check = (p, n, v, op, lim, code) => {
+    const ok = op === 'eq' ? v === lim : v >= lim[0] && v <= lim[1];
+    tr.checks.push({ p, n, v, op, lim, ok, code });
+    return ok;
+  };
+  tr.vals.push({ p: '取像', k: 'exposure_us', v: 1200 });
+  tr.shows.push({ p: '取像', k: 'img', t: 'image', w: 1280, h: 960 });
+  step('取像', '取像', 380);
+  DATA.forEach((d, i) => {
+    const S = `slot[${i}]`;
+    tr.vals.push({ p: `${S}/定位口袋`, k: 'score', v: d.score });
+    step(`${S}/定位口袋`, 'slot/定位口袋', 2100 + i * 70);
+    tr.vals.push({ p: `${S}/找零件`, k: 'n', v: d.parts.length });
+    step(`${S}/找零件`, 'slot/找零件', 1380 + i * 25);
+    d.parts.forEach((w, j) => {
+      const P = `${S}/part[${j}]`;
+      tr.vals.push({ p: `${P}/量測`, k: 'w', v: w });
+      step(`${P}/量測`, 'slot/part/量測', 600 + j * 45);
+      const ok = check(`${P}/判定零件`, '寬度', w, 'in_range', [W_MIN, W_MAX], 2);
+      step(`${P}/判定零件`, 'slot/part/判定零件', 40, ok ? 'ok' : 'ng');
+    });
+    const ok = check(`${S}/數量檢查`, '零件數', d.parts.length, 'eq', 2, 3);
+    step(`${S}/數量檢查`, 'slot/數量檢查', 25, ok ? 'ok' : 'ng');
+  });
+  step('回報', '回報', 180);
+  tr.params = [
+    { id: 'part.w_min', p: 'slot/part/判定零件', v: W_MIN },
+    { id: 'part.w_max', p: 'slot/part/判定零件', v: W_MAX },
+  ];
+  const f = tr.checks.find((c) => !c.ok);
+  tr.verdict = f ? { code: -f.code, msg: `${f.p}#${f.n} ${fmt(f.v)} ${ruleText(f.op, f.lim, false)}` } : { code: 1, msg: 'OK' };
+  return tr;
+}
+
+// ---------- 2. Static scan -----------------------------------------------------------
+// Finds XI_STEP / xi::each / xi::use outside comments, matches braces outside strings,
+// and computes line ranges (spec §2.2). The real extension runs this on the host side.
+function scanSource(src) {
+  let noC = '', noS = '';
+  for (let i = 0; i < src.length;) {
+    const c = src[i], n = src[i + 1];
+    if (c === '/' && n === '/') {
+      let e = src.indexOf('\n', i); if (e < 0) e = src.length;
+      const b = ' '.repeat(e - i); noC += b; noS += b; i = e; continue;
+    }
+    if (c === '/' && n === '*') {
+      let e = src.indexOf('*/', i + 2); e = e < 0 ? src.length : e + 2;
+      const b = src.slice(i, e).replace(/[^\n]/g, ' '); noC += b; noS += b; i = e; continue;
+    }
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1;
+      j = Math.min(j + 1, src.length);
+      const lit = src.slice(i, j);
+      noC += lit; noS += c + ' '.repeat(Math.max(0, lit.length - 2)) + (lit.length > 1 ? c : '');
+      i = j; continue;
+    }
+    noC += c; noS += c; i++;
+  }
+  const starts = [0];
+  for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
+  const lineOf = (pos) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= pos) lo = m; else hi = m - 1; } return lo + 1; };
+  const lineText = (l) => noC.slice(starts[l - 1], (starts[l] ?? noC.length + 1) - 1);
+
+  const ev = [];
+  for (const m of noC.matchAll(/\bXI_STEP\s*\(\s*(?:u8)?"([^"\n]*)"/g)) ev.push({ k: 'step', pos: m.index, name: m[1] });
+  for (const m of noC.matchAll(/\bxi::each(?:_parallel)?\s*\(\s*(?:u8)?"([^"\n]*)"/g)) ev.push({ k: 'scope', pos: m.index, name: m[1] });
+  for (const m of noC.matchAll(/\bxi::use\s*\(\s*"([^"\n]*)"/g)) ev.push({ k: 'use', pos: m.index, name: m[1] });
+  const warnings = [];
+  for (const m of noC.matchAll(/\bXI_STEP\s*\(\s*(?!(?:u8)?")/g)) warnings.push(`L${lineOf(m.index)}：XI_STEP 名稱必須是字串常值`);
+  for (let i = 0; i < noS.length; i++) if (noS[i] === '{' || noS[i] === '}') ev.push({ k: noS[i], pos: i });
+  ev.sort((a, b) => a.pos - b.pos);
+
+  const blocks = [], scopeStack = [], steps = [], scopes = [], uses = [], order = [];
+  let pending = null;
+  for (const e of ev) {
+    const line = lineOf(e.pos);
+    if (e.k === '{') {
+      const b = { line, end: null, scope: pending };
+      blocks.push(b);
+      if (pending) { scopeStack.push(pending); pending = null; }
+    } else if (e.k === '}') {
+      const b = blocks.pop();
+      if (!b) { warnings.push(`L${line}：多出的 }`); continue; }
+      b.end = line;
+      if (b.scope) { b.scope.end = line; scopeStack.pop(); }
+    } else if (e.k === 'scope') {
+      const parent = scopeStack.at(-1) || null;
+      const chain = parent ? [...parent.chain] : [];
+      const sc = { kind: 'scope', name: e.name, line, end: null, parent, stack: blocks.slice() };
+      sc.chain = [...chain, sc];
+      sc.tpl = sc.chain.map((s) => s.name).join('/');
+      if (scopes.some((o) => o.tpl === sc.tpl)) warnings.push(`L${line}：同一層有兩個同名的範圍「${e.name}」`);
+      scopes.push(sc); order.push(sc); pending = sc;
+    } else if (e.k === 'step') {
+      const scope = scopeStack.at(-1) || null;
+      const chain = scope ? scope.chain : [];
+      let name = e.name;
+      const base = [...chain.map((s) => s.name), name].join('/');
+      const dup = steps.filter((s) => s.baseTpl === base).length;
+      if (dup) { name = `${e.name}#${dup + 1}`; warnings.push(`L${line}：同一範圍內步驟名稱重複「${e.name}」→ ${name}`); }
+      const st = { kind: 'step', name, line, end: line, scope, chain, baseTpl: base, stack: blocks.slice(), uses: [] };
+      st.tpl = [...chain.map((s) => s.name), name].join('/');
+      steps.push(st); order.push(st);
+    } else uses.push({ name: e.name, line });
+  }
+  if (blocks.length) warnings.push('大括號沒有配對完成');
+  const lastLine = starts.length;
+  // Range rule: a step ends before the next step or scope that starts inside the same
+  // innermost C++ block (measured at the outermost block that holds that next event),
+  // or at that block's closing line. Trailing blank lines are dropped.
+  for (let k = 0; k < order.length; k++) {
+    const a = order[k];
+    if (a.kind !== 'step') continue;
+    const d = a.stack.length, inner = a.stack[d - 1];
+    let end = null;
+    for (let j = k + 1; j < order.length; j++) {
+      const b = order[j];
+      if (b.stack.length >= d && b.stack[d - 1] === inner) {
+        end = (b.stack.length > d ? b.stack[d].line : b.line) - 1;
+        break;
+      }
+    }
+    if (end === null) end = (inner && inner.end ? inner.end : lastLine + 1) - 1;
+    while (end > a.line && lineText(end).trim() === '') end--;
+    a.end = end;
+  }
+  for (const u of uses) { const st = steps.find((s) => u.line >= s.line && u.line <= s.end); if (st) st.uses.push(u.name); }
+  for (const st of steps) {
+    const base = st.scope ? st.scope.stack.length + 1 : 1;   // the scope's own block depth
+    st.branch = st.stack.length > base;                       // inside if/else/switch of its scope
+    delete st.stack;
+  }
+  for (const sc of scopes) delete sc.stack;
+  steps.forEach((s, i) => (s.ord = i));
+  const byTpl = Object.fromEntries(steps.map((s) => [s.tpl, s]));
+  return { file: FILE, steps, scopes, byTpl, warnings };
+}
+
+// ---------- 3. Model -----------------------------------------------------------------
+function parsePath(p) {
+  const segs = p.split('/');
+  const name = segs.pop();
+  const chain = segs.map((s) => { const m = /^(.*)\[(\d+)\]$/.exec(s); return m ? [m[1], +m[2]] : [s, 0]; });
+  return { name, chain, tpl: [...chain.map((c) => c[0]), name].join('/'), prefix: segs.length ? segs.join('/') + '/' : '' };
+}
+function buildModel(scan, trace) {
+  const seq = trace.steps.slice().sort((a, b) => a.t0 - b.t0).map((s, i) => ({ ...s, i, ...parsePath(s.p), vals: [], checks: [] }));
+  const byPath = new Map(seq.map((e) => [e.p, e]));
+  for (const v of trace.vals || []) byPath.get(v.p)?.vals.push(v);
+  for (const c of trace.checks || []) byPath.get(c.p)?.checks.push(c);
+  const inst = {};
+  for (const e of seq) (inst[e.tpl] ||= []).push(e);
+  const iters = new Map();   // "<parent concrete prefix>|<scope name>" → sorted indices
+  for (const e of seq) {
+    let pre = '';
+    for (const [n, i] of e.chain) { const k = `${pre}|${n}`; if (!iters.has(k)) iters.set(k, new Set()); iters.get(k).add(i); pre += `${n}[${i}]/`; }
+  }
+  for (const [k, s] of iters) iters.set(k, [...s].sort((a, b) => a - b));
+  const firstOrd = {};
+  for (const e of seq) if (!(e.tpl in firstOrd)) firstOrd[e.tpl] = Object.keys(firstOrd).length + 1;
+  // Route edges: every distinct transition the run made, plus stubs to not-run steps.
+  const edges = new Map();
+  for (let i = 1; i < seq.length; i++) {
+    const a = seq[i - 1].tpl, b = seq[i].tpl, key = `${a}>${b}`;
+    if (!edges.has(key)) edges.set(key, { key, a, b, n: 0, first: i });
+    edges.get(key).n++;
+  }
+  for (const e of edges.values()) {
+    const A = scan.byTpl[e.a], B = scan.byTpl[e.b];
+    if (!A || !B) continue;
+    e.back = B.line <= A.line;
+    if (e.back) { // the innermost scope holding both steps is the loop that turned around
+      const common = A.chain.filter((s) => B.chain.includes(s));
+      e.scope = common.at(-1) || null;
+    }
+  }
+  const notRun = new Set(trace.notRun || []);
+  for (const st of scan.steps) {
+    if (inst[st.tpl] || !notRun.has(st.tpl)) continue;
+    const prev = scan.steps.slice(0, st.ord).reverse().find((s) => inst[s.tpl]);
+    if (prev) edges.set(`${prev.tpl}>${st.tpl}`, { key: `${prev.tpl}>${st.tpl}`, a: prev.tpl, b: st.tpl, n: 0, stub: true });
+  }
+  const stale = seq.filter((e) => scan.byTpl[e.tpl] && scan.byTpl[e.tpl].line !== e.l).length;
+  const unknown = [...new Set(seq.filter((e) => !scan.byTpl[e.tpl]).map((e) => e.tpl))];
+  return { trace, seq, byPath, inst, iters, firstOrd, edges: [...edges.values()], notRun, stale, unknown };
+}
+const iterNg = (prefix) => M.trace.checks.some((c) => !c.ok && c.p.startsWith(prefix)) || M.seq.some((e) => e.s === 'error' && e.p.startsWith(prefix));
+const itersOf = (parentPrefix, name) => M.iters.get(`${parentPrefix}|${name}`) || [];
+function prefixFor(chain, focus = S.focus) {   // chain: scope objects → concrete prefix or null
+  let pre = '';
+  for (const sc of chain) { const i = focus[sc.tpl]; if (i == null) return null; pre += `${sc.name}[${i}]/`; }
+  return pre;
+}
+const entryAt = (st) => { const pre = prefixFor(st.chain); return pre == null ? null : M.byPath.get(pre + st.name) || null; };
+function reconcileFocus() {    // keep every focused index valid for its parent's focus
+  for (const sc of SCAN.scopes) {
+    const parentPre = prefixFor(sc.chain.slice(0, -1));
+    const list = parentPre == null ? [] : itersOf(parentPre, sc.name);
+    const cur = S.focus[sc.tpl];
+    if (!list.length) S.focus[sc.tpl] = null;
+    else if (!list.includes(cur)) S.focus[sc.tpl] = [...list].reverse().find((i) => i <= (cur ?? -1)) ?? list[0];
+  }
+}
+function focusFromChain(chain) {
+  let tpl = '';
+  for (const [n, i] of chain) { tpl = tpl ? `${tpl}/${n}` : n; S.focus[tpl] = i; }
+  reconcileFocus();
+}
+const focusLabel = (chain) => chain.map(([n, i]) => `${n}[${i}]`).join(' › ');
+function fmt(v) {
+  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(2);
+  if (Array.isArray(v)) return `[${v.map(fmt).join(', ')}]`;
+  return String(v);
+}
+function ruleText(op, lim, ok) {
+  switch (op) {
+    case 'le': return `${ok ? '≤' : '>'} ${fmt(lim)}`;
+    case 'ge': return `${ok ? '≥' : '<'} ${fmt(lim)}`;
+    case 'lt': return `${ok ? '<' : '≥'} ${fmt(lim)}`;
+    case 'gt': return `${ok ? '>' : '≤'} ${fmt(lim)}`;
+    case 'eq': return `${ok ? '=' : '≠'} ${fmt(lim)}`;
+    case 'in_range': return `${ok ? '∈' : '∉'} [${fmt(lim[0])}, ${fmt(lim[1])}]`;
+    default: return ok ? '成立' : '不成立';
+  }
+}
+// Node rows keep only the violated bound; the details table shows the full rule.
+function shortFail(c) {
+  if (c.op === 'in_range') return c.v > c.lim[1] ? `> ${fmt(c.lim[1])}` : `< ${fmt(c.lim[0])}`;
+  return ruleText(c.op, c.lim, false);
+}
+const ms = (us) => `${(us / 1000).toFixed(2)} ms`;
+
+// ---------- state --------------------------------------------------------------------
+let SCAN, M, LAYOUT;
+const S = { sel: null, focus: {}, route: false, cur: null, timer: null, zoom: '', wmode: 'time' };
+const LS_KEY = `xi.stepmap.layout:${FILE}`;
+
+function load(trace, layout) {
+  SCAN = scanSource(SOURCE);
+  M = buildModel(SCAN, trace || sampleTrace(SCAN));
+  LAYOUT = layout || readStoredLayout() || structuredClone(DEFAULT_LAYOUT);
+  // open on the verdict's step and iteration
+  const f = M.trace.checks.find((c) => !c.ok);
+  if (f) { const pp = parsePath(f.p); focusFromChain(pp.chain); S.sel = pp.tpl; } else reconcileFocus();
+}
+function readStoredLayout() { try { return JSON.parse(localStorage.getItem(LS_KEY)); } catch { return null; } }
+
+// ---------- 4. Render ----------------------------------------------------------------
+function render() {
+  if (S.cur !== null && S.zoom && !M.seq[S.cur].p.startsWith(S.zoom)) S.zoom = '';
+  renderBar(); renderCode(); renderMap(); renderReplay(); renderDetails();
+}
+
+function renderBar() {
+  const v = M.trace.verdict;
+  const total = M.seq.length ? M.seq.at(-1).t0 + M.seq.at(-1).dt : 0;
+  const focusParts = SCAN.scopes.map((sc) => {
+    const parentPre = prefixFor(sc.chain.slice(0, -1));
+    const list = parentPre == null ? [] : itersOf(parentPre, sc.name);
+    return `<span>${esc(sc.name)}</span>` + (list.length ? list.map((i) => chipHTML(sc, parentPre, i)).join('') : '<span class="muted">—</span>');
+  }).join('<span class="muted">›</span>');
+  const warn = [
+    M.stale ? `掃描與執行紀錄的行號不同（${M.stale} 步）：程式已修改，需要重新執行` : '',
+    M.unknown.length ? `執行紀錄中有程式裡找不到的步驟：${M.unknown.join('、')}` : '',
+    SCAN.warnings.length ? `掃描警告 ${SCAN.warnings.length}` : '',
+  ].filter(Boolean).map((w) => `<span class="warn">⚠ ${esc(w)}</span>`).join('');
+  $('#bar').innerHTML = `
+    <span class="ttl">${esc(FILE)}</span><span class="muted">run #${M.trace.run} · ${ms(total)}</span>
+    <span class="vd ${v.code > 0 ? 'ok' : 'ng'}" title="${esc(v.msg)}">${v.code > 0 ? 'OK' : `NG ${v.code}`} · ${esc(v.msg)}</span>
+    ${warn}<span class="sp"></span>
+    <span id="focusbar"><span class="muted">焦點</span>${focusParts}</span>
+    <button id="btnRoute" aria-pressed="${S.route}" title="顯示執行順序（不是資料線）">執行路徑</button>
+    <button id="btnAuto" title="依程式結構重新排版（會覆寫目前版面）">依程式排版</button>
+    <button id="btnLayout">版面 JSON</button>
+    <button id="btnData">資料</button>`;
+}
+function chipHTML(sc, parentPre, i) {
+  const pre = `${parentPre}${sc.name}[${i}]/`;
+  const curPre = S.cur !== null ? M.seq[S.cur].prefix : null;
+  const cls = ['chip', iterNg(pre) ? 'ng' : '', S.focus[sc.tpl] === i ? 'f' : '', curPre && curPre.startsWith(pre) ? 'cur' : ''].join(' ');
+  return `<span class="${cls}" data-scope="${esc(sc.tpl)}" data-idx="${i}" title="${esc(pre.slice(0, -1))}${iterNg(pre) ? ' · NG' : ''}">${i}</span>`;
+}
+
+function renderCode() {
+  const lines = SOURCE.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  const sel = S.sel && SCAN.byTpl[S.sel];
+  const curSt = S.cur !== null ? SCAN.byTpl[M.seq[S.cur].tpl] : null;
+  const lensAt = {};
+  for (const st of SCAN.steps) lensAt[st.line] = stepLens(st);
+  for (const sc of SCAN.scopes) lensAt[sc.line] = scopeLens(sc);
+  let html = `<div class="hd">${esc(FILE)} <span class="muted">· 真實面板中這裡是 VS Code 編輯器（CodeLens + 範圍標示）</span></div>`;
+  lines.forEach((text, k) => {
+    const l = k + 1;
+    if (lensAt[l]) html += lensAt[l];
+    const cls = curSt && l >= curSt.line && l <= curSt.end ? 'cur' : sel && l >= sel.line && l <= sel.end ? 'sel' : '';
+    html += `<div class="ln ${cls}" data-l="${l}"><span class="no">${l}</span><span>${hiCpp(text)}</span></div>`;
+  });
+  const box = $('#code'), keep = box.scrollTop;
+  box.innerHTML = html;
+  box.scrollTop = keep;
+  if (S.revealCode) {
+    const t = curSt || sel;
+    if (t) box.querySelector(`.ln[data-l="${t.line}"]`)?.scrollIntoView({ block: 'nearest' });
+    S.revealCode = false;
+  }
+}
+function hiCpp(text) {
+  return text.replace(/("(?:[^"\\]|\\.)*")|(\/\/.*$)|(\bXI_\w+|\bxi::\w+)|([^"/Xx]+|.)/g, (m, s, c, x, o) =>
+    s ? `<span class="tk-s">${esc(s)}</span>` : c ? `<span class="tk-c">${esc(c)}</span>` : x ? `<span class="tk-x">${esc(x)}</span>` : esc(o));
+}
+function stepLens(st) {
+  const e = entryAt(st);
+  let t;
+  if (!M.inst[st.tpl]) t = `○ ${M.notRun.has(st.tpl) ? '本次未執行' : '沒有執行紀錄'}`;
+  else if (!e) t = `– 此輪無（${esc(focusLabel(chainOfFocus(st.chain)))}）`;
+  else t = `◉ ${ms(e.dt)} · <b style="color:${COLOR[e.s]}">${STATUS_TEXT[e.s]}</b>${e.chain.length ? ' · ' + esc(focusLabel(e.chain)) : ''}`;
+  return `<div class="lens" data-tpl="${esc(st.tpl)}" title="選取這個步驟">${t}</div>`;
+}
+function scopeLens(sc) {
+  const parentPre = prefixFor(sc.chain.slice(0, -1));
+  const list = parentPre == null ? [] : itersOf(parentPre, sc.name);
+  const ng = list.filter((i) => iterNg(`${parentPre}${sc.name}[${i}]/`));
+  const under = parentPre ? `（${esc(parentPre.slice(0, -1))} 之下）` : '';
+  return `<div class="lens">↻ ${esc(sc.name)} ×${list.length}${under}${ng.length ? ` · <b style="color:${COLOR.ng}">NG：${ng.join(', ')}</b>` : ''}</div>`;
+}
+const chainOfFocus = (scopes) => scopes.map((sc) => [sc.name, S.focus[sc.tpl] ?? '?']);
+
+function renderMap() {
+  ensureLayout();
+  $('#nodes').innerHTML = SCAN.steps.map(nodeHTML).join('');
+  $('#notes').innerHTML = (LAYOUT.notes || []).map((n) => `<div class="note" style="left:${n.x}px;top:${n.y}px;width:${n.w || 200}px">${esc(n.text)}</div>`).join('');
+  $('#frames').innerHTML = SCAN.scopes.map(frameHTML).join('');
+  layoutGeometry();
+}
+function ensureLayout() {   // steps without a position go below their code-order predecessor
+  LAYOUT.nodes ||= {};
+  let prev = null;
+  for (const st of SCAN.steps) {
+    if (!LAYOUT.nodes[st.tpl]) LAYOUT.nodes[st.tpl] = prev ? { x: prev.x, y: prev.y + 150 } : { x: 24, y: 64 };
+    prev = LAYOUT.nodes[st.tpl];
+  }
+}
+function nodeHTML(st) {
+  const e = entryAt(st);
+  const ran = !!M.inst[st.tpl];
+  const status = !ran ? 'notrun' : e ? e.s : 'none';
+  const cur = S.cur !== null && e && e.i === S.cur;
+  const dim = S.cur !== null && (!e || e.i > S.cur);
+  const showOrd = (S.route || S.cur !== null) && M.firstOrd[st.tpl];
+  const cls = ['node', S.sel === st.tpl ? 'sel' : '', cur ? 'cur' : '', dim ? 'dim' : '', !ran ? 'notrun' : ''].join(' ');
+  const head = showOrd
+    ? `<span class="ord" style="background:${COLOR[status] || COLOR.none}">${M.firstOrd[st.tpl]}</span>`
+    : `<span class="dot" style="background:${COLOR[status]}"></span>`;
+  let sub;
+  if (!ran) sub = STATUS_TEXT.notrun;
+  else if (!e) sub = `此輪無 · ${focusLabel(chainOfFocus(st.chain))}`;
+  else sub = `${ms(e.dt)}${e.chain.length ? ' · ' + focusLabel(e.chain).replace(/ › /g, '›') : ''}`;
+  const rows = [];
+  if (e) {
+    for (const v of e.vals) rows.push(`<div class="kv"><span class="k">${esc(v.k)}</span><span class="v">${esc(fmt(v.v))}</span></div>`);
+    for (const c of e.checks) rows.push(`<div class="kv ${c.ok ? 'good' : 'bad'}" title="${esc(c.n)} ${esc(fmt(c.v))} ${esc(ruleText(c.op, c.lim, c.ok))}"><span class="k">${c.ok ? '✓' : '✗'} ${esc(c.n)}</span><span class="v">${esc(fmt(c.v))}${c.ok ? '' : ' ' + esc(shortFail(c))}</span></div>`);
+  }
+  const badges = st.uses.length ? `<div class="badges">${st.uses.map((u) => `<span class="badge" title="xi::use(&quot;${esc(u)}&quot;)">${esc(u)}</span>`).join('')}</div>` : '';
+  return `<div class="${cls}" data-tpl="${esc(st.tpl)}" style="left:${LAYOUT.nodes[st.tpl].x}px;top:${LAYOUT.nodes[st.tpl].y}px" title="${esc(st.tpl)} · L${st.line}–${st.end}">
+    <div class="t">${head}<span class="nm">${esc(st.name)}</span><span class="l">L${st.line}</span></div>
+    <div class="sub">${esc(sub)}</div>${rows.slice(0, 3).join('')}${badges}${iterGrid(st)}</div>`;
+}
+// Iteration grid (spec §3.3): depth 1 → one strip; depth ≥ 2 → the innermost two levels,
+// rows = outer iterations under the focused ancestors, columns = inner iterations.
+function iterGrid(st) {
+  const ch = st.chain;
+  if (!ch.length || !M.inst[st.tpl]) return '';
+  const cell = (pre) => {
+    const e = M.byPath.get(pre + st.name);
+    if (!e) return '<span class="cell none"></span>';
+    const f = e.chain.every(([n, i], k) => S.focus[ch[k].tpl] === i);
+    const cls = ['cell', f ? 'f' : '', S.cur === e.i ? 'cur' : ''].join(' ');
+    return `<span class="${cls}" style="background:${COLOR[e.s]}" data-path="${esc(e.p)}" title="${esc(e.p)} · ${STATUS_TEXT[e.s]}"></span>`;
+  };
+  if (ch.length === 1) {
+    const list = itersOf('', ch[0].name);
+    return `<div class="it" style="grid-template-columns:repeat(${list.length},12px)">${list.map((i) => cell(`${ch[0].name}[${i}]/`)).join('')}</div>`;
+  }
+  const outer = ch.at(-2), inner = ch.at(-1);
+  const basePre = prefixFor(ch.slice(0, -2));
+  if (basePre == null) return '';
+  const rowsIdx = itersOf(basePre, outer.name);
+  const colsN = Math.max(0, ...rowsIdx.map((r) => itersOf(`${basePre}${outer.name}[${r}]/`, inner.name).length));
+  let html = `<div class="it" style="grid-template-columns:auto repeat(${colsN},12px)" title="列：${esc(outer.name)} · 欄：${esc(inner.name)}">`;
+  for (const r of rowsIdx) {
+    const rp = `${basePre}${outer.name}[${r}]/`;
+    const cols = itersOf(rp, inner.name);
+    html += `<span class="rl">${esc(outer.name)}${r}</span>`;
+    for (let c = 0; c < colsN; c++) html += c < cols.length ? cell(`${rp}${inner.name}[${cols[c]}]/`) : '<span class="cell none"></span>';
+  }
+  return html + '</div>';
+}
+function frameHTML(sc) {
+  const parentPre = prefixFor(sc.chain.slice(0, -1));
+  const list = parentPre == null ? [] : itersOf(parentPre, sc.name);
+  const under = parentPre ? `<span class="muted">${esc(parentPre.slice(0, -1))} 之下</span>` : '';
+  return `<div class="frame" data-scope="${esc(sc.tpl)}"><div class="fh" title="拖動可移動整個範圍">
+    <span class="fn">↻ ${esc(sc.name)}</span><span class="muted">×${list.length}</span>${under}${list.map((i) => chipHTML(sc, parentPre, i)).join('')}</div></div>`;
+}
+
+// Geometry: node boxes → frames (bottom-up bbox) → map size → route.
+let BOX = {}, FRAME = {};
+function layoutGeometry() {
+  BOX = {};
+  for (const el of document.querySelectorAll('#nodes .node')) {
+    const p = LAYOUT.nodes[el.dataset.tpl];
+    el.style.left = `${p.x}px`; el.style.top = `${p.y}px`;
+    const w = el.offsetWidth, h = el.offsetHeight;
+    BOX[el.dataset.tpl] = { l: p.x, t: p.y, r: p.x + w, b: p.y + h, cx: p.x + w / 2, cy: p.y + h / 2, hw: w / 2, hh: h / 2 };
+  }
+  FRAME = {};
+  const deep = [...SCAN.scopes].sort((a, b) => b.chain.length - a.chain.length);
+  for (const sc of deep) {
+    const rects = SCAN.steps.filter((s) => s.scope === sc).map((s) => BOX[s.tpl])
+      .concat(SCAN.scopes.filter((c) => c.parent === sc).map((c) => FRAME[c.tpl])).filter(Boolean);
+    if (!rects.length) continue;
+    const l = Math.min(...rects.map((r) => r.l)) - PAD, t = Math.min(...rects.map((r) => r.t)) - PAD - HEAD;
+    const r = Math.max(...rects.map((r) => r.r)) + PAD, b = Math.max(...rects.map((r) => r.b)) + PAD;
+    FRAME[sc.tpl] = { l, t, r, b };
+    const el = $(`#frames .frame[data-scope="${CSS.escape(sc.tpl)}"]`);
+    Object.assign(el.style, { left: `${l}px`, top: `${t}px`, width: `${r - l}px`, height: `${b - t}px` });
+  }
+  const all = [...Object.values(BOX), ...Object.values(FRAME)];
+  for (const n of LAYOUT.notes || []) all.push({ r: n.x + (n.w || 200), b: n.y + 60 });
+  const W = Math.max(...all.map((r) => r.r)) + 60, H = Math.max(...all.map((r) => r.b)) + 60;
+  Object.assign($('#map').style, { width: `${W}px`, height: `${H}px` });
+  const svg = $('#route'); svg.setAttribute('width', W); svg.setAttribute('height', H);
+  drawRoute();
+}
+
+// Route line (spec §7): drawn over the map, never a wire, pointer-events off.
+function drawRoute() {
+  const svg = $('#route');
+  if (!(S.route || S.cur !== null)) { svg.innerHTML = ''; return; }
+  const curKey = S.cur > 0 ? `${M.seq[S.cur - 1].tpl}>${M.seq[S.cur].tpl}` : null;
+  let out = '';
+  for (const e of M.edges) {
+    const A = BOX[e.a], B = BOX[e.b];
+    if (!A || !B) continue;
+    const state = S.cur === null ? 'on' : e.key === curKey ? 'cur' : e.first != null && e.first <= S.cur ? 'on' : 'off';
+    const col = state === 'cur' ? COLOR.cur : e.stub ? COLOR.notrun : COLOR.route;
+    const op = state === 'off' ? 0.2 : 0.95, w = state === 'cur' ? 2.6 : 1.6;
+    const dash = e.stub ? '3 4' : e.back ? '6 4' : '';
+    const stroke = `fill="none" stroke="${col}" stroke-width="${w}" opacity="${op}"${dash ? ` stroke-dasharray="${dash}"` : ''}`;
+    if (e.back && e.scope && FRAME[e.scope.tpl]) {
+      const F = FRAME[e.scope.tpl], yb = F.b - 9, xl = F.l + 9, r = 8;
+      const d = `M ${A.cx} ${A.b} L ${A.cx} ${yb - r} Q ${A.cx} ${yb} ${A.cx - r} ${yb} L ${xl + r} ${yb} Q ${xl} ${yb} ${xl} ${yb - r} L ${xl} ${B.cy + r} Q ${xl} ${B.cy} ${xl + r} ${B.cy} L ${B.l} ${B.cy}`;
+      out += `<path d="${d}" ${stroke}/>` + arrow(B.l, B.cy, 1, 0, col, op) + arrow((A.cx + xl) / 2, yb, -1, 0, col, op);
+      const curIdx = state === 'cur' ? M.seq[S.cur].chain.find(([n]) => n === e.scope.name)?.[1] : null;
+      const label = `↻ 下一個 ${e.scope.name}` + (curIdx != null ? ` → ${e.scope.name}[${curIdx}]` : ` · 回頭 ${e.n} 次`);
+      out += `<text x="${(A.cx + xl) / 2}" y="${yb + 13}" text-anchor="middle"${state === 'cur' ? ` style="fill:${COLOR.cur}"` : ''}>${esc(label)}</text>`;
+    } else {
+      const dx = B.cx - A.cx, dy = B.cy - A.cy, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
+      const ta = Math.min(A.hw / Math.abs(ux || 1e-9), A.hh / Math.abs(uy || 1e-9));
+      const tb = Math.min(B.hw / Math.abs(ux || 1e-9), B.hh / Math.abs(uy || 1e-9));
+      if (ta + tb >= len) continue;   // boxes overlap
+      const x1 = A.cx + ux * ta, y1 = A.cy + uy * ta, x2 = B.cx - ux * tb, y2 = B.cy - uy * tb;
+      out += `<path d="M ${x1} ${y1} L ${x2} ${y2}" ${stroke}/>` + arrow((x1 + x2) / 2, (y1 + y2) / 2, ux, uy, col, op);
+      if (e.stub) out += Math.abs(uy) < 0.5
+        ? `<text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2 - 8}" text-anchor="middle">本次未執行</text>`
+        : `<text x="${(x1 + x2) / 2 + 8}" y="${(y1 + y2) / 2}" text-anchor="start">本次未執行</text>`;
+    }
+  }
+  svg.innerHTML = out;
+}
+function arrow(x, y, ux, uy, col, op) {
+  const s = 6, px = -uy, py = ux;
+  return `<path d="M ${x + ux * s} ${y + uy * s} L ${x - ux * s + px * s * 0.7} ${y - uy * s + py * s * 0.7} L ${x - ux * s - px * s * 0.7} ${y - uy * s - py * s * 0.7} Z" fill="${col}" opacity="${op}"/>`;
+}
+
+// Replay (spec §8): nested Gantt over the flattened sequence.
+function ganttTree(entries, depth, prefix) {
+  const out = [];
+  for (let i = 0; i < entries.length;) {
+    const e = entries[i];
+    if (e.chain.length > depth) {
+      const [n, idx] = e.chain[depth], gp = `${prefix}${n}[${idx}]/`, kids = [];
+      while (i < entries.length && entries[i].p.startsWith(gp)) kids.push(entries[i++]);
+      out.push({ group: true, n, idx, prefix: gp, kids: ganttTree(kids, depth + 1, gp), flat: kids });
+    } else { out.push({ e }); i++; }
+  }
+  return out;
+}
+function renderReplay() {
+  const ents = S.zoom ? M.seq.filter((e) => e.p.startsWith(S.zoom)) : M.seq;
+  const depth0 = S.zoom ? S.zoom.split('/').length - 1 : 0;
+  const tree = ganttTree(ents, depth0, S.zoom);
+  const countGroups = (t) => t.reduce((a, x) => a + (x.group ? 1 + countGroups(x.kids) : 0), 0);
+  const W = Math.max(320, $('#track').clientWidth - 8), MIN = 6;
+  const overhead = countGroups(tree) * 4 + ents.length * 2;
+  let k = 0;
+  if (S.wmode === 'time') {
+    const small = new Set();
+    for (let it = 0; it < 4; it++) {
+      const big = ents.filter((e) => !small.has(e)), sum = big.reduce((a, e) => a + e.dt, 0) || 1;
+      k = Math.max(0, W - overhead - small.size * MIN) / sum;
+      for (const e of big) if (e.dt * k < MIN) small.add(e);
+    }
+  }
+  const eqW = Math.max(MIN, Math.floor((W - overhead) / Math.max(1, ents.length)));
+  const wOf = (e) => (S.wmode === 'time' ? Math.max(MIN, Math.floor(e.dt * k)) : eqW);
+  const bar = (e) => {
+    const cls = ['bar', S.cur !== null && e.i > S.cur ? 'fut' : '', S.cur === e.i ? 'cur' : ''].join(' ');
+    return `<div class="${cls}" data-i="${e.i}" style="width:${wOf(e)}px;background:${COLOR[e.s]}" title="${e.i + 1}. ${esc(e.p)} · ${ms(e.dt)} · ${STATUS_TEXT[e.s]}"></div>`;
+  };
+  const curP = S.cur !== null ? M.seq[S.cur].p : null;
+  const html = (t) => t.map((x) => {
+    if (!x.group) return bar(x.e);
+    const ng = x.flat.some((e) => e.s === 'ng' || e.s === 'error');
+    const hasCur = curP && curP.startsWith(x.prefix);
+    return `<div class="grp${ng ? ' ng' : ''}${hasCur ? ' hascur' : ''}"><div class="gl" data-zoom="${esc(x.prefix)}" title="只看 ${esc(x.prefix.slice(0, -1))}">${esc(x.n)} ${x.idx}${ng ? ' ✗' : ''}</div><div class="gk">${html(x.kids)}</div></div>`;
+  }).join('');
+  const track = $('#track');
+  track.innerHTML = `<div class="row">${html(tree)}</div>`;
+  track.setAttribute('aria-valuemax', M.seq.length);
+  track.setAttribute('aria-valuenow', S.cur === null ? 0 : S.cur + 1);
+  const e = S.cur !== null ? M.seq[S.cur] : null;
+  track.setAttribute('aria-valuetext', e ? `${S.cur + 1} / ${M.seq.length} ${e.p}` : '未重播');
+  $('#pos').textContent = e ? `${S.cur + 1} / ${M.seq.length} · ${e.p} · t=${ms(e.t0)}` : `${M.seq.length} 步 · 點時間條或按 → 開始重播`;
+  $('#play').textContent = S.timer ? '❚❚' : '▶';
+  $('#exit').disabled = S.cur === null;
+  $('#zoom').innerHTML = S.zoom ? `只看 ${esc(S.zoom.slice(0, -1))} <button id="unzoom">全部</button>` : '';
+  $('#wmode').textContent = S.wmode === 'time' ? '寬度：時間' : '寬度：等寬';
+}
+
+function renderDetails() {
+  const box = $('#details');
+  const st = S.sel && SCAN.byTpl[S.sel];
+  if (!st) {
+    const orphans = Object.keys(LAYOUT.nodes || {}).filter((k) => !SCAN.byTpl[k]);
+    box.innerHTML = `<div class="hd"><span class="p">${esc(FILE)}</span><span class="muted">${SCAN.steps.length} 個步驟 · ${SCAN.scopes.length} 個範圍 · 本次執行 ${M.seq.length} 步</span></div>
+      <div><h4>判定</h4><div>${esc(M.trace.verdict.msg)}</div>
+      ${SCAN.warnings.length ? `<h4>掃描警告</h4>${SCAN.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join('')}` : ''}
+      ${orphans.length ? `<h4>版面中找不到的步驟（改名？）</h4><div>${orphans.map(esc).join('、')}</div>` : ''}</div>
+      <div class="muted">點一個節點、程式行或時間條看細節。</div>`;
+    return;
+  }
+  const e = entryAt(st);
+  const status = !M.inst[st.tpl] ? 'notrun' : e ? e.s : 'none';
+  const params = (M.trace.params || []).filter((p) => p.p === st.tpl);
+  const rows = (M.inst[st.tpl] || []).map((x) => {
+    const first = x.checks[0] ? `${x.checks[0].ok ? '✓' : '✗'} ${fmt(x.checks[0].v)}` : x.vals[0] ? `${x.vals[0].k} ${fmt(x.vals[0].v)}` : '';
+    const cls = ['click', x === e ? 'f' : '', S.cur === x.i ? 'cur' : ''].join(' ');
+    return `<tr class="${cls}" data-path="${esc(x.p)}"><td>${esc(focusLabel(x.chain) || '—')}</td><td>${ms(x.dt)}</td><td><span class="st" style="color:${COLOR[x.s]}">${STATUS_TEXT[x.s]}</span></td><td>${esc(first)}</td></tr>`;
+  }).join('');
+  box.innerHTML = `<div class="hd">
+      <span class="dot" style="background:${COLOR[status]}"></span>
+      <span class="p">${esc(e ? e.p : st.tpl)}</span>
+      <span class="st" style="color:${COLOR[status]}">${STATUS_TEXT[status]}</span>
+      <span class="muted">${e ? `${ms(e.dt)} · 開始 ${ms(e.t0)} · ` : ''}L${st.line}–${st.end}</span>
+      ${st.uses.map((u) => `<span class="badge">${esc(u)}</span>`).join('')}
+      <span style="flex:1"></span><button id="reveal">在編輯器開啟</button></div>
+    <div>
+      <h4>數值（${esc(e ? focusLabel(e.chain) || '本次' : '—')}）</h4>
+      ${e && e.vals.length ? `<table>${e.vals.map((v) => `<tr><td>${esc(v.k)}</td><td>${esc(fmt(v.v))}</td></tr>`).join('')}</table>` : '<div class="muted">沒有</div>'}
+      <h4>檢查</h4>
+      ${e && e.checks.length ? `<table><tr><th>名稱</th><th>數值</th><th>規則</th><th>結果</th><th>code</th></tr>${e.checks.map((c) => `<tr><td>${esc(c.n)}</td><td>${esc(fmt(c.v))}</td><td>${esc(ruleText(c.op, c.lim, true))}</td><td style="color:${c.ok ? COLOR.ok : COLOR.ng}">${c.ok ? 'OK' : 'NG'}</td><td>${c.code ?? ''}</td></tr>`).join('')}</table>` : '<div class="muted">沒有</div>'}
+      ${params.length ? `<h4>讀到的參數</h4><table>${params.map((p) => `<tr><td>${esc(p.id)}</td><td>${esc(fmt(p.v))}</td></tr>`).join('')}</table>` : ''}
+    </div>
+    <div><h4>所有輪次（${(M.inst[st.tpl] || []).length}）· 點一列切換焦點</h4>
+      ${rows ? `<table><tr><th>輪次</th><th>耗時</th><th>狀態</th><th>值</th></tr>${rows}</table>` : `<div class="muted">${STATUS_TEXT.notrun}</div>`}</div>`;
+}
+
+// ---------- 5. Interaction -----------------------------------------------------------
+function select(tpl, { fromCode = false } = {}) {
+  const st = SCAN.byTpl[tpl];
+  if (!st) return;
+  S.sel = tpl;
+  if (S.cur !== null) {   // in replay, selecting a node moves the playhead to it
+    const e = entryAt(st) || M.inst[tpl]?.[0];
+    if (e) return goto(e.i, { fromCode });
+  }
+  if (!fromCode) { S.revealCode = true; post({ type: 'reveal', file: FILE, line: st.line, endLine: st.end }); }
+  render();
+}
+function setFocus(scopeTpl, idx) {
+  const sc = SCAN.scopes.find((s) => s.tpl === scopeTpl);
+  if (!sc) return;
+  if (S.cur !== null) {   // in replay: same step in that iteration, else the iteration's first step
+    const pre = `${prefixFor(sc.chain.slice(0, -1)) ?? ''}${sc.name}[${idx}]/`;
+    const curTpl = M.seq[S.cur].tpl;
+    const e = M.seq.find((x) => x.tpl === curTpl && x.p.startsWith(pre)) || M.seq.find((x) => x.p.startsWith(pre));
+    if (e) return goto(e.i);
+  }
+  S.focus[scopeTpl] = idx;
+  reconcileFocus();
+  postSubscribe();
+  render();
+}
+function focusPath(p) {
+  const e = M.byPath.get(p);
+  if (!e) return;
+  if (S.cur !== null) return goto(e.i);
+  focusFromChain(e.chain);
+  postSubscribe();
+  render();
+}
+function goto(i, { fromCode = false } = {}) {
+  S.cur = Math.max(0, Math.min(M.seq.length - 1, i));
+  const e = M.seq[S.cur];
+  focusFromChain(e.chain);
+  S.sel = e.tpl;
+  if (!fromCode) { S.revealCode = true; const st = SCAN.byTpl[e.tpl]; if (st) post({ type: 'reveal', file: FILE, line: st.line, endLine: st.end, preserveFocus: true }); }
+  postSubscribe();
+  render();
+}
+function exitReplay() { stopPlay(); S.cur = null; S.zoom = ''; render(); }
+function stopPlay() { if (S.timer) clearInterval(S.timer); S.timer = null; }
+function togglePlay() {
+  if (S.timer) { stopPlay(); renderReplay(); return; }
+  if (S.cur === null || S.cur >= M.seq.length - 1) goto(0);
+  S.timer = setInterval(() => { if (S.cur >= M.seq.length - 1) { stopPlay(); renderReplay(); } else goto(S.cur + 1); }, 650);
+  renderReplay();
+}
+const key = (e, depth) => e.chain.slice(0, depth).map((c) => c.join('#')).join('/');
+function nav(kind) {
+  const N = M.seq.length, back = kind === 'prev' || kind.endsWith('Prev');
+  const from = S.cur ?? (back ? N : -1);          // not replaying: start from an end
+  const c = M.seq[S.cur ?? (back ? N - 1 : 0)];
+  const isNg = (x) => x.s === 'ng' || x.s === 'error';
+  let to = null;
+  if (kind === 'next') to = from + 1;
+  else if (kind === 'prev') to = from - 1;
+  else if (kind === 'sameNext') to = S.cur === null ? 0 : M.seq.findIndex((x, i) => i > from && x.tpl === c.tpl);
+  else if (kind === 'samePrev') to = S.cur === null ? N - 1 : M.seq.findLastIndex((x, i) => i < from && x.tpl === c.tpl);
+  else if (kind === 'ngNext') to = M.seq.findIndex((x, i) => i > from && isNg(x));
+  else if (kind === 'ngPrev') to = M.seq.findLastIndex((x, i) => i < from && isNg(x));
+  else if (kind === 'iterNext' || kind === 'iterPrev') to = S.cur === null ? (back ? N - 1 : 0) : iterJump(c, back ? -1 : 1);
+  if (to == null || to < 0 || to >= N) return;   // nothing there: stay
+  stopPlay();
+  goto(to);
+}
+// Start of the next / previous iteration at the innermost level; when that level is
+// exhausted, the next level out (spec §8.4).
+function iterJump(c, dir) {
+  for (let d = c.chain.length; d >= 1; d--) {
+    const par = key(c, d - 1), mine = key(c, d);
+    const ok = (x) => x.chain.length >= d && key(x, d - 1) === par && key(x, d) !== mine;
+    if (dir > 0) {
+      const i = M.seq.findIndex((x, i) => i > S.cur && ok(x));
+      if (i >= 0) return i;
+    } else {
+      let i = M.seq.findLastIndex((x, i) => i < S.cur && ok(x));
+      if (i >= 0) { const k = key(M.seq[i], d); while (i > 0 && key(M.seq[i - 1], d) === k) i--; return i; }
+    }
+  }
+  return null;
+}
+
+// pointer: nodes, frames, chips, cells
+let drag = null;
+$('#map').addEventListener('pointerdown', (ev) => {
+  const chip = ev.target.closest('.chip');
+  if (chip) { setFocus(chip.dataset.scope, +chip.dataset.idx); return; }
+  const cell = ev.target.closest('.cell[data-path]');
+  if (cell) { focusPath(cell.dataset.path); return; }
+  const node = ev.target.closest('.node'), fh = ev.target.closest('.fh');
+  if (!node && !fh) return;
+  const keys = node ? [node.dataset.tpl] : SCAN.steps.filter((s) => s.tpl.startsWith(fh.parentElement.dataset.scope + '/')).map((s) => s.tpl);
+  drag = { x: ev.clientX, y: ev.clientY, keys, start: keys.map((k) => ({ ...LAYOUT.nodes[k] })), moved: false, tpl: node?.dataset.tpl };
+  ev.currentTarget.setPointerCapture(ev.pointerId);
+});
+$('#map').addEventListener('pointermove', (ev) => {
+  if (!drag) return;
+  const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+  if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+  drag.moved = true;
+  drag.keys.forEach((k, j) => { LAYOUT.nodes[k] = { x: Math.max(0, Math.round(drag.start[j].x + dx)), y: Math.max(0, Math.round(drag.start[j].y + dy)) }; });
+  layoutGeometry();
+});
+const endDrag = () => {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (d.moved) saveLayout();
+  else if (d.tpl) select(d.tpl);
+};
+$('#map').addEventListener('pointerup', endDrag);
+$('#map').addEventListener('pointercancel', endDrag);
+
+// code pane: click a line or a lens
+$('#code').addEventListener('click', (ev) => {
+  const lens = ev.target.closest('.lens[data-tpl]');
+  if (lens) return select(lens.dataset.tpl, { fromCode: true });
+  const ln = ev.target.closest('.ln');
+  if (ln) selectByLine(+ln.dataset.l, true);
+});
+function selectByLine(line, fromCode) {
+  const st = SCAN.steps.find((s) => line >= s.line && line <= s.end);
+  if (st) select(st.tpl, { fromCode });
+}
+
+// replay controls + track scrubbing
+$('#replay').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (b.dataset.nav) nav(b.dataset.nav);
+  else if (b.id === 'play') togglePlay();
+  else if (b.id === 'exit') exitReplay();
+  else if (b.id === 'unzoom') { S.zoom = ''; renderReplay(); }
+  else if (b.id === 'wmode') { S.wmode = S.wmode === 'time' ? 'equal' : 'time'; renderReplay(); }
+});
+let scrub = null;
+$('#track').addEventListener('pointerdown', (ev) => {
+  const gl = ev.target.closest('.gl');
+  if (gl) { S.zoom = gl.dataset.zoom; renderReplay(); return; }
+  scrub = [...$('#track').querySelectorAll('.bar')].map((el) => { const r = el.getBoundingClientRect(); return { i: +el.dataset.i, l: r.left, r: r.right }; });
+  ev.currentTarget.setPointerCapture(ev.pointerId);
+  stopPlay();
+  scrubTo(ev.clientX);
+});
+$('#track').addEventListener('pointermove', (ev) => { if (scrub) scrubTo(ev.clientX); });
+$('#track').addEventListener('pointerup', () => (scrub = null));
+$('#track').addEventListener('pointercancel', () => (scrub = null));
+function scrubTo(x) {
+  if (!scrub.length) return;
+  let best = scrub[0], bd = Infinity;
+  for (const s of scrub) { const d = x < s.l ? s.l - x : x > s.r ? x - s.r : 0; if (d < bd) { bd = d; best = s; } }
+  if (best.i !== S.cur) goto(best.i);
+}
+
+// toolbar + details buttons (delegated: those elements are re-rendered)
+document.addEventListener('click', (ev) => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (b.id === 'btnRoute') { S.route = !S.route; render(); }
+  else if (b.id === 'btnAuto') { autoLayout(); saveLayout(); render(); }
+  else if (b.id === 'btnLayout') showDialog('inspect.layout.json', layoutJSON());
+  else if (b.id === 'btnData') showDialog('scan + trace（範例資料）', JSON.stringify({ scan: scanForExport(), trace: M.trace }, null, 2));
+  else if (b.id === 'reveal') { const st = SCAN.byTpl[S.sel]; if (st) post({ type: 'reveal', file: FILE, line: st.line, endLine: st.end }); }
+  else if (b.id === 'dlgX') $('#dlg').close();
+});
+$('#bar').addEventListener('pointerdown', (ev) => { const c = ev.target.closest('.chip'); if (c) setFocus(c.dataset.scope, +c.dataset.idx); });
+$('#details').addEventListener('click', (ev) => { const tr = ev.target.closest('tr[data-path]'); if (tr) focusPath(tr.dataset.path); });
+
+// keyboard (spec §8.5)
+document.addEventListener('keydown', (ev) => {
+  if ($('#dlg').open || ev.target.closest?.('input,textarea,select')) return;
+  const mod = ev.ctrlKey || ev.metaKey;
+  const k = ev.key;
+  let kind = null;
+  if (k === 'ArrowRight' || k === 'ArrowLeft') {
+    const dir = k === 'ArrowRight' ? 'Next' : 'Prev';
+    kind = mod ? `iter${dir}` : ev.shiftKey ? `same${dir}` : dir.toLowerCase();
+  } else if (k === 'n' || k === 'N') kind = ev.shiftKey ? 'ngPrev' : 'ngNext';
+  else if (k === 'Home') { ev.preventDefault(); stopPlay(); return goto(0); }
+  else if (k === 'End') { ev.preventDefault(); stopPlay(); return goto(M.seq.length - 1); }
+  else if (k === ' ' && ev.target.tagName !== 'BUTTON') { ev.preventDefault(); return togglePlay(); }
+  else if (k === 'Escape' && S.cur !== null) { ev.preventDefault(); return exitReplay(); }
+  if (kind) { ev.preventDefault(); nav(kind); }
+});
+window.addEventListener('resize', () => renderReplay());
+
+// layout persistence
+function layoutJSON() {
+  const nodes = {};
+  for (const k of Object.keys(LAYOUT.nodes).sort()) nodes[k] = { x: Math.round(LAYOUT.nodes[k].x), y: Math.round(LAYOUT.nodes[k].y) };
+  return JSON.stringify({ v: 1, nodes, notes: LAYOUT.notes || [] }, null, 2);
+}
+function saveLayout() {
+  const text = layoutJSON();
+  try { localStorage.setItem(LS_KEY, text); } catch {}
+  post({ type: 'saveLayout', file: FILE, text });
+}
+// "Indent" auto layout (spec §9.3): code order top to bottom, one indent per scope.
+function autoLayout() {
+  const INDENT = PAD + 14, GAP = 22;
+  let y = 24, depth = 0, last = null;
+  const events = [...SCAN.steps.map((s) => ({ line: s.line, st: s })), ...SCAN.scopes.flatMap((sc) => [{ line: sc.line, open: sc }, { line: sc.end + 0.5, close: sc }])].sort((a, b) => a.line - b.line);
+  for (const ev of events) {
+    if (ev.open) { y += PAD + HEAD; depth++; }
+    else if (ev.close) { y += PAD; depth--; }
+    else {
+      const el = $(`#nodes .node[data-tpl="${CSS.escape(ev.st.tpl)}"]`);
+      const h = el ? el.offsetHeight : 110;
+      if (ev.st.branch && last && last.depth === depth) {   // branch: beside its predecessor
+        LAYOUT.nodes[ev.st.tpl] = { x: last.x + (el ? el.offsetWidth : 196) + 90, y: last.y };
+        y = Math.max(y, last.y + h + GAP);
+        continue;
+      }
+      LAYOUT.nodes[ev.st.tpl] = { x: 24 + depth * INDENT, y };
+      last = { x: 24 + depth * INDENT, y, depth };
+      y += h + GAP;
+    }
+  }
+  LAYOUT.notes = [];
+}
+function showDialog(title, text) { $('#dlgT').textContent = title; $('#dlgP').textContent = text; $('#dlg').showModal(); }
+function scanForExport() {
+  return {
+    file: SCAN.file,
+    steps: SCAN.steps.map((s) => ({ name: s.name, tpl: s.tpl, scope: s.scope?.tpl ?? null, line: s.line, endLine: s.end, uses: s.uses, branch: s.branch })),
+    scopes: SCAN.scopes.map((s) => ({ name: s.name, tpl: s.tpl, parent: s.parent?.tpl ?? null, line: s.line, endLine: s.end })),
+    warnings: SCAN.warnings,
+  };
+}
+
+// ---------- 6. Host bridge (VS Code webview) ----------------------------------------
+// In VS Code: acquireVsCodeApi() exists; the host answers `ready` with source/trace/
+// layout and forwards cursor moves. In a plain browser the messages go to the console.
+const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+function post(msg) { if (vscode) vscode.postMessage(msg); else console.debug('[to host]', msg); }
+let subTimer = null;
+function postSubscribe() {   // the concrete paths at the focus: what the image viewer would show
+  clearTimeout(subTimer);
+  subTimer = setTimeout(() => {
+    const paths = SCAN.steps.map((st) => entryAt(st)?.p).filter(Boolean);
+    post({ type: 'subscribe', channels: paths.map((p) => `xi.show:${p}`) });
+  }, 120);
+}
+window.addEventListener('message', (ev) => {
+  const m = ev.data || {};
+  if (m.type === 'source') { SOURCE = m.text; SCAN = scanSource(SOURCE); M = buildModel(SCAN, M.trace); reconcileFocus(); render(); }
+  else if (m.type === 'trace') { stopPlay(); S.cur = null; M = buildModel(SCAN, m.trace); reconcileFocus(); render(); }
+  else if (m.type === 'layout') { LAYOUT = m.layout; render(); }
+  else if (m.type === 'cursor' && m.file === FILE) selectByLine(m.line, true);
+});
+
+load();
+render();
+post({ type: 'ready', file: FILE });
+</script>
+</body>
+</html>

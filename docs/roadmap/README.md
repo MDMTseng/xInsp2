@@ -116,7 +116,8 @@ Several are platform requests from RFC
 - [`step-map-and-hmi.md`](./step-map-and-hmi.md) — `XI_STEP` markers + `xi::each`
   scopes give the script named steps; a VS Code code map (unwired nodes, live
   values, route line, scrubber) and HMI cards bound to step paths, both from one
-  per-run trace over `expose`. v1 zero core change. Proposal 2026-12-11.
+  per-run trace over `expose`. v1 zero core change. Proposal 2026-12-11. Panel UI
+  spec + runnable template: [`step-map-ui/`](./step-map-ui/spec.md).
 - [`video-egress.md`](./video-egress.md) — H.264 video arm on `xi.ui.egress`
   (stateful `xi.video.encode` cap + WebCodecs client); ladder `h264(hw)→jpeg→raw`,
   `$seq` join, subscribe-edge IDR. Design settled 2026-07-15, need-driven.

@@ -9,6 +9,9 @@ They are pictures of mockups: nothing here runs, and every value is sample data
   fonts come from Google Fonts when online, otherwise a fallback font is used.
 - `index.html` — all of them on one page with captions (Chinese).
 
+For the code map there is now a working template (open it, click around, replay a
+run with nested loops) and a detailed spec: [`../step-map-ui/`](../step-map-ui/spec.md).
+
 ## G · 程式地圖（本文件採用的方向）
 
 ### G1-code-map
@@ -25,7 +28,7 @@ They are pictures of mockups: nothing here runs, and every value is sample data
 
 ### G3-order-numbers
 
-打開「執行順序」：每個節點標上執行序號。路徑線與 scrubber 還沒畫進 mockup，規格寫在 step-map-and-hmi.md。
+打開「執行順序」：每個節點標上執行序號。路徑線與重播時間條已做進可操作的範本 ../step-map-ui/template.html。
 
 ![G3-order-numbers](G3-order-numbers.png)
 

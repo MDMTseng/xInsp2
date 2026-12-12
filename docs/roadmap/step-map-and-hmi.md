@@ -11,6 +11,10 @@
 > [`step-map-mockups/`](./step-map-mockups/README.md) (screenshots + static HTML; open
 > `index.html` in a browser): board **G** (code map) and board **H** (HMI). See
 > [Appendix B](#appendix-b--ux-options-studied).
+>
+> The code map panel has a detailed UI spec and a runnable single-file template in
+> [`step-map-ui/`](./step-map-ui/spec.md) (nested `slot` × `part` sample, route line,
+> replay with nested navigation).
 
 ## Summary
 
@@ -160,8 +164,11 @@ XI_INSPECT_ENTRY(t, frame) {
 ### Semantics details
 
 - **Boundaries.** A step covers from its marker to the next marker *executed* in the
-  same scope, `xi::step_end()`, or the scope end. C++ blocks do not matter. The
-  static scan uses the same rule over source lines to compute line ranges.
+  same scope, `xi::step_end()`, or the scope end. C++ blocks do not matter at run
+  time. Entering a nested `xi::each` also closes the parent scope's open step, so a
+  step's time does not include the inner loop. The static line range (navigation,
+  decorations) additionally stops at C++ block boundaries: exact rule in
+  [`step-map-ui/spec.md` §2.2](./step-map-ui/spec.md#22-static-line-range-the-rule).
 - **Not-run steps.** A step whose marker did not execute this run has status
   `not_run`. The static scan knows it exists, so the node shows as dimmed.
 - **Duplicates.** Two markers with the same name in one scope: the static scan warns;
@@ -320,7 +327,9 @@ integers only (diff-friendly):
 ## Code map panel (VS Code webview)
 
 Replaces the current Pipeline Graph panel (`xinsp2.openPipelineGraph`). Mockup:
-board **G**.
+board **G**. Detailed UI spec (nesting, focus, route rules, replay keys, message
+protocol, acceptance checklist) and a runnable template:
+[`step-map-ui/`](./step-map-ui/spec.md). This section is the summary.
 
 **Layout:** the editor stays VS Code's own editor; the panel opens beside it with the
 canvas on top, image viewer and details below.
