@@ -8,7 +8,8 @@ import WebSocket from 'ws';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const backendExe = resolve(__dirname, '../../../backend/build/Release/xinsp-backend.exe');
-export const examplesDir = resolve(__dirname, '../../../examples');
+// Script fixtures live beside the tests (the old top-level examples/ dir was removed in THE CUT / moved to qa/).
+export const examplesDir = resolve(__dirname, '../fixtures');
 export const scriptPath = (name) => resolve(examplesDir, name);
 
 export function randomPort() {
