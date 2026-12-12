@@ -153,6 +153,12 @@ struct PluginInfo {
     // arrays describing what the plugin tunes, consumes, produces, and
     // accepts via exchange_instance. See docs/reference/c-abi.md.
     std::string manifest_json;
+    // Optional plugin.json fields, serialized once for all metadata replies.
+    struct Declarations {
+        std::string json_fields;
+        std::vector<std::string> provided_caps, required_caps;
+        bool has_contributes = false;
+    } declarations;
 
     // LV2-style capability handshake (core_fix_plan.md §11/§12 Phase 3). Parsed
     // from plugin.json's optional `"requires":[{"iface","min"}]` (gated at load)

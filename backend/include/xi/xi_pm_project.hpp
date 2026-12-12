@@ -790,7 +790,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                 pi2.factory_symbol.c_str());
                             continue;
                         }
-                        stamp_loaded_dll_(pi2, dll_path.string());   // change-gate for reload_changed
+                        finish_plugin_load_(pi2, dll_path.string());   // change-gate for reload_changed
                     }
                 }
             }

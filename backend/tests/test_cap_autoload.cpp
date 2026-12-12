@@ -90,7 +90,9 @@ static void write_manifest(const fs::path& folder) {
          "  \"lib\": true,\n"
          "  \"autoload\": true,\n"
          "  \"on_fault\": \"refuse\",\n"
-         "  \"requires\": [ { \"iface\": \"xi.pack\", \"min\": 1 },\n"
+         "  \"contributes\": {\"panel\":{\"entry\":\"ui/custom.html\"}},\n"
+         "  \"provides\": [\"test.echo@1\"],\n"
+         "  \"requires\": [ \"xi.pack@1\", \"test.echo@1\", \"missing.test@1\", { \"iface\": \"xi.pack\", \"min\": 1 },\n"
          "                  { \"iface\": \"xi.cap.provider\", \"min\": 1 } ]\n"
          "}\n";
 }
@@ -131,6 +133,13 @@ int main() {
         // dispatch pool exists (see xi_quiesce_token.hpp).
         int scanned = pm.scan_plugins(xi::QuiesceToken::assert_no_dispatch(), plugdir.string());
         CHECK(scanned == 1, "scan_plugins discovers the autoload lib plugin");
+
+        auto snapshot = pm.to_json();
+        CHECK(snapshot.find(R"("contributes":{"panel":{"entry":"ui/custom.html"}})") != std::string::npos,
+              "project plugin metadata preserves the panel");
+        CHECK(snapshot.find(R"("provides":["test.echo@1"])") != std::string::npos &&
+              snapshot.find(R"("requires":["xi.pack@1","test.echo@1","missing.test@1",{"iface":"xi.pack","min":1})") != std::string::npos,
+              "project metadata preserves both kinds of requirement");
 
         // ---- 1. autoload at boot: capability live with NO project ------------
         CHECK(CAP()->available("test.echo") == 0,

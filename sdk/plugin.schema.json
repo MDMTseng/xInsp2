@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "xInsp2 plugin.json contribution and capability declarations",
+  "type": "object",
+  "properties": {
+    "provides": { "type": "array", "items": { "$ref": "#/$defs/cap" } },
+    "requires": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/cap" },
+          {
+            "type": "object",
+            "required": ["iface"],
+            "properties": {
+              "iface": { "type": "string" },
+              "min": { "type": "integer", "minimum": 1 }
+            }
+          }
+        ]
+      }
+    },
+    "contributes": {
+      "type": "object",
+      "properties": {
+        "panel": {
+          "type": "object",
+          "required": ["entry"],
+          "properties": {
+            "entry": { "type": "string", "minLength": 1, "default": "ui/index.html" },
+            "title": { "type": "string" }
+          }
+        },
+        "cards": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/named",
+            "required": ["kind", "source"],
+            "properties": {
+              "kind": { "enum": ["value", "image", "table"] },
+              "contract": { "const": "xi.report/1" },
+              "source": {
+                "type": "object",
+                "anyOf": [{ "required": ["key"] }, { "required": ["channel"] }],
+                "properties": { "key": { "type": "string" }, "channel": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/named",
+            "required": ["contract"],
+            "properties": { "contract": { "const": "xi.overlay/1" } }
+          }
+        },
+        "assistants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/named",
+            "required": ["kind"],
+            "properties": { "kind": { "type": "string" } }
+          }
+        },
+        "tools": { "type": "array", "items": { "$ref": "#/$defs/named" } }
+      }
+    }
+  },
+  "$defs": {
+    "cap": { "type": "string", "pattern": "^[^@ ]+@[^@ ]+$" },
+    "named": {
+      "type": "object",
+      "required": ["id", "title"],
+      "properties": { "id": { "type": "string" }, "title": { "type": "string" } }
+    }
+  }
+}

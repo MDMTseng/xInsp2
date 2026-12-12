@@ -5,6 +5,7 @@ import { spawn, ChildProcess } from 'child_process';
 import { WsClient } from './wsClient';
 import { InstanceTreeProvider } from './instanceTree';
 import { InstanceCodeLensProvider } from './instanceCodeLens';
+import { instancePanel } from './contributions';
 import { PluginRegistry, PluginInfo } from './pluginRegistry';
 import { TEMPLATE_CHOICES, TemplateId, locateSdkRoot, renderPluginFiles,
          listExamplePlugins, renderExamplePluginFiles }
@@ -751,7 +752,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Plugin data cache (the "Plugins" tree view was removed; the Plugin Browser
     // webview is the management surface now — this just holds the last-known set).
-    const pluginRegistry = new PluginRegistry();
+    const pluginRegistry = new PluginRegistry(message => output.appendLine(message));
     pluginRegistry.setRemovableFolders(extraPluginDirs);
 
     // The Plugin Browser webview panel + helpers to (re)feed it live status. The
@@ -2401,15 +2402,15 @@ export function activate(context: vscode.ExtensionContext) {
 
             // Get the plugin UI path from the backend
             const uiRsp = await sendCmd('get_plugin_ui', { plugin: pluginName });
-            if (!uiRsp.ok) {
+            const page = uiRsp.ok && instancePanel(uiRsp.data);
+            if (!page) {
                 vscode.window.showWarningMessage(`No UI for plugin ${pluginName}`);
                 return;
             }
-            const uiPath = uiRsp.data.ui_path;
+            const { htmlPath } = page;
 
             // Read the UI HTML
             const fs = require('fs');
-            const htmlPath = path.join(uiPath, 'index.html');
             if (!fs.existsSync(htmlPath)) {
                 vscode.window.showWarningMessage(`UI not found: ${htmlPath}`);
                 return;
@@ -2449,13 +2450,13 @@ export function activate(context: vscode.ExtensionContext) {
             const kitDir = vscode.Uri.joinPath(context.extensionUri, 'media');
             const panel = vscode.window.createWebviewPanel(
                 'xinsp2.pluginUI',
-                `${instanceName} (${pluginName})`,
+                page.title || `${instanceName} (${pluginName})`,
                 vscode.ViewColumn.Two,
                 {
                     enableScripts: true,
                     localResourceRoots: [
                         kitDir,
-                        vscode.Uri.file(uiPath),
+                        vscode.Uri.file(path.dirname(htmlPath)),
                     ],
                 }
             );

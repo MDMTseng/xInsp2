@@ -356,7 +356,7 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
                         "alive; NEW code is NOT active";
         return false;
     }
-    stamp_loaded_dll_(pi, new_dll_path);   // refresh change-gate (success only)
+    finish_plugin_load_(pi, new_dll_path);   // refresh change-gate (success only)
     return true;
 }
 
@@ -562,7 +562,6 @@ inline int PluginManager::compile_plugin_folders_locked_(const std::vector<std::
             pi.factory_symbol = "xi_plugin_create";
             pi.folder_path    = std::filesystem::path(res.dll_path).parent_path().string();
             pi.prebuilt       = prebuilt;
-            stamp_loaded_dll_(pi, res.dll_path);
             // Optional plugin.json overrides
             auto manifest = entry.path() / "plugin.json";
             if (std::filesystem::exists(manifest)) {
@@ -576,7 +575,7 @@ inline int PluginManager::compile_plugin_folders_locked_(const std::vector<std::
                 // reentrant / json_fallback / is_sink / factory via the SHARED
                 // helper so this path and the reload paths agree (#20/#23).
                 apply_manifest_flags_from_content_(pi, mc);
-                if (pi.has_ui) pi.ui_path = (entry.path() / "ui").string();
+                if (pi.has_ui || pi.declarations.has_contributes) pi.ui_path = (entry.path() / "ui").string();
                 std::string mblock;
                 if (detail_find_key(mc, "manifest", mblock)) pi.manifest_json = std::move(mblock);
             }
@@ -627,6 +626,7 @@ inline int PluginManager::compile_plugin_folders_locked_(const std::vector<std::
                 pi.handle = nullptr;
                 continue;
             }
+            finish_plugin_load_(pi, res.dll_path);
             // #13: key origin + teardown by the SAME manifest name that holds
             // the handle in plugins_ — not the folder leaf.
             std::string key = pi.name;
@@ -897,7 +897,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
     // Refresh the change-gate stamp so a later reload_changed_plugins()
     // doesn't see this freshly-recompiled DLL as "changed" and swap it again.
     // (S2: stamped even on stale_module — the NEW dll_path is what's loaded.)
-    stamp_loaded_dll_(pi, cres.dll_path);
+    finish_plugin_load_(pi, cres.dll_path);
     r.ok = true;
     return r;
 }
@@ -1132,7 +1132,7 @@ inline bool PluginManager::load_plugin_locked_(const std::string& name, std::str
     if (pi.c_factory == nullptr)
         return fail("plugin '" + name + "': factory symbol '" + pi.factory_symbol +
                     "' not found in the DLL");
-    stamp_loaded_dll_(pi, dll_path.string());   // change-gate for reload_changed
+    finish_plugin_load_(pi, dll_path.string());   // change-gate for reload_changed
     return true;
 }
 

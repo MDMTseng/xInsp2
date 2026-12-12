@@ -788,6 +788,11 @@ authoring guide (`docs/guides/write-a-plugin.md`) and
 ]
 ```
 
+`list_plugins`, the `plugins` array in project snapshots and successful
+`get_plugin_ui` replies include `contributes`, `provides` and `requires`
+when present, preserving the [manifest values](./c-abi.md#71-contribution-points-and-capability-declarations)
+including mixed string and object requirements.
+
 `pluginlets` (doc 37) is present only when `plugin.json` declares a
 `"pluginlets"` list; `prebuilt` marks `build: cmake`/prebuilt plugins (the
 extension offers a per-plugin Rebuild for them); `origin` is `project` or
@@ -1419,7 +1424,7 @@ in full detail above. One-line purpose per entry; args follow the same
 | `remove_instance` `args: { "name": "det0", "delete_folder"?: bool }` | Remove an instance from the registry and call `xi_plugin_destroy`. `"delete_folder": true` deletes the on-disk folder. Default (`false`) keeps the folder but moves its `instance.json` aside to `instance.json.removed` — open_project discovers instances by folder scan, so the removal still has to persist or the instance would resurrect on reopen; the tombstone keeps the config/assets recoverable. |
 | `rename_instance` `args: { "name": "det0", "new_name": "detector" }` | Rename an instance (moves its folder, updates the registry). On a disk-save failure the runtime is still renamed; the reply is an error noting it may revert on restart (not "rename failed"). |
 | `save_instance_config` `args: { "name": "det0" }` | Write the current `get_def()` output for one instance to `instance.json` without a full `save_project`. |
-| `get_plugin_ui` `args: { "name": "blob_analysis" }` | Return the plugin's `ui/index.html` content (for plugins with `has_ui: true`). Used by the VS Code extension to open the plugin webview. |
+| `get_plugin_ui` `args: { "plugin": "blob_analysis" }` | Returns `ui_path` (the source folder's `ui` directory) for plugins with `has_ui` or `contributes`. Resolve `contributes.panel.entry` from its parent. If the reply includes `has_ui: false`, only an explicit panel may open. Otherwise the fallback is `ui/index.html`. |
 
 #### Dispatch stats
 
