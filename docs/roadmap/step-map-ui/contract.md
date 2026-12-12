@@ -230,8 +230,9 @@ check's step (the verdict step) survive, `"trunc": {"steps": 12, "vals": 7,
 "checks": 4}`, all 8 iterations kept.
 
 **Size (measured, template sample, 21 executions):** expanded per-entry JSON
-3,478 B; `xi.trace/1` 1,557 B (`gen-fixtures.mjs` prints both). P0 re-measures on
-the real encoder (150 entries) and records the number here.
+3,478 B; `xi.trace/1` 1,557 B (`gen-fixtures.mjs` prints both). Real encoder (P0,
+ctest `xi_step`): the same run 1,525 B; 150 step entries + 50 checks + 100 vals
+(`slot` × 3 steps) 7.1 KB at `full`, encoded and pushed in 25–39 µs.
 
 ## 3. Static scan output
 
@@ -407,3 +408,16 @@ one truth.
 | `template-sample` | `slot` × `part`, `補光重拍` not run, NG -2 on `slot[1]/part[1]` |
 | `crash` | exception in `slot[0]/part[0]/量測` |
 | `trunc` | an 8-entry arena; key entries kept |
+| `template-run` (compile) | a compilable twin of the template sample (same marker / check lines, `#line` keeps `inspect.cpp`); must reproduce `template-sample/trace.json` |
+| `template-trunc` (compile) | the twin with `input.max_steps: 8`; must reproduce `trunc/trace.json` |
+| `template-crash` (compile) | the twin throwing in the first `量測`; must reproduce `crash/trace.json` (via `publish_diag`) |
+| `dup-skip` (compile) | nested `xi::each`, two `量測` sites, the first never runs; an empty inner range |
+| `repeat` (compile) | a retry loop (`對位~2`, `~3`) and a helper step called twice at the root and once per `slot` iteration |
+| `async` (compile) | an unscoped `xi::async` task (`<async>/背景統計`) and a `StepScope` task (`slot[1]/子工作`) |
+| `script-verdict` (compile) | the script writes `xi::ok` while a check fails: `src: script`, `warn: check_failed_but_ok` |
+
+A `compile: true` scenario is `#include`d by path into `backend/tests/test_xi_step.cpp`
+(register it in `kScenarios` there) inside `XI_INSPECT_ENTRY(t, frame)`, where `t`
+reads `input`: `t.image()` (`input.image` `[w, h]`), `t.slots()` (`input.slots`
+`[{label, score, parts[]}]`), `t.nums("key")`, `t.num("key")`, `t.maybe_throw()`
+(throws on call number `input.throw_at`); `input.max_steps` sets the step cap.

@@ -184,23 +184,28 @@ XI_INSPECT_ENTRY(t, frame) {
   }
 
   XI_STEP("回報");
-  xi::use("comm").push(xi::step_summary("slot"));   // per-slot verdicts as a pack
+  xi::use("comm").push(xi::step_summary("slot"));   // per-slot verdicts as a pack (not built yet)
 }
 ```
+
+P0 status (`feat/step-map-p0`): everything above is built in
+[`backend/include/xi/xi_step.hpp`](../../backend/include/xi/xi_step.hpp) except
+`xi::step_summary` and geometry shows (D10); user guide:
+[`write-a-script.md` § Step markers](../guides/write-a-script.md#step-markers-xi_step).
 
 ### Reference
 
 | API | Semantics |
 |---|---|
-| `XI_TRACE_RUN(opts?)` | RAII guard, first statement of the entry. Resets the per-run state; at scope exit closes the open step, flushes the trace and (if `auto_verdict`, default on) writes the verdict, worst-wins. Options: `{.auto_verdict = true, .level = xi::trace::summary}`. `XI_STEP_RUN()` is an alias for one release. |
+| `XI_TRACE_RUN(opts?)` | RAII guard, first statement of the entry. Claims a per-run arena; at scope exit closes the open step, writes the verdict (if `auto_verdict` and the script wrote none, [contract §2.4](./step-map-ui/contract.md#24-verdict-d4)) and sends the trace. Options: `.auto_verdict` (true), `.level` (`xi::trace::summary`), `.full_on_fail` (true), `.ok_max_hz` (10), `.product_sink`, `.max_steps` (0 = 2048). `XI_STEP_RUN()` is an alias for one release. |
 | `XI_STEP("name")` | Expands to a function-local `static constexpr` site `{"" "name", __FILE__, __LINE__}` plus a call that marks it. A **plain** `"…"` UTF-8 literal (scripts compile `/std:c++20 /utf-8`; a `u8"…"` literal is `char8_t` in C++20 and does not fit — the `"" name` concatenation rejects it at compile time). Closes the current step of the current scope, opens a new one. The literal is required (the static scan reads it). |
 | `xi::step_end()` | Optional explicit close (time after it is attributed to the scope, not a step). |
 | `auto v = xi::step("name", [&]{ … return x; })` | Scoped form for a step that returns a value or must end exactly. Same path rules. |
-| `xi::each("name", range)` | Range adaptor. `operator++` closes iteration *i* (its open step) and opens *i+1*. The range temporary's destructor closes the last iteration (covers `break` and exceptions). Yields elements by reference; `xi::each_index()` gives *i*. |
+| `xi::each("name", range)` | Range adaptor. `begin()` closes the parent scope's open step; the iterator's `operator*` opens iteration *i* (no phantom iteration past the end), `operator++` closes it (its open step). The adaptor's destructor closes the last iteration (covers `break` and exceptions, which mark the open step `error`). Yields elements by reference; an rvalue range is owned. `xi::each_index()` gives *i*; `xi::iter_label("A1")` labels the iteration. |
 | `xi::each_parallel("name", range, fn)` | Like `xi::parallel_for`, but each task runs with its iteration scope installed (see [Async](#async-and-workers)). |
-| `xi::show("key", value)` | Attaches to the current step. Types: image, number, string, bool, small vector, geometry (pose/frame, box, polyline, points: rendered as overlays in image coordinates). Cheap when nobody watches (see [Cost](#hot-path-cost)). |
+| `xi::show("key", value)` | Attaches to the current step. Types: number, bool, string (≤ 63 bytes), small number array (≤ 8), `xi::Image` (an index entry; pixels only for a subscribed `xi.show:<path>`). Geometry (pose/frame, box, polyline, points) is deferred (D10). Cheap when nobody watches (see [Cost](#hot-path-cost)). |
 | `xi::check("name", value, rule?, opts?)` | Records value, limit, pass. `rule`: `xi::le/ge/lt/gt/eq/in_range/is_true`; a bare bool needs no rule. `opts`: `{.code = n, .unit = "mm"}`. Returns the pass bool. |
-| `xi::step_summary("scope")` | Pack with one row per iteration: verdict, first failing check, values of checks. For comm/MES. |
+| `xi::step_summary("scope")` | Pack with one row per iteration: verdict, first failing check, values of checks. For comm/MES. **Not built in P0.** |
 | `xi::step_context()` / `xi::StepScope s(ctx)` | Capture the current scope and install it on another thread (manual async). |
 
 ### Semantics details
@@ -284,9 +289,17 @@ the hot path, trivially destructible for hot reload). On workers it needs the
 - **Subscription-gated building.** Building a pack copies image pixels, so the
   library must know whether anyone listens *before* building. Needed from `expose`:
   a cheap `subscribed` query (exchange command returning the subscribed channel set
-  + a generation counter; the library caches it per run). Phase 1 also added
-  owner ref-counted subscriptions and `publish_diag`; both are kept, as a recorded
-  deviation from "one addition" (see [Decisions (2026-12-12)](#decisions-2026-12-12)).
+  + a generation counter). Phase 1 also added owner ref-counted subscriptions and
+  `publish_diag`; both are kept, as a recorded deviation from "one addition" (see
+  [Decisions (2026-12-12)](#decisions-2026-12-12)).
+- **Gate word (D5).** expose answers `{"command":"gate"}` once with the address
+  of a never-freed `xi::ExposeGateWord {magic, dead, gen}`
+  ([`xi_expose_gate.hpp`](../../backend/include/xi/xi_expose_gate.hpp)); `gen`
+  bumps after every change of the subscribed set, and a destroyed instance sets
+  `dead` and bumps `gen`. `xi_step.hpp` reads it through the P1 transport
+  (`xi::step_tx::Gate`, [`xi_step_transport.hpp`](../../backend/include/xi/xi_step_transport.hpp)):
+  one acquire load per run, and `{"command":"subscribed","prefix":"xi."}` only when
+  `gen` moved. No gate word: `xi.steps` fails open, show channels fail closed.
 
 ### Trace schema
 
@@ -304,17 +317,20 @@ truncated run) are the shared fixtures in
 Budget, to be measured with [`hotpath-perf.md`](./hotpath-perf.md) style
 microbenchmarks:
 
-| Operation | Target |
-|---|---|
-| `XI_STEP` (close + open, steady_clock read, arena append) | < 100 ns |
-| `xi::check` | < 150 ns |
-| `xi::show` scalar | < 100 ns |
-| `xi::show` image, not subscribed | < 50 ns (index entry only, no copy) |
-| Trace flush, no subscriber | build skipped; verdict only |
-| Trace flush, subscribed | < 50 µs for 150 step entries |
+| Operation | Target | Measured (P0, ctest `xi_step`, Release, best of 200) |
+|---|---|---|
+| `XI_STEP` (close + open, steady_clock read, arena append) | < 100 ns | 31–46 ns (same with `xi.steps` subscribed) |
+| `xi::check` | < 150 ns | 22–31 ns |
+| `xi::show` scalar | < 100 ns | 17–19 ns |
+| `xi::show` image, not subscribed | < 50 ns (index entry only, no copy) | 13–20 ns, 0 pixel copies |
+| Trace flush, no subscriber | build skipped; verdict only | whole run with 3 markers 0.3–0.4 µs, 0 allocations |
+| Trace flush, subscribed | < 50 µs for 150 step entries | 25–39 µs (150 steps + 50 checks + 100 vals, 7.1 KB, `full`) |
 
-Per-run storage is a preallocated arena reset by `XI_TRACE_RUN`; no allocation on the
-steady-state path.
+Per-run storage is an arena from a DLL-global pool of 16, allocated on first use
+and reused; no allocation on the steady-state path (asserted with an allocation
+counter over 200 runs, and over a crashed run's unwind). The steady_clock read is
+about 15–19 ns of the marker cost. Ranges are the best of 200 repetitions over
+several test runs on the dev machine (load varies).
 
 ## Static scan (extension)
 
