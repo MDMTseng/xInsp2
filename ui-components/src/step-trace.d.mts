@@ -40,3 +40,17 @@ export function parseTraceJson(raw: unknown): any | undefined;
 export function rawTraceFromFrame(data: unknown, channel?: string): any | undefined;
 export function decodeTrace(t: any): DecodedTrace;
 export function normalizeTrace<T>(t: T): T;
+
+// Transport (P1, contract §2.9)
+export interface TracePack { trace: any; seq: number; level: 'summary' | 'full'; runUid: string; verdict: number; }
+export interface StepShow {
+    channel: string; path: string; seq: number; runUid: string; site: string; key: string;
+    w: number; h: number; c: number; jpeg?: Uint8Array; raw?: Uint8Array;
+}
+export const SHOW_PREFIX: 'xi.show:';
+export function showChannel(path: string): string;
+export function showPathOf(channel: unknown): string | undefined;
+export function tracePackFromFrame(data: unknown): TracePack | undefined;
+export function showFromFrame(data: unknown): StepShow | undefined;
+export function showBelongsTo(show: StepShow | undefined, trace: { run: number; runUid?: string; run_uid?: string } | undefined, siteKey?: string): boolean;
+export function showDataUrl(show: StepShow | undefined): string | undefined;

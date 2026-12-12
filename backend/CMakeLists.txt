@@ -565,6 +565,13 @@ else()
 endif()
 add_test(NAME xi_step COMMAND test_xi_step)
 
+# Step Map P1 — the script side of the transport (xi_step_transport.hpp): the
+# expose gate word (no exchange per probe), show-path parse/match, levels + the
+# OK-run rate, the preformatted crash command. Contract §2.5/§2.6/§2.9.
+add_executable(test_xi_step_transport tests/test_xi_step_transport.cpp)
+target_link_libraries(test_xi_step_transport PRIVATE xi_core)
+add_test(NAME xi_step_transport COMMAND test_xi_step_transport)
+
 add_executable(test_yyjson tests/test_yyjson.cpp)
 target_link_libraries(test_yyjson PRIVATE yyjson)
 target_include_directories(test_yyjson PRIVATE

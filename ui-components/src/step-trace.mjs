@@ -4,8 +4,10 @@
 // frozen in docs/roadmap/step-map-ui/contract.md §2; this file is its
 // executable reference. Pure: no DOM, no WS. Types: step-trace.d.mts.
 //
-// Owner: P0' (contract) until P1 lands, then P1. Consumers (the VS Code panel,
-// CodeLens, the HMI) work on the decoded form, never on the raw arrays.
+// Owner: P1 (the schema itself stays the lead's, contract §2). Consumers (the
+// VS Code panel, CodeLens, the HMI) work on the decoded form, never on the raw
+// arrays. The transport helpers (tracePackFromFrame, showFromFrame,
+// showBelongsTo) are contract §2.9.
 //
 // IDENTITY (decision D1): a step is a SITE (file + line). `path` / `tpl` are
 // display and binding names. The `#n` duplicate suffix belongs to a site and
@@ -53,6 +55,84 @@ export function rawTraceFromFrame(data, channel = STEPS_CHANNEL) {
   try { body = decodeXEX1(u8); } catch { return undefined; }
   if (!body || body.channel !== channel) return undefined;
   return parseTraceJson(body.values && body.values.trace);
+}
+
+// ---- transport helpers (P1, contract §2.6 + §2.9) --------------------------
+
+export const SHOW_PREFIX = "xi.show:";
+
+/** The show channel of a concrete step path ("slot[1]/量測" → "xi.show:slot[1]/量測"). */
+export const showChannel = (path) => SHOW_PREFIX + path;
+
+/** The step path of a show channel; undefined for any other channel. */
+export const showPathOf = (channel) =>
+  typeof channel === "string" && channel.startsWith(SHOW_PREFIX) && channel.length > SHOW_PREFIX.length
+    ? channel.slice(SHOW_PREFIX.length) : undefined;
+
+function asU8(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (data && ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return undefined;
+}
+
+/** Raw binary WS frame → the xi.steps pack: `{trace, seq, level, runUid,
+ *  verdict}` (the pack tags let a consumer filter or coalesce without parsing
+ *  the trace), undefined for anything else. */
+export function tracePackFromFrame(data) {
+  const u8 = asU8(data);
+  if (!u8) return undefined;
+  let body;
+  try { body = decodeXEX1(u8); } catch { return undefined; }
+  if (!body || body.channel !== STEPS_CHANNEL) return undefined;
+  const v = body.values || {};
+  const trace = parseTraceJson(v.trace);
+  if (!trace) return undefined;
+  return { trace, seq: Number(body.seq), level: v.level ?? trace.level, runUid: v.run_uid ?? trace.run_uid,
+           verdict: typeof v.verdict === "number" ? v.verdict : (trace.verdict ? trace.verdict.code : 0) };
+}
+
+/** Raw binary WS frame → a step image from ui-egress (contract §2.9):
+ *  `{channel, path, seq, runUid, site, key, w, h, c, jpeg?, raw?}` — `jpeg`
+ *  (Uint8Array) for a compressed preview, `raw` (u8 pixels) for the fail-open
+ *  path. undefined for anything that is not a tagged xi.show frame. */
+export function showFromFrame(data) {
+  const u8 = asU8(data);
+  if (!u8) return undefined;
+  let body;
+  try { body = decodeXEX1(u8); } catch { return undefined; }
+  if (!body || body.v !== 3) return undefined;
+  const path = showPathOf(body.channel);
+  if (path === undefined) return undefined;
+  const v = body.values || {};
+  const key = typeof v.key === "string" ? v.key : "img";
+  const im = (body.images || []).find((x) => x.key === key);
+  if (!im) return undefined;
+  const out = { channel: body.channel, path, seq: Number(body.seq), runUid: v.run_uid ?? "",
+                site: v.site ?? "", key, w: im.w, h: im.h, c: im.c };
+  if (im.preview && im.preview.data) out.jpeg = im.preview.data;
+  else if (im.pixels) out.raw = im.pixels;
+  return out;
+}
+
+/** D6: show an image only under the trace of the SAME run. `trace` may be the
+ *  compact or the decoded form; `siteKey` (optional) also rejects an image of a
+ *  duplicate-name site that is not the node's (the runtime cannot tell `#n`). */
+export function showBelongsTo(show, trace, siteKey) {
+  if (!show || !trace) return false;
+  const uid = trace.runUid ?? trace.run_uid;
+  if (!uid || show.runUid !== uid || show.seq !== trace.run) return false;
+  return siteKey === undefined || !show.site || show.site === siteKey;
+}
+
+/** A show's image as a data URL (the panel's `show` message, contract §4).
+ *  JPEG only; the raw fail-open path returns undefined (the consumer paints it
+ *  on a canvas). */
+export function showDataUrl(show) {
+  if (!show || !show.jpeg) return undefined;
+  let bin = "";
+  for (let i = 0; i < show.jpeg.length; i += 0x8000) bin += String.fromCharCode.apply(null, show.jpeg.subarray(i, i + 0x8000));
+  return "data:image/jpeg;base64," + btoa(bin);
 }
 
 /** Compact trace → decoded trace (contract §2.3). */

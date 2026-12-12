@@ -42,6 +42,8 @@
 #include <xi/xi_instance.hpp>
 #include <xi/xi_pack_abi.hpp>
 #include <xi/xi_seh.hpp>
+#include <xi/xi_binary_sink.hpp>   // capture expose's broadcast (run-tag section)
+#include <xi/xi_mp.hpp>
 
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for make_instance below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
@@ -51,6 +53,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -388,6 +392,102 @@ int main() {
         std::string g = expose->exchange("{\"command\":\"get\",\"channel\":\"ui/x\"}");
         CHECK(jfound_true(g));                          // the raw frame reached expose
         CHECK(egress->set_def("{\"encode\":true}"));    // restore for teardown parity
+    }
+
+    SECTION("RUN TAGS (Step Map D6): $seq/$key/run_uid/site ride the frame; one slot per key");
+    {
+        // Capture what expose broadcasts for a subscribed show channel.
+        // The broadcast runs on egress's timer thread: guard the capture.
+        static std::mutex sent_mu;
+        static std::vector<std::vector<uint8_t>> sent;
+        { std::lock_guard<std::mutex> lk(sent_mu); sent.clear(); }
+        xi::binary_sink() = [](const void* d, int n) {
+            const uint8_t* p = static_cast<const uint8_t*>(d);
+            std::lock_guard<std::mutex> lk(sent_mu);
+            sent.emplace_back(p, p + (n > 0 ? n : 0));
+        };
+        auto n_sent = [&] { std::lock_guard<std::mutex> lk(sent_mu); return sent.size(); };
+        const char* chan = "xi.show:slot[1]/定位";
+        expose->exchange(std::string("{\"command\":\"subscribe\",\"channels\":[\"") + chan + "\"]}");
+        CHECK(egress->set_def("{\"fps\":5}"));
+        const int flu0 = jint(stats(egress.get()), "flushes");
+        const int tag0 = jint(stats(egress.get()), "tagged");
+        auto tagged = [&](const char* key, int seed) {
+            const std::vector<uint8_t> px = gen(seed);
+            xi_pack_builder b = pk->builder_new();
+            pk->builder_add_str(b, "$channel", chan, (int32_t)std::strlen(chan));
+            pk->builder_add_str(b, "$key", key, (int32_t)std::strlen(key));
+            pk->builder_add_i64(b, "$seq", 4242);
+            pk->builder_add_str(b, "run_uid", "00000000deadbeef-4242", 21);
+            pk->builder_add_str(b, "site", "inspect.cpp:20", 14);
+            pk->builder_add_image(b, "image", 16, 16, 1, px.data());
+            xi_pack_handle req = pk->builder_seal(b);
+            push(cap, pk, req);
+            pk->release(req);
+        };
+        tagged("roi", 300);
+        tagged("mask", 301);       // same channel, another key: its own slot
+        CHECK(wait_stat(egress.get(), "tagged", tag0 + 2, 3000) >= tag0 + 2);
+        CHECK(jint(stats(egress.get()), "flushes") >= flu0 + 1);
+        for (int waited = 0; n_sent() < 2 && waited < 3000; waited += 5)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        xi::binary_sink() = nullptr;      // stop capturing before reading
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Decode every frame sent on the show channel: key entry + str tags + seq.
+        int roi = 0, mask = 0, good = 0;
+        for (const auto& f : sent) {
+            if (f.size() < 5 || std::memcmp(f.data(), "XEX1", 4) != 0) continue;
+            xi::mp::Reader r(f.data() + 4, f.size() - 4);
+            xi::mp::Element m;
+            if (r.next(m) != xi::mp::Status::Ok || m.kind != xi::mp::Kind::Map) continue;
+            std::string channel, run_uid, site, key;
+            int64_t seq = -1;
+            bool has_roi = false, has_mask = false;
+            std::function<bool()> skip = [&]() -> bool {
+                xi::mp::Element e;
+                if (r.next(e) != xi::mp::Status::Ok) return false;
+                if (e.kind == xi::mp::Kind::Array) { for (uint32_t i = 0; i < e.len; ++i) if (!skip()) return false; }
+                else if (e.kind == xi::mp::Kind::Map) { for (uint32_t i = 0; i < 2 * e.len; ++i) if (!skip()) return false; }
+                return true;
+            };
+            for (uint32_t i = 0; i < m.len; ++i) {
+                xi::mp::Element k, v;
+                r.next(k);
+                const std::string ks((const char*)k.data, k.len);
+                if (ks == "channel") { r.next(v); channel.assign((const char*)v.data, v.len); }
+                else if (ks == "seq") { r.next(v); seq = v.kind == xi::mp::Kind::Int ? v.i : (int64_t)v.u; }
+                else if (ks == "frame") {
+                    xi::mp::Element fm; r.next(fm);
+                    for (uint32_t j = 0; j < fm.len; ++j) {
+                        xi::mp::Element ek; r.next(ek);
+                        const std::string ekey((const char*)ek.data, ek.len);
+                        xi::mp::Element arr; r.next(arr);          // [tag, value]
+                        xi::mp::Element tag; r.next(tag);
+                        if (tag.u == XI_PACK_TAG_STR || tag.i == XI_PACK_TAG_STR) {
+                            xi::mp::Element sv; r.next(sv);
+                            std::string val((const char*)sv.data, sv.len);
+                            if (ekey == "run_uid") run_uid = val;
+                            else if (ekey == "site") site = val;
+                            else if (ekey == "key") key = val;
+                        } else {
+                            if (ekey == "roi") has_roi = true;
+                            if (ekey == "mask") has_mask = true;
+                            if (!skip()) break;
+                        }
+                    }
+                } else if (!skip()) break;
+            }
+            if (channel != chan) continue;
+            roi += has_roi; mask += has_mask;
+            if (seq == 4242 && run_uid == "00000000deadbeef-4242" && site == "inspect.cpp:20" &&
+                ((has_roi && key == "roi") || (has_mask && key == "mask")))
+                ++good;
+        }
+        CHECK(roi == 1 && mask == 1);     // two keys of one channel did not supersede each other
+        CHECK(good == 2);
+        expose->exchange(std::string("{\"command\":\"unsubscribe\",\"channels\":[\"") + chan + "\"]}");
+        std::string g = expose->exchange(std::string("{\"command\":\"get\",\"channel\":\"") + chan + "\"}");
+        CHECK(!jfound_true(g));           // expose evicted the show frame on unsubscribe
     }
 
     SECTION("teardown: both providers unregister; pack balance");

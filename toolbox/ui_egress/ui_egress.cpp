@@ -17,6 +17,16 @@
 // xi/jpeg pass-through; unknown "t" -> a metadata card) -> hand the encoded frame
 // to expose (pure transport: channel subscriptions + WS fan-out, drop-not-queue).
 //
+// RUN TAGS (Step Map D6, docs/roadmap/step-map-ui/contract.md §2.6): a push may
+// carry str "$key" (the image's key inside its channel), i64 "$seq" (the run the
+// image belongs to) and str "run_uid" / "site". The slot is then per (channel,
+// key) — two shows of one step do not supersede each other — and the flushed
+// frame carries seq = "$seq" (instead of egress's own counter) plus str entries
+// "run_uid", "site", "key" beside the image entry, which is named after the key.
+// A viewer pairs the image with the trace of the SAME run and never shows it
+// under another run's values. Untagged pushes are byte-for-byte as before
+// (entry "img", egress's own seq).
+//
 // FAIL-OPEN AT EVERY SEAM: no jpeg cap -> raw fallback (mirroring expose's E2
 // preview); no subscriber -> drop at zero cost (no dedup, no encode); a codec
 // $fault -> raw for that image, others unaffected.
@@ -131,17 +141,18 @@ public:
         auto p = xi::Json::parse(cmd);
         const std::string command = p["command"].as_string();
         if (command == "stats") {
-            char buf[384];
+            char buf[512];
             std::snprintf(buf, sizeof(buf),
                 "{\"pushes\":%lld,\"flushes\":%lld,\"encodes\":%lld,\"dedup_hits\":%lld,"
                 "\"dedup_collisions\":%lld,\"dropped_no_sub\":%lld,\"raw_fallbacks\":%lld,"
-                "\"raw_passthrough\":%lld,\"flush_errors\":%lld,"
+                "\"raw_passthrough\":%lld,\"flush_errors\":%lld,\"tagged\":%lld,"
                 "\"lru_entries\":%zu,\"registered\":%s}",
                 (long long)pushes_.load(), (long long)flushes_.load(),
                 (long long)encodes_.load(), (long long)dedup_hits_.load(),
                 (long long)dedup_collisions_.load(),
                 (long long)dropped_no_sub_.load(), (long long)raw_fallbacks_.load(),
                 (long long)raw_passthrough_.load(), (long long)flush_errors_.load(),
+                (long long)tagged_.load(),
                 lru_size_(), registered_ ? "true" : "false");
             return buf;
         }
@@ -192,8 +203,11 @@ private:
             return pk_->builder_seal(b);
         }
         // $channel names the UI channel; default panel channel is ui/<instance>.
+        // An optional $key splits the slot per image key (run tags, see header).
         auto chan = pk_contract_str_(in, xi::pack_contract::kChannel);
         std::string channel = chan.empty() ? ("ui/" + name()) : chan;
+        const std::string key = pk_contract_str_(in, "$key");
+        if (!key.empty()) { channel += kSlotSep; channel += key; }
 
         pk_->retain(in);                 // untracked consumer ref — held by the slot
         xi_pack_handle old = XI_PACK_NULL;
@@ -247,14 +261,17 @@ private:
                 else ++it;
             }
         }
-        for (auto& [channel, in] : pending) {
-            flush_channel_(channel, in);
+        for (auto& [slot, in] : pending) {
+            // A slot is "<channel>" or "<channel><key>" (a $key push).
+            const size_t sep = slot.find(kSlotSep);
+            if (sep == std::string::npos) flush_channel_(slot, std::string(), in);
+            else flush_channel_(slot.substr(0, sep), slot.substr(sep + 1), in);
             pk_->release(in);            // release the consumed slot ref
         }
         if (!pending.empty()) flushes_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void flush_channel_(const std::string& channel, xi_pack_handle in) {
+    void flush_channel_(const std::string& channel, const std::string& img_key, xi_pack_handle in) {
         // (1) Subscription gate — no subscriber -> drop at zero cost.
         if (!channel_subscribed_(channel)) {
             dropped_no_sub_.fetch_add(1, std::memory_order_relaxed);
@@ -266,6 +283,14 @@ private:
         if (!pk4_->get_blob(in, "image", &desc, &desc_len, &pay, &pay_len) || !desc || !pay)
             return;                      // no image blob -> nothing to preview
         ImgDesc d = parse_desc((const uint8_t*)desc, (size_t)desc_len);
+
+        // Run tags (Step Map D6): carried verbatim onto the frame.
+        Tags tags;
+        tags.key = img_key;
+        tags.has_seq = pk_->get_i64(in, xi::pack_contract::kSeq, &tags.seq) != 0;
+        tags.run_uid = pk_contract_str_(in, "run_uid");
+        tags.site    = pk_contract_str_(in, "site");
+        if (tags.has_seq || !tags.run_uid.empty()) tagged_.fetch_add(1, std::memory_order_relaxed);
 
         int quality, downscale_mp; bool encode;
         { std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -282,7 +307,7 @@ private:
             enc->desc.assign((const uint8_t*)desc, (const uint8_t*)desc + desc_len);
             enc->raw.assign((const uint8_t*)pay, (const uint8_t*)pay + pay_len);
             enc->w = (int32_t)d.w; enc->h = (int32_t)d.h; enc->c = (int32_t)d.c;
-            std::vector<uint8_t> frame = build_frame_(channel, enc);
+            std::vector<uint8_t> frame = build_frame_(channel, enc, tags);
             hand_to_expose_(channel, frame);
             return;
         }
@@ -320,9 +345,17 @@ private:
         if (!enc) return;
 
         // (4) Build the XEX1 wire frame and hand it to expose (pure transport).
-        std::vector<uint8_t> frame = build_frame_(channel, enc);
+        std::vector<uint8_t> frame = build_frame_(channel, enc, tags);
         hand_to_expose_(channel, frame);
     }
+
+    // Run tags read off a push (Step Map D6). Empty / has_seq=false = untagged.
+    struct Tags {
+        std::string key, run_uid, site;
+        int64_t     seq = 0;
+        bool        has_seq = false;
+    };
+    static constexpr char kSlotSep = '';   // "<channel><key>" slot names
 
     // The encoded UI representation of one preview image.
     struct Encoded {
@@ -456,10 +489,11 @@ private:
 
     // Build the XEX1-v3 wire frame carrying the preview (the WS-preview arm for a
     // jpeg, or a raw xi/image blob for the fail-open / metadata cases).
-    std::vector<uint8_t> build_frame_(const std::string& channel, const std::shared_ptr<Encoded>& e) {
+    std::vector<uint8_t> build_frame_(const std::string& channel, const std::shared_ptr<Encoded>& e,
+                                      const Tags& tags) {
         std::vector<xi::xex1::V3Entry> entries;
         xi::xex1::V3Entry v;
-        v.key = "img";
+        v.key = tags.key.empty() ? "img" : tags.key;
         v.tag = XI_PACK_TAG_BLOB;
         if (e->is_jpeg) {
             v.preview = true;
@@ -471,7 +505,23 @@ private:
             v.blob = frame_scratch_.data(); v.blob_len = frame_scratch_.size();
         }
         entries.push_back(std::move(v));
-        return xi::xex1::encode_frame_v3(channel, ++seq_, entries);
+        // Run tags ride as plain str entries beside the image (absent = untagged).
+        auto add_str = [&](const char* k, const std::string& val) {
+            if (val.empty()) return;
+            xi::xex1::V3Entry s;
+            s.key = k;
+            s.tag = XI_PACK_TAG_STR;
+            xi::mp::Writer wr;
+            wr.str(val);
+            auto b = wr.take();
+            s.value.assign(b.data(), b.data() + b.size());
+            entries.push_back(std::move(s));
+        };
+        add_str("key", tags.key);
+        add_str("run_uid", tags.run_uid);
+        add_str("site", tags.site);
+        const uint64_t seq = tags.has_seq ? (uint64_t)tags.seq : ++seq_;
+        return xi::xex1::encode_frame_v3(channel, seq, entries);
     }
 
     // Build a canonical xi/image descriptor {t,w,h,c,dt} for the EMITTED dims —
@@ -608,7 +658,7 @@ private:
 
     std::atomic<int64_t> pushes_{0}, flushes_{0}, encodes_{0}, dedup_hits_{0},
                          dedup_collisions_{0}, dropped_no_sub_{0}, raw_fallbacks_{0},
-                         raw_passthrough_{0}, flush_errors_{0};
+                         raw_passthrough_{0}, flush_errors_{0}, tagged_{0};
 };
 
 XI_PLUGIN_IMPL(UiEgress)

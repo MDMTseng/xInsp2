@@ -1,0 +1,1 @@
+{ "plugin": "record_save", "config": { "enabled": true, "naming_rule": "trace_{count}" } }

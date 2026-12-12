@@ -14,7 +14,11 @@
       {"command": "subscribe",     "doc": "args {channels:[...]} -> { ok, subscribed:[...] } — gate which channels get encoded + pushed"},
       {"command": "unsubscribe",   "doc": "args {channels:[...]} -> { ok, subscribed:[...] }"},
       {"command": "list_channels", "doc": "{ count, channels: { name: {seen, image_count, subscribed} } } — UI tabs"},
-      {"command": "get",           "doc": "args {channel} -> { found, channel, seq, frame_b64 } (the same XEX1 frame, base64'd, built on demand)"}
+      {"command": "get",           "doc": "args {channel} -> { found, channel, seq, frame_b64 } (the same XEX1 frame, base64'd, built on demand)"},
+      {"command": "subscribed",    "doc": "args {channel?|prefix?} -> { ok, gen, subscribed } — who watches (gen bumps on every subscribed-set change)"},
+      {"command": "gate",          "doc": "-> { ok, word:<hex address>, magic, gen } — the never-freed generation word a script reads per run (Step Map D5, xi_expose_gate.hpp)"},
+      {"command": "gate_stats",    "doc": "-> { gen, queries, gate_handouts, retained_show } — diagnostics/tests"},
+      {"command": "publish_diag",  "doc": "args {channel, seq, values} -> { ok, channel, pushed } — push at once (crashed-run diagnostics), not stored"}
     ]
   }
 }

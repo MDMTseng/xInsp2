@@ -86,6 +86,9 @@ ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm 
                          step-trace.mjs: the xi.trace/1 decoder against the shared
                          step-map fixtures (protocol/fixtures/step-map/: nested
                          each, crash, trunc key entries, #n per site, ~k, escaping)
+                         + the transport helpers on REAL backend frames
+                         (test/fixtures/step-{trace,show}.xex1 from qa_steps:
+                         pack tags, show image tags, same-run pairing rule)
 ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
                          (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
                          verdict/yield/throughput/steps cards, live OK/NG, the
@@ -171,7 +174,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs`
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
-| `step_map_sources.test.mjs` | Step map host-side source gathering (`src/stepMapSources.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order; lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes); include resolution (quoted / `<…>` / `include_dirs`, root-bounded). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
+| `step_map_sources.test.mjs` | Step map host-side source gathering (`src/stepMapSources.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d headers collected in code order; lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes); include resolution (quoted / `<…>` / `include_dirs`, root-bounded). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
 | `ws_client_reconnect.test.mjs` | `WsClient` (`src/wsClient.ts`) against an in-process single-client WS stand-in: an explicit `connect()` racing the reconnect loop converges to ONE connection; a superseding `connect()` fails the old connection's in-flight cmds fast (hard close — also against a half-dead peer that never answers the close frame, each cmd rejected exactly once); superseding an OPEN connection emits `close` synchronously, so consumers see close → open (never open → open) and the old socket's late close stays swallowed; `dispose()` hard-closes too (in-flight cmds reject at once, no `close` after dispose); supersede / `dispose()` clear the pending reconnect timer; a malformed URL (constructor throw) still surfaces as `close`, so the loop keeps retrying until `setUrl()` fixes it; a `503 single-client-busy` reject surfaces as `close` (no wedged CONNECTING socket) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
@@ -434,19 +437,27 @@ Precise wording so the baselines aren't over-read:
   `project.json` `runtime` block applied on open).
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
-- **Step markers (Step Map phase 1)** — `qa/qa_steps/` proves the `xi.steps`
-  trace from `XI_STEP`: ok/NG/not-run statuses, last-write-wins NG attribution
-  (NG-then-OK → no red), an exception's trace delivered at once through
-  expose's `publish_diag` exchange (before the next run starts, exactly once;
-  + `XI_SYS_CRASHED`), script-relative `f`, `xi::parallel_for` body markers/NG never attributed, per-run
-  isolation on 4 dispatch threads each running a `parallel_for`, in-script
-  ns/marker, and demand gating (expose `subscribed` query; no trace while
-  unsubscribed, traces again after re-subscribing), and subscription lifetime
-  (§8: two owners, one leaves → traces continue, the last leaves → none after
-  the 250 ms TTL; a connection that closed without unsubscribing is dropped by
-  the next session). expose's owner ref-count is also unit-tested in ctest
-  `expose_pack_test` (E). (`qa_steps` still drives the phase-1 trace; P1 rewrites
-  it as the `xi.trace/1` end-to-end test.)
+- **Step map transport (P1)** — `qa/qa_steps/` is the end-to-end test of the
+  Step Map transport against a live backend (contract §2.5/§2.6/§2.9): an
+  `xi.trace/1` trace on `xi.steps` (`$seq` = run = `run_id`, `run_uid`, pack tags
+  `level`/`run_uid`/`verdict`, Chinese names, a marker in an `#include`d header,
+  decoded by `ui-components/src/step-trace.mjs` through node); auto verdict from
+  the first failing check (`run_result` -2, full on NG) and a script-written
+  verdict; a crashed run's trace through expose `publish_diag` before the next run
+  starts, exactly once; the gate word (20 subscribed runs make zero `subscribed`
+  re-queries, an unsubscribe exactly one, the next run after a resubscribe is
+  traced); level off/summary/full and the OK-run rate limit (NG always sent);
+  the product path (every trace reaches `record_save` with nobody watching); and
+  step images on `xi.show:<path>` through ui-egress (no egress push = no pixel
+  copy without a subscriber; exactly the subscribed step's image, tagged with the
+  run's `seq`/`run_uid`/site; evicted from expose on unsubscribe). `XI_STEPS_DUMP_FRAMES=1` re-captures the real
+  frames in `ui-components/test/fixtures/step-{trace,show}.xex1`. Unit level:
+  ctest `xi_step_transport` (`backend/tests/test_xi_step_transport.cpp`: show-path
+  parse/match, the gate with zero exchanges and zero allocations in steady state,
+  dead-word re-acquire, fail-open/closed without a gate, `plan_run` levels + rate,
+  `format_diag` round-trip without allocation, ns per probe); `expose_pack_test`
+  (F) gate word + (G) show-channel retention/eviction; `cap_ui_egress_test` RUN
+  TAGS.
 - **Step library, unit level (Step Map P0)** — ctest `xi_step`
   (`backend/tests/test_xi_step.cpp`, built `/openmp`) for `xi_step.hpp` and its
   `xi.trace/1` encoder: the **shared fixtures** (every `compile: true` case in
