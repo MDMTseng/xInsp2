@@ -127,15 +127,19 @@ test("groups 'a/b' paths under a heading; seeded markers show grey before they r
   assert.equal(el.nodes.find((n) => n.path === "measure/width").status, "ng");
 });
 
-test("a carried crash trace marks the step that threw; the next run's trace colours the map", async () => {
+test("a crashed run is drawn as itself (threw mark); the next good run clears the mark, the crash stays a banner", async () => {
   const el = mount();
   el.feedTrace(trace(3, [st("acquire", 5), st("explode", 9, "ng", F, 1)], { x: 1 }));
+  await settle();
+  assert.deepEqual(view(el), ["acquire:ok:✓", "explode:ng threw:✕"]);
+  assert.match(el.shadowRoot.querySelector(".run").textContent, /Run 3 · 2 step\(s\) ran · threw in “explode”/);
+  const crash = el.shadowRoot.querySelector(".crash");
+  assert.ok(!crash.classList.contains("on"), "no banner while the crash IS the shown run");
   el.feedTrace(trace(4, [st("acquire", 5), st("judge", 12)]));
   await settle();
-  assert.deepEqual(view(el), ["acquire:ok:✓", "explode:none threw:–", "judge:ok:✓"]);
-  const crash = el.shadowRoot.querySelector(".crash");
+  assert.deepEqual(view(el), ["acquire:ok:✓", "explode:none:–", "judge:ok:✓"], "⚠ is not sticky");
   assert.ok(crash.classList.contains("on"));
-  assert.match(crash.textContent, /Run 3 threw in step “explode” \(inspect\.cpp:9\)/);
+  assert.match(crash.textContent, /Last crash: run 3 threw in step “explode” \(inspect\.cpp:9\)/);
   assert.equal(el.run, 4, "colours come from the newer run, not the crashed one");
 });
 

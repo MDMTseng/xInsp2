@@ -19,7 +19,8 @@ src/
     xi-image-editor.svelte   teach editor: draw point/rect/polygon (pull model); tap-out setFrame/setTool + commit/cancel
     xi-step-map.mjs          Step Map (vanilla element): live green/red/grey step nodes from the expose "xi.steps" channel
   step-map.mjs       pure Step Map model: decode an xi.steps frame, fold traces, code order + "a/b" groups
-  xex1.mjs           the expose plugin's XEX1 decoder, verbatim copy of toolbox/expose/ui/index.html's (drift-tested)
+  xex1.mjs           the expose plugin's XEX1 decoder, verbatim copy of toolbox/expose/ui/index.html's (drift-tested); the VS Code extension imports it too
+  step-map.mjs       the Step Map model, shared by <xi-step-map> and the VS Code Step Map panel (types: step-map.d.mts)
   dashboard/         the HMI dashboard, importable (one source, used by hmi/ + external apps)
     cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats;
                      steps — hosts <xi-step-map>, handed the dashboard's client)
@@ -220,10 +221,12 @@ map.addEventListener("xi-step-select", (e) => console.log(e.detail)); // {path, 
   never linger as phantom grey nodes.
 - **States.** `state` is `empty` (no trace yet; the element says what the script
   needs), `live`, or `stale`: after a `close` the last map stays, dimmed and
-  dashed, until a trace arrives on the new connection. A carried crashed-run
-  trace marks its step `⚠` and adds a one-line "Run N threw in step …" notice;
-  the colours stay those of the newest run. A subscribe that no instance answers
-  is shown as a note.
+  dashed, until a trace arrives on the new connection. The newest trace is the
+  one drawn; a crashed run's trace is drawn as itself (the throwing step red with
+  `⚠`, header "threw in …"). When a newer run arrives the `⚠` clears and the
+  crash stays as a one-line "Last crash: run N threw in step …" notice. A
+  subscribe that no instance answers is shown as a note. The model
+  (`src/step-map.mjs`) is the same one the VS Code panel imports.
 - **Click.** A node click emits `xi-step-select` `{path, file, line}` (bubbles,
   composed). A web page has no editor; the host decides what a click means.
 - **HMI.** Card type `steps` (`{ "card": { "type": "steps", "config": { "title", "sink"? } } }`)

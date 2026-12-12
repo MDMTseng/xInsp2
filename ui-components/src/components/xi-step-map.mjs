@@ -3,9 +3,11 @@
 // docs/roadmap/step-map-and-hmi.md). Vanilla custom element (like the dashboard
 // cards), no framework.
 //
-// One node per XI_STEP site, in code order, grouped by "a/b" path prefix; each
-// coloured from the latest `xi.steps` trace: green = ran ok, red = NG verdict
-// step or an exception, grey = not run in the latest run. Every status also has a
+// One node per step path (the identity; see ../step-map.mjs, the model shared
+// with the VS Code panel), in code order, grouped by "a/b" path prefix; each
+// coloured from the newest `xi.steps` trace: green = ran ok, red = NG verdict
+// step or an exception (⚠ = threw, in a crashed run's own trace), grey = not
+// run in that run. Every status also has a
 // non-colour cue (glyph ✓ ✕ – + the status word in the tooltip / aria-label).
 //
 // Data: set `el.client = <connected or connecting XiClient>`. The element then
@@ -27,7 +29,7 @@
 // Event: `xi-step-select` {path, file, line} on node click (bubbles, composed).
 //   A web page has no editor; the host decides what a click means.
 //
-import { StepModel, STEPS_CHANNEL, traceFromFrame } from "../step-map.mjs";
+import { StepModel, STEPS_CHANNEL, traceFromFrame, threwStep, baseName } from "../step-map.mjs";
 
 const CSS = `
   :host { display:block; box-sizing:border-box; height:100%; overflow:auto;
@@ -123,7 +125,7 @@ class XiStepMap extends HTMLElement {
     this._offs.push(
       c.onBinary((data) => this.feedFrame(data)),
       c.onOpen(() => { this._conn = "open"; this._subscribe(); this._schedule(); }),
-      c.onClose(() => { this._conn = "closed"; if (this._model.last) this._stale = true; this._schedule(); }),
+      c.onClose(() => { this._conn = "closed"; if (this._model.shown) this._stale = true; this._schedule(); }),
     );
     // A recompiled script has new line numbers: what earlier traces taught is
     // obsolete (the VS Code panel resets on the same event).
@@ -162,7 +164,7 @@ class XiStepMap extends HTMLElement {
     if (!trace || !Array.isArray(trace.steps)) return;
     // First trace after a reconnect with a LOWER run id: the backend restarted
     // (run ids restart per process) — possibly with another script. Start over.
-    if (this._stale && this._model.last && Number(trace.run) < Number(this._model.last.run)) this._model.clearRuns();
+    if (this._stale && this._model.shown && Number(trace.run) < Number(this._model.shown.run)) this._model.clearRuns();
     // A carried crash trace is delivered just before the next run's own trace, so
     // it does not end staleness on its own — the fresh run trace does.
     if (this._model.apply(trace) === "run") this._stale = false;
@@ -174,9 +176,9 @@ class XiStepMap extends HTMLElement {
   reset() { this._model.reset(); this._stale = false; this._schedule(); }
 
   get nodes() { return this._model.nodes(); }
-  get run() { return this._model.last ? this._model.last.run : null; }
+  get run() { return this._model.shown ? this._model.shown.run : null; }
   /** "empty" (no trace yet) | "live" | "stale" (map from a dropped connection). */
-  get state() { return this._stale ? "stale" : this._model.last ? "live" : "empty"; }
+  get state() { return this._stale ? "stale" : this._model.shown ? "live" : "empty"; }
 
   _nodeByKey(k) { return this._model.nodes().find((n) => n.key === k); }
 
@@ -188,7 +190,7 @@ class XiStepMap extends HTMLElement {
   }
 
   _render() {
-    const m = this._model, t = m.last;
+    const m = this._model, t = m.shown;
     const groups = m.groups();
     if (this._builtVersion !== m.version) this._build(groups);
 
@@ -197,14 +199,16 @@ class XiStepMap extends HTMLElement {
       if (!b) continue;
       b.className = `node ${n.status}` + (n.threw ? " threw" : "");
       b.querySelector(".ic").textContent = GLYPH[n.status];
-      const word = WORD[n.status] + (n.threw ? ", threw (last crashed run)" : "");
+      const word = WORD[n.status] + (n.threw ? ", threw" : "");
       b.title = `${n.path} — ${word}\n${n.file}:${n.line}`;
       b.setAttribute("aria-label", `${n.path}: ${word}`);
     }
 
-    const ng = t ? t.steps.filter((s) => s.s === "ng").length : 0;
-    this._runEl.textContent = t ? `Run ${t.run} · ${t.steps.length} step(s) ran · ${ng ? ng + " NG" : "all ok"}`
-                                : "No run yet";
+    const ng = t ? t.steps.filter((s) => s.s === "ng" && s.x !== 1).length : 0;
+    const xt = threwStep(t);
+    this._runEl.textContent = !t ? "No run yet"
+      : `Run ${t.run} · ${t.steps.length} step(s) ran · ` +
+        (t.x === 1 ? (xt ? `threw in “${xt.p}”` : "threw before any step") : ng ? ng + " NG" : "all ok");
     const pill = this._stale ? (this._conn === "open" ? ["stale", "stale — waiting for a run"] : ["down", "disconnected — stale"])
                : this._conn === "closed" ? ["down", "disconnected"]
                : this._conn === "open" ? (t ? ["live", "live"] : ["waiting", "waiting for a run"])
@@ -214,11 +218,10 @@ class XiStepMap extends HTMLElement {
     this._wrap.classList.toggle("stale", this._stale);
     this._noteEl.textContent = this._note + (t && t.trunc ? (this._note ? " · " : "") + "trace truncated (too many sites)" : "");
 
-    const xs = m.crashStep();
-    this._crashEl.classList.toggle("on", !!m.crash);
-    this._crashEl.textContent = !m.crash ? ""
-      : `Run ${m.crash.run} threw` + (xs ? ` in step “${xs.p}” (${xs.f.replace(/\\/g, "/").split("/").pop()}:${xs.l})` : " before any step")
-        + " — reported with the next successful run.";
+    const bc = m.bannerCrash(), xs = threwStep(bc);
+    this._crashEl.classList.toggle("on", !!bc);
+    this._crashEl.textContent = !bc ? ""
+      : `Last crash: run ${bc.run} threw` + (xs ? ` in step “${xs.p}” (${baseName(xs.f)}:${xs.l})` : " before any step") + ".";
   }
 
   _build(groups) {

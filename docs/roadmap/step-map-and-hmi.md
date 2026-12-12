@@ -549,6 +549,15 @@ and 10 LOW issues.
   `xi.steps` channel belong to this script-library layer, not to the core: the
   header is built only on public script API.
 
+- **Single source.** The VS Code panel now imports the shared model
+  `ui-components/src/step-map.mjs` (and through it `xex1.mjs`) instead of its own
+  fold and decoder copy (`xex1Decoder.js` is deleted; esbuild bundles the
+  import). Both views therefore have the same rules: one node per path, the
+  newest arrival is shown (a crashed run as itself), an older crash is a banner,
+  and a node's threw mark comes from the shown run only, so the web ⚠ is no
+  longer sticky. The only decoder drift test left guards `xex1.mjs` against the
+  expose webUI's self-contained copy.
+
 **Deferred: phase 2 / core decisions**
 - **Crash-safe delivery on the channel (core decision for CT, now optional).**
   The extension is served by the log line above. `expose` subscribers (HMI,

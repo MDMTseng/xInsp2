@@ -13,11 +13,10 @@ import { renderProjectSettingsHtml } from './projectSettingsHtml';
 import { renderPluginBrowserHtml, PBModel, PBRoot, PBTreeNode, PBPlugin } from './pluginBrowser';
 import { locateExampleRoot, listExampleProjects, copyExample, ExampleProject } from './exampleProjects';
 import { ImageViewerPanel } from './imageViewerPanel';
-import { StepMarker, StepTrace, StepConn, STEPS_CHANNEL, collectStepSources, scanStepSources,
-         parseStepTrace, parseStepCrashLog, applyTrace, buildStepView, cursorStepIndex,
-         renderStepMapHtml } from './stepMap';
+import { StepMarker, StepTrace, StepConn, StepModel, STEPS_CHANNEL, collectStepSources, scanStepSources,
+         traceFromFrame, parseStepCrashLog, buildStepView, cursorStepIndex, stepNodes, stepSeeds,
+         duplicateNote, renderStepMapHtml } from './stepMap';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { decodeXEX1 } = require('./xex1Decoder.js') as { decodeXEX1: (b: Uint8Array) => any };
 import { resolveBackendMode } from './backendMode.mjs';
 import { VerdictTally, parseRunOutcome, parseRunFinished,
          CLASS_OK, CLASS_NG, CLASS_CRASHED, CLASS_DROPPED } from './runOutcome';
@@ -1074,11 +1073,15 @@ export function activate(context: vscode.ExtensionContext) {
     // script's XI_STEP_RUN() guard pushes to the `expose` instance — or, for a
     // crashed run, from the guard's immediate "xi.steps: run N threw …" WARN log
     // line (the crashed run's channel push is dropped by the host). Separate
-    // from the Pipeline Graph above (left untouched). Pure model: stepMap.ts.
+    // from the Pipeline Graph above (left untouched). Pure parts: stepMap.ts;
+    // the trace fold + decode is the model shared with <xi-step-map>
+    // (ui-components/src/step-map.mjs). One node per step path.
     let stepMapPanel: vscode.WebviewPanel | undefined;
-    let stepMarkers: StepMarker[] = [];
-    let stepShown: StepTrace | undefined;        // the run whose colours are drawn (newest arrival)
-    let stepLastCrash: StepTrace | undefined;    // latest crashed run seen
+    let stepMarkers: StepMarker[] = [];          // every scanned XI_STEP site
+    let stepNodeList: StepMarker[] = [];         // one per step path (the identity), first site = target
+    // The SHARED fold (ui-components/src/step-map.mjs): shown run (newest
+    // arrival), latest crash + banner. learn:false = only scanned paths are nodes.
+    const stepModel = new StepModel({ learn: false });
     let stepCrashAt: Date | undefined;
     let stepConn: StepConn = 'idle';
     let stepCursor = -1;
@@ -1122,7 +1125,7 @@ export function activate(context: vscode.ExtensionContext) {
         return scanStepSources(collectStepSources(entries, { read }, root, includeDirs));
     }
     function stepView() {
-        return buildStepView({ markers: stepMarkers, shown: stepShown, crash: stepLastCrash,
+        return buildStepView({ nodes: stepNodeList, model: stepModel,
                                crashAt: stepCrashAt?.toLocaleTimeString(), conn: stepConn });
     }
     function postStepStatus() {
@@ -1135,10 +1138,12 @@ export function activate(context: vscode.ExtensionContext) {
     function renderStepMap() {
         if (!stepMapPanel) return;
         stepMarkers = scanStepMap();
+        stepNodeList = stepNodes(stepMarkers);
+        stepModel.reseed(stepSeeds(stepNodeList));  // node set follows the scan; runs are kept
         stepCursor = -1;
         const entries = stepEntryFiles();
-        stepMapPanel.webview.html = renderStepMapHtml(stepMarkers, currentProjectPath,
-            { script: entries[0] });              // re-render posts nothing until 'ready'
+        stepMapPanel.webview.html = renderStepMapHtml(stepNodeList, currentProjectPath,
+            { script: entries[0], note: duplicateNote(stepMarkers) });   // posts nothing until 'ready'
     }
     // expose clears its subscriptions on reconnect / reload, so this runs on panel
     // open / restore, on every project (re)open and from the panel's Rescan button.
@@ -1162,8 +1167,7 @@ export function activate(context: vscode.ExtensionContext) {
     // project / recompiled script has different markers, so nothing older than
     // these events may colour the map (no run-id watermark across them).
     function resetStepMapState(why: string, rescan: boolean) {
-        stepShown = undefined;
-        stepLastCrash = undefined;
+        stepModel.clearRuns();
         stepCrashAt = undefined;
         if (!stepMapPanel) return;
         if (rescan) renderStepMap();
@@ -1175,35 +1179,27 @@ export function activate(context: vscode.ExtensionContext) {
     // otherwise the channel's carried copy, pushed just before the next run's own
     // trace → only the "last crash" banner (and a no-op when the log already
     // delivered that run).
-    function onStepCrash(trace: StepTrace, immediate: boolean) {
-        if (stepLastCrash?.run === trace.run) return;
-        stepLastCrash = trace;
+    function onStepCrash(trace: StepTrace) {
+        if (stepModel.crash?.run === trace.run) return;   // the channel's carried copy of a logged crash
         stepCrashAt = new Date();
-        if (immediate) stepShown = trace;
+        stepModel.apply(trace);
         scheduleStepStatus();
     }
     function onStepFrame(buf: Buffer) {
-        if (!stepMapPanel || buf.length < 8 || buf.readUInt32BE(0) !== 0x58455831) return;   // 'XEX1'
-        // Cheap pre-filter before a full decode. The v3 header map (v, channel,
-        // seq) precedes the frame body, so the channel name sits in the first few
-        // dozen bytes; 512 leaves room for a much longer header (a false negative
-        // here would only hide a frame; the full decode below re-checks).
-        if (buf.subarray(0, 512).indexOf(STEPS_CHANNEL) < 0) return;
-        const body = decodeXEX1(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-        if (!body || body.channel !== STEPS_CHANNEL) return;
-        const trace = parseStepTrace(body.values);
+        if (!stepMapPanel) return;
+        const trace = traceFromFrame(buf, STEPS_CHANNEL);   // shared decode (xex1.mjs) + pre-filter
         if (!trace) return;
         // Latest ARRIVAL wins (no run-id comparison: ids restart per backend).
-        if (trace.x === 1) onStepCrash(trace, false);
-        else { stepShown = trace; scheduleStepStatus(); }
+        if (trace.x === 1) onStepCrash(trace);
+        else { stepModel.apply(trace); scheduleStepStatus(); }
     }
     function onStepLog(msg: unknown) {
         if (!stepMapPanel) return;
         const t = parseStepCrashLog(msg);
-        if (t) onStepCrash(t, true);
+        if (t) onStepCrash(t);
     }
     async function revealStep(i: number) {
-        const m = stepMarkers[i];
+        const m = stepNodeList[i];
         if (!m) return;
         const doc = await vscode.workspace.openTextDocument(m.file);
         const ed = await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, preserveFocus: false });
@@ -1219,7 +1215,8 @@ export function activate(context: vscode.ExtensionContext) {
     // one pass over the markers, posted only when the index changes).
     function updateStepCursor(ed: vscode.TextEditor | undefined = vscode.window.activeTextEditor) {
         if (!stepMapPanel || !ed || ed.document.uri.scheme !== 'file') return;
-        const i = cursorStepIndex(stepMarkers, ed.document.uri.fsPath, ed.selection.active.line + 1);
+        const k = cursorStepIndex(stepMarkers, ed.document.uri.fsPath, ed.selection.active.line + 1);
+        const i = k < 0 ? -1 : stepNodeList.findIndex(n => n.name === stepMarkers[k].name);
         if (i === stepCursor) return;
         stepCursor = i;
         stepMapPanel.webview.postMessage({ type: 'cursor', i });
@@ -1252,13 +1249,13 @@ export function activate(context: vscode.ExtensionContext) {
         panel.onDidDispose(() => {
             if (stepMapPanel !== panel) return;
             stepMapPanel = undefined;
-            stepShown = undefined; stepLastCrash = undefined; stepCrashAt = undefined;
+            stepModel.clearRuns(); stepCrashAt = undefined;
         });
         panel.webview.onDidReceiveMessage(async (msg: any) => {
             if (msg?.type === 'reveal') await revealStep(Number(msg.i));
             else if (msg?.type === 'ready') { postStepStatus(); stepCursor = -1; updateStepCursor(); }
             else if (msg?.type === 'rescan') { renderStepMap(); subscribeStepChannel(); }
-            else if (msg?.type === 'dismissCrash') { stepLastCrash = undefined; postStepStatus(); }
+            else if (msg?.type === 'dismissCrash') { stepModel.dismissCrash(); postStepStatus(); }
         });
         renderStepMap();
         subscribeStepChannel();
@@ -3004,10 +3001,11 @@ export function activate(context: vscode.ExtensionContext) {
         // xi.steps trace, and the same click → code path the webview posts.
         stepMapState: () => ({
             open: !!stepMapPanel,
-            markers: stepMarkers.map(m => ({ name: m.name, file: m.file, line: m.line })),
-            run: stepShown?.run,
-            crashRun: stepLastCrash?.run,
-            states: applyTrace(stepMarkers, stepShown).states,
+            markers: stepNodeList.map(m => ({ name: m.name, file: m.file, line: m.line })),   // the nodes
+            sites: stepMarkers.length,                                                         // scanned markers
+            run: stepModel.shown?.run,
+            crashRun: stepModel.crash?.run,
+            states: stepView().states,
             view: stepView(),            // exactly what the webview was last told (conn, banner, threwAt…)
             cursor: stepCursor,
         }),

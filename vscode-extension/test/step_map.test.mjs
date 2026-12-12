@@ -1,17 +1,18 @@
-// Step Map (phase 1) — the pure model in src/stepMap.ts + the XEX1 decoder copy
-// in src/xex1Decoder.js. No VS Code, no backend.
+// Step Map (phase 1) — the panel's pure parts in src/stepMap.ts on top of the
+// SHARED model ui-components/src/step-map.mjs (fold + XEX1 decode; its own
+// tests are ui-components/test/xi-step-map.dom.mjs). No VS Code, no backend.
 //
 //   1. Static scan over the REAL qa/qa_steps project: inspect.cpp + its
 //      #included inspect_steps.hpp are both collected; marker lines equal the
 //      lines the runtime put in a real xi.steps trace; commented markers ignored.
 //   2. Scanner edge cases: comments, strings, raw strings, char literals, digit
 //      separators, XI_STEP_RUN, u8 literals, escapes, multi-line calls.
-//   3. The decoder copy is byte-identical to the one shipped in the expose
-//      webUI (drift guard) and decodes every XEX1-v3 golden fixture.
+//   3. Single source: the panel imports the shared model; no private decoder copy.
 //   4. A real xi.steps frame captured from qa_steps (test/fixtures/
-//      xi_steps_frame.bin) decodes and maps onto the scanned nodes.
-//   5. Trace → node mapping tiers (exact path, longest path suffix for a moved
-//      project / relative __FILE__, stale-line name fallback; never guesses).
+//      xi_steps_frame.bin) decodes and maps onto the scanned nodes; "f" is
+//      script-relative.
+//   5. Path identity: nodes keyed by step path, f/l never bind, one path at two
+//      sites = one node (+ the duplicate note).
 //   6. The crashed-run WARN log line ("xi.steps: run N threw …") parses.
 //   7. Step-path groups, cursor → step, the header/banner view model and the
 //      panel HTML (badges, groups, empty states, CSP nonce).
@@ -20,19 +21,30 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 import {
     scanStepMarkers, scanQuotedIncludes, scanIncludes, collectStepSources, scanStepSources,
-    parseStepTrace, applyTrace, STEPS_CHANNEL, renderStepMapHtml,
+    parseStepTrace, traceFromFrame, StepModel, STEPS_CHANNEL, renderStepMapHtml,
     parseStepCrashLog, groupMarkers, stepLeaf, stepPrefix, cursorStepIndex, buildStepView,
+    stepNodes, stepSeeds, nodeStates, duplicateSteps, duplicateNote,
 } from '../src/stepMap.ts';
 
-const require = createRequire(import.meta.url);
-const { decodeXEX1 } = require('../src/xex1Decoder.js');
+// The panel's model: the SHARED one (ui-components/src/step-map.mjs), seeded
+// with the scan's nodes (learn:false), as extension.ts builds it.
+const modelFor = (nodes, ...traces) => {
+    const m = new StepModel({ learn: false });
+    m.reseed(stepSeeds(nodes));
+    for (const t of traces) m.apply(t);
+    return m;
+};
+const statesOf = (markers, ...traces) => {
+    const nodes = stepNodes(markers);
+    const m = modelFor(nodes, ...traces);
+    return { nodes, m, states: nodeStates(nodes, m), unmatched: m.unmatched() };
+};
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -97,46 +109,26 @@ test('includes: quoted → includer dir then include_dirs; <...> → include_dir
         [{ target: 'a/b.h', angled: true }, { target: 'c.h', angled: false }]);
 });
 
-test('decoder copy is byte-identical to the expose webUI decoder', () => {
-    const region = (s) => {
-        const t = s.replace(/\r\n/g, '\n');
-        const a = t.indexOf('// <XEX1-DECODER>'), b = t.indexOf('// </XEX1-DECODER>');
-        assert.ok(a >= 0 && b > a);
-        return t.slice(a, b);
-    };
-    const shipped = region(readFileSync(path.join(REPO, 'toolbox', 'expose', 'ui', 'index.html'), 'utf8'));
-    const copy = region(readFileSync(path.join(HERE, '..', 'src', 'xex1Decoder.js'), 'utf8'));
-    assert.equal(copy, shipped, 're-copy the XEX1-DECODER region from toolbox/expose/ui/index.html');
-});
-
-test('decoder decodes every XEX1-v3 golden fixture', () => {
-    const FIX = path.join(REPO, 'protocol', 'fixtures', 'binary');
-    const manifest = JSON.parse(readFileSync(path.join(FIX, 'manifest.json'), 'utf8'));
-    const v3 = manifest.frames.filter(f => f.v === 3);
-    assert.ok(v3.length > 0);
-    for (const f of v3) {
-        const body = decodeXEX1(new Uint8Array(readFileSync(path.join(FIX, f.file))));
-        assert.ok(body, f.file);
-        assert.equal(body.v, 3, f.file);
-        assert.equal(body.channel, f.channel, f.file);
-        assert.equal(body.seq, f.seq, f.file);
-    }
+test('single source: the panel uses the shared model + decoder, no private copy', () => {
+    const src = readFileSync(path.join(HERE, '..', 'src', 'stepMap.ts'), 'utf8');
+    assert.ok(src.includes("from '../../ui-components/src/step-map.mjs'"));
+    assert.ok(!existsSync(path.join(HERE, '..', 'src', 'xex1Decoder.js')), 'the private decoder copy is gone');
+    // traceFromFrame decodes through ui-components/src/xex1.mjs (drift-tested there
+    // against the expose webUI's own copy); images and garbage are not traces.
+    const img = new Uint8Array(readFileSync(path.join(REPO, 'protocol', 'fixtures', 'binary', 'v3_blob_image.bin')));
+    assert.equal(traceFromFrame(img), undefined);
+    assert.equal(traceFromFrame(new Uint8Array([1, 2, 3])), undefined);
 });
 
 test('real xi.steps frame (from qa_steps) decodes and maps onto the scan', () => {
-    const raw = new Uint8Array(readFileSync(path.join(HERE, 'fixtures', 'xi_steps_frame.bin')));
-    const body = decodeXEX1(raw);
-    assert.ok(body);
-    assert.equal(body.v, 3);
-    assert.equal(body.channel, STEPS_CHANNEL);
-    assert.equal(body.seq, 1);
-    const trace = parseStepTrace(body.values);
+    const raw = readFileSync(path.join(HERE, 'fixtures', 'xi_steps_frame.bin'));   // a node Buffer, as ws delivers
+    const trace = traceFromFrame(raw, STEPS_CHANNEL);
     assert.ok(trace);
     assert.equal(trace.run, 1);
     const ms = scanStepSources(collectStepSources([path.join(QA, 'inspect.cpp')], { read }, QA));
-    const { states, unmatched } = applyTrace(ms, trace);
+    const { nodes, states, unmatched } = statesOf(ms, trace);
     assert.deepEqual(unmatched, []);
-    const st = Object.fromEntries(ms.map((m, i) => [m.name, states[i].status]));
+    const st = Object.fromEntries(nodes.map((m, i) => [m.name, states[i].status]));
     assert.deepEqual(st, {
         'bench/a': 'none', 'bench/b': 'none', pf_outer: 'none', pf_body: 'none',
         'parallel/first': 'none', 'parallel/body': 'none', 'parallel/second': 'none', 'parallel/third': 'none',
@@ -146,7 +138,7 @@ test('real xi.steps frame (from qa_steps) decodes and maps onto the scan', () =>
     assert.deepEqual(trace.steps.map(s2 => s2.f), ['inspect.cpp', 'inspect.cpp', 'inspect_steps.hpp', 'inspect.cpp']);
 });
 
-test('applyTrace: the step path is the identity; f/l never bind; one path at two sites merges', () => {
+test('model: the step path is the identity; f/l never bind; one path at two sites is one node', () => {
     const ms = [
         { name: 'a', file: '/p/inspect.cpp', line: 10 },
         { name: 'b', file: '/p/inspect.cpp', line: 20 },
@@ -162,16 +154,21 @@ test('applyTrace: the step path is the identity; f/l never bind; one path at two
         { p: 'd', f: 'inspect.cpp', l: 50, s: 'ng' },           // same path, 2nd site: ng wins
         { p: 'gone', f: 'inspect.cpp', l: 30, s: 'ok' },
     ] };
-    const { states, unmatched } = applyTrace(ms, trace);
-    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ng', 'ok', 'ng', 'ng']);
-    assert.equal(states[1].threw, true);
+    const { nodes, states, unmatched } = statesOf(ms, trace);
+    assert.deepEqual(nodes.map(n => `${n.name}@${n.line}`), ['a@10', 'b@20', 'c@5', 'd@40'], 'one node per path, first site');
+    assert.deepEqual(states.map(s2 => s2.status), ['ok', 'ng', 'ok', 'ng']);
+    assert.equal(states[1].threw, false, 'threw only shows for a crashed (x:1) shown run');
     assert.deepEqual(unmatched.map(s2 => s2.p + '@' + s2.l), ['gone@30']);
+    assert.deepEqual(duplicateSteps(ms).map(d => [d.name, d.sites.length]), [['d', 2]]);
+    assert.match(duplicateNote(ms), /“d” \(inspect\.cpp:40, inspect\.cpp:50\)/);
+    assert.equal(duplicateNote(ms.slice(0, 3)), '');
     assert.equal(parseStepTrace({ trace: '{"v":2,"steps":[]}' }), undefined);
     assert.equal(parseStepTrace({ trace: 'not json' }), undefined);
     assert.equal(parseStepTrace({}), undefined);
-    const html = renderStepMapHtml(ms, '/p', { script: '/p/inspect.cpp' });
-    assert.equal((html.match(/class="node none"/g) || []).length, ms.length);
+    const html = renderStepMapHtml(nodes, '/p', { script: '/p/inspect.cpp', note: duplicateNote(ms) });
+    assert.equal((html.match(/class="node none"/g) || []).length, nodes.length);
     assert.ok(html.includes('lane.hpp:5'));
+    assert.ok(html.includes('id="dupnote"') && html.includes('shown as one node'));
 });
 
 test('crash log line (immediate copy of a crashed run) parses; anything else does not', () => {
@@ -227,34 +224,38 @@ test('groups, leaf labels, cursor → step', () => {
     assert.ok(html.includes("script-src 'nonce-N0NCE'") && html.includes('<script nonce="N0NCE">'));
 });
 
-test('view model: summary, crashed run drawn, older crash → banner, connection states', () => {
+test('view model: summary, crashed run drawn, older crash → banner, dismiss, connection states', () => {
     const ms = [
         { name: 'a', file: '/p/inspect.cpp', line: 3 },
         { name: 'boom', file: '/p/inspect.cpp', line: 9 },
         { name: 'c', file: '/p/inspect.cpp', line: 12 },
     ];
-    const ok = { v: 1, run: 5, steps: [{ p: 'a', f: '/p/inspect.cpp', l: 3, s: 'ok' },
-                                       { p: 'c', f: '/p/inspect.cpp', l: 12, s: 'ng' }] };
-    const crash = { v: 1, run: 4, x: 1, steps: [{ p: 'a', f: '/p/inspect.cpp', l: 3, s: 'ok' },
-                                                { p: 'boom', f: '/p/inspect.cpp', l: 9, s: 'ng', x: 1 }] };
-    let v = buildStepView({ markers: ms, conn: 'idle' });
+    const ok = { v: 1, run: 5, steps: [{ p: 'a', f: 'inspect.cpp', l: 3, s: 'ok' },
+                                       { p: 'c', f: 'inspect.cpp', l: 12, s: 'ng' }] };
+    const crash = { v: 1, run: 4, x: 1, steps: [{ p: 'a', f: 'inspect.cpp', l: 3, s: 'ok' },
+                                                { p: 'boom', f: 'inspect.cpp', l: 9, s: 'ng', x: 1 }] };
+    const view = (conn, ...traces) => buildStepView({ nodes: ms, model: modelFor(ms, ...traces), conn });
+    let v = view('idle');
     assert.equal(v.run, undefined); assert.equal(v.summary, ''); assert.equal(v.connText, 'Not connected');
-    v = buildStepView({ markers: ms, shown: ok, conn: 'live' });
+    v = view('live', ok);
     assert.equal(v.summary, '2 of 3 ran · 1 NG'); assert.equal(v.crashed, false); assert.equal(v.banner, '');
     assert.equal(v.connText, 'Live');
     // the crashed run itself is the newest → drawn, red + threw, no banner
-    v = buildStepView({ markers: ms, shown: crash, crash, conn: 'live' });
+    v = view('live', crash);
     assert.equal(v.crashed, true); assert.equal(v.threwAt, 1);
     assert.equal(v.summary, '2 of 3 ran · threw in “boom”'); assert.equal(v.banner, '');
     assert.deepEqual(v.states.map(s => s.status), ['ok', 'ng', 'none']);
     // a later run is drawn; the crash stays as a banner, no threw overlay on the new run
-    v = buildStepView({ markers: ms, shown: ok, crash, crashAt: '12:00:01', conn: 'live' });
+    const m = modelFor(ms, crash, ok);
+    v = buildStepView({ nodes: ms, model: m, crashAt: '12:00:01', conn: 'live' });
     assert.equal(v.threwAt, -1);
     assert.equal(v.banner, 'Last crash: run 4 threw in step “boom” (inspect.cpp:9) at 12:00:01.');
+    m.dismissCrash();
+    assert.equal(buildStepView({ nodes: ms, model: m, conn: 'live' }).banner, '', 'dismissed');
     // disconnected: the map is kept, labelled stale
-    v = buildStepView({ markers: ms, shown: ok, conn: 'stale' });
+    v = view('stale', ok);
     assert.equal(v.run, 5); assert.equal(v.conn, 'stale'); assert.equal(v.connText, 'Disconnected — stale');
-    assert.equal(buildStepView({ markers: ms, conn: 'nosink' }).connText, 'No “expose” instance');
+    assert.equal(view('nosink').connText, 'No “expose” instance');
 });
 
 test('panel HTML: empty states', () => {

@@ -1,14 +1,16 @@
 //
-// step-map.mjs — the pure model behind <xi-step-map> (Step Map phase 1, see
-// docs/roadmap/step-map-and-hmi.md). No DOM, no WS: decode an `xi.steps` frame,
-// fold traces into a node list, order + group it. Unit-tested on its own.
+// step-map.mjs — THE Step Map model (phase 1, docs/roadmap/step-map-and-hmi.md),
+// shared by both views: <xi-step-map> (web/HMI) and the VS Code Step Map panel
+// (vscode-extension/src/stepMap.ts imports this file; esbuild bundles it). No
+// DOM, no WS: decode an `xi.steps` frame, fold traces into a node list, order +
+// group it. Unit-tested on its own (test/xi-step-map.dom.mjs) and through the
+// extension's test/step_map.test.mjs. Types: step-map.d.mts.
 //
 // Trace format (backend/include/xi/xi_step.hpp builds it; the "trace" str entry
 // of an expose pack on channel "xi.steps"):
 //   {"v":1,"run":N,"steps":[{"p":"name","f":"inspect.cpp","l":17,"s":"ok"}]}
 // extras: step "x":1 = an exception escaped during that step; top-level "x":1 =
-// this is a CRASHED run's trace, carried and delivered just before the next
-// successful run's own trace; "trunc":1 = more sites ran than the trace lists.
+// this is a CRASHED run's trace; "trunc":1 = more sites ran than the trace lists.
 //
 // IDENTITY: a node IS its step path "p". "f" (script-relative file) + "l" are
 // only where a click jumps to. Two sites with the same path (two XI_STEP("x")
@@ -17,27 +19,39 @@
 // can warn. Keying by path (not file:line) keeps a node — and anything bound to
 // it — stable when its line moves.
 //
-// A web page has no source to scan (the VS Code panel scans the script), so the
-// node set here is every site SEEN in a trace since the last reset, plus any the
-// host seeds via `seed()`. A site absent from the latest trace is "none" (grey,
-// not run). A site that never ran in this session is unknown unless seeded.
-// `clearRuns()` drops what traces taught (sites + runs) but keeps the seeds — the
-// element calls it on a successful recompile and on a backend restart, so an
-// edited script's old line numbers never linger as phantom grey nodes.
+// NODE SET. `seed(markers)` adds known sites (the VS Code panel seeds its static
+// scan of the script). With `learn: true` (the default — a web page has no
+// source to scan) every path SEEN in a trace also becomes a node; with
+// `learn: false` (the panel) only seeded paths are nodes and the rest of a trace
+// is reported by `unmatched()`. A node absent from the shown trace is "none"
+// (grey, not run). `clearRuns()` drops what traces taught (learned nodes + runs)
+// but keeps the seeds; `reseed()` replaces the seeds but keeps the runs (a
+// rescan after a save). An edited script's old lines never linger as phantom
+// nodes because nodes are keyed by path.
+//
+// RUNS. `shown` is the run whose colours are drawn: the newest ARRIVAL, a
+// crashed run included (it is drawn as itself: the throwing node red + threw).
+// `crash` is the latest crashed run seen; `banner()` describes it while it is
+// not the shown run, until `dismissCrash()`. A node's `threw` mark comes from
+// the SHOWN run only, so it clears on the next good run.
 //
 import { decodeXEX1 } from "./xex1.mjs";
 
 export const STEPS_CHANNEL = "xi.steps";
 
-/** Parse the "trace" str value of an xi.steps pack. undefined if not a v1 trace. */
-export function parseStepTrace(values) {
-  const raw = values && values.trace;
+/** Parse a v1 trace JSON string. undefined if it is not one. */
+export function parseTraceJson(raw) {
   if (typeof raw !== "string") return undefined;
   try {
     const t = JSON.parse(raw);
     if (!t || t.v !== 1 || !Array.isArray(t.steps)) return undefined;
     return t;
   } catch { return undefined; }
+}
+
+/** Parse the "trace" str value of an xi.steps pack. undefined if not a v1 trace. */
+export function parseStepTrace(values) {
+  return parseTraceJson(values && values.trace);
 }
 
 const MAGIC = [0x58, 0x45, 0x58, 0x31];   // 'XEX1'
@@ -54,7 +68,8 @@ export function traceFromFrame(data, channel = STEPS_CHANNEL) {
   for (let i = 0; i < 4; i++) if (u8[i] !== MAGIC[i]) return undefined;
   // Cheap pre-filter: the v3 header map (v, channel, seq) precedes the body, so
   // the channel name sits in the first few dozen bytes. Other channels (images)
-  // are skipped without a full decode.
+  // are skipped without a full decode; 512 leaves room for a much longer header
+  // (a false negative would only hide a frame).
   if (!includesAscii(u8.subarray(0, 512), channel)) return undefined;
   let body;
   try { body = decodeXEX1(u8); } catch { return undefined; }
@@ -72,7 +87,7 @@ function includesAscii(hay, needle) {
 }
 
 const normFile = (f) => String(f || "").replace(/\\/g, "/").toLowerCase();
-const baseName = (f) => { const s = String(f || "").replace(/\\/g, "/"); return s.slice(s.lastIndexOf("/") + 1); };
+export const baseName = (f) => { const s = String(f || "").replace(/\\/g, "/"); return s.slice(s.lastIndexOf("/") + 1); };
 const siteKey = (f, l) => `${normFile(f)}:${l | 0}`;
 
 /** Split a step path "a/b/c" → { group: "a/b", name: "c" }; flat → group "". */
@@ -82,22 +97,42 @@ export function splitPath(p) {
   return i <= 0 || i === s.length - 1 ? { group: "", name: s } : { group: s.slice(0, i), name: s.slice(i + 1) };
 }
 
-export class StepModel {
-  constructor() { this.seeds = []; this.reset(); }
+/** The step an exception escaped from in a crashed trace (or undefined). */
+export function threwStep(trace) {
+  return trace && trace.x === 1 ? trace.steps.find((s) => s.x === 1) : undefined;
+}
 
-  /** Forget everything seen in traces; seeded sites stay (re-applied). */
+export class StepModel {
+  constructor({ learn = true } = {}) { this.learn = learn; this.seeds = []; this.reset(); }
+
+  /** Forget the runs and what traces taught; seeded nodes stay (re-applied). */
   clearRuns() {
+    const seeds = this.seeds;
     this.reset();
-    const seeds = this.seeds; this.seeds = [];
     this.seed(seeds);
   }
 
+  /** Forget everything, seeds included. */
   reset() {
-    this.paths = new Map();   // path → { path, file, line, fileIdx, sites: Set<siteKey> }
+    this.seeds = [];
+    this._clearNodes();
+    this.shown = undefined;   // the run whose colours are drawn (newest arrival)
+    this.crash = undefined;   // the latest crashed run seen (top-level x:1)
+    this.crashDismissed = false;
+  }
+
+  /** Replace the seeds (a rescan) and rebuild the node set; runs are kept. */
+  reseed(markers) {
+    this.seeds = [];
+    this._clearNodes();
+    this.seed(markers);
+    if (this.learn && this.shown) for (const st of this.shown.steps) this._site(st.p, st.f, st.l);
+  }
+
+  _clearNodes() {
+    this.paths = new Map();   // path → { path, file, line, fileIdx, seeded, sites: Set<siteKey> }
     this.files = new Map();   // normalized file → first-seen index (code order across files)
-    this.last = undefined;    // latest normal (non-crashed) trace
-    this.crash = undefined;   // latest crashed-run trace (top-level x:1)
-    this.version = 0;         // bumps when the NODE SET changes (structure re-render)
+    this.version = (this.version || 0) + 1;   // bumps when the NODE SET changes (structure re-render)
   }
 
   _fileIdx(f) {
@@ -106,17 +141,19 @@ export class StepModel {
     return this.files.get(nf);
   }
 
-  _site(p, f, l) {
-    const path = String(p || ""), line = l | 0, key = siteKey(f, line);
+  _site(p, f, l, seeded = false) {
+    const path = String(p ?? ""), line = l | 0, key = siteKey(f, line);
     let n = this.paths.get(path);
     if (!n) {
-      n = { path, file: String(f || ""), line, fileIdx: this._fileIdx(f), sites: new Set([key]) };
+      if (!seeded && !this.learn) return;
+      n = { path, file: String(f || ""), line, fileIdx: this._fileIdx(f), seeded, sites: new Set([key]) };
       this.paths.set(path, n);
       this.version++;
       return;
     }
+    if (!seeded && n.seeded) return;        // a seeded node's sites come from the seeds only
     if (n.sites.has(key)) return;
-    n.sites.add(key);                       // same path, another site: one node
+    n.sites.add(key);                       // same path, another site: still one node
     const fi = this._fileIdx(f);
     if (fi < n.fileIdx || (fi === n.fileIdx && line < n.line)) {   // jump to the FIRST site in code order
       n.file = String(f || ""); n.line = line; n.fileIdx = fi;
@@ -124,41 +161,60 @@ export class StepModel {
     }
   }
 
-  /** Seed known sites (e.g. a host-side static scan): [{p|path, f|file, l|line}]. */
+  /** Seed known sites (e.g. a host-side static scan): [{p|path|name, f|file, l|line}]. */
   seed(markers) {
     for (const m of markers || []) {
       this.seeds.push(m);
-      this._site(m.p ?? m.path, m.f ?? m.file, m.l ?? m.line);
+      this._site(m.p ?? m.path ?? m.name, m.f ?? m.file, m.l ?? m.line, true);
     }
   }
 
-  /** Fold one trace in. Returns "crash" for a carried crashed-run trace, else "run". */
+  /** Fold one trace in. Returns "crash" for a crashed run's trace, else "run". */
   apply(trace) {
     for (const st of trace.steps) this._site(st.p, st.f, st.l);
-    if (trace.x === 1) { this.crash = trace; return "crash"; }
-    this.last = trace;
+    this.shown = trace;
+    if (trace.x === 1) {
+      if (!this.crash || this.crash.run !== trace.run) this.crashDismissed = false;
+      this.crash = trace;
+      return "crash";
+    }
     return "run";
   }
 
+  /** Hide the "last crash" banner until the next crash. */
+  dismissCrash() { this.crashDismissed = true; }
+
   /** The step an exception escaped from in the latest crashed run (or undefined). */
-  crashStep() { return this.crash && this.crash.steps.find((s) => s.x === 1); }
+  crashStep() { return threwStep(this.crash); }
+
+  /** The older crash still worth knowing about (not the shown run, not dismissed). */
+  bannerCrash() {
+    const c = this.crash;
+    return c && !this.crashDismissed && (!this.shown || c.run !== this.shown.run) ? c : undefined;
+  }
 
   /** Paths marked at more than one site: [{path, sites}] (a host may warn). */
   dupes() {
     return [...this.paths.values()].filter((n) => n.sites.size > 1).map((n) => ({ path: n.path, sites: n.sites.size }));
   }
 
+  /** Steps of the shown run whose path is no node (learn:false hosts list them). */
+  unmatched() {
+    return this.shown ? this.shown.steps.filter((s) => !this.paths.has(String(s.p ?? ""))) : [];
+  }
+
   /** Nodes in code order (file first-seen, then line), one per path, each with
-   *  its status from the latest run: "ok" | "ng" | "none"; `threw` from the
-   *  latest crash trace. A path listed at two sites is "ng" if either is. */
+   *  its status from the SHOWN run: "ok" | "ng" | "none", and `threw` when the
+   *  shown run is a crashed one and threw in that step. A path listed at two
+   *  sites is "ng" (threw) if either is. */
   nodes() {
     const status = new Map(), threw = new Set();
-    if (this.last) for (const st of this.last.steps) {
-      const p = String(st.p || "");
+    const t = this.shown;
+    if (t) for (const st of t.steps) {
+      const p = String(st.p ?? "");
       if (st.s === "ng") status.set(p, "ng"); else if (!status.has(p)) status.set(p, "ok");
+      if (t.x === 1 && st.x === 1) threw.add(p);
     }
-    const xs = this.crashStep();
-    if (xs) threw.add(String(xs.p || ""));
     return [...this.paths.values()]
       .sort((a, b) => a.fileIdx - b.fileIdx || a.line - b.line)
       .map((s) => ({

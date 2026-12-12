@@ -1,5 +1,6 @@
-// Step Map (phase 1) — pure model: static scan of XI_STEP markers, the
-// "xi.steps" trace parser, trace→node status mapping, and the panel HTML.
+// Step Map (phase 1) — the panel's pure parts: static scan of XI_STEP markers,
+// the node list (one per step path), the view model and the panel HTML. The
+// trace decode + fold is the SHARED model in ui-components/src/step-map.mjs.
 // No `vscode` import, so it is unit-testable under `node --test`
 // (test/step_map.test.mjs). The panel wiring lives in extension.ts.
 //
@@ -7,6 +8,9 @@
 // docs/roadmap/step-map-and-hmi.md (only the phase-1 slice is built).
 
 import * as path from 'node:path';
+import { StepModel, STEPS_CHANNEL, parseStepTrace, parseTraceJson, traceFromFrame, threwStep, baseName }
+    from '../../ui-components/src/step-map.mjs';
+import type { StepTrace, TraceStep, NodeStatus } from '../../ui-components/src/step-map.mjs';
 
 export interface StepMarker {
     name: string;   // the XI_STEP("…") literal, unescaped
@@ -184,25 +188,13 @@ export function scanStepSources(sources: SourceText[]): StepMarker[] {
 
 
 // ---------------------------------------------------------------------------
-// Trace (the "trace" str entry of an xi.steps pack; xi_step.hpp builds it).
+// Trace + node model: ONE source, shared with <xi-step-map> —
+// ui-components/src/step-map.mjs (StepModel: path-keyed fold, shown run, crash
+// banner; traceFromFrame: the XEX1 decode via ui-components/src/xex1.mjs).
+// esbuild bundles it into out/extension.js; tsc reads step-map.d.mts.
 // ---------------------------------------------------------------------------
-export interface TraceStep { p: string; f: string; l: number; s: 'ok' | 'ng' | string; x?: number; }
-export interface StepTrace { v: number; run: number; x?: number; trunc?: number; steps: TraceStep[]; }
-
-export const STEPS_CHANNEL = 'xi.steps';
-
-function parseTraceJson(raw: string): StepTrace | undefined {
-    try {
-        const t = JSON.parse(raw);
-        if (!t || t.v !== 1 || !Array.isArray(t.steps)) return undefined;
-        return t as StepTrace;
-    } catch { return undefined; }
-}
-
-export function parseStepTrace(values: Record<string, unknown> | undefined): StepTrace | undefined {
-    const raw = values?.trace;
-    return typeof raw === 'string' ? parseTraceJson(raw) : undefined;
-}
+export { StepModel, STEPS_CHANNEL, parseStepTrace, traceFromFrame };
+export type { StepTrace, TraceStep, NodeStatus };
 
 // A crashed run's trace also arrives IMMEDIATELY as one WARN log line (the log
 // path is not staged, so the host does not drop it with the crashed run's sink
@@ -221,35 +213,40 @@ export function parseStepCrashLog(msg: unknown): StepTrace | undefined {
     return undefined;
 }
 
-export type NodeStatus = 'ok' | 'ng' | 'none';
 export interface NodeState { status: NodeStatus; threw: boolean; }
 
-// Map a trace onto scanned markers. The step PATH ("p") is the identity: every
-// scanned marker whose name equals a trace step's path takes that step's status
-// ("ng" / threw win when the path is listed at two sites). "f" / "l" are not
-// used to match: "f" is script-relative and only says where a site is, and a
-// line that moved (edit without recompile) must not unbind the node. A trace
-// path no marker carries is reported as unmatched. Markers absent from the
-// trace are "none" (not run / no data -> grey).
-export function applyTrace(markers: StepMarker[], trace: StepTrace | undefined):
-        { states: NodeState[]; unmatched: TraceStep[] } {
-    const states: NodeState[] = markers.map(() => ({ status: 'none', threw: false }));
-    const unmatched: TraceStep[] = [];
-    if (!trace) return { states, unmatched };
-    const byPath = new Map<string, { ng: boolean; threw: boolean }>();
-    for (const st of trace.steps) {
-        const p = String(st.p ?? '');
-        const e = byPath.get(p) || { ng: false, threw: false };
-        e.ng ||= st.s === 'ng'; e.threw ||= st.x === 1;
-        byPath.set(p, e);
-    }
-    const names = new Set(markers.map(m => m.name));
-    for (const st of trace.steps) if (!names.has(String(st.p ?? ''))) unmatched.push(st);
-    markers.forEach((m, i) => {
-        const e = byPath.get(m.name);
-        if (e) states[i] = { status: e.ng ? 'ng' : 'ok', threw: e.threw };
+// The panel's NODES: one per step path (the identity), in scan (code) order.
+// A path marked at several sites is one node whose jump target is its first
+// site; duplicateSteps() lists those so the panel can say so.
+export function stepNodes(markers: StepMarker[]): StepMarker[] {
+    const seen = new Set<string>();
+    return markers.filter(m => !seen.has(m.name) && (seen.add(m.name), true));
+}
+export function duplicateSteps(markers: StepMarker[]): { name: string; sites: StepMarker[] }[] {
+    const by = new Map<string, StepMarker[]>();
+    for (const m of markers) by.set(m.name, [...(by.get(m.name) || []), m]);
+    return [...by.entries()].filter(([, v]) => v.length > 1).map(([name, sites]) => ({ name, sites }));
+}
+export function duplicateNote(markers: StepMarker[]): string {
+    const d = duplicateSteps(markers);
+    if (!d.length) return '';
+    const one = (x: { name: string; sites: StepMarker[] }) => `“${x.name}” (${x.sites.map(m =>
+        `${path.basename(m.file)}:${m.line}`).join(', ')})`;
+    return `Same step name at several sites, shown as one node (click opens the first): ${d.map(one).join('; ')}.`;
+}
+
+// Seeds for the shared model: the panel's nodes as {p, f, l}.
+export function stepSeeds(nodes: StepMarker[]) {
+    return nodes.map(m => ({ p: m.name, f: m.file, l: m.line }));
+}
+
+// Per-node state from the model's SHOWN run, in `nodes` order (matched by path).
+export function nodeStates(nodes: StepMarker[], model: StepModel): NodeState[] {
+    const by = new Map(model.nodes().map(n => [n.path, n]));
+    return nodes.map(m => {
+        const n = by.get(m.name);
+        return { status: n ? n.status : 'none', threw: !!n && n.threw };
     });
-    return { states, unmatched };
 }
 
 // ---------------------------------------------------------------------------
@@ -301,10 +298,9 @@ export function cursorStepIndex(markers: StepMarker[], file: string, line: numbe
 export type StepConn = 'idle' | 'live' | 'nosink' | 'stale';
 
 export interface StepViewInput {
-    markers: StepMarker[];
-    shown?: StepTrace;          // the run whose colours are drawn (newest arrival)
-    crash?: StepTrace;          // the latest crashed run seen (may equal `shown`)
-    crashAt?: string;           // when it was seen, preformatted
+    nodes: StepMarker[];        // one per step path, code order
+    model: StepModel;           // shown run + crash (the shared fold)
+    crashAt?: string;           // when the latest crash was seen, preformatted
     conn: StepConn;
 }
 export interface StepView {
@@ -328,29 +324,29 @@ const CONN_TEXT: Record<StepConn, string> = {
 };
 
 export function buildStepView(inp: StepViewInput): StepView {
-    const t = inp.shown;
-    const { states, unmatched } = applyTrace(inp.markers, t);
+    const t = inp.model.shown;
+    const states = nodeStates(inp.nodes, inp.model);
     const crashed = !!t && t.x === 1;
     const threwAt = crashed ? states.findIndex(s => s.threw) : -1;
     let summary = '';
     if (t) {
         const ran = states.filter(s => s.status !== 'none').length;
         const ng = states.filter(s => s.status === 'ng' && !s.threw).length;
-        const xs = t.steps.find(s => s.x === 1);
-        summary = `${ran} of ${inp.markers.length} ran`;
+        const xs = threwStep(t);
+        summary = `${ran} of ${inp.nodes.length} ran`;
         if (crashed) summary += xs ? ` · threw in “${xs.p}”` : ' · threw before any step';
         else summary += ng ? ` · ${ng} NG` : ' · all ok';
         if (t.trunc) summary += ' · truncated';
     }
     let banner = '';
-    const c = inp.crash;
-    if (c && (!t || c.run !== t.run)) {
-        const xs = c.steps.find(s => s.x === 1);
+    const c = inp.model.bannerCrash();
+    if (c) {
+        const xs = threwStep(c);
         banner = `Last crash: run ${c.run} threw ` +
-            (xs ? `in step “${xs.p}” (${path.basename(xs.f.replace(/\\/g, '/'))}:${xs.l})` : 'before any step') +
+            (xs ? `in step “${xs.p}” (${baseName(xs.f)}:${xs.l})` : 'before any step') +
             (inp.crashAt ? ` at ${inp.crashAt}` : '') + '.';
     }
-    return { type: 'status', run: t?.run, summary, crashed, states, unmatched, threwAt, banner,
+    return { type: 'status', run: t?.run, summary, crashed, states, unmatched: inp.model.unmatched(), threwAt, banner,
              conn: inp.conn, connText: CONN_TEXT[inp.conn] };
 }
 
@@ -361,7 +357,7 @@ export function buildStepView(inp: StepViewInput): StepView {
 // theme variables throughout (light, dark, high contrast). Status arrives later
 // via postMessage({type:'status'|'note'|'cursor'}).
 // ---------------------------------------------------------------------------
-export interface StepMapHtmlOpts { script?: string; nonce?: string; }
+export interface StepMapHtmlOpts { script?: string; nonce?: string; note?: string; }
 
 export function renderStepMapHtml(markers: StepMarker[], projectDir?: string, opts: StepMapHtmlOpts = {}): string {
     const esc = (s: string) => s.replace(/[&<>"']/g, c =>
@@ -502,6 +498,7 @@ XI_INSPECT_ENTRY(t, frame) {
     <span>${markers.length} step${markers.length === 1 ? '' : 's'}${scriptName ? ' · ' + esc(scriptName) : ''}</span>
   </div>
   <div class="note" id="note"></div>
+  ${opts.note ? `<div class="note" id="dupnote">${esc(opts.note)}</div>` : ''}
   <div class="banner" id="banner" role="alert"><span id="bannerText"></span>
     <button class="act" id="dismiss" title="Hide this crash report">Dismiss</button></div>
   ${markers.length ? `<main class="flow" role="list">${body}</main>` : empty}

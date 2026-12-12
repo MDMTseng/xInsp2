@@ -202,19 +202,23 @@ containing the editor cursor is outlined. With no markers, the panel explains
 how to add them. It is a small template for a panel that combines a **static
 scan** with a **live `expose` channel**:
 
-- **Pure model** — `src/stepMap.ts` (no `vscode` import, unit-tested by
-  `test/step_map.test.mjs`):
+- **Pure parts** — `src/stepMap.ts` (no `vscode` import, unit-tested by
+  `test/step_map.test.mjs`) on top of the **shared model**
+  `ui-components/src/step-map.mjs`, the same file `<xi-step-map>` uses. The
+  extension imports it (esbuild bundles it; `step-map.d.mts` types it), so the
+  trace fold, the crash / banner rules and the XEX1 decode
+  (`ui-components/src/xex1.mjs`) exist once:
   - `collectStepSources()` starts from the script only, because a script compiles
     one TU and `inspect_*` siblings are not entries. It follows the project
     headers that script `#include`s, resolving the way cl.exe does: `"x"` → the
     includer's folder, then project.json `include_dirs`; `<x>` →
     `include_dirs`. Only files under the project folder are followed.
   - `scanStepMarkers()` lexes out comments / strings / raw strings first.
-  - `applyTrace()` maps a trace step to a node by its **step path `p`**, the
-    node identity. `f` (script-relative) and `l` are never used to match, so a
-    line that moved, a working copy or a moved project all still map. A path no
-    scanned marker carries is listed as unmatched. A path at two sites takes
-    `ng` / threw from either.
+  - `stepNodes()` makes one node per **step path** (the identity), in scan
+    order; a path marked at several sites is one node whose click target is its
+    first site, and `duplicateNote()` says so in the panel. The nodes seed a
+    `StepModel({learn:false})`: trace steps bind by path only (`f`, `l` never
+    match), and a path no scanned marker carries is listed as unmatched.
   - `groupMarkers()` / `cursorStepIndex()` give the group boxes and the cursor
     node. `buildStepView()` builds the header, summary, banner and node states
     that are posted to the webview (`stepMapState().view` in the `__test__` API).
@@ -226,9 +230,10 @@ scan** with a **live `expose` channel**:
   because expose forgets subscriptions on reconnect. Closing the panel does **not**
   unsubscribe: expose keeps one global subscription set with no ref-count, so
   that would cut the expose webUI / HMI too.
-  - Frames arrive on the WS client's `binary` event. `src/xex1Decoder.js` is a
-    **verbatim copy** of the decoder in `toolbox/expose/ui/index.html`, and the
-    test fails if the two drift.
+  - Frames arrive on the WS client's `binary` event and are decoded by the
+    shared `traceFromFrame()` (the extension keeps no decoder copy of its own;
+    the one drift test left guards `ui-components/src/xex1.mjs` against the
+    expose webUI's self-contained copy in `toolbox/expose/ui/index.html`).
   - The latest **arrival** wins; there is no run-id comparison, because ids
     restart per backend process.
   - **Crashed runs** are drawn at once. The script's guard writes one WARN log
