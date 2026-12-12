@@ -13,7 +13,7 @@ ui-components carries expose-specific code.
 ## Wire frames
 
 Two frame versions share the magic `'XEX1'` + a msgpack body. Both are decoded
-by the same three cross-tested decoders: `ui/index.html`, `qa/lib/xex1.py`,
+by the same three cross-tested decoders: `ui/index.html`, `tools/xinsp2_py/xinsp2/xex1.py` (`xinsp2.xex1`; `qa/lib/xex1.py` re-exports it),
 and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
 
 - **v1** (opt-out, `frame_wire_v3:false`; on one-release death row since v12) — a

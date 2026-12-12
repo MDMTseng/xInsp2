@@ -1,0 +1,4 @@
+{
+  "plugin": "blob_analysis",
+  "config": { "threshold": 128, "min_area": 4, "max_area": 999999, "invert": false }
+}

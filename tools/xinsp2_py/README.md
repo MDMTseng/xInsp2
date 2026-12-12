@@ -100,6 +100,23 @@ Wraps a PowerShell call to `System.Drawing.Graphics.CopyFromScreen`
 (Windows only — same approach the e2e suites use). Captures the
 entire primary display; assumes VS Code is visible.
 
+## Reading `expose` frames (`xinsp2.xex1`)
+
+Script data-out arrives as binary `XEX1` frames from the `expose` plugin. The
+Client passes them through as raw bytes; `xinsp2.xex1` (stdlib only, not
+imported by the Client) decodes them:
+
+```python
+from xinsp2.xex1 import subscribe, collect_frames, pull_latest
+subscribe(c, ["station"])
+c.run(frame_path=...)
+for fr in collect_frames(c):          # {v, channel, seq, values, images, ...}
+    print(fr["channel"], fr["values"])
+```
+
+This is the single Python decoder (golden-tested in `tests/test_xex1_frames.py`);
+`qa/lib/xex1.py` re-exports it for the qa / example drivers.
+
 ## What's NOT in scope
 
 - Multi-client concurrency (single-client v1 backend).

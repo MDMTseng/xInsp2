@@ -27,6 +27,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`guides/plugin-ui.md`](./guides/plugin-ui.md) | Build a plugin's UI with the xi-components web components (playground, wiring, teach UIs, auto-panels). |
 | [`guides/plugin-caveats.md`](./guides/plugin-caveats.md) | The non-obvious gotchas to skim before shipping a plugin (concurrency, prepare/commit, UI patterns). |
 | [`guides/debug.md`](./guides/debug.md) | Something crashed — what's caught, crash reports, attach a debugger. |
+| [`guides/batch-testing.md`](./guides/batch-testing.md) | Run the inspection over a labeled testset: confusion matrix, measurement Cpk, A/B compare (`tools/xi_batch.py`). |
 | [`guides/extend-the-ui.md`](./guides/extend-the-ui.md) | Add a command / tree / webview to the VS Code extension. |
 | [`guides/deploy.md`](./guides/deploy.md) | Production: boot order, AOT bundle, working-copy edits. |
 

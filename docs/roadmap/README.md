@@ -148,6 +148,9 @@ sealed pack; FR-7 mostly via the instance docs).
 
 **Partially shipped**
 
+- [`batch-testing.md`](./batch-testing.md) — batch test over a testset (U7).
+  Phase 1 shipped: the `tools/xi_batch.py` CLI + static HTML report. Phase 2
+  (a Batch tab in the workbench) is not built.
 - [`webui-and-ui-export.md`](./webui-and-ui-export.md) — the `xi-*` component
   library, auto-webui, teach tools and export mode B shipped (#71–#80, 2026-06-25;
   widgets now live in pluginlets); export mode A was later deleted.

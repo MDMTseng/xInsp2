@@ -106,7 +106,7 @@ nested JPEG `preview` map). The older flat **v1** frame (`{v:1, channel, seq,
 json, images:[{key, jpeg}]}`) is opt-in via `frame_wire_v3:false` and on death
 row. A frame self-identifies its `channel`, so a client filters broadcast frames
 to the right tab with no side-channel. Reference decoders: expose's own
-`ui/index.html`, `qa/lib/xex1.py`. Full frame spec: `toolbox/expose/README.md` and
+`ui/index.html`, `xinsp2.xex1` (`tools/xinsp2_py/xinsp2/xex1.py`). Full frame spec: `toolbox/expose/README.md` and
 [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (*The `expose`
 plugin*).
 
