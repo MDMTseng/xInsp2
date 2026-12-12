@@ -198,7 +198,11 @@ All step-map code talks to the rest of the extension through one object,
 - gathers the script's sources (`stepMapSources.ts`: entry + project `#include`
   closure, unsaved editor text wins) and runs the one scanner
   (`ui-components/src/step-scan.mjs`) on edit (debounced 300 ms), save,
-  recompile and project change → `onDidScan`;
+  recompile and project change → `onDidScan`; the scan warnings go to the
+  Problems panel (`stepMapDiagnostics.ts`, collection `xinsp2.steps`), and
+  `host.stale` says whether a scanned file changed since the last compile
+  (`StaleTracker`: text hash at `compile_finished`, or an unsaved editor) —
+  the panel then shows unknown/stale instead of "not run";
 - subscribes `xi.steps` on the `expose` instance while any viewer holds it
   (`acquire` / `release`, owner `vscode.stepMap` + a per-connection session),
   decodes `xi.trace/1` frames (`ui-components/src/step-trace.mjs`) →

@@ -1,0 +1,7 @@
+{
+  "name": "scan-allman",
+  "about": "Allman braces and a multi-line for header: a range ends before the if/for statement line (not at the brace line); the slot scope starts at its for line.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

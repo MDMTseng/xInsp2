@@ -1,0 +1,176 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "取像",
+      "tpl": "取像",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 10,
+      "endLine": 12,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "補光重拍",
+      "tpl": "補光重拍",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 15,
+      "endLine": 16,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "定位口袋",
+      "tpl": "slot/定位口袋",
+      "scope": "slot",
+      "file": "inspect.cpp",
+      "line": 20,
+      "endLine": 22,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 2
+    },
+    {
+      "name": "找零件",
+      "tpl": "slot/找零件",
+      "scope": "slot",
+      "file": "inspect.cpp",
+      "line": 24,
+      "endLine": 26,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 3
+    },
+    {
+      "name": "量測",
+      "tpl": "slot/part/量測",
+      "scope": "slot/part",
+      "file": "inspect.cpp",
+      "line": 29,
+      "endLine": 31,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 4
+    },
+    {
+      "name": "判定零件",
+      "tpl": "slot/part/判定零件",
+      "scope": "slot/part",
+      "file": "inspect.cpp",
+      "line": 33,
+      "endLine": 34,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 5
+    },
+    {
+      "name": "數量檢查",
+      "tpl": "slot/數量檢查",
+      "scope": "slot",
+      "file": "inspect.cpp",
+      "line": 37,
+      "endLine": 38,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 6
+    },
+    {
+      "name": "回報",
+      "tpl": "回報",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 41,
+      "endLine": 41,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 7
+    }
+  ],
+  "scopes": [
+    {
+      "name": "slot",
+      "tpl": "slot",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 19,
+      "endLine": 39,
+      "parallel": false
+    },
+    {
+      "name": "part",
+      "tpl": "slot/part",
+      "parent": "slot",
+      "file": "inspect.cpp",
+      "line": 28,
+      "endLine": 35,
+      "parallel": false
+    }
+  ],
+  "items": [
+    {
+      "step": "取像",
+      "kind": "show",
+      "name": "exposure_us",
+      "file": "inspect.cpp",
+      "line": 11
+    },
+    {
+      "step": "取像",
+      "kind": "show",
+      "name": "img",
+      "file": "inspect.cpp",
+      "line": 12
+    },
+    {
+      "step": "slot/定位口袋",
+      "kind": "show",
+      "name": "score",
+      "file": "inspect.cpp",
+      "line": 22
+    },
+    {
+      "step": "slot/找零件",
+      "kind": "show",
+      "name": "n",
+      "file": "inspect.cpp",
+      "line": 26
+    },
+    {
+      "step": "slot/part/量測",
+      "kind": "show",
+      "name": "w",
+      "file": "inspect.cpp",
+      "line": 31
+    },
+    {
+      "step": "slot/part/判定零件",
+      "kind": "check",
+      "name": "寬度",
+      "file": "inspect.cpp",
+      "line": 34,
+      "code": 2
+    },
+    {
+      "step": "slot/數量檢查",
+      "kind": "check",
+      "name": "零件數",
+      "file": "inspect.cpp",
+      "line": 38,
+      "code": 3
+    }
+  ],
+  "uses": [],
+  "warnings": []
+}

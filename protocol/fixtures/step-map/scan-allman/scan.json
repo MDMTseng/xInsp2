@@ -1,0 +1,55 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "取像",
+      "tpl": "取像",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 6,
+      "endLine": 7,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "補光重拍",
+      "tpl": "補光重拍",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 11,
+      "endLine": 12,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "定位",
+      "tpl": "slot/定位",
+      "scope": "slot",
+      "file": "inspect.cpp",
+      "line": 22,
+      "endLine": 23,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 2
+    }
+  ],
+  "scopes": [
+    {
+      "name": "slot",
+      "tpl": "slot",
+      "parent": null,
+      "file": "inspect.cpp",
+      "line": 19,
+      "endLine": 24,
+      "parallel": false
+    }
+  ],
+  "items": [],
+  "uses": [],
+  "warnings": []
+}

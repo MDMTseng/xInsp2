@@ -11,7 +11,7 @@
       {"label": "A3", "score": 0.95, "parts": [5.97]}
     ]
   },
-  "scan": "../template-sample/scan.json",
+  "scan": "scan.json",
   "trace": "../template-sample/trace.json",
   "expect": {
     "notRun": ["補光重拍"],

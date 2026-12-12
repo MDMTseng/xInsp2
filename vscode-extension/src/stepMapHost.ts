@@ -6,7 +6,8 @@
 //   - P2b panel  → ./stepMapPanel.ts       registerStepMapPanel(host, context)
 //   - P2c editor → ./stepMapDecorations.ts registerStepMapEditor(host, context)
 //                  (+ instanceCodeLens.ts reads host.view / host.scan)
-//   - P2a scan   → ui-components/src/step-scan.mjs (host.rescan() calls it)
+//   - P2a scan   → ui-components/src/step-scan.mjs (host.rescan() calls it),
+//                  ./stepMapDiagnostics.ts (Problems), StaleTracker (host.stale)
 // Contract: docs/roadmap/step-map-ui/contract.md (§4 messages, §6 ownership).
 //
 // Kept from phase 1 (exp/step-map-p1): the owner/session subscription of
@@ -19,7 +20,8 @@
 
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { collectStepSources, SourceText } from './stepMapSources';
+import { collectStepSources, SourceText, StaleTracker } from './stepMapSources';
+import { StepMapDiagnostics } from './stepMapDiagnostics';
 import { scanSources } from '../../ui-components/src/step-scan.mjs';
 import { rawTraceFromFrame, decodeTrace, STEPS_CHANNEL } from '../../ui-components/src/step-trace.mjs';
 import type { DecodedTrace } from '../../ui-components/src/step-trace.mjs';
@@ -44,6 +46,10 @@ export class StepMapHost implements vscode.Disposable {
 
     conn: ConnState = 'idle';
     scan: ScanModel | undefined;
+    /** A scanned file changed since the last compile (P2a): suppress not-run, dim the map. */
+    stale = false;
+    private readonly staleTracker = new StaleTracker();
+    private readonly diagnostics = new StepMapDiagnostics(vscode);
     /** Latest live trace, raw (what the panel receives) and decoded (for CodeLens). */
     trace: { wire: TraceWire; decoded: DecodedTrace } | undefined;
     view: StepView = { sel: null, focus: {}, playhead: null };
@@ -151,10 +157,17 @@ export class StepMapHost implements vscode.Disposable {
     }
     /** Rescan now (P2a's scanner) and tell every listener. */
     rescan(): ScanModel {
-        const src = this.sources().map(s => ({ file: this.rel(s.file), text: s.text }));
+        const raw = this.sources();
+        const src = raw.map(s => ({ file: this.rel(s.file), text: s.text }));
         this.scan = scanSources(src) as unknown as ScanModel;
+        this.stale = this.staleTracker.isStale(raw, f => this.isDirty(f));
+        this.diagnostics.update(this.scan, f => this.abs(f));
         this._onScan.fire(this.scan);
         return this.scan;
+    }
+    private isDirty(file: string): boolean {
+        const k = path.resolve(file).toLowerCase();
+        return vscode.workspace.textDocuments.some(d => d.isDirty && path.resolve(d.uri.fsPath).toLowerCase() === k);
     }
     /** Absolute paths of the scanned files (to decide whether an edit matters). */
     isScanned(fsPath: string): boolean {
@@ -179,6 +192,7 @@ export class StepMapHost implements vscode.Disposable {
     onProject(folder: string | undefined): void {
         if (!folder && this.conn === 'stale') return;   // disconnect already handled it
         this.reset(folder ? 'project opened' : 'project closed');
+        this.staleTracker.forget();
         this.rescan();
         if (folder) this.subscribe();
     }
@@ -193,6 +207,7 @@ export class StepMapHost implements vscode.Disposable {
     }
     onCompiled(ok: boolean): void {
         if (!ok) return;
+        this.staleTracker.markCompiled(this.sources(), f => this.isDirty(f));
         this.reset('script recompiled');
         this.rescan();
     }
@@ -222,6 +237,7 @@ export class StepMapHost implements vscode.Disposable {
 
     dispose(): void {
         clearTimeout(this.scanTimer);
+        this.diagnostics.dispose();
         for (const d of this.subs) d.dispose();
         for (const e of [this._onScan, this._onTrace, this._onConn, this._onReset, this._onView, this._onSelectRequest]) e.dispose();
     }

@@ -1,0 +1,93 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "取像",
+      "tpl": "取像",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 5,
+      "endLine": 5,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "分割",
+      "tpl": "分割",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 7,
+      "endLine": 8,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "分割#2",
+      "tpl": "分割#2",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 10,
+      "endLine": 11,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 2,
+      "cond": true
+    },
+    {
+      "name": "新版",
+      "tpl": "新版",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 14,
+      "endLine": 14,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 3
+    },
+    {
+      "name": "快",
+      "tpl": "快",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 23,
+      "endLine": 23,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 4
+    },
+    {
+      "name": "結束",
+      "tpl": "結束",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 25,
+      "endLine": 25,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 5
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": [
+    {
+      "code": "duplicate-name",
+      "file": "inspect.cpp",
+      "line": 10
+    },
+    {
+      "code": "unbalanced-braces",
+      "file": "inspect.cpp",
+      "line": 18
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "scan-each-forms",
+  "about": "xi::each accepted only as for (... : xi::each(\"n\", ...)) { (brace-init and lambdas inside the arguments are fine); an unbraced body and a stored each are each-form warnings with no scope; xi::each_parallel needs a lambda body.",
+  "source": "scenario.cpp",
+  "compile": false,
+  "scan": "scan.json"
+}

@@ -1,0 +1,69 @@
+{
+  "file": "inspect.cpp",
+  "steps": [
+    {
+      "name": "分類",
+      "tpl": "分類",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 5,
+      "endLine": 5,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 0
+    },
+    {
+      "name": "一",
+      "tpl": "一",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 8,
+      "endLine": 10,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 1
+    },
+    {
+      "name": "二",
+      "tpl": "二",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 12,
+      "endLine": 14,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 2
+    },
+    {
+      "name": "其他",
+      "tpl": "其他",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 16,
+      "endLine": 17,
+      "uses": [],
+      "branch": true,
+      "loop": false,
+      "ord": 3
+    },
+    {
+      "name": "結束",
+      "tpl": "結束",
+      "scope": null,
+      "file": "inspect.cpp",
+      "line": 20,
+      "endLine": 20,
+      "uses": [],
+      "branch": false,
+      "loop": false,
+      "ord": 4
+    }
+  ],
+  "scopes": [],
+  "items": [],
+  "uses": [],
+  "warnings": []
+}

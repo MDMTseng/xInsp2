@@ -148,10 +148,30 @@ markers and braces. Sample (the template's `inspect.cpp`):
 | `slot/數量檢查` | 37–38 | the `slot` block closes on L39 |
 | `回報` | 41–42 | the entry function closes on L43 |
 
-Scope range: the line holding `xi::each(` → the line of its block's closing `}`.
+Scope range: the `for` line of `for (… : xi::each(…)) {` → the line of its block's
+closing `}` (for `xi::each_parallel("n", r, [&](…) { … })`: the statement's line →
+the lambda's `}`).
 
-Known limits of the scan (warn, do not guess): `xi::each` without a braced body; raw
-string literals `R"(...)"`; digit separators `1'000`; markers produced by other macros.
+How the scanner (`ui-components/src/step-scan.mjs`, P2a) reads the two rules; the
+sample is unchanged by every point:
+
+- **"Opens" = the statement that owns the block.** Rule 1 ends before the first line
+  of the `if`/`for`/`while`/`switch`/`try` statement (an `else` chain belongs to its
+  `if`), not before the `{`. With Allman braces (`if (!img)` / `{`) the `if` line is
+  not swallowed. A next marker or `xi::each` in the same block is measured the same
+  way: before its statement's first line (a multi-line `for (…` header included).
+- **More boundaries in the same block:** a `case`/`default` label (the range ends
+  before it); `xi::step_end()` (the range ends *on* its line).
+- **An unbraced body** (`if (x) XI_STEP("a");`) ends with its statement.
+- **`xi::step("n", [&]{ … })`:** its line → the lambda's closing `}`.
+- **Never before the marker:** a one-line body `{ XI_STEP("m"); }` is `m`–`m`.
+- **Blank** = empty after removing comments, preprocessor lines and `#if 0` code.
+
+Known limits of the scan (warn, do not guess): markers produced by other macros and
+unqualified `each(`/`step(` under `using namespace xi` (`unsupported-syntax`); `xi::each`
+in any other form (`each-form`, no scope); a branch after the first of an unknown
+`#if`/`#ifdef` keeps its markers (`cond: true`) but not its braces. Raw strings and
+digit separators are lexed correctly.
 
 ### 2.3 Trace (transport → panel)
 
