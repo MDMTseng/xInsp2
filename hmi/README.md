@@ -28,6 +28,13 @@ groups** — all fed from the backend event stream. (Windows; backend must be bu
 The HMI is the sole WS client — close any VS Code session on the same backend port
 first.)
 
+> **Known breakage (2026-12):** `hmi/demo/inspect.cpp` still uses the retired
+> `VAR(...)` macro and the legacy `void xi_inspect_entry(int)` entry. `VAR` no
+> longer exists in the SDK headers, so the demo script **fails to compile** and
+> the demo cards stay empty until the script is ported to
+> `XI_INSPECT_ENTRY(t, frame)` (its `xi::ok`/`xi::ng` verdict calls are already
+> current — they alone feed the verdict/yield/throughput cards).
+
 Point it at any backend instead:
 
 ```
@@ -42,7 +49,7 @@ index.html?ws=ws://<host>:<port>/&dashboard=./dashboard.json
 | `app.mjs` | WS host — connect, consume the generic event stream, lay out the grid, `feed()` cards |
 | `lib/xi-components.esm.js` | vendored ui-components bundle: the `xi-*` elements, cards, and layout engine |
 | `dashboard.json` | the layout: a **split-pane tree** of `{dir:"row"\|"col",weights,children}` nodes with `{card:{type,bind,config}}` leaves |
-| `demo/` | a source-less project whose script emits a synthetic live stream |
+| `demo/` | a source-less project whose script emits a synthetic verdict stream (see the breakage note above) |
 
 The cards, layout engine, and `XiClient` now live in the shared
 [`ui-components`](../ui-components/) library; the HMI vendors the built bundle.
@@ -53,7 +60,8 @@ the built-in `verdict` / `yield` / `throughput` / `groups` cards. It carries
 **no** preview/vars/gid decoding — that path was **removed from the HMI**. Per-run
 values and images are surfaced by the shipped `expose` plugin over its own
 subscribe-gated **XEX1** binary transport (a consumer subscribes by *channel*; the
-plugin JPEG-encodes + pushes only subscribed channels), decoded and rendered by
+plugin pushes only subscribed channels, raw XEX1-v3 frames by default, JPEG
+optional), decoded and rendered by
 **that plugin's own webUI**, not here. See
 [`../docs/roadmap/expose-plugin-and-output-transport.md`](../docs/roadmap/expose-plugin-and-output-transport.md).
 
@@ -88,7 +96,7 @@ test:  cd ui-components && npm test      # cards/layout/client tests live with t
 - **Shipped — Compose mode:** toggle **✎ Compose** in the header, then per
   pane: **+⬌ / +⬍** add a pane (an N-pane row/column, each weight set by dragging
   the blue dividers), **⊞** wrap the pane in **tabs/pages** (add `+` / remove `✕` /
-  rename by double-click, switch by clicking), pick card type, set its `var` +
+  rename by double-click, switch by clicking), pick card type, set its `bind.var` +
   title, **✕** remove. **Copy JSON** / **Download** exports the edited
   `dashboard.json` (`?mode=compose` starts in edit mode). Cards stay live while
   editing. The layout tree has three node kinds: `{card}`, `{dir,children,weights}`,
@@ -144,7 +152,7 @@ cd ../WebTunnelHub
 - **Caddy on :1080 serves HTTP/1.1**, so browser WS upgrades work like the CLI's.
   If h2 is ever enabled, WS-over-h2 needs RFC 8441 (Extended CONNECT) end-to-end.
 - **`perMessageDeflate: false`** on the proxy WS server — avoids compression
-  negotiation surprises; the stream is small JSON + JPEG already.
+  negotiation surprises; the HMI stream is small JSON events.
 - **Static served `no-store`** so the browser can't run a stale `app.mjs`.
 - **Restarts orphan the demo backend.** `Stop-Process -Force` skips `serve.mjs`'s
   SIGTERM handler, so the child backend on **:7872** is left running; kill it

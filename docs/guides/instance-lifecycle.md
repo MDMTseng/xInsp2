@@ -65,8 +65,9 @@ create_instance { name: "cam0", plugin: "mock_camera" }
    ├─ validate name (non-empty, unique in the project)
    ├─ create folder   <project>/instances/cam0/
    ├─ xi_plugin_create(host, "cam0")          ← constructs the instance
-   ├─ write instance.json  ← seeded from get_def()
-   └─ register in xi::InstanceRegistry
+   ├─ register in xi::InstanceRegistry
+   └─ write instance.json  ← seeded from get_def()
+                             (write failure → unregistered again, command fails)
 ```
 
 On disk:
@@ -78,15 +79,17 @@ On disk:
 ```
 
 `<project>/instances/cam0/` is that instance's private scratch space; the plugin
-gets its path from `host->instance_folder("cam0")`. It is **never auto-deleted**.
+gets its path from `host->instance_folder("cam0", buf, len)` (SDK:
+`xi::Plugin::folder_path()`). It is **never auto-deleted** (only
+`remove_instance` with `delete_folder: true` wipes it).
 
 ## 3. Use it from the script
 
 The instance **name** is the script's handle. In `inspect.cpp`:
 
 ```cpp
-auto& det = xi::use("cam0");           // proxy → the registered instance
-auto out  = det.process(input);        // forwards across the plugin ABI
+auto& det = xi::use("cam0");           // UseProxy& → the registered instance
+auto out  = det.process(t.pack());     // ScriptPack in → ScriptPack out (the pack door)
 ```
 
 - `xi::use("cam0")` looks the name up in `InstanceRegistry` and holds a
@@ -135,15 +138,15 @@ line too.
 | Which folders are scanned for plugins | `project.json` `plugin_dirs` + `xinsp2.extraPluginDirs` setting |
 | Which plugins exist (types) | backend scan → `list_plugins` (not persisted; rescanned each start) |
 | Which instances exist + their config | `<project>/instances/<name>/instance.json` |
-| An instance's bigger artifacts | `<project>/instances/<name>/` (via `host->instance_folder`) |
+| An instance's bigger artifacts | `<project>/instances/<name>/` (via `host->instance_folder` / `folder_path()`) |
 | The live, in-memory instance | `xi::InstanceRegistry` (gone on `close_project`) |
 
 ## See also
 
 - [`../reference/instances.md`](../reference/instances.md) — schema, registry,
   load order, manifest validation, the lifecycle table.
-- [`write-a-script.md`](./write-a-script.md) — `xi::use`, `current_trigger`, the
-  script surface.
+- [`write-a-script.md`](./write-a-script.md) — `xi::use`, `XI_INSPECT_ENTRY` /
+  `t.pack()`, the script surface.
 - [`write-a-plugin.md`](./write-a-plugin.md) — authoring the plugin behind an
   instance, `instance_folder`, `get_def`/`set_def`.
 - [`../reference/ws-protocol.md`](../reference/ws-protocol.md) — `create_instance`

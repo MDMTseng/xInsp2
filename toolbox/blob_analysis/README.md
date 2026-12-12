@@ -1,94 +1,108 @@
 # blob_analysis
 
-Threshold + connected-component analysis. Given a grayscale image it produces a
-binary image and, per blob, area / centroid / bounding box / contour.
+Threshold + connected-component analysis. Given a single-channel u8 image it
+produces a binary image and, per blob, area / centroid / bounding box / contour.
 
-This plugin implements the **plugin data contract**
-([docs/new_gen/02-plugin-data-contract.md](../../docs/new_gen/02-plugin-data-contract.md)):
-a typed builder/extractor over a schemaless Record, fail-loud required inputs,
-and a schema-version stamp. Nothing new crosses the ABI — the wrappers compile
-down to plain `Record` `set`/`get`.
+The data plane is the `xi.pack@1` pack door (`XI_PLUGIN_PACK_DOOR`): the plugin
+reads a sealed input pack through `PackIn` and writes its result into a
+`PackOut`. It follows the **plugin data contract**
+([docs/new_gen/02-plugin-data-contract.md](../../docs/new_gen/02-plugin-data-contract.md))
+in its pack form: keys named once, fail-loud required inputs reported as a
+normal sealed pack carrying `$fault`
+([docs/new_gen/15-pack-fault-semantics.md](../../docs/new_gen/15-pack-fault-semantics.md)).
 
 ## Keys — one source of truth
 
-Every Record key this plugin reads or writes is declared **once** in
+Every pack key this plugin reads or writes is declared **once** in
 [`../../contract/plugins/blob_analysis.decl.json`](../../contract/plugins/blob_analysis.decl.json),
-from which `contract/codegen/gen_contract.py` generates `blob_analysis_keys.gen.h`
-(the `keys::` constants) and `blob_analysis_io.gen.h` (the typed Input/Output).
-The plugin's own reader, the input builder, and the output extractor all compile
-from those generated constants, so a key rename can't drift. Do not hard-code the
-string names below — include the generated header and use the typed view. (The
-table below is generated from the decl too — see `blob_analysis_keys.md`.)
+from which `contract/codegen/gen_contract.py` generates
+`contract/codegen/generated/plugins/blob_analysis_keys.gen.h` (the
+`xi::blob::keys::` constants, plus `xi::blob::kSchemaVersion`). The plugin's
+reader and writer compile from those constants, so a key rename can't drift.
+(The table below is generated from the decl too — see `blob_analysis_keys.md`.)
 
 | Direction | Key | Type | Notes |
 |-----------|-----|------|-------|
-| input  | `gray`      | image (1-ch) | **required** |
-| input  | `threshold` | int  | optional, default 128 |
-| input  | `min_area`  | int  | optional, default 10 |
-| input  | `max_area`  | int  | optional, default 999999 |
-| input  | `invert`    | bool | optional, default false |
-| output | `binary`         | image | thresholded (pool-backed, zero-copy) |
-| output | `blob_count`     | int   | |
-| output | `threshold_used` | int   | |
-| output | `blobs`          | array | per-blob: `area`, `cx`, `cy`, `min_x/y`, `max_x/y`, `contour_points`, `contour[]` |
+| input  | `gray`      | `xi/image` blob, 1-channel `u8` | **required** |
+| input  | `threshold` | i64  | optional; falls back to the instance def (default 128) |
+| input  | `min_area`  | i64  | optional; falls back to the instance def (default 10) |
+| input  | `max_area`  | i64  | optional; falls back to the instance def (default 999999) |
+| input  | `invert`    | bool | optional; falls back to the instance def (default false) |
+| output | `binary`         | `xi/image` blob (1-ch u8) | thresholded; minted in the pool and filled in place (zero-copy) |
+| output | `blob_count`     | i64   | |
+| output | `threshold_used` | i64   | |
+| output | `blobs`          | nested canonical msgpack | array of maps: `area`, `cx`, `cy`, `min_x`, `min_y`, `max_x`, `max_y`, `contour_points`, `contour` (`[{x,y},...]`) |
 
-Schema version: `xi::blob::kSchemaVersion` (currently **1**). Bump it on an
-incompatible input change; a script compiled against a different version is
-rejected with a precise error naming both versions.
+A per-frame parameter rides **in the pack**; the instance def (`set_def` /
+`instances/<name>/instance.json` `config`: `threshold`, `min_area`, `max_area`,
+`invert`) is only the fallback used when the pack doesn't carry the key
+(`in.i64_or(key, def)`).
 
 ## Using it from a script
 
-Include the generated `blob_analysis_io.gen.h` and never touch a raw
-string key — a typo becomes a compile error, and the schema stamp lets the
-plugin report a header/plugin skew precisely:
+Build the input with `xi::ScriptPackBuilder`, call the instance through
+`xi::use(name).process(pack)`, and read the result pack. Use the key names from
+`blob_analysis_keys.gen.h` (the strings below match it):
 
 ```cpp
-#include <xi/xi_result.hpp>   // xi::ok / xi::ng / xi::result
-#include "blob_analysis_io.gen.h"
+#include <xi/xi.hpp>
+#include <xi/xi_use.hpp>
+#include <xi/xi_script_pack.hpp>
+#include <xi/xi_result.hpp>   // xi::ok / xi::ng
 
 XI_INSPECT_ENTRY(t, frame) {
-    xi::Image gray = /* ... a single-channel image ... */;
+    // ... a single-channel u8 image: w, h, pixels ...
+    xi::ScriptPackBuilder b;
+    b.add_image_blob("gray", w, h, 1, "u8", pixels, (int64_t)w * h);
+    b.add_i64("threshold", 90);    // per-pack: wins over the instance def
+    b.add_i64("min_area", 25);
 
-    // Build the input with typed setters (stamps the schema version).
-    xi::Record in = xi::blob::Input()
-        .gray(gray)
-        .threshold(90)
-        .min_area(25);
+    xi::ScriptPack out = xi::use("det0").process(b.seal());
 
-    // Run the "det0" instance and read the output with the typed extractor.
-    xi::blob::Output out{ xi::use("det0").process(in) };
-
-    // Fail-loud: a missing/mis-typed required input (or a schema skew) comes
-    // back as a structured NA the script maps to a verdict — never a silent 0.
-    // (Only the script knows whether det0 is on the critical path.)
-    if (!out.ok()) {
-        xi::result(0, out.na_reason());   // code 0 = NA, with the fault reason
+    // Fail-loud: a missing/mis-typed `gray` comes back as a NORMAL sealed pack
+    // carrying $fault — check it before reading results, never a silent 0.
+    if (!out.valid() || out.is_fault()) {
+        xi::ng(1, std::string(out.fault_reason().value_or("no result")).c_str());
         return;
     }
-
-    int total = 0;
-    for (int i = 0; i < out.blob_count(); ++i)
-        total += out.blob(i).area();
-    xi::ok(1, "blobs=" + std::to_string(out.blob_count()));   // surface a verdict
+    const long long n = out.get_i64("blob_count").value_or(0);
+    // out.get_mp("blobs") is the nested per-blob array — walk it with
+    // xi::mp::Reader (see example/inspect.cpp for the ~30-line walk).
+    xi::ok(1, ("blobs=" + std::to_string(n)).c_str());
 }
 ```
 
 ## Failure shape
 
-A required input that is missing/mis-typed, or a schema skew, returns a
-structured failure Record (see `xi::contract`):
+A contract failure is a normal sealed pack (`PackOut::fault`) carrying:
 
-```json
-{ "$na": "missing required input 'gray' (expected image)",
-  "$fault": { "code": "missing_input", "key": "gray", "expected_type": "image" } }
-```
+| key | value |
+|-----|-------|
+| `$fault`        | reason code |
+| `$fault_key`    | offending key (`gray` / `binary`) |
+| `$fault_detail` | human-readable detail |
 
-`code` is one of `missing_input`, `wrong_type`, `schema_mismatch`. Unknown extra
-input keys are ignored (schemaless tolerance) and warned once.
+Codes the door emits: `missing_input` (no `xi/image` `gray`), `wrong_type`
+(`gray` not single-channel `u8`), `no_blob_plane` (host lacks the `xi.pack@4`
+blob plane, so `binary` cannot be minted). Unknown extra input keys are ignored.
+
+## Exchange commands
+
+| command | payload | effect |
+|---------|---------|--------|
+| `set_threshold` / `set_min_area` / `set_max_area` | `value` (number) | set the def fallback |
+| `set_invert` | `value` (bool) | set the def fallback |
+| anything else | — | returns the current def |
+
+Every command replies with the current def JSON; a `set_*` with a missing or
+mis-typed `value` returns a `missing_input` / `wrong_type` fault JSON.
 
 ## Tests
 
-`tests/test_blob_analysis.cpp` drives the built DLL through the host ImagePool
-and asserts: missing `gray` → structured `missing_input`; a future `_schema` →
-`schema_mismatch` naming both versions; and the builder/extractor happy path.
-Run via `ctest -C Release -R blob_analysis_test` from `toolbox/build`.
+There is no plugin-local test exe any more (the Record-era
+`test_blob_analysis.cpp` was deleted at v12). The pack door is covered by
+`toolbox/tests/pack_pilot_test.cpp` and `toolbox/tests/use_pack_door_test.cpp`
+(`ctest -C Release -R "pack_pilot_test|use_pack_door_test"` from the toolbox
+build dir), and end to end by `example/` (`python tools/run_qa.py
+example_blob_analysis`), `qa/qa_pack_pilot/`, `qa/qa_use_pack_door/` and
+`qa/qa_pack_param_modulation/`.

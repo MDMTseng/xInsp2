@@ -13,10 +13,12 @@ uses, with pointers into the deeper reference for each piece.
 > backend via `cmd:toolchain_health` — the backend core no longer touches
 > `.vscode`). With the
 > Microsoft C/C++ extension installed, `<xi/...>` and OpenCV headers resolve,
-> `VAR`/`EMIT`/`XI_SCRIPT_EXPORT` are known (the script support header is
+> `XI_INSPECT_ENTRY`/`XI_SCRIPT_EXPORT` are known (the script support header is
 > force-included), and go-to-definition works with no false errors. The file is
+> written by the extension, not the backend: the backend core no longer touches
+> `.vscode` (`backend/src/service_main.cpp:172`). The file is
 > auto-generated — to hand-tune it, delete its `"_generated_by": "xinsp2"` stamp
-> and the backend will stop overwriting it. See
+> and it will stop being overwritten. See
 > [`protocol.md`](../reference/ws-protocol.md) → `open_project`.
 
 ---
@@ -170,7 +172,7 @@ legacy form; the `XI_INSPECT_ENTRY(t, frame) { … }` form is a drop-in swap whe
 [user edits]→[host compiles via cl.exe]→[load DLL]
               │                                 │
               │                  on cmd:run     ▼
-              │              ┌── xi_inspect_entry(frame) ──┐
+              │              ┌─ XI_INSPECT_ENTRY(t, frame) ┐
               │              │  │                          │
               │              │  ├ xi::use(...)             │
               │              │  │   .process(...)          │
@@ -310,8 +312,11 @@ XI_INSPECT_ENTRY(t, frame) {
   pack (it is immutable), and `$seq` is the ordering identity `expose` reads.
   Multiple channels per run is fine — build another pack with a different
   `"$channel"` and `push()` again.
-- Attaching the **same image buffer** under two keys is cheap: the preview
-  encoder (the `xi.jpeg.encode` capability) compresses it once (dedup).
+- Image entries are previewed for the live wire through the `xi.jpeg.encode`
+  capability (an `imgcodec` instance; without a provider `expose` reports
+  itself degraded and falls back to raw pixels). Whether a buffer attached under
+  two keys is encoded only once depends on the encode/egress path in use — do
+  not rely on it (*unverified for the v3 capability path*).
 
 > **`expose` is an ordered output sink.** Its `plugin.json` declares
 > `"sink": true`, so under parallel dispatch (`parallelism.dispatch_threads > 1`)
@@ -493,8 +498,8 @@ You write the parallel loop through them, not a hand-rolled pragma:
 { "openmp_max_threads": 4 }
 ```
 ```cpp
-auto snap = xi::trigger_snapshot();          // on the inspect thread
-xi::parallel_for(h, [&, snap](int y) {       // honours the cap automatically
+auto f = t.pack();                           // on the inspect thread
+xi::parallel_for(h, [&, f](int y) {          // honours the cap automatically
     /* per-row work */
 });
 ```
@@ -920,8 +925,8 @@ quarantined instance.
 **out**, reading the reply) is `xi::use("name").process(pack)` — the request-reply
 path shown under [`xi::use`](#xiuse--calling-plugins). A fault input
 short-circuits host-side: the plugin never runs and you get back a fault pack
-with this instance appended to `$prov`. Runnable end to end in
-`examples/pack_pilot/` (and the `qa/qa_pack_pilot/` regression).
+with this instance appended to `$prov`. Runnable end to end in the
+`qa/qa_pack_pilot/` regression.
 
 ## Parallel dispatch (`parallelism.dispatch_threads`)
 
@@ -943,9 +948,9 @@ is serial. Add to `project.json`:
 
 …to fan out across **N concurrent inspect calls**. A burst of 4 frames
 arriving in the same 10 ms window now lands on 4 worker threads that
-all run `xi_inspect_entry` simultaneously. See `examples/burst_dispatch/`
-for a baseline measurement; with `sleep_ms=50` per inspect and
-`fps=100`, N=1 yields ~16 events/sec, N=4 yields ~58.
+all run `xi_inspect_entry` simultaneously. `qa/multi_source_surge/` sweeps
+`dispatch_threads` 1 vs N under bursty multi-source load, and
+`qa/qa_group_parallelism/` checks the per-group `max_parallel` cap.
 
 `queue_depth` (default 100) bounds how many trigger events buffer
 when workers are busy. `overflow` picks the policy when the queue
@@ -956,10 +961,16 @@ fills:
   are useless.
 - **`drop_newest`**: refuse new, preserve FIFO. Right when downstream
   ordering matters (archival, ML training capture).
+- **`block`** (opt-in): the producer parks until a slot frees (interruptible —
+  a stop/teardown wakes it to drop, so it cannot hang teardown). Only for a
+  back-pressure-tolerant source (a dedicated timer/emit thread, a file/disk
+  batch) — never a real-time camera callback thread or a self-feeding worker
+  lane. `queue_depth: 0` (rendezvous / synchronous hand-off) is valid **only**
+  with `block`.
 
-`drop_oldest` and `drop_newest` are the only accepted values. (`block` —
-back-pressuring the source — was removed because it could deadlock a source that
-can't drain; any other value warns to stderr and falls back to `drop_oldest`.)
+Any other value warns to stderr and falls back to `drop_oldest`
+(`backend/include/xi/xi_pm_project.hpp:481-498`). `queue_depth` is clamped to
+0–10000 and `dispatch_threads` to ≤ 32.
 
 `max_inflight` (default 64) bounds the **trigger-driven one-shot** path — the
 non-continuous dispatch a source drives before `cmd:start`, where each emit
@@ -985,7 +996,7 @@ unlimited); capped at 10000.
   matches trigger order and `run_id` is monotonic on the wire. Compute still
   runs fully parallel; only emission is gated (a small latency cost). Use it
   when a downstream consumer assumes in-order results. See
-  `examples/qa_result_order/`.
+  `qa/qa_pack_order/` (arrival vs completion under `dispatch_threads=4`).
 
 Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
 
@@ -994,7 +1005,10 @@ Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
   "queue_depth_cap": 100,
   "queue_depth_high_watermark": 27,
   "overflow": "drop_oldest", "dispatch_threads": 4,
-  "dropped_oldest": 88, "dropped_newest": 0 }
+  "dropped": 88,
+  "dropped_lifetime": 88, "queue_depth_high_watermark_lifetime": 27,
+  # … plus last_emit_age_ms, per-source "sources", per-group "groups"
+}
 ```
 
 - `queue_depth_now` — current size.
@@ -1003,8 +1017,10 @@ Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
   `cmd:start`. Counters reset on each `cmd:start`. **This is the
   real tuning signal**: if peak << cap you have headroom; if peak
   == cap you're saturating.
-- `dropped_oldest` / `dropped_newest` — overflow counters since
-  last `cmd:start`.
+- `dropped` — overflow drops (summed across lanes) since the last
+  `cmd:start`; `dropped_lifetime` / `queue_depth_high_watermark_lifetime` are the
+  process-uptime cumulatives that do **not** reset
+  (`backend/src/service_cmd_observability.cpp:329-346`).
 
 > **Don't subtract a pre-`cmd:start` snapshot from a post-`cmd:stop`
 > one.** The counters and the high-watermark zero on every `cmd:start`,
@@ -1020,7 +1036,7 @@ saturated low-priority group can't steal the critical group's threads or CPU.
 [`../internals/dispatch.md`](../internals/dispatch.md).
 
 If `queue_depth_high_watermark` stays pinned at the cap and
-`dropped_oldest` keeps growing, your source is producing faster than
+`dropped` keeps growing, your source is producing faster than
 your pipeline can keep up — bump `dispatch_threads`, optimise the
 plugin, or accept the drops.
 
@@ -1094,8 +1110,7 @@ When in doubt, leave `dispatch_threads` at 1.
 When a script grows — e.g. one block of logic per lane — split it into multiple
 **headers** and `#include` them into `inspect.cpp`. Everything works in those
 headers exactly as inline: `xi::use()`, `xi::status()`, `xi::kv()`, the pack
-reads/builders. See
-[`examples/multi_file_script`](../../examples/multi_file_script).
+reads/builders.
 
 **Naming convention:** the script-side files share the script's stem — the
 primary `inspect.cpp` plus `inspect_*.hpp` siblings in the same folder. The
@@ -1164,8 +1179,7 @@ Then `#include <foo.h>` and call into it. At runtime the dependency DLL
 (`foo.dll`) must be found: the backend puts the **project folder** on the DLL
 search path, so dropping `foo.dll` in the project folder works (it's also fine
 next to `xinsp-backend.exe`). Relative `include_dirs`/`link_libs` resolve against
-the project folder. Worked end-to-end example:
-[`examples/script_external_dll`](../../examples/script_external_dll).
+the project folder.
 
 > Why the project folder and not next to the script: the compiled script DLL
 > lives in a temp build dir, loaded with `LOAD_LIBRARY_SEARCH_USER_DIRS` so only
@@ -1179,8 +1193,11 @@ the full path and sidesteps search rules entirely.
 
 ## Common pitfalls
 
-- **Forgetting `XI_SCRIPT_EXPORT`** on `xi_inspect_entry`. The host's
-  loader will report "missing entry point" and refuse to load.
+- **No exported entry.** `XI_INSPECT_ENTRY(t, frame)` exports the entry for
+  you; a hand-written legacy `xi_inspect_entry` without `XI_SCRIPT_EXPORT` is not
+  exported, and the loader refuses the DLL with "script missing
+  xi_inspect_entry / xi_inspect_entry_tv export"
+  (`backend/include/xi/xi_script_loader.hpp:166`).
 - **Holding raw pointers across reloads**. The DLL's static memory is
   gone after a script reload (`compile_and_load`) or project close.
   Use `xi::kv()` for persistence.
@@ -1189,7 +1206,7 @@ the full path and sidesteps search rules entirely.
   unbounded recursion or write-past-buffer-end. The script runs
   in-process; on a hard crash the backend auto-respawns and writes a
   crash report + minidump (see [`debug.md`](./debug.md)).
-- **`xi::Param<T>` declared inside `xi_inspect_entry`** — won't be
+- **`xi::Param<T>` declared inside the entry body** — won't be
   registered. They must be at file scope.
 
 ---
@@ -1201,8 +1218,10 @@ the full path and sidesteps search rules entirely.
 - [`docs/reference/ws-protocol.md`](../reference/ws-protocol.md) — the WS commands a UI client
   sends to drive a script (`run` / `set_param` / `compile_and_load` /
   …).
-- [`qa/`](../../qa/) — working scripts:
-  `defect_detection.cpp`, `use_demo.cpp`, `user_with_instance.cpp`.
+- [`qa/`](../../qa/) — working v12 scripts, e.g. `qa/qa_pack_pilot/`
+  (use-funnel chain), `qa/qa_use_pack_door/` (build → chain → push),
+  `qa/qa_pack_walk/` (generic walk + `typed<Schema>()`), `qa/qa_kv_reload/`
+  (`xi::kv` + migration).
 
 ---
 

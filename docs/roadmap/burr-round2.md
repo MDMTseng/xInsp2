@@ -58,8 +58,11 @@
 ## Deferred — with reasons
 
 - **Report-envelope headers** (`xi_mp_build.hpp`/`xi_pack_report.hpp`,
-  762 LOC, 0 consumers) — NOT dead code: a deliberate, recent SDK convention
-  awaiting adoption. Keep/delete is CT's call, not an audit cleanup.
+  762 LOC, 0 consumers at the time) — NOT dead code: a deliberate, recent SDK
+  convention awaiting adoption. Keep/delete is CT's call, not an audit cleanup.
+  *Correction (2026-12-12):* only `xi_pack_report.hpp` is still consumer-free.
+  Since `1133db2` `xi_mp_build.hpp` is included by `xi_image_blob.hpp` →
+  `xi_abi.hpp` (the blob read path), so it stays regardless.
 - **K2 `$prov` lazy materialization** — touches the wire-shape contract;
   needs its own compatibility decision.
 - **B2 lane/group epoch cache** — interacts with the lane-ABA discipline;

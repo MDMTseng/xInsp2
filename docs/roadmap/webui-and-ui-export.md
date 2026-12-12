@@ -1,6 +1,16 @@
 # WebUI component library + section-based UI export — design sketch
 
-> **Status: design only, not implemented.** Converged in the 2026-06-24 session.
+> **Status: largely SHIPPED** (verified at `cad2572`, 2026-12). Tasks #71–#80 all landed
+> 2026-06-25: the `xi-*` component library + WS-client shim (`ea997ee`), bindable widgets
+> (`2fa177e`), auto-webui from a control descriptor (`d9660f6`,
+> `ui-components/src/auto-panel.mjs`), `xi-trace` (`c7e009c`), teach tools (`1940007`),
+> HMI adoption (`ee5d581`) and export mode B (`160ead9`,
+> `ui-components/export/create-webapp.mjs`). Since then **export mode A** (status-monitor
+> bundle, `43f0631`) was **deleted** with the vars/preview strip (`738830d`), and the
+> widgets moved into the pluginlets that own them (doc 37; `toolbox/pluginlets/controls`,
+> `toolbox/pluginlets/live-view`). Current usage guide:
+> [`../guides/plugin-ui.md`](../guides/plugin-ui.md). The text below is the original
+> design. Converged in the 2026-06-24 session.
 > Captures the decision for (a) how a plugin gets a usable webui with little/no
 > work, and (b) how a finished xInsp2 project exports its UI — for two distinct
 > delivery shapes. Supersedes / absorbs

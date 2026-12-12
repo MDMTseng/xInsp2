@@ -1,8 +1,28 @@
 # Known issues / open bug list
 
 > **Status:** experimental — a living open-bug list, not shipped behavior.
-> **Last verified against:** 2026-06 hardening campaign (fixed items merged in
-> `17384e4`). Items below are what's **still open**; re-verify before relying on any.
+> **Last verified against:** `cad2572` (master, 2026-07-31), re-verified 2026-12.
+> Every item below was re-checked against the code at that commit; file refs are
+> current as of it. Fixed items keep a one-line pointer to the fixing commit.
+
+## Open at `cad2572` — summary
+
+| Item | Verdict | Where |
+|---|---|---|
+| GraphCapture recorder orphaned (`graph_snapshot` always empty) | **open** — decision pending | `xi_graph_capture.hpp`; no `GraphCapture::record()` call site; `ws_graph_capture.test.mjs:110` skipped |
+| Shared input image still reachable as a mutable pointer | **open (narrowed)** | `xi_abi.h` `image_data`; `xi_image.hpp:176` `data()` |
+| Non-finite numbers on the JSON control plane | **unverified** (data plane resolved) | def / exchange / WS text JSON |
+| Frame hint `int` wraps at 2^31 | **open** | `xi_script.hpp` entry signatures; `xi_crash_dump.hpp:87` |
+| New-project template emits the legacy v1 script entry | **open** (new) | `xi_pm_project.hpp:58-60` |
+| `extension.ts` `activate()` god-function | **open** | `vscode-extension/src/extension.ts:291-2639` |
+| ws-test `Client` boilerplate duplication | **open** (14 files) | `vscode-extension/test/*.test.mjs` |
+| OpenCV required at configure time, hard-coded fallback paths | **open (narrowed)** | `backend/CMakeLists.txt:186-199`, `sdk/cmake/xinsp2_plugin.cmake:44-66` |
+| create_project quiesce gap | **fixed** `49fc578` | `service_cmd_project_lc.cpp:300` |
+| open_project third evict site | **fixed** `49fc578` | `xi_pm_project.hpp` (`unload_module_locked_`) |
+| ws_fallback_gate skipped | **moot** — gate + test deleted at THE CUT (`ca30c58`) | `xi_cabi_adapter.hpp:46-52` |
+| God-files `service_main.cpp handle_command()` / `xi_plugin_manager.hpp` | **fixed** `5de1f10` / `245c11e` | — |
+| Zombie `shm_*` ABI fields | **fixed** ABI v11 (`c62a141`) | — |
+| Record-era items (per-field NA via `xi::Number`, sub-Record image drop, `frozen_` COW race) | **moot** — Record deleted at THE CUT | — |
 
 > **[2026-07-11] Core-simplification retirements.** Three structural changes
 > closed several red-team finding *families* wholesale (the detailed analyses
@@ -21,12 +41,15 @@
 > - **RETIRED by `cba51fe` (TypedPack deleted):** every TypedPack-only finding
 >   /perf item (one in-process container remains: `Pack`/`PackBuilder`).
 >
-> **Still open after the sweep** (surfaced by the QuiesceToken conversion,
-> `1b88412`): (a) **create_project quiesce gap** — `cmd_create_project_` →
-> `PluginManager::create_project` clears `project_.instances` (destroys live
-> adapters) with no quiesce guard; (b) **open_project third evict site** — the
-> `unload_live_module_()` consolidation / bare-`FreeLibrary` ban is deferred,
-> leaving one more evict-before-unload site to converge in `open_project`.
+> The two items this note used to list as **still open after the sweep**
+> (surfaced by the QuiesceToken conversion, `1b88412`) are both **FIXED in
+> `49fc578`** (2026-07-11, burr round 2 W1): (a) **create_project quiesce gap** —
+> `cmd_create_project_` now holds `quiesce_dispatch_for_lifecycle_op_("create_project")`
+> with `skip_resume()` (`backend/src/service_cmd_project_lc.cpp:300`) and
+> `PluginManager::create_project` takes a `QuiesceToken`; (b) **open_project third
+> evict site** — the previous-project unload loop in `PluginManager::open_project`
+> goes through the one evict-then-free primitive `unload_module_locked_`
+> (`backend/include/xi/xi_pm_project.hpp`).
 
 Snapshot after the 2026-06 hardening campaign (two structural-review passes; the
 fixed items merged to master in `17384e4`). This lists what's **still open**, ranked
@@ -41,7 +64,8 @@ load-bearing contract that lives only in a comment/convention.
 - ~~**F4 — lane group config is a copy, not a live view**~~ **(FIXED 2026-06-27 —
   made self-consistent.)** `lane_for_` used to mix the lane's *copied* `cfg.name`
   with a *live* read of `project_.default_group`. It now reads
-  `g_default_group_snapshot`, captured under `g_lanes_mu` in `spawn_group_pool_`
+  `g_default_group_snapshot` (now `g_eng.default_group_snapshot`,
+  `backend/src/service_dispatch.cpp:150`), captured under the lanes mutex in `spawn_group_pool_`
   alongside the lane set — so routing can never reference a group name absent from
   `g_lanes`. Still unreachable today (groups are load-only; `open_project` quiesces +
   respawns), but the routing is now consistent *by construction* rather than relying
@@ -101,105 +125,180 @@ load-bearing contract that lives only in a comment/convention.
 ## Design — DO-LATER (real impact, needs design / has a cost)
 
 - **Input image is a writable shared pool buffer, read-only only by convention**
-  (theme B, pixel level). After dedup, multiple consumers alias the *same* handle and
-  `image_data()` hands back a writable pointer with no COW — a plugin doing an
-  in-place op on its input (e.g. `cvtColor(in,in,…)`) silently corrupts the frame for
-  every other consumer. Full per-frame COW violates speed-first; the
-  low-cost path is a const-input ABI (`image_data` returns const for inputs, output
-  forced through `image_create`) — needs an ABI bump + migrating any in-place plugin.
+  (theme B, pixel level) — **still open, narrowed.** After dedup, multiple consumers
+  alias the *same* handle; a plugin doing an in-place op on its input (e.g.
+  `cvtColor(in,in,…)`) silently corrupts the frame for every other consumer. Since
+  `02c09ed` (2026-07-02) there is an opt-in typed discipline: the
+  `xi.imaging_rw@1` interface (`image_read` → `const uint8_t*`; `image_write` →
+  NULL for a shared handle, `backend/include/xi/xi_abi.h`) and the C++
+  `xi::Image::read()` / `write()` accessors (`backend/include/xi/xi_image.hpp:158-167`).
+  But the legacy always-mutable paths remain — `xi_imaging_v1::image_data` /
+  `xi_host_api::image_data` and `xi::Image::data()` (`xi_image.hpp:176`) — so
+  nothing *forces* the discipline. Closing it = retire the mutable accessors (ABI
+  bump + migrate any in-place plugin); full per-frame COW stays rejected
+  (speed-first).
 - ~~**canon-dedup mapping rebuilt independently on backend + each client**~~
   **(MOOT).** This concerned the `vars` frame +
   binary preview dedup path, which has been removed from core (script data-out moved
   to the shipped `expose` plugin). Left here for history; revisit only if the `expose`
   plugin reintroduces backend-side per-image dedup.
-- **Non-finite sentinel / json-escape replicated per producer-consumer** (theme A).
-  C++ is mostly centralized, but each plugin's `io.hpp` + the JS side re-implement it;
-  a new producer that forgets the sentinel emits a bare `NaN` token and the whole
-  frame is dropped. Cheap guard: a debug-build assert in the yyjson write path that
-  fires on a bare `NaN`/`Inf` token; longer-term a single shared helper.
+- **Non-finite sentinel / json-escape replicated per producer-consumer** (theme A) —
+  **data plane resolved; JSON control plane unverified.** The original concern was
+  the Record/JSON data plane (per-plugin `io.hpp` + JS re-implementations; a bare
+  `NaN` token dropped the whole frame). That plane is gone: packs are canonical
+  msgpack, where every float is float64 and NaN is normalized to one quiet-NaN
+  pattern (`backend/include/xi/xi_mp.hpp:106-112`; JS mirror
+  `ui-components/src/canonical-mp.mjs`), and no per-plugin `io.hpp` exists in
+  `toolbox/` or `sdk/`. What was **not** re-verified: whether a non-finite value in
+  a JSON *control-plane* payload (plugin `get_def` / `exchange` replies, WS text
+  events) is still emitted as a bare token. Cheap guard if it is: a debug-build
+  assert in the yyjson write path.
 - **GraphCapture recorder orphaned at THE CUT (v12) — `graph_snapshot` always
-  empty** (theme D). The `graph_capture`/`graph_snapshot` command surface, the
-  `xi::GraphCapture` singleton, and its edge-reconstruction algorithm
-  (`xi_graph_capture.hpp`) are all intact and wired to the dispatch table, but
-  `GraphCapture::record()` has **no call site**: it used to be invoked on the
-  Record `use()->process()` path, which was deleted at v12 (pack-door only). The
-  funnel is now `use_pack_process_cb` (`service_sinks.cpp`). Re-wiring is NOT a
-  simple call-site add — edge reconstruction keys on **image-handle identity**
-  (A's output handle later reused as B's input → A→B), but `ScriptPackBuilder::add_image`
-  is copy-only (no zero-copy pool-handle adoption), so a script-side re-add mints a
-  fresh handle and the lineage is lost. So even a wired recorder would populate
-  `ran` but produce **zero edges** for any script-chained pipeline. Making it real
-  needs zero-copy pack-handle adoption — a data-plane feature, deliberately not
-  built here. Kept (not removed) because the surface + algorithm are the intended
-  re-enable point once pack adoption lands. Test `ws_graph_capture.test.mjs` is
-  cleanly `skip`ped with this reason. **DECISION FLAGGED for coordinator:** re-hook
-  the recorder + add zero-copy pack adoption, or formally retire graph-capture.
+  empty** (theme D) — **still open, decision pending.** Re-verified at `cad2572`:
+  the `graph_capture`/`graph_snapshot` commands (`backend/src/service_cmd_observability.cpp:133,141`),
+  the `xi::GraphCapture` singleton and its edge-reconstruction algorithm
+  (`backend/include/xi/xi_graph_capture.hpp`) are intact, but
+  `GraphCapture::record()` has **no call site** anywhere in `backend/`: it used to be
+  invoked on the Record `use()->process()` path, which was deleted at v12
+  (pack-door only). The funnel is now `use_pack_process_cb`
+  (`backend/src/service_sinks.cpp`). Re-wiring is NOT a simple call-site add — edge
+  reconstruction keys on **image-handle identity** (A's output handle later reused
+  as B's input → A→B), but `ScriptPackBuilder::add_image` is copy-only
+  (`backend/include/xi/xi_script_pack.hpp:181-190`; no zero-copy pool-handle
+  adoption), so a script-side re-add mints a fresh handle and the lineage is lost.
+  Even a wired recorder would populate `ran` but produce **zero edges** for any
+  script-chained pipeline. Making it real needs zero-copy pack-handle adoption — a
+  data-plane feature. Test `vscode-extension/test/ws_graph_capture.test.mjs:110` is
+  cleanly `skip`ped with this reason. (The extension's VAR-chip half of the graph
+  view was deleted in `cad2572`; the instance-node half remains.) **DECISION
+  PENDING:** re-hook the recorder + add zero-copy pack adoption, or formally retire
+  graph-capture.
 
 ## Minor / residual
 
 - ~~**F7** — `TriggerEvent` drop-paths release by hand~~ **(FIXED 2026-06-27).**
   `enqueue_to_lane_` — the multi-exit move-or-release path — now uses a
-  `TriggerEventReleaser` RAII guard (release-by-default, `dismiss()` on hand-off to a
-  queue). Forgetting is now leak-free instead of leak-prone, and a move leaves `ev`
-  empty so a missed dismiss can't double-free. The teardown drain and the
-  `!launched` detached-run path are straight-line single releases (no early-exit
-  risk), left as-is. Drop paths exercised by `ws_drop_lifetime`.
+  `TriggerEventReleaser` RAII guard (`backend/src/service_dispatch.cpp:200`;
+  release-by-default, `dismiss()` on hand-off to a queue). Drop paths exercised by
+  `ws_drop_lifetime`.
 - ~~**F8** — `spawn_group_pool_` doesn't assert "already stopped"~~ **(FIXED
-  2026-06-27).** It now `assert`s `g_lanes.empty()` at entry (callers must
-  `stop_dispatch_pool_` first) + leaves a stderr BUG breadcrumb in release builds
-  (where `assert` is compiled out) before clearing — so a future caller that skips
-  the stop can't silently double-spawn two worker sets on one source.
-- **ws_fallback_gate.test.mjs** is skipped (no no-export fixture) → the yyjson-layout
-  gate is unguarded by CI.
-- **`xi_inspect_entry(int frame)` hint wraps at 2^31 frames** (~248 days @ 100 fps,
-  ~25 days @ 1 kfps). Diagnostic only — the wire `run_id` is int64 and correct, and
-  the crash breadcrumb `last_run_id` is now int64 too (fixed). Widening the *frame
-  hint* to int64 is deferred because it's the user-facing script entry signature
-  (every script + every doc example + the new-project template write
-  `void xi_inspect_entry(int frame)`); not worth a script-ABI churn for a hint that
-  only goes negative after months of 24/7 uptime. Do it with the next script-ABI bump.
+  2026-06-27).** It now asserts `g_eng.lanes.empty()` at entry
+  (`backend/src/service_dispatch.cpp:356`) + leaves a stderr BUG breadcrumb in
+  release builds before clearing.
+- ~~**ws_fallback_gate.test.mjs is skipped → the yyjson-layout gate is unguarded by
+  CI**~~ **(MOOT at THE CUT).** The gate itself no longer exists: the
+  `xi_yyjson_abi` export was deleted at v12 (`backend/include/xi/xi_abi.hpp:959`),
+  `json_fallback` is parsed but vestigial (`backend/include/xi/xi_cabi_adapter.hpp:46-52,105`),
+  and the test file was deleted in `ca30c58` (2026-07-04). Nothing left to guard.
+- **Frame hint `int` wraps at 2^31 frames** (~248 days @ 100 fps, ~25 days @ 1 kfps)
+  — **still open.** Both script-entry ABIs still take `int frame`: v2
+  `xi_inspect_entry_tv(const xi_trigger_view*, int frame)` (authored via
+  `XI_INSPECT_ENTRY(t, frame)`, `backend/include/xi/xi_use.hpp:1052`) and legacy v1
+  `xi_inspect_entry(int frame)` (`backend/include/xi/xi_script.hpp`); the crash
+  breadcrumb `last_frame` is `int` too (`backend/include/xi/xi_crash_dump.hpp:87`).
+  Diagnostic only — the wire `run_id` and the breadcrumb `last_run_id` are int64 and
+  correct. Widen with the next script-entry ABI change (a new symbol, since the
+  entry is versioned by symbol presence).
+- **New-project template writes the legacy v1 script entry** (new, 2026-12) —
+  **open.** `PluginManager::create_project` seeds `inspect.cpp` with
+  `XI_SCRIPT_EXPORT void xi_inspect_entry(int frame)`
+  (`backend/include/xi/xi_pm_project.hpp:58-60`), while the docs teach
+  `XI_INSPECT_ENTRY(t, frame)` as current and `tools/check_retired_terms.py` treats
+  `xi_inspect_entry(int` as a retired term on blessed doc surfaces. v1 still loads
+  (back-compat), so it works — but every new project starts on the demoted entry.
+  One-line template fix.
 
 ## Bounded-in-practice (audited 2026-06-27 tax-when-unused sweep — left as-is)
 
-- **`TriggerBus::source_last_emit_mono_us_` never evicts** (xi_trigger_bus.hpp). A map
-  keyed by emitter source name, stamped every emit; `evict_stale()` is a deliberate
-  no-op. It can't be TTL-evicted because its whole purpose is per-source staleness
-  reporting (`source_emit_ages_us` → "which camera stalled") — evicting a stale source
-  erases exactly the stall signal. Bounded in practice by the stable source set (a
-  fixed camera/emitter roster); only a plugin churning *distinct* source names per
-  frame would grow it, and plugins are trusted. Same posture as the g_status case.
-- **Per-run hot path audited clean**: graph_capture OFF = one relaxed atomic load;
-  result()/status() fire only when the script uses them; EmitTurn/watchdog gated;
-  crash breadcrumbs ~100-200ns and necessary. No tax-when-unused worth gating. (The
-  one latent idea — a fully headless run, zero clients connected, still did
-  per-run snapshot/emit work for nobody — is now moot: the `vars`/preview emit
-  path was removed from core entirely; script data-out is now the `expose` plugin,
-  which only encodes a channel when it has a subscriber.)
+- **`TriggerBus::source_last_emit_mono_us_` has no age-based eviction**
+  (`backend/include/xi/xi_trigger_bus.hpp:185,244-255`). A map keyed by emitter
+  source name, stamped every emit. It can't be TTL-evicted because its whole purpose
+  is per-source staleness reporting (`source_emit_ages_us` → "which camera
+  stalled"). Since `cd89e4f` (2026-06-30, bug-hunt #17) it is cleared by
+  `TriggerBus::reset()` at every project/script lifecycle boundary, and the no-op
+  `evict_stale()` was removed. Within one session it is bounded by the stable source
+  set; only a plugin churning *distinct* source names per frame would grow it, and
+  plugins are trusted.
+- **Per-run hot path audited clean**: graph_capture is not on the run path at all
+  (see the orphaned-recorder item); result()/status() fire only when the script uses
+  them; EmitTurn/watchdog gated; crash breadcrumbs ~100-200ns and necessary. No
+  tax-when-unused worth gating. (The headless-run snapshot/emit idea is moot: the
+  `vars`/preview emit path was removed from core; script data-out is the `expose`
+  plugin, which only encodes a channel when it has a subscriber.)
 
 ## Won't fix (under current policy)
 
-- `frozen_` non-atomic on the Record COW path — the refcount itself is correct
-  (copy `fetch_add` relaxed, release `fetch_sub` acq_rel); `frozen_` only races under
-  the unsupported "same Record instance touched by two threads" usage. Atomizing it
-  doesn't fix the real UB, only TSan noise. Revisit only if parallel doc-sharing
-  becomes a real path.
+- ~~`frozen_` non-atomic on the Record COW path~~ — **moot:** `xi::Record` and its
+  COW machinery were deleted at THE CUT (v12); no `frozen_` remains in
+  `backend/include` or `sdk/`.
 - ~~Per-connection subscription set (multi-client preview stomp)~~ — moot:
   deployment is single-client, and the core `subscribe`/preview path was removed
   from core; `expose` tracks its channel subscriptions plugin-side.
 - Verifying plugin self-declared `reentrant` / `XI_PLUGIN_STAGED` — plugins are
   trusted; this would be a hostile-plugin defense.
 
-## Pre-existing backlog (still open, predates the campaign)
+## Residual backlog (predates the 2026-06 campaign; re-verified at `cad2572`)
 
-- God-file refactors: `extension.ts activate()`, `service_main.cpp handle_command()`,
-  `xi_plugin_manager.hpp`.
-- Per-field NA does not propagate through `xi::Number::value()` scalar downgrade
-  (reads as 0) / `require()` on a nested `$na` — needs NA-lifting in `io.hpp`.
-- Nesting a sub-Record drops its images (`Record::set(key, subRec)` copies JSON, not
-  `images_`) — warns once today; proper fix needs namespacing.
-- ~19 ws-test files redefine their own `Client` boilerplate — migrate to
-  `helpers/client.mjs`.
-- Zombie `shm_*` ABI fields (5 fns, always null) pad the struct; removing them shifts
-  every later pointer — now guarded by the `xi_abi.h` `static_assert`, so removal
-  must bump `XI_ABI_VERSION`.
-- OpenCV discovery hardcodes `C:/opencv` paths (fresh external checkout fails).
+- **God-file refactors** — partly done. ~~`service_main.cpp handle_command()`~~
+  **fixed** `5de1f10` (2026-07-02: dispatch table; `handle_command` is now ~15
+  lines, `backend/src/service_main.cpp:350`). ~~`xi_plugin_manager.hpp`~~ **fixed**
+  `245c11e` (2026-07-02: split into `xi_pm_*.hpp`; the umbrella is 57 lines).
+  **Still open:** `vscode-extension/src/extension.ts` `activate()` spans lines
+  291-2639 (~2350 lines of a 3094-line file).
+- ~~Per-field NA does not propagate through `xi::Number::value()` / `require()` on a
+  nested `$na`~~ — **moot:** the Record typed-I/O layer was deleted at THE CUT; the
+  pack plane's poison marker is `$fault`, propagated by the host funnel
+  ([`../new_gen/15-pack-fault-semantics.md`](../new_gen/15-pack-fault-semantics.md)).
+- ~~Nesting a sub-Record drops its images~~ — **moot:** Record deleted at THE CUT.
+- **ws-test `Client` boilerplate** — **still open, smaller.** 14 files under
+  `vscode-extension/test/*.test.mjs` still define their own `class Client`; 18
+  already import `helpers/client.mjs`. Migrate the rest.
+- ~~Zombie `shm_*` ABI fields~~ — **fixed** at ABI v11 (`c62a141`, 2026-07-01; see
+  the version history at `backend/include/xi/xi_abi.h:164`).
+- **OpenCV is still required at configure time, with hard-coded fallback paths** —
+  **still open, narrowed.** The backend binaries no longer link OpenCV (only the
+  opt-in `xi_opencv` interface target does; doc 35), and an explicit `OpenCV_DIR`
+  (CMake var or env) is honored. But `backend/CMakeLists.txt:186-199` and
+  `sdk/cmake/xinsp2_plugin.cmake:44-66` still `find_package(OpenCV REQUIRED …)`
+  with only `C:/opencv/...` fallbacks, so a fresh external checkout without
+  `OpenCV_DIR` set fails to configure.
+
+## 2026-12 doc-sweep findings (code, unfixed)
+
+Found by the 2026-12 doc sweeps (docs were fixed; the code below was not). Each
+line re-verified at the pickup-2026-12 integration. Correctness first.
+
+**Correctness**
+
+- `hmi/demo/inspect.cpp:14-35` — still uses `VAR(...)` + the legacy `void xi_inspect_entry(int)`; `VAR` no longer exists, so the HMI demo script doesn't compile (the demo shows empty cards).
+- `backend/include/xi/xi_pm_project.hpp:57-61` — the new-project template writes the retired `void xi_inspect_entry(int frame)` instead of `XI_INSPECT_ENTRY(t, frame)` (also NEXT §4 item 1).
+- `toolbox/data_output/data_output.cpp:23-25` — `get_def` `snprintf`s `output_dir` into JSON unescaped (`C:\out` → invalid JSON); `:43-56` — `set_def`/`exchange` dispatch by substring `find` (any `"save"` token anywhere triggers `save`).
+- `toolbox/synced_stereo/synced_stereo.cpp:86` — `set_def` doesn't clamp `fps` (`set_fps` clamps 1..120 at `:57-58`), so `fps>1000` makes `1000/fps` = 0 ms at `:173` → busy loop; `set_fps` without `value` silently keeps the old fps (`:56`).
+- `toolbox/imgcodec/imgcodec.cpp:241-249` — a non-`u8` `xi/image` blob falls through to `missing_input` instead of `wrong_type`.
+- API gap — `xi::PackIn::Blob` (`backend/include/xi/xi_abi.hpp:431-436`) has no handle member, yet `PackOut::adopt_blob`'s comment (`:252-253`) says to adopt "the handle a PackIn::blob() view carries" → a plugin cannot forward an input blob zero-copy.
+- `sdk/templates/medium/src/plugin.cpp:75` — `COLOR_BGR2GRAY` on RGB-ordered pool pixels (should be `COLOR_RGB2GRAY`; convention in `reference/data-types.md`).
+- `toolbox/expose/plugin.json` manifest — `params: []` though expose takes `frame_wire_v3` / `preview_compress` / `preview_quality` (`src/expose.cpp:274-293`); `exchange` omits `control` / `viewport` / `clear` / `get_latest` (`:207-264`).
+
+**Dead tests & fixtures**
+
+- `qa/qa_edge/driver.py:148-152` — QE-O1 looks for the deleted `qa/fe_supervisor_healthy` and silently falls back to the qa_edge dir (no project); `:172-176`, `:244-249` — QE-O2 / QE-L1 assume that dir is an armed crasher project, which doesn't exist, so the respawn-backoff and crash-storm paths are never exercised (QE-O2 degenerates into a second QE-O1; QE-L1 measures an idle FE).
+- `qa/qa_watchdog/inspect.cpp:21`, `qa/qa_recover/inspect.cpp:22` — `push` to `"expose"` without declaring an expose instance (`project.json` `instances: []`) → no-op (returns false + a use-miss warning); the drivers' docstrings claim a non-nt SKIP that the code doesn't implement.
+- `vscode-extension/test/e2e/hover_contract.cjs:32` + `webui_screenshot.cjs` — open the deleted `qa/blob_tracker` → dead tests.
+- No `stale_plugin_v11` fixture (`backend/CMakeLists.txt:341-344` builds only v9/v10) → the v11→v12 refusal is untested beyond the version arithmetic.
+
+**Stale config**
+
+- `trigger_policy` block in 12 `qa/*/project.json` + 6 `toolbox/*/example/project.json` (host ignores it: `xi_pm_project.hpp:442-444`).
+- Legacy `void xi_inspect_entry(int)` in 29 `qa/` `.cpp` files (22 of them `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
+- Deprecated `instance.json` `"isolation"` key in 52 `instance.json` files across 30 qa/toolbox projects.
+- `@1` image adapter (`add_image` / `builder_add_image` / `adopt_image`) in 9 qa dirs + 7 toolbox examples, plus `toolbox/mock_camera/mock_camera.cpp:285` and `toolbox/ui_egress/ui_egress.cpp:408`.
+- 41 `qa/` test dirs have no `README.md` (list: `for d in qa/*/; do [ -f $d/README.md ] || echo $d; done`).
+
+**Stale comments**
+
+- `backend/include/xi/xi_pm_project.hpp:337` (parses `trigger_policy`), `backend/include/xi/xi.hpp:26` (`use("expose").process(rec)` — it's `push(pack)`), `backend/include/xi/xi_use.hpp:443` (`VAR`), `:639` (`emit_record'd`), `backend/include/xi/xi_metrics.hpp:101` ("staged, not on master").
+- `backend/src/service_cmd_dispatch.cpp:89` ("rsp before vars"), `backend/src/service_cmd_observability.cpp:306-316` (`dropped_oldest`/`dropped_newest` — the reply emits `dropped` / `dropped_lifetime`).
+- `backend/tests/golden_plugin.cpp:3` (says ABI 11; current is 12), `sdk/templates/medium/src/plugin.cpp:12-13` (`pool_image`/`adopt_image` — the body uses the blob path), `toolbox/mock_camera/mock_camera.cpp:7-9` (`mock_camera.dll`; manifest says `xi-mock_camera.dll`), `toolbox/CMakeLists.txt:175` (dead `examples/preview_sink_demo`).
+- Dead code: `toolbox/json_source/json_source.cpp:38,120` (`json_set_path` / `apply_patch`, no callers outside each other).
+- Record / `current_trigger` era: `toolbox/cache/src/cache.cpp:11`, `toolbox/record_replay/record_replay.cpp:25`, `toolbox/json_source/json_source.cpp:5,184`, `toolbox/lut_owner/example/plugins/lut_client/src/lut_client.cpp:52`.
+- `toolbox/ui_egress/ui_egress.cpp:208` — `notify_one` after a push never flushes early: the timer's `wait_for` predicate (`:223`) only checks `!run_`, so the wake just re-waits.

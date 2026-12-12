@@ -21,12 +21,16 @@ contract/
   validate.py                           the gate: validates BOTH ways (subset + fixtures)
   live_conformance.py                   the THIRD leg: validates the LIVE backend's bytes
   codegen/gen_types.py                  codegen probe (TS interface + Py TypedDict)
-  codegen/gen_contract.py               plugin-contract generator: decl -> _keys/_schema/_io.gen.h + TS/Py + docs
-  codegen/check_equiv.py                the codegen_equiv gate: generated == hand-written == decl (+ coverage ratchet)
-  codegen/equiv/                        the compiled drop-in proof (codegen_equiv_compile ctest)
+  codegen/gen_contract.py               plugin-contract generator: decl -> _keys.gen.h + TS/Py + _keys.md
+                                        (the _schema/_io.gen.h halves retired at v12)
+  codegen/check_equiv.py                the codegen_equiv gate: generated == decl (+ coverage ratchet)
   codegen/generated/                    committed generated artifacts + a tsc type-probe
   codegen/generated/plugins/            committed per-plugin generated headers/types/docs
   codegen/cpp-sketch/                   hand-sketch of the C++ yyjson-view target (not generated)
+  baseline/protocol-baseline.json       committed WS-protocol shape baseline (baseline_gate.py)
+  baseline_gate.py                      the protocol-version gate (contract_baseline ctest)
+  canonical-vectors.json                portable canonical-msgpack vectors (canonical_xcheck / canonical_xcheck_py)
+  canonical-profile-notes.md            design notes on the canonical pack profile
 ```
 
 ## The constrained subset (explicit)

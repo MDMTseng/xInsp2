@@ -13,8 +13,9 @@ tests. This page groups those directories into **four products**, then gives a
 per-package fact table.
 
 The one hard compatibility contract across everything is the **plugin ABI**
-(`xi_host_api`), currently **frozen at v11** (`xi_plugin_abi_version()` /
-`XI_ABI_VERSION`; see [`reference/c-abi.md`](./reference/c-abi.md) and
+(`xi_host_api`), currently **v12** (`XI_ABI_VERSION 12`, `xi_abi.h:164` — v12 is
+THE CUT: the Record process path was deleted and the plugin data plane is the
+`xi.pack@1` door only; read at load via `xi_plugin_abi_version()`; see [`reference/c-abi.md`](./reference/c-abi.md) and
 [`internals/adr-001-host-api-freeze.md`](./internals/adr-001-host-api-freeze.md)).
 Package SemVer numbers do **not** gate plugin loading — the ABI version does.
 
@@ -29,7 +30,7 @@ versions read from the manifests:
 | `xinsp-backend` (+ `xinsp-runner`, `xinsp-fe`) | 0.2.0 | `backend/CMakeLists.txt` (`XINSP2_VERSION`) |
 | VS Code extension | 0.2.0 | `vscode-extension/package.json` |
 | `ui-components` (`xi-components`) | 0.1.0 | `ui-components/package.json` |
-| Python client (`xinsp2`) | 0.2.0 | `tools/xinsp2_py/pyproject.toml` |
+| Python client (`xinsp2`) | 0.3.0 | `tools/xinsp2_py/pyproject.toml` |
 
 > Note: the `xinsp2/__init__.py` module carries no `__version__` constant
 > (unspecified there — the `pyproject.toml` manifest is authoritative).
@@ -53,7 +54,7 @@ are no external consumers yet (first-party only).
 
 | Package | Purpose / owner | Ships? | Version | Build | Test | Outputs | Compatibility boundary |
 |---|---|---|---|---|---|---|---|
-| `backend/` | The core: `xi::*` headers, WS server, sharded ImagePool, TriggerBus, SEH crash translation, JIT script/plugin compile. The polaris2 line added the **pack plane** (`xi_pack.hpp` container, `xi_pack_abi.hpp` host door, `xi_pack_contract.hpp` reserved `$`-keys/fault contract, `xi_mp.hpp` canonical msgpack codec, `xi_ingress.hpp` untrusted-bytes edge), the **capability plane** (`xi_cap_abi.hpp` + `xi_cap_guard.hpp`), and the script-side pack/state surface (`xi_script_pack.hpp`, `xi_kv.hpp`) — see [`internals/pack-plane.md`](./internals/pack-plane.md). Owns `xinsp-backend.exe` (interactive WS server) + `xinsp-runner.exe` (headless production runner). | Yes | 0.2.0 | `cmake -S backend -B backend/build -A x64 …; cmake --build backend/build --config Release` | `ctest --test-dir backend/build -C Release` | `xinsp-backend.exe`, `xinsp-runner.exe` (+ auto-copied OpenCV/turbojpeg/IPP DLLs) | **Publishes plugin ABI v11**; requires OpenCV 4.x at build+runtime |
+| `backend/` | The core: `xi::*` headers, WS server, sharded ImagePool, TriggerBus, SEH crash translation, JIT script/plugin compile. The polaris2 line added the **pack plane** (`xi_pack.hpp` container, `xi_pack_abi.hpp` host door, `xi_pack_contract.hpp` reserved `$`-keys/fault contract, `xi_mp.hpp` canonical msgpack codec, `xi_ingress.hpp` untrusted-bytes edge), the **capability plane** (`xi_cap_abi.hpp` + `xi_cap_guard.hpp`), and the script-side pack/state surface (`xi_script_pack.hpp`, `xi_kv.hpp`) — see [`internals/pack-plane.md`](./internals/pack-plane.md). Owns `xinsp-backend.exe` (interactive WS server) + `xinsp-runner.exe` (headless production runner). | Yes | 0.2.0 | `cmake -S backend -B backend/build -G "Ninja Multi-Config"; cmake --build backend/build --config Release` (vcvars64 env; see [`guides/build-and-run.md`](./guides/build-and-run.md#3-build-from-source)) | `ctest --test-dir backend/build -C Release` | `xinsp-backend.exe`, `xinsp-runner.exe` (+ auto-copied OpenCV/IPP DLLs; turbojpeg ships with the imgcodec plugin since v12) | **Publishes plugin ABI v12**; requires OpenCV 4.x at build+runtime |
 | `fe/` (built via `backend/`) | FE-supervisor header surface (`xi_fe_status`, crash history/report, respawn policy). Spawns + monitors the backend, respawns rate-limited. The FE no longer brokers PLC safe-state — driving the line safe on BE death is a comms plugin's sidecar (see [`internals/comms-sidecar.md`](./internals/comms-sidecar.md)). Header-only here; the `xinsp-fe.exe` target lives in `backend/CMakeLists.txt`. | Yes | 0.2.0 (shares `XINSP2_VERSION`) | Built as target `xinsp_fe` in the backend CMake build | Covered by backend `ctest` (FE status/crash-history unit tests) | `xinsp-fe.exe` (links neither `xi_core` nor OpenCV) | Reads BE heartbeat/status files; no ABI surface of its own |
 | `protocol/` | WS protocol **fixtures** (`fixtures/cmd_run.json`) used to pin the wire format, plus the binary goldens: `fixtures/binary/v3_*.bin` (the **XEX1-v3 pack goldens** — minimal / scalars / image / nested / bool) and `fixtures/canonical/*.bin` (canonical-msgpack vectors incl. `hostile_*` adversarial inputs for the ingress edge). Reference doc is [`reference/ws-protocol.md`](./reference/ws-protocol.md). | Ships as test/reference data (not a binary) | unspecified (no manifest) | n/a | Consumed by `test_protocol` (C++), `protocol.test.mjs` (TS), `test_mp_fixtures` / ingress tests (binary goldens) | JSON + binary fixtures | WS wire format (see ws-protocol.md) + the XEX1-v3 / canonical-msgpack byte formats |
 | `contract/` | The three-legged **wire-contract system**: `schemas/` (JSON Schema per WS message + `xex1-frame.schema.json`), `plugins/*.decl.json` + `codegen/` (`gen_contract.py` → per-plugin `_keys.gen.h` / `_io.gen.h` / `_schema.gen.h` / `.gen.ts` / `_gen.py`; `gen_types.py` for shared types; `check_equiv.py` cross-language equivalence), and the gates: `validate.py` + `baseline_gate.py` (static, run in the gate's `docs` stage) and `live_conformance.py` (live WS bytes vs schemas, the gate's `live` stage). | Test/reference + codegen tooling | unspecified (no manifest) | `python contract/codegen/gen_contract.py` (regenerates bindings) | `validate.py`, `baseline_gate.py`, `live_conformance.py` (via `tools/gate.py`) | Generated bindings under `codegen/generated/` | The WS wire format + per-plugin pack key contracts |
@@ -62,8 +63,8 @@ are no external consumers yet (first-party only).
 
 | Package | Purpose / owner | Ships? | Version | Build | Test | Outputs | Compatibility boundary |
 |---|---|---|---|---|---|---|---|
-| `vscode-extension/` | VS Code integration: Instances/Params TreeView, CodeLens, viewer webviews, plugin UI webviews, run commands (multicam / record / headless). Auto-spawns the backend. | Yes | 0.2.0 | `cd vscode-extension && npm install && npm run build` (esbuild) | `npm run test:protocol`, `npm run test:integration` (+ E2E drivers under `test/`, run via node) | `.vsix` (via `@vscode/vsce`) | Talks WS to a 0.2.0 backend; pinned to the known-compatible row |
-| `sdk/` | Plugin/project SDK: `scaffold.mjs`, `create_plugin.sh`, `cmake/` module, `templates/`, `host_mock/`, `testing/` helpers, worked `qa/`. Lets you author a plugin without touching the host. | Yes (dev tooling shipped in the tree/zip) | unspecified (no own manifest) | Per-plugin: `cmake -S <plugin> -B <plugin>/build -A x64; cmake --build … --config Release` | `xi_test.hpp` helpers in `testing/`; scaffold self-tests | Plugin DLLs (built against the SDK cmake module) | Plugins compile against **ABI v11** |
+| `vscode-extension/` | VS Code integration: Instances/Params TreeView, CodeLens, image viewer, pipeline graph, plugin browser, plugin UI webviews, compile/run/start/stop, rebuild plugins, health. Auto-spawns the backend. | Yes | 0.2.0 | `cd vscode-extension && npm install && npm run build` (esbuild) | `npm run test:protocol` / `test:outcome` / `test:compat` / `test:health`, `npm run test:integration` (`ws_basic` only; the other `test/*.test.mjs` suites run via `node --test`, E2E drivers via node) | `.vsix` (via `@vscode/vsce`) | Talks WS to a 0.2.0 backend; pinned to the known-compatible row |
+| `sdk/` | Plugin/project SDK: `scaffold.mjs` (+ `scaffold/`), `create_plugin.sh`, `cmake/` module, `templates/` (easy/medium/expert), `host_mock/` (`xi_run_plugin` CLI), `testing/` (plugin-UI test helpers), worked `examples/`. Lets you author a plugin without touching the host. | Yes (dev tooling shipped in the tree/zip) | unspecified (no own manifest) | Per-plugin: `cmake -S <plugin> -B <plugin>/build; cmake --build … --config Release` | `xi_test.hpp` (`backend/include/xi`); `gate.py`'s `sdk` stage scaffolds + compiles every template; `template_selfcheck` ctest | Plugin DLLs (built against the SDK cmake module) | Plugins compile against **ABI v12** |
 
 ### Integration
 
@@ -76,17 +77,17 @@ are no external consumers yet (first-party only).
 
 | Package | Purpose / owner | Ships? | Version | Build | Test | Outputs | Compatibility boundary |
 |---|---|---|---|---|---|---|---|
-| `hmi/` | Standalone browser SPA operator dashboard (v1.0 — RUN mode). The single WS client of an FE-supervised backend; subscribes to live `vars` + image preview and renders a `dashboard.json`-described card grid. No build step in v1 — plain ES modules; imports `xi-components` from `lib/`. | Yes | 1.0 (per its README title; no package manifest) | No build step (plain `.mjs`); serve via `serve.mjs` | unspecified (served + exercised manually / via ui-components suites) | Static SPA (`index.html` + `app.mjs`) | WS client of a 0.2.0 backend; consumes `xi-components` ESM |
+| `hmi/` | Standalone browser SPA operator dashboard (v1.0 — RUN mode). The single WS client of an FE-supervised backend; renders a `dashboard.json`-described card grid from `run_result` / `run_finished` / `status` events + `dispatch_stats` (the old `vars` + image-preview path was removed from the HMI — see `hmi/README.md`). No build step in v1 — plain ES modules; imports `xi-components` from `lib/`. | Yes | 1.0 (per its README title; no package manifest) | No build step (plain `.mjs`); serve via `serve.mjs` | unspecified (served + exercised manually / via ui-components suites) | Static SPA (`index.html` + `app.mjs`) | WS client of a 0.2.0 backend; consumes `xi-components` ESM |
 | `tools/` | Deployment + release tooling: `build_release.mjs` (release zip), `export_bundle.py` / AOT bundle, plus the Python client above. Also **`gate.py` — the one pre-merge gate**: 8 stages run in order (`docs` → `build` → `sdk` → `ctest` → `fixtures` → `live` → `qa` → `fuzz`), covering the doc-freeze + contract static gates, backend/plugin Release build, SDK template compiles, the full ctest suite, Python/protocol fixtures, live WS contract conformance, the `qa/qa_*` regression sweep, and the fuzz smoke. `python tools/gate.py` (stops at the first failing stage unless `--keep-going`). | Yes (dev/release tooling) | unspecified | `node tools/build_release.mjs`, `python tools/export_bundle.py …` | `python tools/gate.py` | `release/xinsp2-<version>-win-x64.zip`; AOT project bundles | n/a |
 
 ### Shared / non-product
 
 | Package | Purpose | Ships? |
 |---|---|---|
-| `docs/` | Architecture, overview, testing, protocol/ABI reference, guides, internals, roadmap, ext_review. | Docs (in-tree) |
-| `qa/` | User-script examples + `crash_tests` + qa drivers (defect_detection, buffer_replay_demo, stereo_sync, …). | In-tree samples |
+| `docs/` | Architecture, overview, testing, protocol/ABI reference, guides, internals, roadmap, numbered design docs (`new_gen/`), agent notes (`agent/`), `archive/`, `ext_review/`. | Docs (in-tree) |
+| `qa/` | Runnable regression projects `qa_*/` (each with a `driver.py`, run by `tools/run_qa.py`), `crash_tests/`, `multi_source_surge/`, shared driver helpers in `lib/`, and the quarantine list `qa_known_failing.txt`. | In-tree samples |
 | `tests/` | Cross-cutting fuzz harnesses (`fuzz/harness_*.py`, `run_smoke.py`). | Test-only |
-| `toolbox/` | Shipped first-party plugins: `blob_analysis`, `cache`, `config_swap_probe`, `data_output`, `expose`, `json_source`, `mock_camera`, `record_save`, `record_replay` (XEX1-v3 replay source — re-emits `.xex1` dumps as sealed packs, byte-lossless round-trip), `synced_stereo`, and `imgcodec` (the first **lib plugin** — a capability provider with no data plane, registering `xi.jpeg.encode` / `xi.image.decode` through the capability plane; see [`reference/c-abi.md`](./reference/c-abi.md)). Built via `toolbox/CMakeLists.txt`. | Yes — plugin DLLs (**ABI v11**) |
+| `toolbox/` | Shipped first-party plugins: `blob_analysis`, `cache`, `config_swap_probe`, `controls_demo` (reference user of the `controls` pluginlet), `data_output`, `expose`, `json_source`, `mock_camera`, `record_save`, `record_replay` (XEX1-v3 replay source — re-emits `.xex1` dumps as sealed packs, byte-lossless round-trip), `synced_stereo`, and the **lib plugins** (capability providers with no data plane): `imgcodec` (`xi.jpeg.encode` / `xi.image.decode`), `ui_egress` (`xi.ui.egress`) and `lut_owner` (resource-handle demo); see [`reference/c-abi.md`](./reference/c-abi.md). Also `pluginlets/` (`controls`, `live-view`), an `example/` project and `tests/`. Built via `toolbox/CMakeLists.txt`. | Yes — plugin DLLs (**ABI v12**) |
 
 ## Known-compatible set
 
@@ -94,16 +95,17 @@ What we build and test together today (from the root `README.md`):
 
 | Backend | Extension | ui-components | Python client | ABI |
 |---|---|---|---|---|
-| 0.2.0 | 0.2.0 | 0.1.0 | 0.2.0 | v11 |
+| 0.2.0 | 0.2.0 | 0.1.0 | 0.3.0 | v12 |
 
-Pin to this row until 1.0 and a formal support policy.
+Pin to this row until 1.0 and a formal support policy. The machine-readable copy
+is [`tools/compat-matrix.json`](../tools/compat-matrix.json).
 
 ## Facts that could not be determined from the repo
 
 - `sdk/`, `hmi/`, `protocol/`, and `tools/` carry **no own version manifest** — their
   versions are "unspecified" (HMI's README title says v1.0; the others inherit
   context, not a declared number).
-- The **Python client** declares **0.2.0** in `pyproject.toml`;
+- The **Python client** declares **0.3.0** in `pyproject.toml`;
   `xinsp2/__init__.py` has no `__version__` constant. Tests run via
   `python -m pytest tests`.
 - The **HMI** has no automated test entry point of its own.

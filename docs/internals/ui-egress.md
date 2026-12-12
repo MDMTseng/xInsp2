@@ -46,7 +46,10 @@ sidestep it structurally.
 
 ## The flusher — own timer thread @ `fps`
 
-One thread, the sole flusher, wakes every `1000/fps` ms (or on a push). Each tick
+One thread, the sole flusher, wakes every `1000/fps` ms. A push does **not**
+force an early flush: it `notify_one`s the wake CV, but the wait predicate is
+true only on shutdown, so the flusher goes back to waiting out the period
+(`ui_egress.cpp` `timer_loop_`). Each tick
 it snapshots + clears every slot that has FRESH content (empty slots cost
 nothing — the "idle channels are literally free" refinement), then per channel:
 
@@ -105,8 +108,8 @@ all shared state is mutex-guarded, counters are atomics.
 
 ## Config (params/def — never ABI)
 
-`ui_egress`: `fps` (30), `quality` (80), `downscale_mp` (2 → ~1MP target),
-`lru_max` (32), `encode` (true). **`encode:false` = RAW PASSTHROUGH** — the
+`ui_egress`: `fps` (30, clamped 1–240), `quality` (80, 1–100), `downscale_mp`
+(2 → ~1MP target, 1–64), `lru_max` (32, 1–4096), `encode` (true). **`encode:false` = RAW PASSTHROUGH** — the
 "this channel walks raw" knob (doc 31): the flusher ships the pushed
 self-describing blob verbatim (no jpeg, no downscale, no LRU), so push AND pull
 both see raw, at raw's honest bandwidth/memory cost. `exchange "stats"` →

@@ -21,12 +21,19 @@ If you need results actually persisted to disk, use the **`record_save`** plugin
 which is the real writer. `data_output` exists only to demonstrate the config and
 command surface a writer-style plugin exposes.
 
-This plugin has **no data plane by design** — it overrides no `process()` path
-(neither the Record path nor the `xi.pack@1` Pack door), so the bilingual Pack
-door is **N/A** for it: there is nothing to walk and nothing to mirror. For the
-generic-sink reference — a plugin that walks any producer's Pack with zero
-producer knowledge and mirrors its Record path field-for-field — see the
-**`expose`** plugin (`toolbox/expose/src/expose.cpp`).
+This plugin has **no data plane by design** — it publishes no `xi.pack@1` pack
+door (`XI_PLUGIN_PACK_DOOR`) and overrides no `process()`, so there is nothing
+to walk. For the generic-sink reference — a plugin that walks any producer's
+pack with zero producer knowledge — see the **`expose`** plugin
+(`toolbox/expose/src/expose.cpp`); for the real disk writer see `record_save`.
+
+## Config (`get_def` / `set_def`)
+
+| key          | type   | default    |
+|--------------|--------|------------|
+| `output_dir` | string | `./output` |
+| `format`     | string | `csv`      |
+| `auto_save`  | bool   | `true`     |
 
 ## Commands (`exchange`)
 
@@ -35,3 +42,4 @@ producer knowledge and mirrors its Record path field-for-field — see the
 | `get_status`     | returns the current config def                        |
 | `set_output_dir` | applies `output_dir`/`format`/`auto_save` from the payload, returns the def |
 | `save`           | returns `not_implemented` (see above)                 |
+| anything else    | `{"error":"unknown command"}`                        |

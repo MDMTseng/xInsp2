@@ -1,5 +1,9 @@
 # Core bug-hunt 2026-06 — fix-direction plan (for subagent execution)
 
+> **Status: EXECUTED** (re-verified at `cad2572`, 2026-12) — all 17 remaining bugs were
+> fixed 2026-06-30; see the ✅ markers in
+> [`core-bug-hunt-2026-06.md`](core-bug-hunt-2026-06.md). Kept as the plan-of-record.
+
 Companion to `core-bug-hunt-2026-06.md`. The 8 ordered-sink + shutdown/lifecycle bugs
 (#2/#3/#6/#7/#15/#21/#24/#25) are already FIXED + verified. This doc gives a researched
 solution direction for the **17 remaining** so a subagent can implement each without

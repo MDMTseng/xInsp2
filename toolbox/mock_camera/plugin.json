@@ -1,6 +1,6 @@
 {
   "name": "mock_camera",
-  "description": "Simulated camera — generates test images with frame counter",
+  "description": "Simulated camera — streams RGB test frames (gradient + frame counter) as sealed packs {frame, seq, gain}; its pack door also accepts set_gain/get_status control packs",
   "dll": "xi-mock_camera.dll",
   "factory": "xi_plugin_create",
   "has_ui": true,

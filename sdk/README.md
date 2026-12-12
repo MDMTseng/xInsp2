@@ -31,8 +31,8 @@ cmake --build C:\dev\my_plugins\foo\build --config Release
 ```
 
 The plugin folder is yours — xInsp2 stays read-only. Edit, rebuild, the
-host hot-reloads. Cert files, screenshots, instance data all live next
-to your source. Upgrade by `git pull`-ing xInsp2 and rebuilding.
+host hot-reloads. The scan/certify cache (`.xi_certify.json`), screenshots
+and test output all live next to your source. Upgrade by `git pull`-ing xInsp2 and rebuilding.
 
 ---
 
@@ -55,8 +55,9 @@ You write three things:
 | `<name>.cpp`          | One class inheriting `xi::Plugin`; `XI_PLUGIN_IMPL(Class)` + `XI_PLUGIN_PACK_DOOR(Class)` for a data-plane plugin |
 | `ui/index.html` (opt) | Webview HTML+JS that posts messages to/from the plugin |
 
-That's it. Drop the folder into the host's `plugins/` folder (or any dir on
-`xinsp2.extraPluginDirs`) and it is scanned on startup.
+That's it. Drop the folder into the host's plugin root (`toolbox/` in a source
+checkout, `plugins/` in a release bundle), a project's `<project>/plugins/`, or
+any dir on `xinsp2.extraPluginDirs` / `--plugins-dir=` — it is scanned on startup.
 
 ---
 
@@ -84,7 +85,7 @@ XI_PLUGIN_PACK_DOOR(Hello)   // publishes xi_plugin_get_interface("xi.pack",1)
 That's a complete, working plugin. Inputs are optional (`in.str(...)`
 returns `std::nullopt` when a key is absent); output is whatever you add
 to `out`. Images and structured data share one sealed, keyed container —
-the **pack** (`xi::PackIn` / `xi::PackOut`). See `examples/hello/`.
+the **pack** (`xi::PackIn` / `xi::PackOut`). See [`examples/hello/`](examples/hello/).
 
 ---
 
@@ -236,11 +237,20 @@ void process(xi::PackIn& in, xi::PackOut& out) override {
        .boolean("pass", true)
        .str("label", "ok");
 
-    // Produce an output image in the host pool, then hand it over by
-    // refcount (zero-copy — no heap→pool memcpy across the ABI)
-    xi::Image dst = pool_image(w, h, 1);
-    // ... write dst.write() ...
-    out.adopt_image("overlay", dst.width, dst.height, dst.channels, dst.pool_handle());
+    // Write an output image. Simple path: out.image(key, w, h, c, px) COPIES
+    // the pixels into an `xi/image` blob (the frozen @1 slot is now a door
+    // adapter over the blob plane; out.adopt_image copies too).
+    // Zero-copy path: mint a headed blob, write straight into its payload,
+    // adopt it — the pack co-owns the buffer, no pixel memcpy:
+    xi::mp::Bytes desc = xi::make_image_desc(w, h, 1);   // <xi/xi_image_blob_mint.hpp>
+    void* px = nullptr;
+    xi_image_handle bh = out.blob_mint(desc.data(), (int32_t)desc.size(),
+                                       (int64_t)w * h, &px);
+    if (bh && px) {
+        // ... write w*h bytes into px ...
+        out.adopt_blob("overlay", bh);
+        host_->image_release(bh);          // the pack holds its own ref now
+    }
 
     // Nested trees are msgpack's job — one entry (xi::mp::Writer),
     // read back with xi::mp::Reader
@@ -271,20 +281,27 @@ There is one dispatch verb: the inherited `emit(...)`.
 Build a pack (one or more image entries, plus optional metadata as ordinary
 keyed entries) and hand it to the host. The host stamps it with a **128-bit
 trigger id**, dispatches the inspection exactly once, and the script reads the
-frames back via `xi::current_trigger()`.
+frames back from the trigger it is handed (`XI_INSPECT_ENTRY(t, frame)` →
+`t.pack()`).
 
 ```cpp
 #include <xi/xi_abi.hpp>   // xi::Plugin, xi::PackOut, xi::Image, pool_image()/new_pack()/emit()
 
 void run_loop() {
-    // Paint straight into a fresh host-pool slot, so the pack can adopt it
-    // by refcount (no heap→pool copy).
-    xi::Image img = pool_image(W, H, channels);
-    // ... write pixels into img.write() ...
-
     xi::PackOut f = new_pack();               // starts a host-side builder
     f.i64("seq", seq);
-    f.adopt_image("frame", W, H, channels, img.pool_handle());
+
+    // Zero-copy frame: mint a headed `xi/image` blob, paint (or DMA) straight
+    // into its payload, then adopt it into the pack — no pixel memcpy.
+    xi::mp::Bytes desc = xi::make_image_desc(W, H, channels);   // <xi/xi_image_blob_mint.hpp>
+    void* px = nullptr;
+    xi_image_handle bh = f.blob_mint(desc.data(), (int32_t)desc.size(),
+                                     (int64_t)W * H * channels, &px);
+    if (bh && px) {
+        // ... write W*H*channels bytes into px ...
+        f.adopt_blob("frame", bh);
+        host_->image_release(bh);              // the pack holds its own ref now
+    }
     emit(std::move(f));                        // seals + dispatches, drops our ref
 }
 ```
@@ -299,17 +316,16 @@ void xi::Plugin::emit(xi::PackOut&& out,
                       int64_t       ts = 0);               // 0 → host clock
 ```
 
-`id == XI_TRIGGER_NULL` asks the host for a fresh id (its hex is
-`current_trigger().id_string()`, used by the buffer_replay plugin to
-replay a run). Routing/context metadata rides as ordinary pack entries
+`id == XI_TRIGGER_NULL` asks the host for a fresh id (the script sees its
+hex as `t.id_string()`). Routing/context metadata rides as ordinary pack entries
 alongside the image: `f.i64("recipe", 7)`.
 
-See `sdk/examples/trigger_source/` for a complete runnable source plugin.
+See [`examples/trigger_source/`](examples/trigger_source/) for a complete runnable source plugin.
 
 ### Reading a pack from a script
 
-Scripts read the current event via `xi::current_trigger()`; the payload is
-the trigger's pack (`t.pack()`, a `ScriptPack`):
+Scripts are handed the current event explicitly as `t` (`XI_INSPECT_ENTRY`);
+the payload is the trigger's pack (`t.pack()`, a `ScriptPack`):
 
 ```cpp
 #include <xi/xi_use.hpp>
@@ -343,16 +359,17 @@ To fire one inspection from several sources "at the same event" (e.g. a
 hardware-synced stereo pair), write a **gathering plugin**: it subscribes
 to the source instances, combines their latest frames into ONE pack
 (distinct keys like `"left"` / `"right"`, optionally sharing a trigger id),
-and `emit()`s that single combined pack. See `examples/stereo_sync/` for a
-paired-cameras reference.
+and `emit()`s that single combined pack. See `toolbox/synced_stereo/` (and its
+runnable `example/` project) for a paired-cameras reference.
 
 ### Recording and replay
 
-Replay is a plugin, not a core feature. The **buffer_replay** plugin
+Replay is a plugin, not a core feature. The **cache** plugin (`toolbox/cache`)
 captures emitted packs and re-emits them through the same `emit()` path,
 so the whole pipeline sees them identically to a live run — and because a
 sealed pack is immutable, the re-emit is **byte-lossless**. Good for
-regression tests and off-line tuning. See `examples/buffer_replay_demo/`.
+regression tests and off-line tuning. See `toolbox/cache/example/`; the
+on-disk variant is `toolbox/record_save` + `toolbox/record_replay`.
 
 ---
 
@@ -387,7 +404,7 @@ Your C++ `exchange(cmd)` parses the JSON, applies the command, and
 returns the new state — the host automatically forwards that back to
 the webview as `{type: 'status', ...your_return_json}`.
 
-See `examples/counter/ui/index.html` for a minimal working UI.
+See [`examples/counter/ui/index.html`](examples/counter/ui/index.html) for a minimal working UI.
 
 ---
 
@@ -433,9 +450,10 @@ target_include_directories(my_plugin PRIVATE
 (Or just use the `xinsp2_add_plugin(...)` helper from
 `sdk/cmake/xinsp2_plugin.cmake`, which wires the include dirs + yyjson in
 for you — that's what the examples use.) Point `XINSP2_ROOT` at the xInsp2
-checkout. After `cmake --build . --config Release`,
-copy the `.dll` + `plugin.json` + `ui/` into `<xInsp2>/plugins/<name>/`
-(or just build directly into that folder — see the template).
+checkout. After `cmake --build . --config Release`, point the host at the
+plugin folder (`xinsp2.extraPluginDirs` / `--plugins-dir=`) or copy the
+`.dll` + `plugin.json` + `ui/` into a scanned plugin root (see
+[What is a plugin?](#what-is-a-plugin)).
 
 ---
 
@@ -452,12 +470,16 @@ sdk/
 │   ├── medium/         ← Layer 1: + config/params (xi::Json) + status() + image op + UI
 │   ├── expert/         ← Layer 2: + source worker (xi::spawn_worker) emitting via emit() + UI
 │   └── _shared/        ← reusable HTML snippets (image_viewer_widget.html)
-└── qa/
+├── cmake/              ← xinsp2_plugin.cmake (xinsp2_add_plugin helper)
+├── testing/            ← run_ui_test.mjs + helpers.cjs (UI/E2E harness), lint_plugin_ui.mjs
+├── host_mock/          ← standalone host mock for native plugin tests
+└── examples/
     ├── hello/          ← 1 file, no state, no UI — the "hello world"
     ├── counter/        ← persistent state + minimal UI (xi::Json)
     ├── invert/         ← image-in → image-out
     ├── histogram/      ← image analysis with rich JSON output
-    └── trigger_source/ ← image source using new_pack()/emit() (push frames)
+    ├── trigger_source/ ← image source using new_pack()/emit() (push frames)
+    └── comm/           ← ordered-sink ("sink": true) comm/PLC forwarder
 ```
 
 **One spine, three layers.** The `easy` / `medium` / `expert` templates are the
@@ -487,7 +509,7 @@ Two ways to start a new plugin:
    Adds CMakeLists + README so it builds on its own. Same templates as
    the in-project path; output is byte-identical for shared files.
 
-The `qa/` folder shows what to look at for specific patterns
+The `examples/` folder shows what to look at for specific patterns
 (state, image ops, trigger source). Read them in order — each adds one
 capability.
 
@@ -651,9 +673,12 @@ transfer between machines, so keep the two suites separate.
 - **Don't block**: `process()` runs on a dispatch worker thread. If you
   need to wait (hardware, network), do it on your own worker thread (a
   source plugin's `xi::spawn_worker` capture thread that calls `emit()`)
-- **Sharing images is free**: images live in the host pool and cross the
-  pack by refcount (`adopt_image`) — handing a frame to the output pack
-  copies no pixel bytes
+- **Sharing images can be free**: images live in the host pool as `xi/image`
+  blobs and cross the pack by refcount — `blob_mint` + `adopt_blob` copies
+  no pixel bytes. (Forwarding an *input* blob is not zero-copy today:
+  `PackIn::blob()` exposes no pool handle, so a pass-through copies via
+  `out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)` — see
+  known-issues "API gap".) The `image()` / `adopt_image()` adders copy
 - **Raw host handles** (rare): if you need RAII over an
   `xi_image_handle` — e.g. passing a frame between plugins without
   decoding it — use the `HostImage` factories from `xi_abi.hpp`:

@@ -17,7 +17,7 @@ artifacts, and proves those artifacts are a **drop-in** for the hand-written
 | Script | Input | Output |
 |---|---|---|
 | `gen_types.py` (the original probe) | `../schemas/run-outcome.schema.json` | `generated/run_outcome.generated.{ts,py}` — the wire-payload TS/Py probe |
-| `gen_contract.py` (this seed) | `../plugins/<plugin>.decl.json` | `generated/plugins/<plugin>_{keys,schema,io}.gen.h` + `.gen.ts` + `_gen.py` + `_keys.md` |
+| `gen_contract.py` (this seed) | `../plugins/<plugin>.decl.json` | `generated/plugins/<plugin>_keys.gen.h` + `.gen.ts` + `_gen.py` + `_keys.md` (the `_schema`/`_io` halves retired at v12) |
 
 `gen_contract.py` extends `gen_types.py`'s conventions: the same `GENERATED …
 DO NOT EDIT` banner, the same scalar type maps, deterministic output (declaration
@@ -37,7 +37,8 @@ required/optional, ranges, nested shapes for arrays — no combinators/condition
   "schema_version": 1,               // -> kSchemaVersion (guard 3 skew stamp)
   "role": "operator" | "source",
 
-  // operator: process() input Record + output Record
+  // operator: the pack door's input keys + output keys (pre-v12 decls named
+  // these the process() input/output Record; the shape is unchanged)
   "inputs":  [ { "key", "type": int|double|bool|string|image,
                  "required", "channels"?, "default"?, "doc"? }, ... ],
   "outputs": [ { "key", "type" },
@@ -91,13 +92,13 @@ the `blobs` array's item accessor `blob()` and its point class `Point`, not
   constant NAMES + VALUES match the hand-written `_keys.h` exactly (`min_area`
   → `kMinArea`), so the plugin `.cpp`, the builder, and the extractor all keep
   compiling against it.
-- **`_schema.gen.h`** — the `xi::PackSchema<Derived>` CRTP keyset (enum slots +
+- **`_schema.gen.h`** *(retired at v12 — historical)* — the `xi::PackSchema<Derived>` CRTP keyset (enum slots +
   `keys` array) for the offset-accessor pack path (`xi_pack.hpp` /
   `docs/new_gen/07`). Flat top-level scalar/image keys only — arrays are not
   slots. `slot_of("k")` is a compile-time constant; keyset drift is a build error.
   SKIPPED when the plugin declares no flat frame slots (a source with no
   `output_frame`): an empty schema is noise nothing adopts.
-- **`_io.gen.h`** — the `Input`/`Output` (operator) or `Config`/`Command`/
+- **`_io.gen.h`** *(retired at v12 — historical)* — the `Input`/`Output` (operator) or `Config`/`Command`/
   `Patch`/reply-extractor/`Frame` (source) builder+extractor classes,
   byte-for-byte the call surface the plugin and its tests use. Compiles down to
   `xi::Record`/`xi::Json` set/get (raw-JSON shapes concatenate pre-serialized
@@ -107,14 +108,16 @@ the `blobs` array's item accessor `blob()` and its point class `Point`, not
   `"handwritten_io": true` — the escape hatch for a surface the subset cannot
   express; since the codegen-gap-#2 families landed NO in-tree decl uses it.
   See "Coverage" below.
-- **`.gen.ts` / `_gen.py`** — typed views over the JSON-carried keys (images are
-  omitted: they ride the Record image bag, not the JSON).
+- **`.gen.ts` / `_gen.py`** — typed views over the scalar keys (images are
+  omitted: they are `xi/image` blob entries in the pack, not JSON).
 - **`_keys.md`** — a docs keys-table fragment (so review 11's "README shows a
   retired key" rot becomes impossible — the table is generated).
 
 ## The equivalence proof (the wave-3 exit criterion)
 
-Two ctests, both label `contract`, wired in `backend/CMakeLists.txt`:
+Originally two ctests (label `contract`, `backend/CMakeLists.txt`); since v12
+only **`codegen_equiv`** remains — `codegen_equiv_compile` and its `equiv/`
+TU were retired with `_io.gen.h`, so item 2 below is historical:
 
 1. **`codegen_equiv`** (`check_equiv.py`, pure stdlib) — regenerates into a tmp
    dir and (a) byte-compares against the committed `generated/plugins/` (stale =
@@ -169,9 +172,10 @@ keeps it and the generated headers in lockstep.
 ## Coverage
 
 All in-tree contract plugins carry a decl and are now **full swaps** (coverage
-ratchet **empty**): `_keys.gen.h` AND `_io.gen.h` replaced the hand-written pair
-and the hand-written headers are deleted. The compiled `codegen_equiv_compile`
-gate drives every plugin's generated builder/extractor call sites.
+ratchet **empty**): the hand-written headers are deleted. Today only
+`_keys.gen.h` is consumed; the rest of this section records the pre-v12 state,
+when `_io.gen.h` also replaced the hand-written pair and the (now retired)
+`codegen_equiv_compile` gate drove every generated builder/extractor call site.
 
 The wave-2 "codegen gap" (the keys-only trio) was closed by the polaris2
 **codegen-gap-#2 extension** — four new decl families, each a fixed shape the

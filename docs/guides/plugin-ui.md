@@ -44,15 +44,19 @@ Edit the HTML, refresh, see the change. These are your sandbox.
 
 | Tag | Purpose | Key API (tap-out) |
 |---|---|---|
-| `xi-slider` / `xi-number` / `xi-toggle` / `xi-radio` / `xi-dropdown` | key-bound controls | `.value` property; emits `input`/`change` (`detail.value`) |
-| `xi-image-viewer` | image display: wheel-zoom / pan / pixel-probe | `.setFrame(src)` / `.fit()`; emits `pixelpick` `{x,y,rgb}`, `viewchange` |
-| `xi-image-editor` | teach editor: draw point / rect / polygon | `.setFrame(src)` / `.setTool(id)`; emits `commit` `{tool,result}`, `cancel` |
-| `xi-trace` | watch an output key across runs | `.update(items)`; `.latest` / `.history` |
+| `xi-slider` / `xi-number` / `xi-toggle` / `xi-radio` / `xi-dropdown` / `xi-text` | key-bound controls (owned by the `controls` pluginlet, `toolbox/pluginlets/controls`) | `.value` property; emits `input`/`change` (`detail.value`) |
+| `xi-image-viewer` | image display: wheel-zoom / pan / pixel-probe (owned by the `live-view` pluginlet) | `.setFrame(src)` / `.fit()` / `.oneToOne()`; emits `pixelpick` `{x,y,rgb}`, `viewchange` `{scale}` |
+| `xi-image-editor` | teach editor: draw point / rect / polygon (`live-view` pluginlet; tools pluggable via `registerTool`) | `.setFrame(src)` / `.setTool(id)` / `.getResult()`; emits `commit` `{tool,result}`, `cancel` |
+| `xi-trace` | watch an output key across runs | `.update(items)`; `.latest` / `.history`; emits `sample` `{value}` |
+| `xi-button` / `xi-badge` | app-owned button / status badge | — |
 | `xi-card-*` | dashboard cards (value/image/verdict/spc/…) | fed by `mountDashboard` |
 
-Higher-level helpers (also exported): `mountPanel` (auto-UI from a descriptor),
-`mountMonitor` (status wall), `mountDashboard` (the whole dashboard), `XiClient`
-(the WS shim).
+Higher-level helpers (also exported from `ui-components/src/index.js`):
+`mountPanel` / `mountParamPanel` (auto-UI from a descriptor / the manifest
+params), `mountDashboard` (the whole dashboard), `mountSchema` +
+`registerWidget` (the controls-pluginlet layout), `mountLiveView`,
+`mountPluginlets`, `renderDescriptor` (declarative renderers), `XiClient` (the WS
+client) and `installVsCodeShim` (run a webview `ui/index.html` unchanged over WS).
 
 ---
 
@@ -60,18 +64,20 @@ Higher-level helpers (also exported): `mountPanel` (auto-UI from a descriptor),
 
 > **Core image preview removed.** The
 > `subscribe`/`unsubscribe` commands and the binary image-preview frames that the
-> `onPreview` / `subscribeImage` flow below relied on have been **removed** from
-> the backend. Control wiring (params via `set_instance_def` / `exchange_instance`)
+> `onPreview` / `subscribeImage` flow relied on have been **removed** from
+> the backend (and from `XiClient`). Control wiring (params via `set_instance_def` / `exchange_instance`)
 > and `status` are unaffected and remain the live path. **Output surfacing for a
 > plugin UI now goes through the shipped `expose` plugin** (`toolbox/expose`,
 > `sink:true`): its live contract is the `subscribe` / `unsubscribe` / `get` /
 > `list_channels` exchange commands plus one atomic `XEX1` binary frame per
-> channel pushed via the ABI v8 `emit_binary` host call. See
+> channel pushed via the ABI v8 `emit_binary` host call. A plugin that wants a
+> **live preview of its own pixels** pushes them through the `xi.ui.egress`
+> capability ([`../internals/ui-egress.md`](../internals/ui-egress.md); see
+> `toolbox/mock_camera`'s `ui_preview_push_`). See
 > [`write-a-script.md`](write-a-script.md),
 > [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (*The `expose`
 > plugin*), and [`../reference/c-abi.md`](../reference/c-abi.md) (`emit_binary` v8 /
-> `compress_image` v9). The `preview` message + `subscribeImage` examples below are
-> kept as the prior pattern for reference.
+> `compress_image` v9).
 
 #### The `expose` plugin's consumer contract
 
@@ -84,23 +90,29 @@ of the UI tab. From `toolbox/expose/plugin.json` + `src/expose.cpp`:
 |---|---|---|
 | `subscribe` | `{ channels: [...] }` | `ok` — start pushing frames for these channels |
 | `unsubscribe` | `{ channels: [...] }` | `ok` — stop pushing them |
-| `get` | `{ channel }` | `{ found, channel, seq, frame_b64 }` — base64 of the latest `XEX1` frame (pull) |
-| `list_channels` | — | channel/tab metadata for the UI tabs |
+| `get` (alias `get_latest`) | `{ channel }` | `{ found, channel, seq, frame_b64 }` — base64 of the latest `XEX1` frame, byte-identical to what was pushed (pull) |
+| `list_channels` | — | `{ count, channels: [...] }` — per-channel metadata (incl. `seen`, `subscribed`) for the UI tabs |
 
 Per run, for each **subscribed** channel, the plugin pushes one self-contained
-`XEX1` binary frame (magic `XEX1` + msgpack `{v, channel, seq, json, images:[{key,
-jpeg}]}`) via the host `emit_binary` call (ABI v8). Values ride as a JSON string
-(`json`) in record key order; each image is JPEG-compressed in `images[]`. A frame
-self-identifies its `channel`, so a client filters broadcast frames to the right
-tab with no side-channel. Full frame spec:
+`XEX1` binary frame via the host `emit_binary` call (ABI v8). The default wire
+since v12 is **v3**: magic `XEX1` + msgpack `{v:3, channel, seq, frame:{key:[tag,
+value], …}}` — every pack entry with its `XI_PACK_TAG_*`, images as raw
+`{w,h,c,px}` (or, with `preview_compress` and `xi.jpeg.encode` available, a
+nested JPEG `preview` map). The older flat **v1** frame (`{v:1, channel, seq,
+json, images:[{key, jpeg}]}`) is opt-in via `frame_wire_v3:false` and on death
+row. A frame self-identifies its `channel`, so a client filters broadcast frames
+to the right tab with no side-channel. Reference decoders: expose's own
+`ui/index.html`, `qa/lib/xex1.py`. Full frame spec: `toolbox/expose/README.md` and
 [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (*The `expose`
 plugin*).
 
 ### A. Inside a VS Code plugin webview → `vscode.postMessage`
 
 A plugin's `ui/index.html` talks to the backend **through the extension bridge**
-(`acquireVsCodeApi()` → the extension forwards to `exchange_instance` and posts
-`status`/`preview` back). Wire the components' events to that bridge:
+(`acquireVsCodeApi()` → the extension forwards `{type:"exchange"}` to
+`exchange_instance` and posts the reply back as `{type:"status", …}`; a
+`{type:"request_process"}` message gets `{type:"process_result", …}`). Wire the
+components' events to that bridge:
 
 ```html
 <script type="module" src="./xi-components.esm.js"></script>  <!-- vendored, see below -->
@@ -116,8 +128,10 @@ A plugin's `ui/index.html` talks to the backend **through the extension bridge**
   // backend → viewer
   window.addEventListener("message", (e) => {
     const m = e.data;
-    if (m.type === "preview") document.getElementById("view").setFrame("data:image/jpeg;base64," + m.jpeg);
     if (m.type === "status" && m.threshold != null) document.getElementById("thr").value = m.threshold;
+    // images: the extension does not push preview frames — feed the viewer from
+    // your own exchange reply (e.g. a base64 PNG/JPEG your plugin returns), or
+    // subscribe to an expose channel (see B below).
   });
   vscode.postMessage({ type: "exchange", cmd: { command: "get_status" } });
 </script>
@@ -133,27 +147,26 @@ Outside the webview you have a direct WebSocket. Use the shim:
 
 ```js
 import { XiClient } from "./xi-components.esm.js";
-const client = await new XiClient("ws://127.0.0.1:7823/").connect({ checkVersion: /\d+\.\d+\.\d+/ });
+const client = new XiClient("ws://127.0.0.1:7823/");
+await client.connect({ checkVersion: true });
 slider.addEventListener("change", (e) => client.setInstanceDef("inst0", { threshold: e.detail.value }));
-client.onExpose((f) => viewer.setFrame(f.images[0]?.dataUrl));
-client.subscribe(["lane"]);   // ← expose channels (see note below)
-// ...and when the view closes: client.unsubscribe(["lane"]);
+// live frames: subscribe an expose instance's channel, receive raw XEX1 bytes
+client.onBinary((buf) => { /* decode XEX1 (see expose's ui/index.html) → viewer.setFrame(...) */ });
+await client.exchange("expose0", { command: "subscribe", channels: ["lane"] });
+// ...and when the view closes:
+// await client.exchange("expose0", { command: "unsubscribe", channels: ["lane"] });
 ```
 
-> **Legacy (preview removed from core).** The `subscribe`/preview path the
-> snippet above replaces no longer has a backend source: the old `subscribeImage` /
-> `unsubscribeImage` / `onPreview` helpers mapped onto the removed core `subscribe`
-> command and binary preview frame. The control + `status`
-> calls still work; live frames now come from the shipped `expose` plugin — its
-> `subscribe`/`unsubscribe`/`get` exchange commands and the atomic `XEX1` frame
-> (`onExpose` / `decodeExposeFrame`). The decode-once / per-record dedup
-> behavior described next was part of that same removed path — retained here as
-> background.
+> **`XiClient` is protocol-generic.** It carries no expose-specific helpers (the
+> old `subscribeImage` / `unsubscribeImage` / `onPreview` mapped onto the removed
+> core `subscribe` command and are gone): binary WS frames arrive raw through
+> `onBinary`, and the expose subscription is an ordinary `exchange` call. XEX1
+> decoding lives with expose (`toolbox/expose/ui/index.html`).
 
 ### C. Auto-UI from a manifest descriptor → `mountPanel`
 
 Declare your tunables in `plugin.json`'s manifest and get a wired panel for free
-(see the schema in [`../reference/c-abi.md`](../reference/c-abi.md) §1):
+(see the `manifest` field in [`../reference/c-abi.md`](../reference/c-abi.md) §7):
 
 ```js
 import { mountPanel } from "./xi-components.esm.js";

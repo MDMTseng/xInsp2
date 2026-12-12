@@ -14,13 +14,17 @@ them to the host with `emit()`. (The old `xi::Record` process path is gone.)
 
 ```sh
 cd sdk/examples/<name>
-cmake -B build && cmake --build build      # produces <name>.dll
+cmake -B build -A x64 && cmake --build build --config Release
+# Release drops <name>.dll next to plugin.json (XINSP2_ROOT defaults to ../../..)
 ```
 
 Or copy the folder under `<project>/plugins/<name>/` and let the backend compile it
 as a project source plugin (then create an instance of it).
 
-To poke a built example without a backend, use the headless host-mock CLI:
+To poke a built example without a backend, use the headless host-mock CLI
+(build it once: `cmake -S sdk/host_mock -B sdk/host_mock/build -A x64` +
+`cmake --build sdk/host_mock/build --config Release` — the Release exe lands in
+`sdk/host_mock/`):
 
 ```sh
 sdk/host_mock/xi_run_plugin.exe hello/hello.dll --meta "{\"name\":\"you\"}"
@@ -35,7 +39,7 @@ Start with the basics, then the ones that show off a **special host behaviour**.
 |--------|-----------------|
 | [`hello`](hello/) | The smallest possible plugin — read str `"name"` from the input pack, answer a greeting. Start here. |
 | [`counter`](counter/) | Per-instance state across door calls + a UI showing the running total (and a pack-door DLL test under `tests/`). |
-| [`invert`](invert/) | Image in → image out: read an image entry by key, `pool_image()` a fresh output, `adopt_image()` it into the pack zero-copy. |
+| [`invert`](invert/) | Image in → image out: read an image entry by key, `blob_mint()` a headed `xi/image` output blob, invert straight into its payload, `adopt_blob()` it into the pack zero-copy. |
 | [`histogram`](histogram/) | Compute over an image (grayscale histogram + mean/stddev/peak) — scalars as typed entries, the counts[256] array as one nested msgpack entry (`xi::mp::Writer`). |
 | [`trigger_source`](trigger_source/) | A **source**: push one frame per tick into the pipeline via `new_pack()`/`emit()` on an SEH-safe `xi::spawn_worker` thread. |
 | [`comm`](comm/) | An **ordered output sink** (`"sink": true`): a comm/PLC forwarder whose door receives pushed packs in **frame order** even under parallel dispatch. See below. |
@@ -54,5 +58,5 @@ fire-and-forget (the door's reply pack is dropped); request-reply
 `process(pack)` on a declared sink is refused at the funnel, since a staged call's
 reply cannot exist mid-inspect. Each delivery carries the reserved i64 entry `$seq`
 (the frame's arrival id) for correlation; a dropped frame simply never arrives — no
-gap to wait on. No new script verb, no new ABI. The global `preview` plugin uses the
-same mechanism so live previews stay in frame order too.
+gap to wait on. No new script verb, no new ABI. The shipped `expose` plugin
+(`toolbox/expose`) uses the same mechanism so live previews stay in frame order too.

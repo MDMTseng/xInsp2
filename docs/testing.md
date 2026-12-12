@@ -9,15 +9,17 @@ This is the live picture of test surface, organisation, and how to run.
 > `subscribe`/`unsubscribe` commands have been removed from the backend. Script
 > data-out now goes through the shipped `expose` plugin (per-channel subscription
 > over `exchange` + one atomic `XEX1` frame per record). Suites that
-> exercised the old core paths (e.g. `ws_run_vars`, `ws_preview`, the
-> JPEG-preview assertions in `ws_comprehensive`, the preview-header rows in
-> `test_protocol`, the *JPEG encode* note below) cover **removed** behavior and
-> are legacy — to be retired or rewritten. They are listed below
-> as they stand today; treat the old preview/vars/subscribe coverage as legacy.
+> exercised the old core paths (`ws_run_vars`, `ws_defect`, the
+> vars/JPEG-preview assertions in `ws_comprehensive`, `ws_var_dup_hint`) cover
+> **removed** behavior and are legacy — to be retired or rewritten. They are
+> listed below as they stand today. (`ws_preview` is already gone, and
+> `test_protocol`'s vars/preview-header cases were deleted — see the comments at
+> `backend/tests/test_protocol.cpp:94,116`.)
 > (`runSubscribe`, a standalone launcher that exercised ONLY the removed
 > `vars`/binary-preview/`subscribe`/`unsubscribe` core paths, has been deleted
 > at THE CUT — v12 has no such core commands; per-channel preview now lives in
-> the `expose` plugin, covered by `ws_expose_sink`.)
+> the `expose` plugin, covered by the toolbox ctests `expose_pack_test` and
+> `expose_script_push_test`, `toolbox/CMakeLists.txt:486,503`.)
 
 ---
 
@@ -81,23 +83,29 @@ vscode-extension/test/
 
 ---
 
-## C++ unit tests (master)
+## C++ unit tests
 
-Run all: `ctest --test-dir backend/build -C Release`
+Run all: `ctest --test-dir backend/build -C Release` (one ctest per
+`backend/tests/test_<name>.cpp`, registered as `<name>` in
+`backend/CMakeLists.txt`; `*_heavy` variants re-run a stress test with
+`XINSP2_STRESS_SCALE` raised, label `stress`). Grouped by area:
 
-| Binary | Coverage |
+| Area | Binaries (ctest name = file name minus `test_`) |
 |---|---|
-| `test_xi_core` | `xi::async`, `xi::Var`, `xi::Param`, `xi::Instance` registries; `await_all`, `Future<void>`, ASYNC_WRAP |
-| `test_record` | yyjson-backed `Record`; path expressions (`a.b[0].c`), image bag, default returns; γ-4 refcount + COW, cross-ABI share/adopt, zero-copy input cache |
-| `test_protocol` | `parse_cmd`, `Rsp` / `VarItem` / preview header serialization; fixture parity with TS side |
-| `test_image_pool` | 16-shard refcounted pool; concurrent create/release/data; 20 MP allocation |
-| `test_image_pool_stress` | high-volume concurrent pool churn; refcount integrity under load |
-| `test_sha256` | SHA-256 digest vectors (WS-auth bearer hashing) |
-| `test_diagnostics` | cl.exe / link.exe diagnostic parser (error / warning / fatal / note shapes) |
-| `test_qa_fault` / `test_qa_race` | FE respawn sliding-window + cap arithmetic; forensics carried on the cap event |
-| `test_qa_edge` | FE crash-report parser (`xi_crash_report.hpp`): good / threads[] fallback / no-minidump / corrupt / last-wins, against crafted fixtures; crash-history JSONL builder; FE status renderer (`fe_status`): healthy/latched snapshots, last_event forensics, path escaping |
+| Core runtime | `test_xi_core` (`xi::async`, `xi::Param`, `xi::Instance` registries, `await_all`, `Future<void>`), `test_reactive` (`xi::Derived<Out>` demand/dedup), `test_controls` (the `controls` pluginlet native half), `test_kv` / `test_kv_migrate` (`xi::kv()` container + hot-reload carry), `test_parallel_safety`, `test_omp_guard` (raw `#pragma omp` compile guard) |
+| Pack / blob data plane | `test_xi_pack` (Pack container + self-describing blob plane), `test_pack_door` (host side of the `xi.pack@1` door), `test_script_pack` (`ScriptPackBuilder`), `test_pack_ledger_misattribution` (single-creator-tag invariants), `test_image_blob` (`xi/image` blob readers), `test_ingress` (`canonicalize_entry` / `canonicalize_into`), `test_pack_c` (prototype-scoped "Pack design C" net) |
+| Image pool | `test_image_pool`, `test_image_pool_recycle` (size-class recycler), `test_image_pool_stress` |
+| Codec / wire | `test_mp` / `test_mp_fixtures` / `test_canonical_xcheck` (canonical msgpack profile + golden fixtures), `test_yyjson`, `test_protocol` (`xi::proto` command parse + fixture parity), `test_sha256` (WS-auth bearer hashing) |
+| Plugin ABI + lifecycle | `test_abi_freeze` (the `xi_host_api` freeze guard), `test_golden_plugin` (ABI compat vs `golden_plugin` + stale v9/v10 plugins), `test_pm_parse` (manifest parse), `test_plugin_exception` (C++ exceptions contained at the boundary), `test_plugin_teardown`, `test_lifecycle_asserts`, `test_set_def_race` / `test_prepare_concurrency` (CallScope gate), `test_fault_policy` (post-fault quarantine), `test_hot_reload_swap`, `test_owner_cancel_stress`, `test_certify` |
+| Capability plane | `test_cap_plane`, `test_capability_handshake`, `test_cap_autoload`, `test_cap_provider_refcount`, `test_cap_reinit_race`, `test_cap_reload_window`, `test_interface_domains`, `test_preview_interface` |
+| Dispatch / emit | `test_emit_gate` (ordered-emit gate), `test_start_resume_drop` (start/resume drop accounting) |
+| WS server | `test_ws_async_writer`, `test_ws_exclusive_bind`, `test_ws_teardown_race` |
+| Observability / health | `test_metrics`, `test_health`, `test_crash_breadcrumb`, `test_diagnostics` (cl.exe / link.exe diagnostic parser), `test_project_versioning` |
+| FE supervisor | `test_qa_fault` / `test_qa_race` (respawn sliding-window + cap arithmetic), `test_qa_edge` (FE crash-report parser, crash-history JSONL, `fe_status` renderer), `test_qa_quarantine` (per-plugin crash attribution + auto-disable) |
 
-All exit with `ALL TESTS PASSED`.
+Each file's header comment states what it proves; read it before extending.
+(Older suites print `ALL TESTS PASSED`; newer ones just exit 0 — ctest keys on
+the exit code.)
 
 **Non-C++ gates in the same ctest run:**
 - `doc_coverage` (`tools/check_doc_coverage.py`) — a freeze guard for
@@ -125,11 +133,13 @@ All exit with `ALL TESTS PASSED`.
   `README.md`, and the generated-project `inspect.cpp` template in the VS Code
   extension. It enforces the tokens it re-verifies as genuinely gone against
   `backend/include/xi` each run — `VAR(` / `EMIT(` (macros removed from the SDK
-  headers) and the legacy `xi_inspect_entry(int)` entry (the current entry is the
-  `XI_INSPECT_ENTRY(t, frame)` macro). Intentional legacy mentions (the compat
-  appendix in `write-a-script.md`, prose that documents the retirement, the
-  extension's VAR-chip graph parser) are opted out in `tools/.retired-terms-allow`
-  with a reason. This is what would have caught a generated template still teaching
+  headers), the legacy `xi_inspect_entry(int)` entry (the current entry is the
+  `XI_INSPECT_ENTRY(t, frame)` macro), the v12 THE CUT vocabulary (`xi::Record`,
+  `xi::state(`, `xi::imread(`, `emit_record`, `t.meta(`, `TypedPack`,
+  `PackSchema`, the removed soft-cancel and ambient-TLS names) and the five WS
+  commands retired at v12 (checked against `g_cmd_table`). Intentional legacy
+  mentions (the compat appendix in `write-a-script.md`, prose that documents a
+  retirement) are opted out in `tools/.retired-terms-allow` with a reason. This is what would have caught a generated template still teaching
   the removed `VAR`/`EMIT` macros. Run standalone: `python
   tools/check_retired_terms.py`. Skipped only if no Python3 is found.
 - `perf_*` — **best-case micro-throughput regression gates** (see *Performance
@@ -139,6 +149,19 @@ All exit with `ALL TESTS PASSED`.
   fingerprint (`xi.perf-baseline/1`): on a different CPU / JPEG backend / build
   type — or against a pre-fingerprint baseline — the gate **skips with a reason**
   rather than reporting a false regression.
+- The other doc/contract gates registered as ctests (all also run standalone):
+  `backend_map_check` (`tools/gen_backend_map.py --check` — `backend/src/MAP.md`
+  is current), `doc_debt` (`tools/check_doc_debt.py`), `doc_links`
+  (`tools/check_doc_links.py`), `contract_schema` (`contract/validate.py`),
+  `contract_baseline` (`contract/baseline_gate.py`), `canonical_xcheck_py`,
+  `codegen_equiv` (`contract/codegen/check_equiv.py`), `compat_manifest`
+  (`node --test tools/compat_manifest.test.mjs`) and `contract_live`
+  (excluded by `gate.py`'s ctest stage; run by its `live` stage).
+- `template_selfcheck` — compile-only: renders every `sdk/templates` tier and
+  compiles it with the plugin force-include (`/FI xi/xi_plugin_support.hpp`).
+- `examples_gate` — compile-only: every script `*.cpp` under `qa/` (excluding
+  co-located plugins and vendor code) is compiled exactly as the backend JIT
+  would, so an example using a removed API fails the build.
 - `script_selfcheck` — a compile-only guard that `xi_script_support.hpp` (force-
   included into every inspection script) stays **self-sufficient**. It compiles a
   TU that includes *only* that header; if the header ever needs a symbol it doesn't
@@ -151,41 +174,46 @@ All exit with `ALL TESTS PASSED`.
 
 ## Node integration suites (`node --test`)
 
-Run all: `cd vscode-extension && node --test test/*.test.mjs`
+Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
+`build/Release/xinsp-backend.exe` — rebuild Release after a backend change).
 
 | Suite | Coverage |
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
+| `health_state.test.mjs` / `run_outcome.test.mjs` / `version_compat.test.mjs` | pure TS models (`healthState.ts`, `runOutcome.ts`, `versionCompat.ts`) vs the shared `protocol/fixtures/*.json` goldens |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
 | `ws_basic.test.mjs` | ping / version / hello / shutdown / unknown |
-| `ws_buffer_replay.test.mjs` | replay as plugin composition: the `cache` plugin (instance `buffer` in `buffer_replay_demo`) captures + re-emits records (host no longer owns record/replay) |
-| `ws_ordered_sink.test.mjs` | ordered output sink: `"sink": true` plugin (builds `sdk/examples/comm`) receives `use(sink).process()` in frame-arrival order under `dispatch_threads=4`, host-stamped `$seq` strictly increasing |
-| `ws_expose_sink.test.mjs` | `expose` plugin: `xi::use("expose").process(rec)` (record tagged with `"$channel"`) → one atomic `XEX1` `emit_binary` frame per subscribed channel + `subscribe`/`unsubscribe`/`get`/`list_channels` exchange commands, content-hash image dedup |
-| `ws_run_vars.test.mjs` | *(legacy — removed behavior)* run → vars round-trip with image gid |
-| `ws_preview.test.mjs` | *(legacy — removed behavior)* binary preview frame format |
+| `ws_buffer_replay.test.mjs` | replay as plugin composition: a buffer plugin captures packs fed via `xi::use("buffer").process(pack)` and re-emits them on an exchange command (host no longer owns record/replay) |
+| `ws_ordered_sink.test.mjs` | ordered output sink: a `"sink": true` plugin receives `use(<sink>).push(pack)` in frame-arrival order under parallel dispatch, host-stamped `$seq` strictly increasing |
 | `ws_trigger.test.mjs` | compile + start continuous mode → multiple runs fire |
-| `ws_state.test.mjs` | `xi::state` persists across reload |
+| `ws_trigger_metadata.test.mjs` | source-emitted event metadata rides the sealed pack end to end |
+| `ws_run_inject.test.mjs` | `cmd:run` injects a one-shot sealed pack (frame + meta) |
+| `ws_state.test.mjs` | cross-frame script state via `xi::kv()` persists across runs, hot reloads and param changes |
 | `ws_compile_reload.test.mjs` | compile_and_load + version increment |
+| `ws_compile_degraded.test.mjs` | failed mid-run compile keeps the last-good DLL and sets the sticky `@compile` status |
+| `ws_reload_verify.test.mjs` | hot-reload preserves state, params, fresh code |
+| `ws_lifecycle_resume.test.mjs` | lifecycle ops that quiesce dispatch resume continuous streaming |
 | `ws_crash.test.mjs` | null deref / div0 / array overrun → backend survives |
 | `ws_plugins.test.mjs` | plugin scan + create_instance |
-| `ws_fallback_gate.test.mjs` | γ-4 load gate: yyjson-layout-incompatible plugin (no `xi_yyjson_abi`) refused at load; `json_fallback:true` opt-in loads it |
-| `ws_cache_input.test.mjs` | γ-4 v4-4 end-to-end: a real plugin caches its input doc across frames (zero-copy); frame N reads frame N-1's input back |
+| `ws_plugin_dirs.test.mjs` / `ws_plugin_dirs_compile.test.mjs` | `project.json` `plugin_dirs` + `plugins` coordinates, per-plugin `compile` flag |
+| `ws_rebuild_plugins.test.mjs` | `build: cmake` plugins + `cmd:rebuild_plugins` |
+| `ws_plugin_log_channel.test.mjs` | plugin WARN/ERROR logs forwarded to the WS `log` channel + recent-errors ring |
+| `ws_cache_input.test.mjs` | a plugin caches its input pack across frames (refcount via the `xi.pack@1` vtable, zero copy) |
+| `ws_na_propagation.test.mjs` | pack-plane fault path (`$fault`): script-built fault packs and propagation |
+| `ws_commit_group.test.mjs` | orchestrator config swap: prepare/commit + drain barrier (`config_swap_probe`) |
 | `ws_project.test.mjs` | save_project / load_project / open_project |
-| `ws_defect.test.mjs` | `defect_detection.cpp` end-to-end |
-| `ws_reload_verify.test.mjs` | hot-reload preserves state, params, fresh code |
+| `ws_persistence.test.mjs` | dispatch groups / runtime / instance `group` survive a save |
+| `ws_owner_lock.test.mjs` | second-writer warning on an already-owned project |
+| `ws_drop_lifetime.test.mjs` | `dispatch_stats` lifetime drop counters survive `cmd:start` |
+| `ws_openmp.test.mjs` | `"openmp": true` compiles the script with `/openmp` |
+| `ws_multi_file_script.test.mjs` | multi-file scripts via `#include`d headers |
+| `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |
 | `ws_adversarial.test.mjs` | malformed JSON, huge payload, rapid-fire, path injection, double-start |
 | `ws_commands.test.mjs` | start/stop, set_param, exchange_instance, etc. |
-| `ws_comprehensive.test.mjs` | compile fail, value verification, JPEG preview, project open |
-| `ws_fixturing.test.mjs` | test-fixture helpers and backend-lifecycle helpers |
-| `ws_graph_capture.test.mjs` | dataflow edge capture (headless half of graph stage-2) |
-| `ws_io_field.test.mjs` | typed I/O field extraction and NA propagation per-field |
-| `ws_io_mutate.test.mjs` | typed I/O mutation: `set_param` + `exchange_instance` wiring |
-| `ws_io_stress.test.mjs` | high-volume typed I/O round-trips under concurrency |
-| `ws_multi_file_script.test.mjs` | multi-file script headers (`#include`d `.cpp` sources) |
-| `ws_na_propagation.test.mjs` | NA backbone: NA input → NA output propagation at plugin boundary |
-| `ws_region.test.mjs` | region-typed I/O (ROI, mask, polygon) |
-| `ws_types.test.mjs` | nominal type system: named I/O types, type-compatibility checks |
-| `ws_types_cv.test.mjs` | OpenCV-typed I/O (cv::Mat wrapper types) |
+| `ws_comprehensive.test.mjs` | compile fail, value verification, project open *(vars/JPEG-preview parts legacy)* |
+| `ws_run_vars.test.mjs` | *(legacy — removed behavior)* run → vars round-trip |
+| `ws_defect.test.mjs` | *(legacy — removed behavior)* `defect_detection.cpp` vars shape |
+| `ws_var_dup_hint.test.mjs` | *(legacy — removed behavior)* duplicate-`VAR` compile hint |
 
 ---
 
@@ -209,6 +237,8 @@ cd vscode-extension && node test/runUserJourney.mjs
 | `runImageViewerJourney` | plugin + interactive image viewer pan/zoom/fit/1:1/tool ops (18 screenshots, scripted via `xinsp2.imageViewer.applyOp`) |
 | `runUxStates` | UX state transitions (welcome → project → instance) |
 | `runCrashDump` | backend crash → minidump + crash report survive with correct breadcrumbs |
+| `runE2E` / `runJsonSourceUI` / `runHoverContract` / `runWebuiScreenshot` / `runPipelineGraph` / `runGraphCapture` / `runGraphMulti` / `runTryExample` | launchers for the matching Extension Host suites below |
+| `runPipeline` | launches `e2e/full_pipeline.cjs` directly (step-by-step screenshots) |
 
 ---
 
@@ -233,15 +263,18 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `pipeline_graph.cjs` | `runPipelineGraph.mjs` |
 | `graph_capture.cjs` | `runGraphCapture.mjs` |
 | `graph_multi.cjs` | `runGraphMulti.mjs` |
+| `try_example.cjs` | `runTryExample.mjs` |
 | `show_icon.cjs` | asserts the activity-bar icon renders correctly (screenshot) |
-| `viewer_run.cjs` | opens the viewer panel and asserts the rendered layout |
 | `journey_helpers.cjs` | shared utilities (`editAndSave`, `makeShooter`, etc.) |
 
-`hover_contract.cjs` opens `examples/blob_tracker`, lets the managed
+`hover_contract.cjs` opens `qa/blob_tracker`, lets the managed
 backend connect, and asserts that hovering `xi::use("det")` resolves to the
 plugin's copyable Inputs/Outputs/Params contract (read-only — it never
 recompiles the plugin, so it can run alongside a backend that already has
-`blob_centroid_detector.dll` loaded).
+`blob_centroid_detector.dll` loaded). **Known gap:** its fixture
+`blob_tracker` (and the `blob_centroid_detector` plugin) was deleted in THE CUT
+(ABI v12) and `qa/blob_tracker` does not exist, so this test and
+`webui_screenshot.cjs` currently have no fixture to open.
 
 `webui_screenshot.cjs` opens the same project, runs `xinsp2.openInstanceUI`
 for the `det` instance, asserts the webview panel tab actually opened (via
@@ -253,12 +286,13 @@ for the `det` instance, asserts the webview panel tab actually opened (via
 plugin + manifest I/O counts), opens the `xinsp2.openPipelineGraph` webview,
 and screenshots it. Nodes only — clicking a node opens its webui.
 
-`pipeline_graph.cjs` also covers the VAR "script-glue" chips interleaved with
-plugin nodes by source order, and the capture button's sample-frame auto-pick
-(`<project>/frames`) so a frame-driven project's capture actually runs.
+`pipeline_graph.cjs` also covers the capture button's sample-frame auto-pick
+(`<project>/frames`) so a frame-driven project's capture actually runs. (The VAR
+"script-glue" chips it used to assert were removed with the extension's VAR-chip
+parser, 2026-07-31.)
 
 `graph_capture.cjs` covers the stage-2 dataflow edges: builds a temp project
-with two chained `blob_centroid_detector` instances, captures one run with
+with two chained pack-door image-plugin instances, captures one run with
 dataflow recording on (`captureGraphEdges`), and asserts the reconstructed
 a→b edge (via the `cleaned` image) plus that `renderPipelineGraphHtml` emits
 the SVG connector. The backend half is also covered headless by
@@ -272,21 +306,26 @@ the SVG connector. The backend half is also covered headless by
 
 ## Performance baseline (1920×1080 RGB)
 
-Numbers from a recent sweep. Drift if you change ops / encoders. These are
+The **gated** perf ctests today are `perf_image_pool`, `perf_hotpath` and
+`perf_pack` (`backend/CMakeLists.txt:920,1101,1118`; baselines in
+`backend/tests/perf_baselines/`). Numbers from a recent sweep. Drift if you change ops / encoders. These are
 **best-case micro-throughput** figures (best-of/minimum timing) — a floor for a
 hot op on the reference machine, not a p99/tail or end-to-end latency budget.
 
 The committed perf-gate baselines (`backend/tests/perf_baselines/*.txt`) each
 carry an `xi.perf-baseline/1` environment fingerprint (cpu, logical_cores, os,
-build_type, opencv, jpeg_backend, xinsp commit). The JPEG metric key is
-**backend-aware** (`jpeg_<backend>_q85_1920x1080_us`) because turbojpeg / OpenCV /
-IPP / stb differ by 2–5×, so a machine running a different encoder is not a
-regression. A run whose fingerprint doesn't match the baseline (different
+build_type, opencv, jpeg_backend, xinsp commit). (The `jpeg_backend` field and
+the backend-aware `jpeg_<backend>_q85_1920x1080_us` key date from the retired
+`perf_jpeg` gate.) A run whose fingerprint doesn't match the baseline (different
 hardware/backend/build, or an old baseline with no fingerprint) is **skipped
 with a reason**, not failed. Re-capture on a machine with
 `-DUPDATE_BASELINE=ON` (see `backend/tests/perf_gate.cmake`).
 
 ### JPEG encode (q=85)
+
+*Not gated.* Since v12 the backend has no JPEG encoder (encode is the
+`xi.jpeg.encode` capability in the imgcodec plugin); `bench_jpeg` now builds in
+`toolbox/` as a manual dev bench with no ctest (`toolbox/CMakeLists.txt:648-660`).
 
 | backend | per-encode | throughput |
 |---|---:|---:|
@@ -295,6 +334,10 @@ with a reason**, not failed. Re-capture on a machine with
 | **libjpeg-turbo** | **2.71 ms** | **765 MP/s** |
 
 ### Image ops (1920×1080)
+
+*Historical.* These figures predate the OpenCV-free core; the backend no longer
+ships an op library with an IPP/OpenCV/C++ dispatch — image ops live in plugins
+(OpenCV via `xi_cv.hpp`). Kept for reference only.
 
 | op | C++ only | OpenCV | **IPP** |
 |---|---:|---:|---:|
@@ -305,7 +348,7 @@ with a reason**, not failed. Re-capture on a machine with
 | erode(r=1) | 24.66 ms | 0.63 ms | **0.55 ms** |
 | dilate(r=1) | 24.64 ms | 0.63 ms | **0.54 ms** |
 
-Dispatch order: **IPP → OpenCV → portable C++** (selected at compile).
+(Historical dispatch order was **IPP → OpenCV → portable C++**, selected at compile.)
 
 ### What these numbers do and don't claim
 
@@ -319,12 +362,13 @@ Precise wording so the baselines aren't over-read:
   same-process failure domain (a crash in one takes the process down). Treat a
   group as a capacity lane, not a sandbox.
 - **Image lifecycle is zero-copy across plugin boundaries, not zero-allocation.**
-  Records and images pass **by pointer / refcounted handle** across in-process
-  plugin boundaries (no serialize, no pixel copy — see `test_record`,
-  `ws_cache_input`), with bounded, refcounted ownership. But `ImagePool::create`
-  currently **allocates** a fresh pixel buffer and memsets it (first-touch page
-  faults), and `release` frees it — so output allocation is **per-image unless a
-  buffer is reused**. The measured cost (`bench_image_pool`) is small enough for
+  Packs and image blobs pass **by refcounted handle** across in-process
+  plugin boundaries (no serialize, no pixel copy — see `test_pack_door`,
+  `ws_cache_input`), with bounded, refcounted ownership. `ImagePool::create`
+  draws its pixel buffer from the **pixpool size-class recycler**
+  (`xi_image_pool.hpp:60`, no zero-fill), and `release` returns it there — so
+  steady-state output allocation is mostly recycled, but a cold size class or a
+  burst still allocates. The measured cost (`bench_image_pool`) is small enough for
   target rates (its header explains why buffer reuse isn't worth it) — but this is
   *bounded, acceptable* allocation, **not** "zero allocation per frame".
 - **The runtime timer / synthetic-source cadence is soft (best-effort), not
@@ -343,32 +387,24 @@ Precise wording so the baselines aren't over-read:
   per-thread breadcrumbs + PDB symbolication, see
   `docs/guides/debug.md`). `docs/archive/ipc-shm.md` documents
   the removed mesh for historical reference only.
-  `examples/plugin_crash_forensics/` is the regression that proves the
-  net: it arms a plugin to crash the backend from a raw (unmanaged)
-  thread, then asserts the minidump + crash report survive with the
-  dispatch thread's `last_phase="inspect"` breadcrumb intact.
-  `examples/fe_supervisor/` is the next layer up: it runs the
-  `xinsp-fe.exe` supervisor against an auto-crashing project and asserts
-  the FE detects each death, records its crash forensics (from the backend
-  log), respawns rate-limited, latches `down` at the cap, and leaves no
-  orphaned backend. It also asserts the FE's
-  **crash-history** JSONL (`xi_crash_history.hpp`): one record per death,
-  `consecutive` counting up 1..N, the final death marked `cap_hit=true`,
-  forensics + minidump path on each; and the FE **status channel**
-  (`xi_fe_status.hpp` → `fe-status.json`): a latched `down` state carrying the
-  death reason + forensics, the value a UI reads instead of inferring it
-  from a WS disconnect. (Windows-only; skips on non-`nt`.)
+  The end-to-end crash-storm regressions (`plugin_crash_forensics`: raw-thread
+  crash → minidump + `last_phase` breadcrumb; `fe_supervisor`: FE respawn,
+  `down` latch at the cap, no orphan) were deleted in THE CUT (ABI v12) and have
+  no direct replacement yet. What still covers the net: `backend/tests/test_qa_edge.cpp`
+  (ctest `qa_edge` — the FE crash-report parser + **crash-history** JSONL,
+  `xi_crash_history.hpp`, incl. negative cases) and `qa/qa_recover/` (a live FE +
+  backend that crashes then heals: crash-history records + the FE **status
+  channel**, `xi_fe_status.hpp` → `fe-status.json`, returning to `healthy`).
+  (Windows-only; skips on non-`nt`.)
 - **PLC comms as a plugin** (the `xinsp-comms` gateway + `xi::comms` were removed;
   see `docs/archive/comms-gateway.md`). Line-safe-on-crash is no longer brokered by
   the core or the FE: a comms plugin spawns its **own sidecar process** that holds
   the PLC link, watches the backend process handle, and signals the PLC to go
   line-safe when the backend dies (the `set_safe_state` ABI verb + the FE
   PLC-delivery sink were removed 2026-06).
-  `examples/script_external_dll/` — a user **script** using an external DLL:
-  proves `project.json` `include_dirs` + `link_libs` feed the script compile and
-  that the dependency DLL is found at runtime from the project folder (on the DLL
-  search path). Builds a tiny `extmath.dll`, compiles+loads the script, asserts
-  `ext_add(2,3)==5`.
+- **Script external DLL** (`project.json` `include_dirs` + `link_libs`): its
+  end-to-end regression (`script_external_dll`) was deleted in THE CUT; no
+  current test covers it.
 - **Phase G stress + race** (#92; see
   `docs/archive/fe-be-split-test-plan.md` "Phase G"). Beyond the `test_qa_fault` /
   `test_qa_race` units above: `qa/qa_recover/` proves the **recover-and-clear** transition
@@ -387,11 +423,9 @@ Precise wording so the baselines aren't over-read:
   `qa/qa_reentrancy/` demonstrates the same model end-to-end (`python
   driver.py` → VERDICT: PASS) — a 4-thread pool pokes serial / parallel / capped
   probe instances and asserts max concurrency 1 / ≥2 / 1.
-- **Plugin dependency-DLL base-name clash** — `examples/dll_version_clash/`
-  (`python run_experiment.py`) builds two versions of a same-named dependency and
-  proves the Windows loader's one-module-per-base-name rule across three load
-  modes (full-path → no clash, by-name same-name → clash, by-name distinct → no
-  clash).
+- **Plugin dependency-DLL base-name clash** — the `dll_version_clash` experiment
+  (Windows loader's one-module-per-base-name rule) was deleted in THE CUT; the
+  rule itself is documented in `docs/guides/write-a-plugin.md`.
 - **Per-worker watchdog** — `qa/qa_watchdog/` proves the inspect watchdog
   now fires under `dispatch_threads > 1` (it tracks a deadline slot per worker,
   not one global slot) and that a hard trip (inspect still wedged after the
@@ -410,7 +444,7 @@ Precise wording so the baselines aren't over-read:
   `--working-copy`, and a hard-kill of the backend → FE respawn resumes the
   scratch with the uncommitted edit intact. See
   `docs/guides/deploy.md`. Windows-only; skip on non-`nt`.
-- **Result ordering** — `examples/qa_result_order/` proves
+- **Result ordering** — `qa/qa_pack_order/` proves
   `parallelism.result_order: "arrival"`. The same uneven-timing script runs
   under both modes with `dispatch_threads=4`: **completion** reorders (out-of-order
   `run_id`s on the wire), **arrival** emits in frame-arrival order (zero
@@ -435,22 +469,18 @@ Precise wording so the baselines aren't over-read:
   project via `tools/export_bundle.py`, then runs the bundle backend with `--aot`
   and a **stripped PATH** (no `cl.exe`) and still inspects — proving prebuilt
   plugin/script DLLs load with no compiler on the target.
-- **ImagePool throughput** — `backend/tests/bench_image_pool` (manual, not a
-  ctest): create/release cost; its header records why buffer reuse isn't worth it.
-- **In-process Record handoff** — `backend/tests/bench_record` (gated as
-  `perf_record`): measures the **actual** cost of a Record crossing an in-process
-  plugin boundary — the doc-**pointer** adoption + image addref/release path
-  (`Record::share_out` → `adopt_shared`, `xi::Image` pool addref), **not** a JSON
-  serialize/parse round trip. The primary gated metric is
-  `record_handoff_docptr_ns_n50`; path-aware sub-measurements cover the
-  image-addref handoff, copy-on-write mutation, and nested-record + image-bag
-  handoff. JSON serialize+parse is kept only as an **exploratory** (`exp_`-keyed,
-  non-gating) comparison because it is the layout-incompatible **fallback**, not
-  the common path. The bench needs only the vendored yyjson (builds on a clean
-  checkout); the optional `serde_vendor` sources (MPack/CWPack, see
-  `backend/tests/serde_vendor/FETCH.md`) only add an exploratory serde-floor table.
-- **Linux** build path untested (Windows-first WS server, SEH usage,
-  `cl.exe` compile driver).
+- **ImagePool throughput** — `backend/tests/bench_image_pool.cpp` (gated as
+  `perf_image_pool`): create/release cost; its header records why buffer reuse isn't worth it.
+- **Pack-plane per-frame cost** — `backend/tests/bench_pack.cpp` (gated as
+  `perf_pack`): absolute ns/op for pack build, free, sealed typed reads and
+  move-on-hop. It replaced `bench_record` / `perf_record`, which measured the
+  Record in-process handoff and were removed with the Record data plane in THE
+  CUT (ABI v12). `backend/tests/bench_hotpath.cpp` (`perf_hotpath`) measures the
+  full emit → bus → lane → inspect → ordered-result span.
+- **Linux** build path is not in CI (`.github/workflows/ci.yml` runs only
+  `windows-latest`). `gate.py` itself is platform-neutral (Ninja Multi-Config
+  under g++) and `tools/setup-linux.sh` exists, but the Windows-first WS server,
+  SEH usage and `cl.exe` compile driver make Windows the only gated platform.
 - **Multi-client server** deliberately deferred to S6.
 
 ---
@@ -473,7 +503,7 @@ example, run the gate before merging.
    `add_test(NAME <name> COMMAND test_<name>)` registers it for ctest.
 2. **Node integration** → drop a new `*.test.mjs` under
    `vscode-extension/test/`. Use the existing
-   `helpers/<helpers files>` for spawning a backend.
+   `helpers/client.mjs` for spawning a backend.
 3. **E2E** → add a `cjs` under `vscode-extension/test/e2e/`, dispatch
    from `e2e/index.cjs`, write a `runFoo.mjs` launcher. Use
    `journey_helpers.cjs` for screenshot + `editAndSave` patterns.

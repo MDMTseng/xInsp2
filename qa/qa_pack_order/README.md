@@ -1,10 +1,13 @@
 # qa_pack_order — arrival-ordered PACK pushes under a parallel pool (U3)
 
-The pack-only successor to `qa_result_order` (docs/new_gen/17; flips parity-
-matrix row C3). Same uneven-timing workload (every 5th frame slow,
-`dispatch_threads=4`), but each frame's output is a script-built sealed pack
-(`xi::ScriptPackBuilder`) pushed to the `expose` sink via
-`xi::use("expose").push(pack)` — no `xi::Record` anywhere.
+The pack-only successor to the Record-era `qa_result_order` (since deleted as a
+Record-only guard; docs/new_gen/17; flips parity-matrix row C3).
+Same uneven-timing workload (every 5th frame slow, `dispatch_threads=4`), but
+each frame's output is a script-built sealed pack (`xi::ScriptPackBuilder`)
+pushed to the `expose` sink via `xi::use("expose").push(pack)` — pure pack
+plane, no Record-era API. Two sibling projects, `arrival/` and `completion/`,
+carry the same `inspect.cpp` and differ only in `project.json`
+`parallelism.result_order`.
 
 Ordering per the doc-17 contract:
 
@@ -34,6 +37,7 @@ every frame.
 python driver.py     # VERDICT: PASS
 ```
 
-Windows-only (plugin/script compile); skips on non-`nt`. See
+Windows-only (script compile via cl.exe); the driver has no explicit non-`nt`
+skip. See
 `docs/new_gen/17-pack-ordering-semantics.md` and
 `docs/guides/write-a-script.md` (Parallel dispatch → `result_order`).

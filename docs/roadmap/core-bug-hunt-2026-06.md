@@ -1,4 +1,11 @@
-# Core bug-hunt 2026-06-30 (agent campaign, NOT yet triaged into fixes)
+# Core bug-hunt 2026-06-30 (agent campaign)
+
+> **Status (re-verified at `cad2572`, 2026-12): ALL 25 FIXED** — every entry below is
+> marked ✅ FIXED (2026-06-30; merged via `integration/core-bug-hunt`, e.g. `bce73d2`
+> cluster C, `a1813f1` #17). Several of the fixed code paths (Record / `DocRegistry` /
+> `emit_record` / the cooperative-cancel epoch) were later **deleted outright** at THE CUT
+> (v12) or by `93de38b`, so their file:line references are historical. Kept as the
+> campaign record; nothing here is open.
 
 25 confirmed via 12 finders x 3-vote adversarial verify x 3 rounds + completeness critic.
 Each survived >=2 of 3 refute lenses (code-trace / reachability / impact). UNVERIFIED by build+run yet.

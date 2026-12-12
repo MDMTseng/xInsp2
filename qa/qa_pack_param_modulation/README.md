@@ -11,7 +11,7 @@ The teaching example for one doctrine sentence:
 |---|---|---|---|
 | **def / commit_group** | `instance.json` config, `set_def`, commit_group | **Configuration** — quiesced, hundred-ms scale | The recipe: settings that hold across a run (a baseline threshold, a camera mode) |
 | **pack entries** | an entry in the door-input pack, sealed per call | **Data** — every frame, zero coordination | Anything that varies frame to frame: a swept threshold, a per-frame ROI, gain from an upstream stage |
-| **script params** | `exchange`, script-visible knobs | **Interactive** — human/UI scale | Operator tweaks while watching the line |
+| **script params** | `xi::Param<T>` knobs set via `cmd:set_param` (plugin-side: `exchange_instance`) | **Interactive** — human/UI scale | Operator tweaks while watching the line |
 
 `commit_group` quiesces the pipeline to swap configuration atomically — that is
 its job, and it is exactly why it is the *wrong* vehicle for a value that

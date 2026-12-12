@@ -58,6 +58,26 @@ this doc is a separate, global mechanism.
 
 ---
 
+## Your first plugin, in-project (the five-minute path)
+
+1. Open (or create) a project in VS Code with the xInsp2 extension.
+2. Run **xInsp2: New Project Plugin…**, pick a template (**Easy** = `process()`
+   only, **Medium** = threshold image op + UI panel, **Expert** = a source with a
+   worker thread + start/stop UI) and type a name (`[a-z][a-z0-9_]*`).
+3. The extension writes `<project>/plugins/<name>/` (`plugin.json`,
+   `src/plugin.cpp`, and `ui/index.html` for Medium/Expert) **and** adds
+   `plugins.<name> = { "path": "<name>", "compile": true }` to `project.json`.
+   The backend compiles it in place.
+4. Edit `src/plugin.cpp` and save — the backend recompiles and hot-reloads it;
+   existing instances survive (their `get_def`/`set_def` state is replayed).
+5. Add an instance (`+` in the **Instances & Params** view), then call it from
+   `inspect.cpp` with `xi::use("<instance>").process(pack)`.
+
+The full walkthrough (debugging, export, cmake plugins) is
+[`docs/guides/write-a-plugin.md`](../docs/guides/write-a-plugin.md).
+
+---
+
 ## Advanced: standalone plugins (external folder)
 
 > The steps below (1–4) are the **standalone** workflow: a plugin authored in
@@ -110,23 +130,21 @@ If you don't have `sh`, the underlying tool works directly with Node:
 node C:\dev\xInsp2\sdk\scaffold.mjs C:\dev\my_plugins\my_first_plugin
 ```
 
-You now have a complete plugin folder:
+`scaffold.mjs` takes `--template easy|medium|expert` (default **easy**) and
+`--name` (default: the folder name). You now have a plugin folder:
 
 ```
 my_first_plugin/
 ├── plugin.json            ← manifest
-├── my_first_plugin.cpp    ← thresholder demo, 5 patterns labelled
-├── ui/index.html          ← matching webview
-├── CMakeLists.txt         ← 3 functional lines
-├── tests/
-│   ├── test_native.cpp    ← 2 starter XI_TEST blocks
-│   └── test_ui.cjs        ← UI E2E test (drives the live webview)
-└── README.md              ← 500-line offline kit, plugin-specific
+├── src/plugin.cpp         ← the template's xi::Plugin skeleton (tutorial comments)
+├── ui/index.html          ← (medium / expert only) the plugin's webview
+├── CMakeLists.txt         ← finds XINSP2_ROOT, calls xinsp2_add_plugin()
+└── README.md              ← short build/load notes for this template
 ```
 
-The `README.md` inside the new folder is the **complete reference** —
-API surface, Record/Json/Image cheatsheets, lifecycle diagram, UI
-protocol diagram, common patterns, pitfalls. Open it.
+No tests are generated — add them yourself (see step 7). For the API reference
+read [`README.md`](./README.md) (pack / `xi::Json` cheatsheets, lifecycle,
+config UI protocol) and the commented template source.
 
 ---
 
@@ -138,11 +156,11 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
-Output: `my_first_plugin.dll` next to `plugin.json`. Also
-`my_first_plugin_test.exe` for the native test.
+Output: `my_first_plugin.dll` next to `plugin.json` (the Release config's
+output dir is the plugin folder — the `xinsp2_add_plugin` helper sets it).
 
-The CMakeLists auto-detects `XINSP2_ROOT` (env var, then sibling check
-walking up the tree). No setup beyond the env var.
+The CMakeLists reads `XINSP2_ROOT` from the env var, else looks for a sibling
+`xInsp2` checkout two to four levels up. No setup beyond the env var.
 
 ---
 
@@ -179,23 +197,27 @@ In the **Instances** view, click the `+` icon. You'll get a QuickPick
 listing all registered plugins — pick `my_first_plugin`. Type an
 instance name (e.g. `t0`).
 
-Single-click the new tree row, or click its inline gear icon, to open
-the plugin's webview. Drag the **Threshold** slider, toggle **Invert**,
-click **Apply** — your C++ code runs.
+If the template has a UI (medium / expert), single-click the new tree row or
+its inline gear icon to open the plugin's webview — e.g. the medium template's
+**threshold** slider drives your C++ `exchange()`. The easy template has no UI;
+drive it from `inspect.cpp` with `xi::use("t0").process(pack)`.
 
 ---
 
 ### 6. Edit. Rebuild. Hot reload.
 
-Change anything in `my_first_plugin.cpp`, then:
+A standalone plugin loaded from a global plugin dir is **not** watched: Windows
+locks a loaded DLL, so `cmake --build` cannot overwrite it while the backend
+holds it, and `rescan_plugins` refreshes manifests without reloading loaded
+DLLs. Two ways to iterate:
 
-```bat
-cmake --build build --config Release
-```
-
-The host detects the DLL change, unloads the old one, loads the new
-one, **and restores instance state** (via `get_def`/`set_def`). No
-restart, no project reopen.
+- **Declare it in the project as a cmake plugin** (`plugin_dirs` pointing at the
+  parent folder, `plugins.<name> = { "path": "<name>" }`, `"build": "cmake"` in
+  its `plugin.json`) and run **xInsp2: Rebuild Plugins** — the backend unloads
+  it, runs your CMake build, reloads the DLL and restores instance state (via
+  `get_def`/`set_def`). See
+  [`docs/guides/write-a-plugin.md`](../docs/guides/write-a-plugin.md).
+- Or stop the backend, rebuild, start it again.
 
 ---
 
@@ -203,15 +225,18 @@ restart, no project reopen.
 
 ### Native (C++) — fast, headless
 
-```bat
-cmake --build build --config Release --target my_first_plugin_test
-.\my_first_plugin_test.exe
-```
-
-Runs your `XI_TEST(...)` blocks (a useful starter set: create/destroy,
-`get_def`/`set_def` round-trip, `process()` on empty input).
+The scaffold does not generate a test target. Write one with the SDK's
+`xi_test.hpp` (`XI_TEST` / `XI_EXPECT` / `xi::test::run_all()`) as an ordinary
+executable and `add_test(...)` it — see
+[Testing your plugin](./README.md#testing-your-plugin). A useful starter set:
+create/destroy, `get_def`/`set_def` round-trip, `process()` on empty input.
+To drive the built DLL's pack door without a backend, use the host mock:
+`sdk/host_mock/xi_run_plugin.exe my_first_plugin.dll --meta "{...}"`.
 
 ### UI E2E (JavaScript) — drives the live webview
+
+Write `tests/test_ui.cjs` yourself (shape + the `h` helpers API:
+[UI / E2E tests](./README.md#ui--e2e-tests)), then run it.
 
 **Cold session** (clean state every time, CI-friendly):
 ```bat
@@ -230,11 +255,10 @@ Screenshots land in `tests/screenshots/`.
 
 | Context | File |
 |---------|------|
-| You want the complete API reference for THIS plugin | `my_first_plugin/README.md` (auto-generated, 500 lines) |
 | You want the SDK's overview + cheatsheets | `xInsp2/sdk/README.md` |
-| You want to see real working examples | `xInsp2/sdk/examples/` (hello, counter, invert, histogram, trigger_source) |
+| You want to see real working examples | `xInsp2/sdk/examples/` (hello, counter, invert, histogram, trigger_source, comm) |
 | You want a complex production-grade plugin | The `ct_shape_based_matching` plugin in the parent `xInsp/plugins/` tree (OpenCV + AVX2 + UI + per-instance template storage) — an out-of-tree plugin that consumes xInsp2 the same way yours will |
-| You want the image-source / multi-camera path | `xInsp2/sdk/examples/trigger_source/` (a source using `new_pack()`/`emit()`) + `xInsp2/examples/stereo_sync/` (a gathering plugin combining paired frames) |
+| You want the image-source / multi-camera path | `xInsp2/sdk/examples/trigger_source/` (a source using `new_pack()`/`emit()`) + `xInsp2/toolbox/synced_stereo/` (a gathering source emitting paired frames as one pack; runnable `example/`) |
 | You want the C ABI definition | `xInsp2/backend/include/xi/xi_abi.h` |
 | You want the test framework | `xInsp2/backend/include/xi/xi_test.hpp` |
 
@@ -261,6 +285,7 @@ Screenshots land in `tests/screenshots/`.
 
 ## Need help?
 
-The scaffolded plugin's `README.md` has a complete API reference and a
-copy of every common pattern as runnable code. Read it once, keep it
-open while you work.
+[`README.md`](./README.md) is the SDK reference (pack + `xi::Json`
+cheatsheets, sources & dispatch, config UI, testing), and the template you
+scaffolded carries tutorial comments on every method. The full authoring guide
+is [`docs/guides/write-a-plugin.md`](../docs/guides/write-a-plugin.md).

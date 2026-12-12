@@ -1,9 +1,11 @@
 # expose — the script data-out sink
 
 `expose` is the official data-out sink for inspection scripts (the VAR
-replacement). A script surfaces output with `xi::expose::send("lane", Record{...})`
-or by pushing a sealed pack (`xi::use("expose").push(pack)`); expose keeps the
-latest per channel, and for SUBSCRIBED channels pushes each record as ONE atomic
+replacement). A script surfaces output by pushing a sealed pack built with
+`xi::ScriptPackBuilder` (`$channel` names the channel):
+`xi::use("expose").push(pack)` (the Record-era `xi::expose::send(..., Record{...})`
+was deleted at v12). expose keeps the
+latest per channel, and for SUBSCRIBED channels pushes each pack as ONE atomic
 binary `XEX1` frame straight to connected WS clients (webUI / HMI / example
 drivers). It owns its own UI (`ui/index.html`) — nothing in core/extension/
 ui-components carries expose-specific code.
@@ -14,13 +16,16 @@ Two frame versions share the magic `'XEX1'` + a msgpack body. Both are decoded
 by the same three cross-tested decoders: `ui/index.html`, `qa/lib/xex1.py`,
 and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
 
-- **v1** (default wire) — a Record-shaped display frame:
+- **v1** (opt-out, `frame_wire_v3:false`; on one-release death row since v12) — a
+  flat display frame:
   `{v:1, channel, seq, json:<str>, images:[{key, jpeg:<bin>}]}`. Images are JPEG
   (host cache). The single source of truth is `src/xex1_encode.hpp`.
-- **v3** (opt-in via the `frame_wire_v3` def knob) — the canonical frame dump:
+- **v3** (the **default** since v12, `frame_wire_v3:true`) — the canonical frame dump:
   `{v:3, channel, seq, frame:{key:[tag, value], ...}}`. Every entry carries its
-  `XI_PACK_TAG_*` so a loader recovers its type EXACTLY; images inline raw pixels
-  as `{w,h,c,px:<bin>}`. The generic pack→v3 walk lives in `src/xex1_pack_dump.hpp`
+  `XI_PACK_TAG_*` so a loader recovers its type EXACTLY; an image (a
+  self-describing `XI_PACK_TAG_BLOB` entry, spec 30) is dumped as ONE `bin` holding
+  the whole blob buffer verbatim (magic + descriptor + pad + payload — memory ==
+  wire; `xex1_pack_dump.hpp:92-103`). The generic pack→v3 walk lives in `src/xex1_pack_dump.hpp`
   (`encode_pack_v3`) and is SHARED with `record_save`, so expose's raw wire frame
   and record_save's on-disk `.xex1` file are BYTE-IDENTICAL for the same pack
   (the memory ≈ wire ≈ disk surface).
@@ -71,7 +76,7 @@ bandwidth, while disk stays raw.
 
 | key                | type | default | effect                                                    |
 |--------------------|------|---------|-----------------------------------------------------------|
-| `frame_wire_v3`    | bool | `false` | pack-door emits the canonical v3 wire (else v1)           |
+| `frame_wire_v3`    | bool | `true`  | pack-door emits the canonical v3 wire (`false` = legacy v1) |
 | `preview_compress` | bool | `true`  | E2: substitute a compressed preview on the v3 WS wire     |
 | `preview_quality`  | int  | `85`    | JPEG quality (1..100) for previews                        |
 
@@ -79,7 +84,7 @@ bandwidth, while disk stays raw.
 
 ## Files
 
-- `src/expose.cpp` — the sink (Record + `xi.pack@1` door), cap resolution,
+- `src/expose.cpp` — the sink (`xi.pack@1` door + the `xi.ui.sink@1` byte-blind store), cap resolution,
   degraded-mode state machine.
 - `src/xex1_encode.hpp` — the v1 + v3 byte encoders (golden-pinned).
 - `src/xex1_pack_dump.hpp` — the SHARED raw v3 dump walk (expose store/pull +

@@ -1,6 +1,6 @@
 {
   "name": "record_save",
-  "description": "Save inspection results to disk with configurable naming rule",
+  "description": "Saves each sealed pack to disk as one canonical XEX1-v3 .xex1 file (the same bytes expose pushes on the wire), with a configurable naming rule",
   "dll": "xi-record_save.dll",
   "factory": "xi_plugin_create",
   "has_ui": true

@@ -18,12 +18,11 @@ an unsupported `$v` answers a normal sealed `$fault` pack naming the range.
 
 | direction | entries |
 |---|---|
-| in | image `image` (1/3/4-channel 8-bit), i64 `quality` (optional, 1..100, default = config `quality`), `$v`/`$probe` |
+| in | `xi/image` blob `image` (1/3/4-channel `u8`), i64 `quality` (optional, clamped 1..100, default = config `quality`), `$v`/`$probe` |
 | out | bin `jpeg`, i64 `cache_hit` (1 = served from cache), i64 `encodes` (lifetime encode count), i64 `hits` |
 
 **Dedup memo cache** — keyed by the image's *content* identity (FNV-1a over
-pixels + dims; sealed-pack pool-handle identity is not exposed across the ABI
-pre-v12) + quality. The same sealed image requested by N consumers is encoded
+pixels + dims) + quality, FIFO-bounded by config `cache_max`. The same sealed image requested by N consumers is encoded
 **once**; everyone gets byte-identical bytes. `exchange {"command":"stats"}`
 exposes `encodes` vs `hits` so tests can *prove* dedup.
 
@@ -31,12 +30,13 @@ exposes `encodes` vs `hits` so tests can *prove* dedup.
 
 | direction | entries |
 |---|---|
-| in | bin `data` — PNG / JPEG / BMP / TGA / GIF / PSD / HDR / PIC (stb_image) |
-| out | image `image`, i64 `w` / `h` / `c` |
+| in | bin `data` — PNG / JPEG / BMP / TGA / GIF / PSD / HDR / PIC (stb_image); optional i64 `raw` (1 = keep the file's native channel count) |
+| out | `xi/image` blob `image` (1/3/4-channel `u8`) + i64 `w` / `h` / `c`; with `raw:1` a 2-channel gray+alpha file comes back as bin `pixels` + `w`/`h`/`c` instead (without `raw` it is re-decoded to RGB) |
 
-This mirrors `host_api->read_image_file`'s format set: the decode capability is
-that host field's **designated v12 eviction target** (net-zero ABI bill). The
-host field itself is untouched until the authorized break.
+The host's former `read_image_file` slot was **evicted at v12 (THE CUT)**; this
+capability is its replacement: the host's image-file loader delegates decode
+here (stb fallback when no provider is live) and passes `raw:1` so the eviction
+is byte-for-byte (`cap_imgcodec_host_test`).
 
 ## Encoder choice
 
@@ -60,13 +60,33 @@ the point of the capability boundary.
 - **Fail-loud**: missing/mis-typed inputs answer a sealed `$fault` pack
   (`missing_input` / `wrong_type` / `encode_failed` / `decode_failed` /
   `unsupported_version`); `XI_PACK_NULL` only on hard internal failure.
+- **Needs `xi.pack@4`** (the blob door): a host without it gets no
+  capabilities registered (status line says so).
 - **`on_fault: refuse`**: a faulted codec quarantines (consumers see -3)
   rather than serving from possibly-corrupt state; re-commit config to
   re-enable.
 - Unregisters on destroy; the host's owner sweep backstops it regardless.
 
-## plugin.json marker
+## Config and commands
 
-`"lib": true` is informational (pre-v12): create **one** instance; don't wire
-it into any pipeline. Tests: `toolbox/build` ctest `cap_imgcodec_test` (dedup +
-round-trip against the real DLL) and `qa/qa_cap_imgcodec` (live service).
+| key (`set_def`) | default | effect |
+|---|---|---|
+| `quality` | 85 | JPEG quality when a request carries none (clamped 1..100) |
+| `cache_max` | 32 | dedup memo cache capacity (entries, FIFO; min 1) |
+| `encode_max_concurrent` | 0 | cap on simultaneous real encodes (0 = unlimited; cache hits never wait) |
+
+`exchange`: `{"command":"stats"}` → `{encodes, hits, decodes, cache_entries,
+registered}`; `{"command":"clear_cache"}` → `{ok:true}`.
+
+## plugin.json markers
+
+`"lib": true` is informational: create **one** instance; don't wire it into any
+pipeline. `"autoload": true` marks it eligible for machine-level autoload (only
+when the deployment opts in with `--autoload-lib` / `XINSP2_AUTOLOAD_LIB`).
+
+## Tests
+
+ctest (toolbox build dir): `cap_imgcodec_test` (dedup + round-trip against the
+real DLL), `cap_imgcodec_host_test`, `cap_jpeg_encode_host_test`; live service:
+`qa/qa_cap_imgcodec/`, `qa/qa_cap_imgcodec_autoload/`, `qa/qa_jpeg_preview/`;
+example: `python tools/run_qa.py example_imgcodec`.

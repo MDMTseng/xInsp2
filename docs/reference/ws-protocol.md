@@ -150,8 +150,11 @@ Per-item fields:
 
 ### `instances` — backend to client
 
-Current state of the `InstanceRegistry` and `ParamRegistry` after a load or
-on explicit request.
+Current state of the `InstanceRegistry` and `ParamRegistry`, sent in reply to
+`list_instances` / `list_params` (the `rsp` itself is an empty `ok`). Script-side
+`xi::Instance` entries carry `{name, plugin, def}`; project (backend) instances
+are appended as `{name, plugin}` only — fetch their def with `get_instance_def`.
+`list_params` sends the same message with an empty `instances` array.
 
 ```json
 {
@@ -175,7 +178,8 @@ Stdout / stderr from the backend and from user scripts.
 { "type": "log", "level": "info", "msg": "compile ok", "ts": 1700000000.123 }
 ```
 
-`level` is one of `debug|info|warn|error`.
+`level` is one of `debug|info|warn|error`. `ts` is optional — it is omitted
+when the emitting site did not stamp one (`LogMsg::to_json`, `xi_protocol.hpp`).
 
 ### `event` — backend to client
 
@@ -186,18 +190,20 @@ Out-of-band notifications that don't fit the above.
 { "type": "event", "name": "run_finished", "data": { "run_id": 17, "ms": 42, "inspect_compute_us": 42137 } }
 { "type": "event", "name": "run_error", "data": { "run_id": 17, "what": "..." } }
 { "type": "event", "name": "run_result", "data": { "code": -2, "msg": "edge chip", "run_id": 17, "ms": 42, "source": "cam0", "group": "high" } }
-{ "type": "event", "name": "script_reloaded", "data": { "path": "..." } }
 { "type": "event", "name": "state_dropped", "data": { "store": "kv", "old_schema": 1, "new_schema": 2 } }
 { "type": "event", "name": "compile_started", "data": { "path": "..." } }
 { "type": "event", "name": "compile_finished", "data": { "path": "...", "ok": true } }
 { "type": "event", "name": "health_changed", "data": { "schema": "xi.health/1", "state": "degraded", "since_ms": 1751430000123, "component": { "kind": "instance", "name": "cam0", "health": "degraded", "reason_code": "plugin_fault" }, "ts_ms": 1751430000123 } }
 ```
 
+(There is no `script_reloaded` event — a reload is observable via
+`compile_started` / `compile_finished` and the `@compile` status entry.)
+
 `run_started` / `run_finished` bracket every `cmd:run` and every
 inspect dispatched by continuous mode. `run_started.data` carries
 `{run_id}`; `run_finished.data` carries `{run_id, ms, inspect_compute_us}`.
 
-> **BREAKING (staged, not on master).** The timing on `run_finished` is script
+> **Shipped (wire change).** The timing on `run_finished` is script
 > **inspect COMPUTE time only** — it EXCLUDES queue wait, emit-gate wait, staged
 > sink flush, JPEG encode and WS send. It is NOT cycle/decision latency. The
 > legacy `ms` (integer ms) field is retained with its exact old value, but the
@@ -438,7 +444,7 @@ assert the manifest. Regenerate after an intentional frame change:
 
 ```
 cmake --build toolbox/build --config Release --target xex1_fixtures_test
-XINSP2_FIXTURES=protocol/fixtures ./plugins/build/Release/xex1_fixtures_test --regen
+XINSP2_FIXTURES=protocol/fixtures ./toolbox/build/Release/xex1_fixtures_test --regen
 ```
 
 ---
@@ -459,8 +465,8 @@ Arguments are listed under each entry.
 
 `abi` here is the **WS protocol** version — distinct from the C plugin-ABI struct
 version `XI_ABI_VERSION` (**12**, see `reference/c-abi.md`). It is a hardcoded
-constant, emitted verbatim by the backend in `service_main.cpp` /
-`service_cmd_lifecycle.cpp`, and is **now `2`** — bumped from `1` at **THE CUT
+constant, emitted verbatim by the backend in `service_main.cpp` (`hello`) /
+`service_cmd_project_lc.cpp` (`cmd_version_`), and is **now `2`** — bumped from `1` at **THE CUT
 (v12)** to stamp the v11→v12 breaking break (the same value the `hello` event
 carries). A client built against v12 should compare it (and `hello.data.abi`) and
 warn on mismatch, since a v11 client and a v12 backend no longer share a data
@@ -506,8 +512,9 @@ never executes from an unloaded module.
 
 ### `run`
 `args: { "frame_path": "..." (optional), "meta": { ... } (optional) }`
-→ `data: { "run_id": <int>, "ms": <int> }`
-followed by a `run_result` event (and the `run_started`/`run_finished` brackets).
+→ `data: { "run_id": <int>, "ms": 0 }` — the rsp is sent **before** the
+detached inspect runs, so `ms` is always `0` (kept for shape compatibility); the
+real timing is on `run_finished` (`inspect_compute_us`). The rsp is followed by a `run_result` event (and the `run_started`/`run_finished` brackets).
 
 > The old `vars` message + binary previews that used to follow a run are
 > **removed**. A `cmd:run` no longer streams
@@ -541,7 +548,8 @@ provider the frame is simply not injected. This loads a file frame on demand
 without a custom source plugin.
 
 ### `start` / `stop`
-`start args: { "fps": int (default 10) }` → `data: { "started": true,
+`start args: { "fps": int (optional) }` — when omitted, the current timer rate is
+kept (`project.json` `runtime.timer_fps`, a prior `set_timer_fps`, else 10 fps) → `data: { "started": true,
 "dispatch_threads": int }` (the int reflects the project's
 `parallelism.dispatch_threads`, default 1; included so callers can
 verify the pool size that just came up).
@@ -616,8 +624,8 @@ health since the most recent `cmd:start`:
 | `dropped_lifetime` | events dropped over the whole **backend process uptime** — does NOT reset on `cmd:start` |
 | `queue_depth_high_watermark_lifetime` | peak single-lane queue depth over the whole **process uptime** — does NOT reset on `cmd:start` |
 | `malformed_cmd_rejected_lifetime` | malformed / unparseable command envelopes rejected by the dispatch shell over the whole **process uptime** — does NOT reset on `cmd:start` (see *Error handling*) |
-| `crash_leaked_docs_lifetime` | host-owned metadata docs deliberately leaked at a caught plugin `process()` crash (leak-over-UAF — see *Crash-leak accounting*) over the whole **process uptime** — does NOT reset on `cmd:start`. A **constant** non-zero value is a one-off crash; a value that **climbs** frame-over-frame means a plugin is crashing repeatedly on doc-carrying calls (check its `on_fault` policy / quarantine state) |
 | `last_emit_age_ms` | ms since ANY source last emitted a record (monotonic); `-1` if none yet. The "is the line still getting frames" signal — a stalled camera otherwise stops the line silently |
+| `groups` | per-lane detail (always ≥1 — the synthesized `default` lane when no groups are declared): `[{ name, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
 | `sources` | `[{ source, last_emit_age_ms }]` — per-source emit age, to spot WHICH of N cameras stalled. Scoped to the current project: the per-source list is pruned on a project/script-reload boundary (so source names from a closed project don't linger), then repopulates as the new project's sources emit |
 
 A monitor/FE applies a source-rate-appropriate staleness threshold to
@@ -629,21 +637,14 @@ fields are cumulative for the whole backend process, so an unattended monitor ca
 answer "how much have we dropped total" across run/restart boundaries (a restart
 no longer reads as a clean line).
 
-#### Crash-leak accounting
+#### Crash-leak accounting (retired)
 
-When a plugin's `process()` is caught crashing mid-call (an SEH fault or a throw
-across the ABI), the backend cannot know whether the crashed callee had already
-adopted the metadata doc it was handed. Releasing the host's reserved reference
-would risk a use-after-free / double-free against a torn callee; so the backend
-**deliberately leaks that one reference** (leak-over-UAF) — a bounded, intentional
-leak of one host-owned doc per caught doc-carrying crash. `crash_leaked_docs_lifetime`
-is how that accumulation becomes visible: it ticks once per such crash. The leak is
-bounded in practice by the `on_fault` quarantine (a repeatedly-faulting instance
-escalates to `refuse` and stops being entered), and the design is documented in
-`docs/internals/data-layer.md`. The class is dissolved entirely by the v3 all-msgpack
-pack plane (`docs/new_gen/07`), which removes the shared-doc handshake this leak
-protects. Until then, the counter is the operator's signal to distinguish "one crash
-ever" from "leaking every N frames".
+`crash_leaked_docs_lifetime` was **removed at THE CUT (v12)** together with the
+Record yyjson-doc plane (DocRegistry deleted) — there is no host-owned metadata
+doc left to leak on a caught `process()` crash. The pack plane's owner sweep is
+`PackRegistry::release_all_for` (`backend/include/xi/xi_pack_abi.hpp:193`); it
+reclaims only a creator's leaked seal ref, never a consumer's retained ref (that
+is a diagnosed leak). See [`internals/pack-plane.md`](../internals/pack-plane.md).
 
 ### `metrics`
 `args: {}` → `data: { ... }`. Minimal observability snapshot: monotonic
@@ -654,14 +655,14 @@ unlike `dispatch_stats`' per-run counters, they are **NOT** reset on `cmd:start`
 A monitor derives throughput / windowed compute stats by diffing two snapshots
 itself (same contract as the `dispatch_stats` `*_lifetime` fields).
 
-> **BREAKING (staged, not on master).** The histogram key was `latency_ms`; it
+> **Shipped (wire change).** The histogram key was `latency_ms`; it
 > is renamed to `inspect_compute_ms` (and `latency_ms.*` → `inspect_compute_ms.*`)
 > because the recorded value is script inspect **COMPUTE** time only — it excludes
 > queue wait, emit-gate wait, staged sink flush, JPEG encode and WS send, so it is
 > NOT cycle/decision latency (external review 05 #7). The numeric values, bucket
 > edges and shape are unchanged; only the key name changed.
 >
-> **BREAKING (staged, not on master).** Each histogram bucket's key was `le` (the
+> **Shipped (wire change).** Each histogram bucket's key was `le` (the
 > Prometheus name for a **cumulative** `≤ edge` count) but the counts are
 > **non-cumulative** per-bucket occupancy, so a standard Prometheus consumer
 > misread every quantile. The key is renamed `le` → `bucket_ms` (the bucket's
@@ -674,7 +675,8 @@ itself (same contract as the `dispatch_stats` `*_lifetime` fields).
     "count": 1024, "sum_ms": 8123.500, "mean_ms": 7.933,
     "buckets": [ {"bucket_ms": 0.5, "count": 12}, {"bucket_ms": 1.0, "count": 40},
                  "...", {"bucket_ms": 5000.0, "count": 3}, {"bucket_ms": "inf", "count": 1} ]
-  } }
+  },
+  "capabilities": { "xi.image.decode": { "calls": 12, "errors": 0, "total_us": 3400, "max_us": 610 } } }
 ```
 
 | Field | Meaning |
@@ -684,6 +686,7 @@ itself (same contract as the `dispatch_stats` `*_lifetime` fields).
 | `inspect_compute_ms.count` | frames in the histogram (equals `frames_total`) |
 | `inspect_compute_ms.sum_ms` | Σ per-frame inspect **compute** time, ms (kept in integer µs internally; here in ms) |
 | `inspect_compute_ms.mean_ms` | `sum_ms / count`, or `0` when `count == 0` |
+| `capabilities` | per-capability funnel metering, `name → { calls, errors, total_us, max_us }` (cumulative; `CapMetrics::snapshot_json`) |
 | `inspect_compute_ms.buckets` | NON-cumulative counts; each entry counts frames in `[prev_edge, bucket_ms)` (NOT `≤ bucket_ms`), partitioned by the 13 ms edges (`0.5 … 5000`). `bucket_ms` is the bucket's upper bound (renamed from the Prometheus `le`, which implies a cumulative `≤`; these counts are per-bucket occupancy). The final `{"bucket_ms":"inf"}` is the overflow bucket. All bucket counts sum to `frames_total`. |
 
 ### `get_health`
@@ -714,7 +717,7 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
 | `components[].kind` | `script` \| `instance` \| `group` \| `source` |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
-| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `compile_error` \| `""` when `ok` |
+| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
 | instance extras | `crash_count` — process()-crash count (also on `get_state`) |
 | group extras | `queue_now` / `running` / `dropped` — as on `dispatch_stats` |
@@ -746,10 +749,16 @@ authoring guide (`docs/guides/write-a-plugin.md`) and
 ```json
 [
   { "name": "blob_analysis", "description": "...", "folder": "...",
-    "has_ui": true, "loaded": true, "origin": "global",
+    "has_ui": true, "pluginlets": ["controls"], "loaded": true,
+    "prebuilt": false, "origin": "global",
     "manifest": { "params": [...], "inputs": [...], "outputs": [...] } }
 ]
 ```
+
+`pluginlets` (doc 37) is present only when `plugin.json` declares a
+`"pluginlets"` list; `prebuilt` marks `build: cmake`/prebuilt plugins (the
+extension offers a per-plugin Rebuild for them); `origin` is `project` or
+`global`.
 
 `manifest` is present only if the plugin's `plugin.json` defines a
 top-level `manifest` block (free-form; see
@@ -958,11 +967,11 @@ in-flight runs so no `process()` is mid-flight, commits every target in that one
 no-process window (no run ever sees a half-committed group), then resumes dispatch
 at the prior fps — a config switch must not stop the stream.
 `args: { "instances"?: ["a","b"], "group"?: "line1", "plugin"?: "binarize",
-"cmd"?: { ... } }` → `data: { "results": [ { "name", "ok", "result" }, ... ] }`.
+"cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "result" }, ... ] }`.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
 script-loaded ones.
 
-> **BREAKING (staged, not on master).** The reply gains a top-level `status`
+> **Shipped (wire change).** The reply carries a top-level `status`
 > field: `"committed"` (all targets committed) or `"partial"` (any target
 > faulted). On a **partial commit** the drain-barrier is now *dismissed* rather
 > than resumed: continuous production stays **HALTED** on the half-applied group
@@ -1044,7 +1053,7 @@ include script-declared `xi::Instance` objects (resolved via the script DLL's
 own registry), so a dropped def would otherwise let a line run on default
 thresholds/models while the operator believes the saved recipe applied.
 
-> **BREAKING (staged, not on master).** `load_project` is now honest about
+> **Shipped (wire change).** `load_project` is now honest about
 > partial application via a top-level `status` field: `"ok"` (every param +
 > instance applied — `ok: true`), `"partial"` (some failed, warning arrays
 > non-empty — now **`ok: false`**, was `ok: true`), or `"rejected"` (hard
@@ -1100,7 +1109,7 @@ that feed the script compile: `"include_dirs"` (extra `cl /I` paths) and
 project folder. The matching dependency DLL is found at runtime because the
 backend adds the project folder to the process DLL search path. See
 [`guides/write-a-script.md`](../guides/write-a-script.md) → "Using an external
-library / DLL" and [`examples/script_external_dll`](../../examples/script_external_dll).
+library / DLL".
 
 **Working-copy mode.** `open_project` accepts `"working_copy": true`: the
 backend then operates on a `<project>/.xinsp_work` scratch copy (resume if
@@ -1293,7 +1302,8 @@ reject path replaces that with a fast, diagnosable error.
 
 ### Additional implemented commands
 
-The following commands are implemented in `service_main.cpp` but not documented
+The following commands are dispatched from `g_cmd_table` in `service_main.cpp`
+(handlers live in `service_cmd_*.cpp`, see `backend/src/MAP.md`) but not documented
 in full detail above. One-line purpose per entry; args follow the same
 `cmd`/`rsp` envelope.
 
@@ -1334,7 +1344,7 @@ in full detail above. One-line purpose per entry; args follow the same
 
 | Command | Purpose |
 |---|---|
-| `rescan_plugins` | Rescan the global plugins directories and refresh manifests. Does not reload already-loaded plugin DLLs. |
+| `rescan_plugins` `args: { "dir"?: "..." }` | Rescan the default plugins directory (or just `dir`, additively) and refresh manifests, under a dispatch quiesce. Does not reload already-loaded plugin DLLs. Reply: `{ "scanned": "<dir>", "count": N }`. |
 | `rebuild_plugins` `args: { "cmake"?: "...", "config"?: "Release", "plugins"?: ["a","b"] }` | For every `build: cmake` plugin whose source changed (or just the named `plugins`): unload it, run its own CMake build, then reload the DLL and restore instances. Runs in three phases — unload all changed, **build them in parallel**, reload each — so a multi-plugin round is fast and each is unloaded only briefly. Reply `data: { "plugins": [{ "plugin", "status": "rebuilt"\|"unchanged"\|"failed", "detail" }] }`. Unchanged plugins (sources older than their built DLL) are skipped. The unload→build→load order is required on Windows (a loaded DLL can't be overwritten; CMake emits a fixed-name DLL) — which is why CMake runs host-side. A plugin that didn't truly unload (lingering worker thread / GPU context) is reported `failed` rather than silently left on stale code. |
 | `export_project_plugin` `args: { "name": "..." }` | Package a compiled project-local plugin (DLL + manifest) for distribution; stamps `abi_version` in the exported `plugin.json`. |
 
@@ -1374,6 +1384,11 @@ extension, or `xinsp-fe.exe` on a line — see
 | `--autostart-fps=N` | 0 (off) | with `--project`, `start` continuous mode at N fps; **N<0 = trigger-only** (start, no timer) |
 | `--working-copy` | off | open via a `<project>/.xinsp_work` scratch (transactional; resumes on crash respawn) — see [working-copy guide](../guides/deploy.md) |
 | `--priority=CLASS` | (unchanged) | process priority class (Win): `high`/`above`/`normal`/`below`/`realtime`. `realtime` can starve the OS — use with care |
+| `--autoload-lib` | off | also `XINSP2_AUTOLOAD_LIB=1`: autoload machine-wide lib (capability-provider) plugins at boot — see [`lib-plugin-config.md`](lib-plugin-config.md) |
+| `--lib-config PATH` | — | also `XINSP2_LIB_CONFIG`: JSON object `plugin name → def` applied to each autoloaded lib provider before it serves |
+| `--health-file=PATH` | — | mirror the top-level health state to PATH on every `health_changed` (the FE passes it so `fe_status` needn't hold the WS slot) |
+| `--heartbeat-file=PATH` | — | periodically rewrite PATH from the serve loop; the FE respawns on staleness ("bound but not serving") |
+| `--certify-plugin DIR` | — | certify mode: load DIR's plugin DLL + call its factory once in this throwaway process, exit `0` ok / `42` abi_mismatch / abnormal = crashed (used by discovery for crash isolation) |
 | `--aot` | off | prebuilt bundle: load existing plugin/script DLLs, **never invoke the compiler** (a `.dll` `script` path loads directly; plugins load the newest `build/*.dll`). See [`guides/deploy.md`](../guides/deploy.md) export bundle |
 
 Performance notes: on Windows the backend raises the OS timer resolution to **1 ms**
