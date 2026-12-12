@@ -7,10 +7,11 @@
 //      the real WS (expose subscription + XEX1 decode in the extension host):
 //      run k=0 -> acquire/measure/helper/judge ok, the rest grey;
 //      run k=1 -> measure NG.
-//   3. A thrown run (k=2) is drawn IMMEDIATELY (the guard's unstaged WARN log
-//      line): run = the crashed id, "explode" red + threw. The next run (k=3)
-//      replaces it; the crash stays as a "Last crash" banner, and the channel's
-//      carried copy of the crash does not re-draw it.
+//   3. A thrown run (k=2) is drawn IMMEDIATELY (the guard publishes it on the
+//      xi.steps channel through expose's publish_diag exchange — no log
+//      parsing): run = the crashed id, "explode" red + threw. The next run (k=3)
+//      replaces it; the crash stays as a "Last crash" banner and nothing
+//      flips back to it.
 //   4. Click → code: the reveal path opens inspect_steps.hpp with the cursor on
 //      the marker line, and the cursor highlight follows the editor's cursor.
 //   5. Disconnect: the map is KEPT, labelled stale (conn "stale", same run);
@@ -139,7 +140,7 @@ async function run() {
     await sleep(400);                    // let the 10 Hz post reach the webview
     await shotAsync('run_ng');
 
-    // 3) k=2 throws: drawn at once from the guard's WARN log line
+    // 3) k=2 throws: drawn at once from the channel (publish_diag)
     const r2 = await api.sendCmd('run');
     const rid2 = r2.data && r2.data.run_id;
     await waitFor(() => api.stepMapState().run === rid2, 15000, 'immediate crash trace of run ' + rid2);
@@ -154,11 +155,11 @@ async function run() {
     console.log('  ✓ crashed run', rid2, 'drawn immediately (explode threw)');
     await sleep(400);
     await shotAsync('crash_immediate');
-    // k=3: a clean run replaces it; the carried channel copy of rid2 does not re-draw
+    // k=3: a clean run replaces it; nothing re-draws rid2
     const r3 = await api.sendCmd('run');
     const rid3 = r3.data && r3.data.run_id;
     await waitFor(() => api.stepMapState().run === rid3, 15000, 'trace of run ' + rid3);
-    await sleep(500);                    // the carried copy arrived first; nothing may flip back
+    await sleep(500);                    // nothing may flip back
     st = api.stepMapState();
     assert.strictEqual(st.run, rid3);
     assert.strictEqual(st.crashRun, rid2);

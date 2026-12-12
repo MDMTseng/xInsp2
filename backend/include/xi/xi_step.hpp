@@ -62,18 +62,23 @@
 //
 // EXCEPTIONS: a run whose inspect throws has its staged sink pushes DROPPED by
 // the host (the crashed-run invariant — a crashed frame's outputs never ship).
-// Two copies of the crashed run's trace are therefore sent:
-//   1. IMMEDIATELY, from the guard (during unwinding, before the host's catch),
-//      as ONE host_api->log WARN line — the log path is not staged, so it reaches
-//      every WS client at once, crash loops included:
-//        xi.steps: run N threw in step "name" (file:line) trace={...}
-//      ("before any step" when no marker had run). The trace JSON is the same
-//      shape as the channel's; above kCrashLogMax bytes it is cut to the
-//      throwing step only (+ "trunc":1). The VS Code Step Map reads this line.
-//   2. On the channel, at the START of the NEXT successful run's flush, with its
-//      own $seq = the crashed run id (for expose subscribers that see no logs —
-//      HMI / webUI). Limits: one run late; only the latest crashed trace is kept;
-//      a hot reload or an ordered-mode stop-wake of the carrying run loses it.
+// So the guard (during unwinding, before the host's catch) delivers the crashed
+// run's trace ("x":1, the throwing step "ng" + "x":1) another way:
+//   * STRUCTURED, at once: xi::use(XI_STEP_SINK).exchange({command:
+//     "publish_diag", channel:"xi.steps", seq:N, values:{trace}}). exchange() is
+//     not staged — it runs inline — and expose pushes the frame immediately to
+//     subscribers of the channel (gated; not stored for pull). Same channel,
+//     same pack shape, so every consumer (VS Code, HMI, webUI) sees the crashed
+//     run as it happens, crash loops included. Plugin layer only: no core or
+//     ABI change. A sink without `publish_diag` (not expose) just drops it.
+//   * HUMAN, best effort: ONE short WARN host log line,
+//        xi.steps: run N threw in step "name" (file:line)
+//     ("before any step" when no marker had run; the name JSON-escaped) —
+//     throttled (one line per kCrashLogEveryMs, a different step is always
+//     logged, skipped lines counted). Not a data contract; nothing parses it.
+//   The structured copy is built with std::string during unwinding; an SEH
+//   fault that corrupted the heap could fault again there (then /EHa
+//   terminates). Tracked: build into a preallocated buffer.
 //
 // PER-RUN STATE: a thread_local, trivially-destructible POD armed by
 // XI_STEP_RUN() on the inspect (dispatch) thread — correct under parallel
@@ -105,6 +110,7 @@
 #include "xi_script_pack.hpp"  // ScriptPackBuilder (+ xi_use.hpp: use().push, warn_once_)
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -365,15 +371,6 @@ inline std::string build_json(const RunState& st, long long run, bool threw) {
     return j;
 }
 
-// Crashed-run carry-over (see header comment). Touched only at run end.
-struct Pending {
-    std::mutex        mu;
-    std::string       json;
-    long long         run = 0;
-    std::atomic<bool> has{false};
-};
-inline Pending& pending_() { static Pending p; return p; }
-
 inline bool push_trace_(const std::string& json, long long run) {
     ScriptPackBuilder b;
     if (!b.valid()) return false;                    // older host: no pack door
@@ -386,64 +383,74 @@ inline bool push_trace_(const std::string& json, long long run) {
     return sink.push(p);                             // miss → warned once by use()
 }
 
-constexpr size_t kCrashLogMax = 16 * 1024;   // larger crash traces log the throwing step only
+// Crash path only (never on a normal run): deliver the crashed run's trace NOW
+// through expose's `publish_diag` exchange command — see EXCEPTIONS in the
+// header comment. exchange() runs inline (not staged), expose gates it on the
+// subscription and pushes the frame at once. Returns true iff expose pushed it.
+inline bool publish_crash_(const std::string& json, long long run) {
+    std::string cmd;
+    cmd.reserve(json.size() + 128);
+    cmd += "{\"command\":\"publish_diag\",\"channel\":\"" XI_STEP_CHANNEL "\",\"seq\":";
+    cmd += std::to_string(run);
+    cmd += ",\"values\":{\"trace\":";
+    json_escape_into(cmd, json);
+    cmd += "}}";
+    static UseProxy& sink = ::xi::use(XI_STEP_SINK);
+    const std::string r = sink.exchange(cmd);
+    return r.find("\"pushed\":true") != std::string::npos;
+}
 
-// Crash path only (never on a normal run): the immediate, unstaged copy of a
-// crashed run's trace — see EXCEPTIONS in the header comment. Prefix + shape are
-// parsed by the VS Code extension (src/stepMap.ts parseStepCrashLog).
-inline void log_crash_(const RunState& st, long long run, const std::string& json) {
+// The human-readable crash line: run, step, file:line — nothing else (the
+// structured trace rides the channel). Throttled so a crash loop cannot flood
+// every WS client / the extension output: at most ONE line per
+// kCrashLogEveryMs, except that a crash in a DIFFERENT step than the last
+// logged one is always logged; skipped lines are counted into the next one.
+constexpr long long kCrashLogEveryMs = 2000;
+struct CrashLog {
+    std::mutex  mu;
+    long long   last_ms = -1;
+    const Site* last_site = nullptr;
+    bool        last_any = false;      // a line was logged at all
+    long long   suppressed = 0;
+};
+inline CrashLog& crash_log_() { static CrashLog c; return c; }
+
+inline void log_crash_(const RunState& st, long long run, bool pushed) {
     const xi_host_api* h = host_();
     if (!h || !h->log) return;
     const Site* x = st.exc_site;
+    long long skipped = 0;
+    {
+        CrashLog& c = crash_log_();
+        const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> lk(c.mu);
+        const bool same = c.last_any && c.last_site == x;
+        if (same && now - c.last_ms < kCrashLogEveryMs) { ++c.suppressed; return; }
+        skipped = c.suppressed;
+        c.suppressed = 0;
+        c.last_ms = now; c.last_site = x; c.last_any = true;
+    }
     std::string m = "xi.steps: run " + std::to_string(run) + " threw ";
     if (x) {
-        m += "in step \"";
-        m += x->name;
-        m += "\" (";
-        m += basename_(x->file);
-        m += ":" + std::to_string(x->line) + ")";
+        m += "in step ";
+        json_escape_into(m, x->name);                // quoted + escaped: one tidy line
+        m += " (" + rel_file_(x) + ":" + std::to_string(x->line) + ")";
     } else {
         m += "before any step";
     }
-    m += " trace=";
-    if (json.size() <= kCrashLogMax) {
-        m += json;
-    } else {                                         // keep the line bounded
-        m += "{\"v\":1,\"run\":" + std::to_string(run) + ",\"x\":1,\"trunc\":1,\"steps\":[";
-        if (x) {
-            m += "{\"p\":";
-            json_escape_into(m, x->name);
-            m += ",\"f\":";
-            json_escape_into(m, rel_file_(x));
-            m += ",\"l\":" + std::to_string(x->line) + ",\"s\":\"ng\",\"x\":1}";
-        }
-        m += "]}";
-    }
+    if (!pushed) m += " [no xi.steps subscriber]";
+    if (skipped) m += " (+" + std::to_string(skipped) + " more crashed run(s) not logged)";
     h->log(2 /*WARN*/, m.c_str());
 }
 
 inline void finish_(const RunState& st, bool threw) {
     long long run = ::xi::run_id();
     std::string json = build_json(st, run, threw);
-    Pending& pd = pending_();
-    if (threw) {                                     // this run's pushes will be dropped
-        log_crash_(st, run, json);                   // ... so tell clients NOW (unstaged)
-        std::lock_guard<std::mutex> lk(pd.mu);
-        pd.json = std::move(json);
-        pd.run  = run;
-        pd.has.store(true, std::memory_order_release);
+    if (threw) {                                     // this run's staged pushes will be dropped
+        const bool pushed = publish_crash_(json, run);   // ... so publish it NOW, unstaged
+        log_crash_(st, run, pushed);
         return;
-    }
-    if (pd.has.load(std::memory_order_acquire)) {
-        std::string pj; long long pr = 0;
-        {
-            std::lock_guard<std::mutex> lk(pd.mu);
-            if (pd.has.load(std::memory_order_relaxed)) {
-                pj.swap(pd.json); pr = pd.run;
-                pd.has.store(false, std::memory_order_relaxed);
-            }
-        }
-        if (!pj.empty()) push_trace_(pj, pr);
     }
     push_trace_(json, run);
 }

@@ -165,9 +165,9 @@ class XiStepMap extends HTMLElement {
     // First trace after a reconnect with a LOWER run id: the backend restarted
     // (run ids restart per process) — possibly with another script. Start over.
     if (this._stale && this._model.shown && Number(trace.run) < Number(this._model.shown.run)) this._model.clearRuns();
-    // A carried crash trace is delivered just before the next run's own trace, so
-    // it does not end staleness on its own — the fresh run trace does.
-    if (this._model.apply(trace) === "run") this._stale = false;
+    // Any fresh run — a crashed one too (published at once) — ends staleness; a
+    // late OLDER run (parallel dispatch) changes nothing.
+    if (this._model.apply(trace) !== "old") this._stale = false;
     this._schedule();
   }
 

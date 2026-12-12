@@ -13,7 +13,8 @@
 //      script-relative.
 //   5. Path identity: nodes keyed by step path, f/l never bind, one path at two
 //      sites = one node (+ the duplicate note).
-//   6. The crashed-run WARN log line ("xi.steps: run N threw …") parses.
+//   6. Crashed runs arrive on the channel (no log parsing); the newest run wins
+//      under parallel dispatch, an older crash only updates the banner.
 //   7. Step-path groups, cursor → step, the header/banner view model and the
 //      panel HTML (badges, groups, empty states, CSP nonce).
 //
@@ -28,7 +29,7 @@ import path from 'node:path';
 import {
     scanStepMarkers, scanQuotedIncludes, scanIncludes, collectStepSources, scanStepSources,
     parseStepTrace, traceFromFrame, StepModel, STEPS_CHANNEL, renderStepMapHtml,
-    parseStepCrashLog, groupMarkers, stepLeaf, stepPrefix, cursorStepIndex, buildStepView,
+    groupMarkers, stepLeaf, stepPrefix, cursorStepIndex, buildStepView,
     stepNodes, stepSeeds, nodeStates, duplicateSteps, duplicateNote,
 } from '../src/stepMap.ts';
 
@@ -171,23 +172,29 @@ test('model: the step path is the identity; f/l never bind; one path at two site
     assert.ok(html.includes('id="dupnote"') && html.includes('shown as one node'));
 });
 
-test('crash log line (immediate copy of a crashed run) parses; anything else does not', () => {
-    const json = '{"v":1,"run":42,"x":1,"steps":[{"p":"a","f":"/p/inspect.cpp","l":3,"s":"ok"},' +
-                 '{"p":"boom","f":"/p/inspect.cpp","l":9,"s":"ng","x":1}]}';
-    const t = parseStepCrashLog(`xi.steps: run 42 threw in step "boom" (inspect.cpp:9) trace=${json}`);
-    assert.ok(t);
-    assert.equal(t.run, 42);
-    assert.equal(t.steps[1].x, 1);
-    const t0 = parseStepCrashLog('xi.steps: run 7 threw before any step trace={"v":1,"run":7,"x":1,"steps":[]}');
-    assert.equal(t0?.run, 7);
-    assert.equal(parseStepCrashLog('script exception: boom'), undefined);
-    assert.equal(parseStepCrashLog('xi.steps: run 1 threw trace={"v":1,"run":1,"steps":[]}'), undefined); // no x:1
-    assert.equal(parseStepCrashLog('xi.steps: run 1 threw trace={bad json'), undefined);
-    assert.equal(parseStepCrashLog(undefined), undefined);
-    // The name is raw in the human part: a name containing " trace={" must not
-    // hide the real trace that follows it.
-    const odd = '{"v":1,"run":9,"x":1,"steps":[{"p":"a trace={x","f":"/p/i.cpp","l":2,"s":"ng","x":1}]}';
-    assert.equal(parseStepCrashLog(`xi.steps: run 9 threw in step "a trace={x" (i.cpp:2) trace=${odd}`)?.run, 9);
+test('crashed runs come on the channel; newest run wins under parallel dispatch (an older crash never repaints)', () => {
+    const ms = [{ name: 'a', file: '/p/inspect.cpp', line: 3 }, { name: 'boom', file: '/p/inspect.cpp', line: 9 }];
+    const ok = (run) => ({ v: 1, run, steps: [{ p: 'a', f: 'inspect.cpp', l: 3, s: 'ok' }] });
+    const crash = (run) => ({ v: 1, run, x: 1, steps: [{ p: 'a', f: 'inspect.cpp', l: 3, s: 'ok' },
+                                                       { p: 'boom', f: 'inspect.cpp', l: 9, s: 'ng', x: 1 }] });
+    const m = modelFor(ms);
+    assert.equal(m.apply(ok(11)), 'run');
+    assert.equal(m.apply(crash(10)), 'old', 'run 10 crashed but finished after run 11');
+    let v = buildStepView({ nodes: ms, model: m, conn: 'live' });
+    assert.equal(v.run, 11, 'the newer run stays drawn');
+    assert.equal(v.crashed, false);
+    assert.match(v.banner, /Last crash: run 10 threw in step “boom”/, 'the older crash is still reported');
+    assert.equal(m.apply(crash(12)), 'crash');
+    v = buildStepView({ nodes: ms, model: m, conn: 'live' });
+    assert.equal(v.run, 12); assert.equal(v.threwAt, 1); assert.equal(v.banner, '');
+    m.apply(crash(9));                                   // an even older crash: neither shown nor banner
+    assert.equal(m.crash.run, 12);
+    m.clearRuns();                                       // reconnect / recompile: ids may restart
+    assert.equal(m.apply(ok(1)), 'run');
+    assert.equal(buildStepView({ nodes: ms, model: m, conn: 'live' }).run, 1);
+    // the panel no longer parses log lines at all
+    const src = readFileSync(path.join(HERE, '..', 'src', 'extension.ts'), 'utf8');
+    assert.ok(!/parseStepCrashLog|stepMapLogHook/.test(src));
 });
 
 test('panel script never inserts a trace line number as raw HTML', () => {

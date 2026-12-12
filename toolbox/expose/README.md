@@ -28,6 +28,17 @@ and (goldens) `ui-components/test/xex1-golden.mjs` / `tools/xinsp2_py/tests/`.
   and record_save's on-disk `.xex1` file are BYTE-IDENTICAL for the same pack
   (the memory ≈ wire ≈ disk surface).
 
+## Diagnostics push (`publish_diag`)
+
+`{command:"publish_diag", channel, seq, values:{key: str|number|bool}}` builds one
+pack from `values` and pushes it as a normal frame on `channel` right away, only
+when that channel is subscribed (otherwise `pushed:false`, nothing encoded). It is
+NOT stored for pull: `get` keeps serving the last frame that came through the pack
+door. It exists for the Step Map's crash path: a script's staged `push()`es are
+dropped when its run throws, but `xi::use("expose").exchange(...)` runs inline,
+so `xi_step.hpp` delivers a crashed run's `xi.steps` trace this way, at once.
+Plugin layer only; no core or ABI change.
+
 ## Pull semantics (F-C ruling, 2026-07-15)
 
 **A pull ("get") serves the same wire artifact the channel shipped** — expose

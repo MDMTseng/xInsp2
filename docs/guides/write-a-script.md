@@ -429,19 +429,21 @@ XI_INSPECT_ENTRY(t, frame) {
   The project needs an `expose` instance. Without one, the push is skipped with
   one warning and the run is unaffected.
 - **Exceptions.** The host drops a crashed run's staged pushes (its verdict is the
-  framework's `XI_SYS_CRASHED` as usual), so the guard sends the crashed run's
-  trace two other ways:
-  - **at once**, while the exception unwinds, as one WARN log line on the host log.
-    That path is not staged, so every WS client gets it immediately, also when
-    the script crashes on every frame:
-    `xi.steps: run N threw in step "explode" (inspect.cpp:63) trace={…"x":1…}`
-    (`threw before any step` when no marker had run). The trace has the same shape
-    as the channel's. Above 16 KB it is cut to the throwing step plus `"trunc":1`.
-    The VS Code Step Map draws the crashed run from this line.
-  - **on the channel**, at the start of the next successful run's flush (with
-    its own `$seq`), for `expose` subscribers that see no logs (HMI, webUI). Only
-    the latest crashed trace is kept, and a hot reload or an ordered-mode stop
-    before the next run is emitted loses this copy.
+  framework's `XI_SYS_CRASHED` as usual), so while the exception unwinds the
+  guard sends the crashed run's trace (`"x":1`, the throwing step `ng` + `"x":1`)
+  another way:
+  - **on the channel, at once:** through `xi::use("expose").exchange(
+    {command:"publish_diag", channel:"xi.steps", seq, values:{trace}})`. An
+    exchange runs inline (it is not staged), and expose pushes the frame
+    immediately to subscribers of `xi.steps`. So every view (VS Code, HMI,
+    webUI) shows the crashed run as it happens, also when the script crashes on
+    every frame. It is not stored for pull. A sink without `publish_diag` drops it.
+  - **in the host log, for people:** one short WARN line,
+    `xi.steps: run N threw in step "explode" (inspect.cpp:63)` (`threw before any
+    step` when no marker had run; the name is JSON-escaped). It is throttled: one
+    line per 2 s while the same step keeps crashing, a different step is logged
+    at once, and the skipped count is added to the next line. No tool parses
+    this line; it is not a data contract.
 - **Threads and parallel code.** Per-run state is thread-local to the inspect
   call, so parallel dispatch (`dispatch_threads > 1`) is safe. Code inside an
   `xi::parallel_for` body, on any OpenMP thread including the inspect thread

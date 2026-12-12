@@ -431,12 +431,14 @@ Precise wording so the baselines aren't over-read:
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
 - **Step markers (Step Map phase 1)** — `qa/qa_steps/` proves the `xi.steps`
   trace from `XI_STEP`: ok/NG/not-run statuses, last-write-wins NG attribution
-  (NG-then-OK → no red), an exception's trace logged at once (WARN
-  `xi.steps: run N threw …` line) and carried to the next run (+
-  `XI_SYS_CRASHED`), `xi::parallel_for` body markers/NG never attributed, per-run
+  (NG-then-OK → no red), an exception's trace delivered at once through
+  expose's `publish_diag` exchange (before the next run starts, exactly once;
+  + `XI_SYS_CRASHED`), script-relative `f`, `xi::parallel_for` body markers/NG never attributed, per-run
   isolation on 4 dispatch threads each running a `parallel_for`, in-script
   ns/marker. Unit level: ctest `xi_step` (`backend/tests/test_xi_step.cpp`, built
   `/openmp`: OMP-thread non-attribution incl. thread 0, reserved band, SEH,
+  publish_diag on crash + the throttled/escaped crash log line, result-observer
+  table, script-relative `f`,
   truncation with NG + exception sites, and per-path cost with an allocation
   counter on armed / truncated / unarmed-8-thread paths).
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused

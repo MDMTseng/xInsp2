@@ -353,6 +353,13 @@ push). Frames still broadcast on the wire; each client filters by the frame's
   core). A late joiner is blank until the next run (snapshot-on-subscribe is not
   done) — it can `get` the latest explicitly.
 - `list_channels` — returns channel/tab metadata.
+- `publish_diag` — `{ channel, seq, values:{key: str|number|bool} }` → `{ ok,
+  channel, pushed }`. Builds one pack from `values` and pushes it as a normal
+  `XEX1` frame on `channel` **at once**, only if the channel is subscribed; it is
+  not stored for `get`. Meant for diagnostics sent from a script while a run
+  unwinds: `xi::use(name).exchange()` runs inline, so it is not dropped with the
+  crashed run's staged pushes. `xi_step.hpp` uses it for the `xi.steps` trace
+  of a crashed run.
 
 ### The `XEX1` binary frame (one record = one atomic frame)
 

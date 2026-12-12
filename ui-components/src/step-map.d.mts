@@ -31,7 +31,7 @@ export class StepModel {
     reset(): void;
     reseed(markers: StepSeed[]): void;
     seed(markers: StepSeed[]): void;
-    apply(trace: StepTrace): 'run' | 'crash';
+    apply(trace: StepTrace): 'run' | 'crash' | 'old';
     dismissCrash(): void;
     crashStep(): TraceStep | undefined;
     bannerCrash(): StepTrace | undefined;

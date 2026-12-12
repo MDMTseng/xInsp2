@@ -195,13 +195,24 @@ test("reconnect: close → stale (map kept, dimmed); open → re-subscribe, stil
   assert.equal(el.state, "stale", "still stale until a trace arrives on the new connection");
   assert.match(el.shadowRoot.querySelector(".pill").textContent, /stale — waiting/);
 
-  // A carried crash trace alone does not end staleness; the run's own trace does.
-  el.feedTrace(trace(1, [st("acquire", 5, "ng", F, 1)], { x: 1 }));
-  assert.equal(el.state, "stale");
-  c.emit("binary", GOLDEN);
+  // Any fresh run ends staleness — a crashed one too (it is published at once).
+  el.feedTrace(trace(2, [st("acquire", 5, "ng", F, 1)], { x: 1 }));
+  assert.equal(el.state, "live");
+  c.emit("binary", GOLDEN);                      // run 1 arriving late: older, ignored
   await settle();
   assert.equal(el.state, "live");
+  assert.equal(el.run, 2, "a late older run never repaints the newer one");
   assert.ok(!el.shadowRoot.querySelector(".wrap").classList.contains("stale"));
+});
+
+test("parallel dispatch: an older crash finishing late does not overwrite the newer run; it updates the banner", async () => {
+  const el = mount();
+  el.feedTrace(trace(11, [st("acquire", 5), st("judge", 12)]));
+  el.feedTrace(trace(10, [st("acquire", 5), st("explode", 9, "ng", F, 1)], { x: 1 }));
+  await settle();
+  assert.equal(el.run, 11);
+  assert.deepEqual(view(el), ["acquire:ok:✓", "judge:ok:✓"], "the older crash adds no node, no ⚠");
+  assert.match(el.shadowRoot.querySelector(".crash").textContent, /Last crash: run 10 threw in step “explode”/);
 });
 
 test("subscribe failure is surfaced; removal drops client listeners, re-insert re-attaches", async () => {

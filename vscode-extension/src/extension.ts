@@ -14,7 +14,7 @@ import { renderPluginBrowserHtml, PBModel, PBRoot, PBTreeNode, PBPlugin } from '
 import { locateExampleRoot, listExampleProjects, copyExample, ExampleProject } from './exampleProjects';
 import { ImageViewerPanel } from './imageViewerPanel';
 import { StepMarker, StepTrace, StepConn, StepModel, STEPS_CHANNEL, collectStepSources, scanStepSources,
-         traceFromFrame, parseStepCrashLog, buildStepView, cursorStepIndex, stepNodes, stepSeeds,
+         traceFromFrame, buildStepView, cursorStepIndex, stepNodes, stepSeeds,
          duplicateNote, renderStepMapHtml } from './stepMap';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 import { resolveBackendMode } from './backendMode.mjs';
@@ -472,10 +472,8 @@ export function activate(context: vscode.ExtensionContext) {
     // … drop every remembered trace (the run-id space and the script both restart
     // on these events; `rescan` = markers may differ too) …
     let stepMapResetHook: ((why: string, rescan: boolean) => void) | undefined;
-    // … backend connected (clear) / disconnected (keep the map, mark it stale) …
+    // … backend connected (clear) / disconnected (keep the map, mark it stale).
     let stepMapConnHook: ((connected: boolean) => void) | undefined;
-    // … and every WS log line (a crashed run's immediate "xi.steps: run N threw …").
-    let stepMapLogHook: ((msg: unknown) => void) | undefined;
     // Absolute path of the open project's inspection script (from project.json's
     // `script` field — NOT a hardcoded filename, since projects pick their own).
     // Drives the editor-toolbar Compile/Run buttons via the xinsp2.isActiveScript
@@ -1069,10 +1067,9 @@ export function activate(context: vscode.ExtensionContext) {
     // ---- Step Map (phase 1) -------------------------------------------------
     // XI_STEP("…") markers (backend/include/xi/xi_step.hpp) found by a static
     // scan of the script + its #included project headers, laid out in code
-    // order; each node is coloured from the latest `xi.steps` trace the
-    // script's XI_STEP_RUN() guard pushes to the `expose` instance — or, for a
-    // crashed run, from the guard's immediate "xi.steps: run N threw …" WARN log
-    // line (the crashed run's channel push is dropped by the host). Separate
+    // order; each node is coloured from the newest `xi.steps` trace the
+    // script's XI_STEP_RUN() guard pushes to the `expose` instance (a crashed
+    // run's arrives at once via expose's publish_diag exchange). Separate
     // from the Pipeline Graph above (left untouched). Pure parts: stepMap.ts;
     // the trace fold + decode is the model shared with <xi-step-map>
     // (ui-components/src/step-map.mjs). One node per step path.
@@ -1174,29 +1171,19 @@ export function activate(context: vscode.ExtensionContext) {
         else postStepStatus();
         stepMapPanel.webview.postMessage({ type: 'note', text: `Cleared (${why}).` });
     }
-    // A crashed run, from either path. `immediate` = the guard's WARN log line
-    // (sent during the crashed run itself, so it IS the newest run → drawn);
-    // otherwise the channel's carried copy, pushed just before the next run's own
-    // trace → only the "last crash" banner (and a no-op when the log already
-    // delivered that run).
-    function onStepCrash(trace: StepTrace) {
-        if (stepModel.crash?.run === trace.run) return;   // the channel's carried copy of a logged crash
-        stepCrashAt = new Date();
-        stepModel.apply(trace);
-        scheduleStepStatus();
-    }
+    // Every trace arrives on the channel — a crashed run's too, AT ONCE: the
+    // guard publishes it through expose's publish_diag exchange while the run
+    // unwinds (its staged push would be dropped). The shared model keeps the
+    // NEWEST run shown (a late older run under dispatch_threads>1 is ignored;
+    // run ids restart per backend, so a reconnect / recompile clears first).
     function onStepFrame(buf: Buffer) {
         if (!stepMapPanel) return;
         const trace = traceFromFrame(buf, STEPS_CHANNEL);   // shared decode (xex1.mjs) + pre-filter
         if (!trace) return;
-        // Latest ARRIVAL wins (no run-id comparison: ids restart per backend).
-        if (trace.x === 1) onStepCrash(trace);
-        else { stepModel.apply(trace); scheduleStepStatus(); }
-    }
-    function onStepLog(msg: unknown) {
-        if (!stepMapPanel) return;
-        const t = parseStepCrashLog(msg);
-        if (t) onStepCrash(t);
+        const crashBefore = stepModel.crash;
+        stepModel.apply(trace);
+        if (stepModel.crash !== crashBefore) stepCrashAt = new Date();
+        scheduleStepStatus();
     }
     async function revealStep(i: number) {
         const m = stepNodeList[i];
@@ -1234,7 +1221,6 @@ export function activate(context: vscode.ExtensionContext) {
         stepConn = 'stale';                       // keep the last map, grey it out, label it
         postStepStatus();
     };
-    stepMapLogHook = onStepLog;
 
     // One place wires a panel — a new one or one VS Code restored after a reload.
     function adoptStepMapPanel(panel: vscode.WebviewPanel) {
@@ -1243,7 +1229,7 @@ export function activate(context: vscode.ExtensionContext) {
         // No unsubscribe on close: expose keeps ONE global subscription set
         // (no ref-count), so unsubscribing would cut every other client
         // (expose webUI, HMI). The trace is tiny; it stays subscribed.
-        // Traces are not tracked while no panel is open (onStepFrame / onStepLog
+        // Traces are not tracked while no panel is open (onStepFrame
         // return early), so forget the last one: a reopened panel must not draw a
         // run from before it was closed as if it were the latest ("Live").
         panel.onDidDispose(() => {
@@ -1636,7 +1622,6 @@ export function activate(context: vscode.ExtensionContext) {
             }).catch(() => {});
         } else if (msg.type === 'log') {
             output.appendLine(`[${msg.level}] ${msg.msg}`);
-            stepMapLogHook?.(msg.msg);
         }
     });
 

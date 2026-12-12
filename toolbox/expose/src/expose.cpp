@@ -238,6 +238,58 @@ public:
             return xi::Json::object().set("ok", false).set("channel", channel)
                 .set("reason", "not subscribed").dump();
         }
+        // DIAGNOSTICS push (Step Map crash path, xi_step.hpp): a script that is
+        // unwinding a crashed run sends its step trace here through
+        // xi::use(sink).exchange(). Its staged push()es are dropped with the
+        // crashed run (the host's crashed-run invariant), but exchange() runs
+        // INLINE, so this frame reaches subscribers at once — crash loops
+        // included — without any core or ABI change. Subscription-gated (no
+        // subscriber → no encode, no push) and NOT stored for pull: the pull
+        // "latest" stays the last good run's frame.
+        //   {command:"publish_diag", channel, seq, values:{key: str|number|bool}}
+        //   → {ok:true, channel, pushed:<bool>}
+        if (c == "publish_diag") {
+            const std::string channel = p["channel"].as_string();
+            if (channel.empty())
+                return xi::Json::object().set("ok", false).set("reason", "missing channel").dump();
+            if (!subscribed_.count(channel))
+                return xi::Json::object().set("ok", true).set("channel", channel)
+                    .set("pushed", false).dump();
+            const xi_pack_v1* pk = pack_iface();
+            if (!pk) return xi::Json::object().set("ok", false).set("reason", "no pack door").dump();
+            xi_pack_builder b = pk->builder_new();
+            pk->builder_add_str(b, xi::pack_contract::kChannel, channel.c_str(), (int32_t)channel.size());
+            const int64_t seq = (int64_t)p["seq"].as_double(0);
+            pk->builder_add_i64(b, xi::pack_contract::kSeq, seq);
+            p["values"].for_each([&](const char* k, const xi::Json& v) {
+                if (!k || !*k || k[0] == '$') return;           // reserved keys stay ours
+                if (v.is_string()) {
+                    const std::string sv = v.as_string();
+                    pk->builder_add_str(b, k, sv.c_str(), (int32_t)sv.size());
+                } else if (v.is_number()) {
+                    pk->builder_add_f64(b, k, v.as_double());
+                } else if (v.is_bool() && pk->builder_add_bool) {
+                    pk->builder_add_bool(b, k, v.as_bool() ? 1 : 0);
+                }
+            });
+            xi_pack_handle h = pk->builder_seal(b);
+            if (h == XI_PACK_NULL)
+                return xi::Json::object().set("ok", false).set("reason", "seal failed").dump();
+            // Encode via the SAME v1/v3 wire choice as the pack door (no images
+            // here, so the preview path never runs). mu_ is held: the builders
+            // below only take mu_ themselves on the v3 preview path, which an
+            // image-free pack never reaches — call the raw dumps directly.
+            std::vector<uint8_t> frame;
+            {
+                xi::PackIn in(pk, h);
+                frame = wire_v3_ ? build_v3_from_pack_(in, channel, (uint64_t)seq)
+                                 : build_v1_from_pack_(in, channel, (uint64_t)seq);
+            }
+            pk->release(h);
+            emit_binary(frame);
+            return xi::Json::object().set("ok", true).set("channel", channel)
+                .set("pushed", true).dump();
+        }
         if (c == "list_channels") {
             auto chans = xi::Json::object();
             for (auto& [name, ch] : channels_)

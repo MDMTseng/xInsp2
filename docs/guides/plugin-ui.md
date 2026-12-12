@@ -87,6 +87,7 @@ of the UI tab. From `toolbox/expose/plugin.json` + `src/expose.cpp`:
 | `unsubscribe` | `{ channels: [...] }` | `ok` — stop pushing them |
 | `get` | `{ channel }` | `{ found, channel, seq, frame_b64 }` — base64 of the latest `XEX1` frame (pull) |
 | `list_channels` | — | channel/tab metadata for the UI tabs |
+| `publish_diag` | `{ channel, seq, values: { key: str\|number\|bool } }` | `{ ok, channel, pushed }` — push one diagnostics frame NOW, if `channel` is subscribed (not stored for pull). Used by `xi_step.hpp` for a crashed run's step trace (an exchange is not staged, so it survives the crashed-run drop) |
 
 Per run, for each **subscribed** channel, the plugin pushes one self-contained
 `XEX1` binary frame (magic `XEX1` + msgpack `{v, channel, seq, json, images:[{key,

@@ -8,7 +8,7 @@
 // docs/roadmap/step-map-and-hmi.md (only the phase-1 slice is built).
 
 import * as path from 'node:path';
-import { StepModel, STEPS_CHANNEL, parseStepTrace, parseTraceJson, traceFromFrame, threwStep, baseName }
+import { StepModel, STEPS_CHANNEL, parseStepTrace, traceFromFrame, threwStep, baseName }
     from '../../ui-components/src/step-map.mjs';
 import type { StepTrace, TraceStep, NodeStatus } from '../../ui-components/src/step-map.mjs';
 
@@ -195,23 +195,6 @@ export function scanStepSources(sources: SourceText[]): StepMarker[] {
 // ---------------------------------------------------------------------------
 export { StepModel, STEPS_CHANNEL, parseStepTrace, traceFromFrame };
 export type { StepTrace, TraceStep, NodeStatus };
-
-// A crashed run's trace also arrives IMMEDIATELY as one WARN log line (the log
-// path is not staged, so the host does not drop it with the crashed run's sink
-// pushes) — xi_step.hpp log_crash_:
-//   xi.steps: run N threw in step "name" (file:line) trace={...}
-//   xi.steps: run N threw before any step trace={...}
-export const STEP_CRASH_LOG_PREFIX = 'xi.steps: run ';
-export function parseStepCrashLog(msg: unknown): StepTrace | undefined {
-    if (typeof msg !== 'string' || !msg.startsWith(STEP_CRASH_LOG_PREFIX)) return undefined;
-    // The step name is written raw into the human part, so it may itself contain
-    // " trace={": take the first occurrence after which the rest parses.
-    for (let at = msg.indexOf(' trace={'); at >= 0; at = msg.indexOf(' trace={', at + 1)) {
-        const t = parseTraceJson(msg.slice(at + 7));
-        if (t) return t.x === 1 ? t : undefined;
-    }
-    return undefined;
-}
 
 export interface NodeState { status: NodeStatus; threw: boolean; }
 

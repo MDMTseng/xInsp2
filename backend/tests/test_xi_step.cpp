@@ -14,10 +14,11 @@
 //      the LAST xi::result is red iff the final code is NG (< 0, above the
 //      reserved band). NG-then-OK, a reserved-band code, NG before any marker →
 //      no red; NG in A then NG in B → B red.
-//   3. Exception (C++ and SEH): the crashed run pushes nothing; its trace ("x":1,
-//      throwing step ng) is LOGGED at once (one WARN "xi.steps: run N threw in
-//      step ..." line, unstaged — what the VS Code Step Map reads) and pushed
-//      first in the NEXT run's flush. A huge crash trace logs the throwing step only.
+//   3. Exception (C++ and SEH): the crashed run pushes nothing (the host would
+//      drop it); its trace ("x":1, throwing step ng) goes out AT ONCE through
+//      use(sink).exchange({command:"publish_diag",...}) — inline, unstaged — and
+//      one short human WARN line (run, step, file:line) is logged, throttled in
+//      a crash loop (a different step always logs; skipped lines are counted).
 //   4. Parallel code: markers / NG inside xi::parallel_for (every OMP thread,
 //      incl. thread 0) neither open/move a step nor colour one; a body NG that is
 //      the run's last write leaves no red step; NG after the region lands on the
@@ -139,6 +140,43 @@ static std::string the_log(const std::string& needle) {
     std::string hit; int n = 0;
     for (auto& l : g_logs) if (l.find(needle) != std::string::npos) { hit = l; ++n; }
     return n == 1 ? hit : std::string();
+}
+
+// use(sink).exchange() fake: records every command; answers like expose's
+// publish_diag (pushed iff "subscribed").
+static std::atomic<bool>        g_diag_subscribed{true};
+static std::vector<std::string> g_exchanged;
+static int fake_exchange(const char* name, const char* cmd, char* rsp, int rsplen) {
+    {
+        std::lock_guard<std::mutex> lk(g_push_mu);
+        g_exchanged.push_back(std::string(name ? name : "") + "|" + (cmd ? cmd : ""));
+    }
+    const char* r = g_diag_subscribed ? "{\"ok\":true,\"channel\":\"xi.steps\",\"pushed\":true}"
+                                      : "{\"ok\":true,\"channel\":\"xi.steps\",\"pushed\":false}";
+    int n = (int)std::strlen(r);
+    if (rsplen < n + 1) return -n;
+    std::memcpy(rsp, r, (size_t)n + 1);
+    return n;
+}
+static std::vector<std::string> take_exchanged() {
+    std::lock_guard<std::mutex> lk(g_push_mu);
+    std::vector<std::string> out;
+    out.swap(g_exchanged);
+    return out;
+}
+// The "trace" string out of a publish_diag command (JSON-unescaped).
+static std::string diag_trace(const std::string& cmd) {
+    const std::string key = "\"trace\":\"";
+    size_t at = cmd.find(key);
+    if (at == std::string::npos) return "";
+    std::string out;
+    for (size_t i = at + key.size(); i < cmd.size(); ++i) {
+        char c = cmd[i];
+        if (c == '"') break;
+        if (c == '\\' && i + 1 < cmd.size()) { c = cmd[++i]; if (c == 'n') c = '\n'; }
+        out += c;
+    }
+    return out;
 }
 
 static std::vector<Pushed> take_pushed() {
@@ -273,38 +311,32 @@ static void test_verdict_semantics() {
     CHECK(ng_count(j) == 0);
 }
 
-static void test_exception_carry_over() {
-    SECTION("exception (C++ + SEH): crashed run pushes nothing; its trace rides the next run");
+static void test_exception_publish_diag() {
+    SECTION("exception (C++ + SEH): no staged push; the trace goes out AT ONCE via expose publish_diag");
+    take_exchanged();
     bool caught = false;
     { RunScope rs(201); try { run_throwing(); } catch (const std::runtime_error&) { caught = true; } }
     CHECK(caught);                                    // the guard never swallows
-    CHECK(take_pushed().empty());                     // would be dropped by the host
-    // ... but the unstaged log copy went out immediately, once.
+    CHECK(take_pushed().empty());                     // a staged push would be dropped by the host
+    auto ex = take_exchanged();
+    CHECK(ex.size() == 1);
+    if (ex.size() == 1) {
+        std::printf("       publish_diag: %s\n", ex[0].c_str());
+        CHECK(ex[0].rfind("expose|{\"command\":\"publish_diag\",\"channel\":\"xi.steps\",\"seq\":201,", 0) == 0);
+        std::string tj = diag_trace(ex[0]);
+        CHECK(tj.find("\"run\":201,\"x\":1") != std::string::npos);
+        CHECK(status_of(tj, "boom") == "ng+x" && status_of(tj, "before") == "ok");
+    }
+    // ... and ONE short human line: run, step, file:line — no JSON.
     std::string lg = the_log("xi.steps: run 201 ");
     std::printf("       crash log: %s\n", lg.c_str());
-    CHECK(lg.rfind("xi.steps: run 201 threw in step \"boom\" (", 0) == 0);
-    {
-        size_t at = lg.find(" trace=");
-        CHECK(at != std::string::npos);
-        std::string lj = at == std::string::npos ? "" : lg.substr(at + 7);
-        CHECK(lj.find("\"run\":201,\"x\":1") != std::string::npos);
-        CHECK(status_of(lj, "boom") == "ng+x" && status_of(lj, "before") == "ok");
-    }
-    {
-        RunScope rs(202);
-        run_basic(false);
-    }
+    CHECK(lg.rfind("xi.steps: run 201 threw in step \"boom\" (test_xi_step.cpp:", 0) == 0 &&
+          lg.back() == ')' && lg.find("trace") == std::string::npos && lg.size() < 80);
+    // The next run pushes ONLY its own trace (no carried copy any more).
+    { RunScope rs(202); run_basic(false); }
     auto p = take_pushed();
-    CHECK(p.size() == 2);
-    if (p.size() == 2) {
-        std::printf("       carried: %s\n", p[0].trace.c_str());
-        CHECK(p[0].seq == 201);
-        CHECK(p[0].trace.find("\"run\":201,\"x\":1") != std::string::npos);
-        CHECK(status_of(p[0].trace, "before") == "ok");
-        CHECK(status_of(p[0].trace, "boom") == "ng+x");
-        CHECK(p[1].seq == 202 && p[1].trace.find("\"x\":1") == std::string::npos);
-    }
-    CHECK(run1(203, [] { run_basic(false); }).size() > 0);   // carried exactly once
+    CHECK(p.size() == 1 && p[0].seq == 202 && p[0].trace.find("\"x\":1") == std::string::npos);
+    CHECK(take_exchanged().empty());                  // a normal run never exchanges
 
     // SEH access violation through the translator (scripts build /EHa).
     xi::install_seh_translator();
@@ -312,17 +344,48 @@ static void test_exception_carry_over() {
     { RunScope rs(204); try { run_seh(); } catch (const xi::seh_exception&) { seh = true; } }
     CHECK(seh);
     CHECK(take_pushed().empty());
-    CHECK(the_log("xi.steps: run 204 threw in step \"av\" (").size() > 0);
-    { RunScope rs(205); run_basic(false); }
-    p = take_pushed();
-    CHECK(p.size() == 2 && p[0].seq == 204 && status_of(p[0].trace, "av") == "ng+x" &&
-          status_of(p[0].trace, "before_av") == "ok");
-    // Thrown before any marker: still logged, "before any step", empty steps.
+    ex = take_exchanged();
+    CHECK(ex.size() == 1 && status_of(diag_trace(ex.empty() ? "" : ex[0]), "av") == "ng+x");
+    CHECK(the_log("xi.steps: run 204 threw in step \"av\" (test_xi_step.cpp:").size() > 0);
+    // Thrown before any marker: still published + logged.
     { RunScope rs(206); try { XI_STEP_RUN(); throw std::runtime_error("early"); } catch (...) {} }
-    CHECK(the_log("xi.steps: run 206 threw before any step trace={\"v\":1,\"run\":206,\"x\":1,\"steps\":[]}").size() > 0);
-    take_pushed();
-    { RunScope rs(207); run_basic(false); }        // flushes 206's carried copy
-    take_pushed();
+    ex = take_exchanged();
+    CHECK(ex.size() == 1 && diag_trace(ex.empty() ? "" : ex[0]) == "{\"v\":1,\"run\":206,\"x\":1,\"steps\":[]}");
+    CHECK(the_log("xi.steps: run 206 threw before any step") == "xi.steps: run 206 threw before any step");
+    // Nobody subscribed: expose says pushed:false; the log line says so.
+    g_diag_subscribed = false;
+    { RunScope rs(207); try { XI_STEP_RUN(); XI_STEP("nosub"); throw std::runtime_error("x"); } catch (...) {} }
+    g_diag_subscribed = true;
+    CHECK(the_log("xi.steps: run 207 ").find("[no xi.steps subscriber]") != std::string::npos);
+    take_exchanged();
+}
+
+static void crash_in(long long run, bool other) {
+    RunScope rs(run);
+    try {
+        XI_STEP_RUN();
+        if (other) { XI_STEP("loop_other"); throw std::runtime_error("o"); }
+        XI_STEP("loop_boom"); throw std::runtime_error("b");
+    } catch (...) {}
+}
+
+static void test_crash_log_throttle_and_escape() {
+    SECTION("crash loop: every crash published, the log line throttled; names escaped");
+    take_exchanged();
+    for (int i = 0; i < 50; ++i) crash_in(700 + i, false);
+    CHECK(take_exchanged().size() == 50);                       // structured: every crash, at once
+    CHECK(logs_containing("threw in step \"loop_boom\"") == 1);  // human: one line for the burst
+    crash_in(760, true);                                        // a different step: logged at once
+    std::string lg = the_log("xi.steps: run 760 ");
+    std::printf("       %s\n", lg.c_str());
+    CHECK(lg.find("threw in step \"loop_other\"") != std::string::npos);
+    CHECK(lg.find("(+49 more crashed run(s) not logged)") != std::string::npos);
+    // A name with a quote + newline stays ONE escaped line.
+    { RunScope rs(770); try { XI_STEP_RUN(); XI_STEP("q\"x\ny"); throw 1; } catch (...) {} }
+    lg = the_log("xi.steps: run 770 ");
+    CHECK(lg.find("in step \"q\\\"x\\ny\"") != std::string::npos);
+    CHECK(lg.find('\n') == std::string::npos);
+    take_exchanged();
 }
 
 static void run_parallel_body(int ng_index, bool ng_after) {
@@ -444,18 +507,14 @@ static void test_truncation() {
     }
     CHECK(caught);
     CHECK(take_pushed().empty());
-    {   // the crash log is bounded: throwing step only, "trunc":1
+    {   // the crash log line stays short (no trace in it)
         std::string lg = the_log("xi.steps: run 601 ");
-        CHECK(lg.size() > 0 && lg.size() < xi::step_detail::kCrashLogMax);
-        CHECK(lg.find("\"trunc\":1") != std::string::npos);
-        CHECK(status_of(lg.substr(lg.find(" trace=") + 7), "t" + std::to_string(x_i)) == "ng+x");
+        CHECK(lg.size() > 0 && lg.size() < 200);
     }
-    { RunScope rs(602); run_basic(false); }
-    auto p = take_pushed();
-    CHECK(p.size() == 2);
-    if (p.size() == 2) {
-        const std::string& j = p[0].trace;
-        CHECK(p[0].seq == 601);
+    auto ex = take_exchanged();
+    CHECK(ex.size() == 1);
+    if (ex.size() == 1) {
+        const std::string j = diag_trace(ex[0]);
         CHECK(j.find("\"trunc\":1") != std::string::npos);
         CHECK(status_of(j, "t" + std::to_string(ng_i)) == "ng");
         CHECK(status_of(j, "t" + std::to_string(x_i)) == "ng+x");
@@ -614,6 +673,7 @@ int main() {
     g_fi = static_cast<const xi_pack_v1*>(api.get_interface("xi.pack", 1));
     CHECK(g_fi != nullptr);
     g_use_push_pack_fn_    = (void*)&fake_push;
+    g_use_exchange_fn_     = (void*)&fake_exchange;
     g_run_ctx_run_id_fn_   = (void*)&fake_run_id;
     g_run_ctx_get_fn_      = (void*)&fake_ctx_get;
     g_run_ctx_set_fn_      = (void*)&fake_ctx_set;
@@ -626,7 +686,8 @@ int main() {
     test_basic();
     test_rel_file();
     test_verdict_semantics();
-    test_exception_carry_over();
+    test_exception_publish_diag();
+    test_crash_log_throttle_and_escape();
     test_parallel_for();
     test_misuse();
     test_isolation_threads();

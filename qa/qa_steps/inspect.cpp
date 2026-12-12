@@ -5,9 +5,9 @@
 //                "fallback" marker sits in an untaken branch -> absent
 //   k=1  NG      xi::ng(2) inside "measure" is the run's last verdict write
 //                -> measure "ng", others "ok"
-//   k=2  THROW   throws inside "explode" -> run_result XI_SYS_CRASHED; the
-//                trace is carried to the next run ("x":1, explode "ng")
-//   k=3  OK      flushes the carried crash trace first, then its own
+//   k=2  THROW   throws inside "explode" -> run_result XI_SYS_CRASHED; trace
+//                ("x":1, explode "ng") published AT ONCE via expose publish_diag
+//   k=3  OK      its own trace only (no carried copy)
 //   k=4  BENCH   times 1,000,000 markers in-script; ns/marker in the verdict msg
 //   k=5  PF      xi::parallel_for whose body has a marker and sets NG on item 0
 //                as the run's LAST write -> "pf_body" absent, no red step. This

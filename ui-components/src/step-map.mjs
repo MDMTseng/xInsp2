@@ -10,7 +10,8 @@
 // of an expose pack on channel "xi.steps"):
 //   {"v":1,"run":N,"steps":[{"p":"name","f":"inspect.cpp","l":17,"s":"ok"}]}
 // extras: step "x":1 = an exception escaped during that step; top-level "x":1 =
-// this is a CRASHED run's trace; "trunc":1 = more sites ran than the trace lists.
+// this is a CRASHED run's trace (published at once while the run unwinds);
+// "trunc":1 = more sites ran than the trace lists.
 //
 // IDENTITY: a node IS its step path "p". "f" (script-relative file) + "l" are
 // only where a click jumps to. Two sites with the same path (two XI_STEP("x")
@@ -29,8 +30,10 @@
 // rescan after a save). An edited script's old lines never linger as phantom
 // nodes because nodes are keyed by path.
 //
-// RUNS. `shown` is the run whose colours are drawn: the newest ARRIVAL, a
-// crashed run included (it is drawn as itself: the throwing node red + threw).
+// RUNS. `shown` is the run whose colours are drawn: the NEWEST run (highest run
+// id; an older run arriving late under parallel dispatch is ignored), a crashed
+// run included (drawn as itself: the throwing node red + threw). Crashed runs
+// arrive at once (the guard publishes them through expose's publish_diag).
 // `crash` is the latest crashed run seen; `banner()` describes it while it is
 // not the shown run, until `dismissCrash()`. A node's `threw` mark comes from
 // the SHOWN run only, so it clears on the next good run.
@@ -169,16 +172,22 @@ export class StepModel {
     }
   }
 
-  /** Fold one trace in. Returns "crash" for a crashed run's trace, else "run". */
+  /** Fold one trace in. Returns "crash" (a crashed run's trace, now shown),
+   *  "run" (a normal run, now shown) or "old": with parallel dispatch a run can
+   *  arrive AFTER a newer one — it never replaces the newer shown run (an older
+   *  crash still updates the banner if it is the newest crash). Run ids restart
+   *  per backend process: hosts call clearRuns() on a restart / recompile. */
   apply(trace) {
+    const run = Number(trace.run);
+    const crashed = trace.x === 1;
+    if (crashed && (!this.crash || run > Number(this.crash.run))) {
+      this.crash = trace;
+      this.crashDismissed = false;
+    }
+    if (this.shown && run < Number(this.shown.run)) return "old";
     for (const st of trace.steps) this._site(st.p, st.f, st.l);
     this.shown = trace;
-    if (trace.x === 1) {
-      if (!this.crash || this.crash.run !== trace.run) this.crashDismissed = false;
-      this.crash = trace;
-      return "crash";
-    }
-    return "run";
+    return crashed ? "crash" : "run";
   }
 
   /** Hide the "last crash" banner until the next crash. */

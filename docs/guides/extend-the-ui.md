@@ -222,7 +222,6 @@ scan** with a **live `expose` channel**:
   - `groupMarkers()` / `cursorStepIndex()` give the group boxes and the cursor
     node. `buildStepView()` builds the header, summary, banner and node states
     that are posted to the webview (`stepMapState().view` in the `__test__` API).
-    `parseStepCrashLog()` reads the crashed-run log line (below).
   - `renderStepMapHtml()` renders the panel (CSP with a script nonce).
 - **Live data** — the extension sends `exchange_instance` →
   `{command:"subscribe", channels:["xi.steps"]}` to the `expose` instance on panel
@@ -234,15 +233,17 @@ scan** with a **live `expose` channel**:
     shared `traceFromFrame()` (the extension keeps no decoder copy of its own;
     the one drift test left guards `ui-components/src/xex1.mjs` against the
     expose webUI's self-contained copy in `toolbox/expose/ui/index.html`).
-  - The latest **arrival** wins; there is no run-id comparison, because ids
-    restart per backend process.
-  - **Crashed runs** are drawn at once. The script's guard writes one WARN log
-    line, `xi.steps: run N threw in step "…" (file:line) trace={…}`, while the
-    exception unwinds. The log path is not staged, so the host does not drop it
-    with the crashed run's pushes. The panel shows that run (the throwing node red
-    with `!`) until a newer run arrives. After that the crash stays as a
-    dismissable "Last crash: run N threw in step …" banner. The channel's later
-    carried copy of the same run is ignored.
+  - The **newest run** wins (highest run id): with `dispatch_threads>1` an older
+    run that finishes late, a crashed one included, never repaints a newer one.
+    Run ids restart per backend process, so everything is cleared on reconnect
+    and recompile first (below).
+  - **Crashed runs** are drawn at once, from the channel like any other run: the
+    script's guard publishes the trace through expose's `publish_diag` exchange
+    while the exception unwinds (an exchange is not staged, so it is not dropped
+    with the crashed run's pushes). The panel shows that run (the throwing node
+    red with `!`) until a newer run arrives. After that the crash stays as a
+    dismissable "Last crash: run N threw in step …" banner. The panel no longer
+    reads the backend log.
   - **Disconnect** keeps the last map, greys it out and labels it *stale*
     (`Run N (stale)`, pill *Disconnected — stale*). Everything is dropped on
     reconnect (incl. crash + respawn, where run ids restart lower), project

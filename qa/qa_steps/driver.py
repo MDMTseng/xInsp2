@@ -15,10 +15,12 @@ Asserts:
   2. NG run: the step current at the run's LAST verdict write (xi::ng in
      "measure") is "ng", the rest "ok"; run_result code -2. NG-then-OK run: no
      red step (the host's last-write-wins verdict is OK).
-  3. THROW run: run_result is the framework crash code (XI_SYS_CRASHED); no
-     trace is delivered for it in that run (the host drops a crashed run's
-     staged pushes); the NEXT run delivers it first: $seq = the crashed run id,
-     "x":1, "explode" = ng + x, earlier steps ok.
+  3. THROW run: run_result is the framework crash code (XI_SYS_CRASHED). The
+     host drops a crashed run's staged pushes, so the guard publishes the trace
+     through expose's `publish_diag` exchange (inline, not staged): it must
+     arrive IMMEDIATELY — before the next run is even started — with $seq = the
+     crashed run id, "x":1, "explode" = ng + x, earlier steps ok; and exactly
+     once (the next run carries no copy).
   4. BENCH run: the in-script marker cost (ns/marker, reported in the verdict
      message) is printed and must stay under a generous 200 ns ceiling.
   5. PARALLEL_FOR (serial here — no /openmp — so the body runs on the inspect
@@ -140,12 +142,16 @@ def main() -> int:
 
         # ---- sequential cases k = 0..4 --------------------------------------
         rids = []
+        crash_immediate = False
         for k in range(8):
             rid = c.call("run", {})["run_id"]
             rids.append(rid)
             col.wait(lambda: rid in col.results)
-            if k != 2:   # a crashed run delivers no trace of its own
-                col.wait(lambda: rid in col.traces)
+            # Every run's trace, the CRASHED one (k=2) included, must arrive
+            # before the next run is started.
+            got = col.wait(lambda: rid in col.traces)
+            if k == 2:
+                crash_immediate = got
         ok_rid, ng_rid, x_rid, after_rid, bench_rid, pf_rid, pfng_rid, ngok_rid = rids
         print("run ids:", rids)
         for rid in rids:
@@ -201,8 +207,13 @@ def main() -> int:
         if col.results.get(x_rid, {}).get("code") != XI_SYS_CRASHED:
             fails.append(f"3: crashed run code {col.results.get(x_rid, {}).get('code')} != {XI_SYS_CRASHED}")
         tr = col.traces.get(x_rid)
+        print(f"crash trace delivered before the next run started: {crash_immediate}")
+        if not crash_immediate:
+            fails.append("3: crashed run's trace not delivered at once (publish_diag staged or dropped?)")
+        if col.order.count(x_rid) != 1:
+            fails.append(f"3: crashed trace delivered {col.order.count(x_rid)}x (want exactly once)")
         if not tr:
-            fails.append("3: crashed run's trace never delivered (expected on the next run)")
+            fails.append("3: crashed run's trace never delivered")
         else:
             st = steps_of(tr)
             got = {k: (v["s"], v.get("x", 0)) for k, v in st.items()}
@@ -211,9 +222,7 @@ def main() -> int:
                 fails.append(f"3: crashed trace {got} x={tr.get('x')} != {want} x=1")
             o = col.order
             if x_rid in o and after_rid in o and o.index(x_rid) > o.index(after_rid):
-                fails.append(f"3: carried trace arrived AFTER the next run's own ({o})")
-            if x_rid in o and o.index(x_rid) < o.index(ng_rid):
-                fails.append("3: crashed trace arrived before its own run could have flushed")
+                fails.append(f"3: crashed trace arrived AFTER the next run's own ({o})")
 
         # 4. BENCH
         msg = col.results.get(bench_rid, {}).get("message") or col.results.get(bench_rid, {}).get("msg") or ""

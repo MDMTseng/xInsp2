@@ -499,7 +499,8 @@ and 10 LOW issues.
   left a respawned backend unreachable.
 
 **Phase 1 UI pass (same branch):**
-- **Crash visibility (was M4), chosen fix: host log at guard time.** No ABI, core
+- **Crash visibility (was M4), first fix: host log at guard time** (superseded by
+  `publish_diag`, see the architecture round below). No ABI, core
   or hot-path change; the extra work runs only on the crash path. During
   unwinding, the `XI_STEP_RUN()` guard writes the crashed run's trace as one
   WARN `host_api->log` line: `xi.steps: run N threw in step "…" (file:line)
@@ -558,13 +559,25 @@ and 10 LOW issues.
   longer sticky. The only decoder drift test left guards `xex1.mjs` against the
   expose webUI's self-contained copy.
 
+- **Crash path: structured, immediate, plugin layer.** Verified first: a
+  script's `xi::use(sink).exchange()` from inside a crashing run is delivered
+  inline (host `use_exchange_cb` → `inst->exchange()` → the plugin's
+  `emit_binary`), unlike `push()`, which is staged and dropped with the run
+  (`qa_steps` asserts the crashed trace arrives before the next run starts).
+  So `expose` got a `publish_diag` exchange command (subscription-gated, pushed
+  at once, not stored for pull) and the guard sends the crashed run's trace
+  through it. Both UIs consume it from the channel. The JSON-in-log contract is
+  gone: the WARN line is now a short human summary (run, step, file:line,
+  escaped name), throttled to one line per 2 s per step with a skipped count.
+  The next-run carry is removed. With `dispatch_threads>1` the newest run id
+  wins in both views (an older crash only updates the banner), and the web ⚠
+  clears on the next good run. No core or ABI change.
+
 **Deferred: phase 2 / core decisions**
-- **Crash-safe delivery on the channel (core decision for CT, now optional).**
-  The extension is served by the log line above. `expose` subscribers (HMI,
-  webUI) still get a crashed run's trace one run late, and lose it in a crash
-  loop. If the HMI needs it live, there are two options. A "deliver even on
-  crash" push flag would change the ABI. Flushing diagnostics-only sinks for
-  crashed runs would be a host change.
+- **Crash-safe delivery on the channel.** Resolved without a core change by
+  `publish_diag` (architecture round above). Still open: the crash path builds
+  `std::string`s during unwinding; an SEH fault that corrupted the heap could
+  fault again there. Build into a preallocated buffer.
 - **Run-scoped step state.** Key the per-run state off the A4 run context (already
   propagated to workers) instead of `thread_local`, with a lock-free worker append
   buffer. This makes `xi::each`, worker markers and async checks attributable,
