@@ -116,7 +116,7 @@ them are frozen in [`step-map-ui/contract.md`](./step-map-ui/contract.md).
 | **D3** | A trace exists with nobody watching: `.level` off/summary/full (default summary, full on NG/error), a producer-side rate limit for OK runs, and a product-path push (`.product_sink`) for `record_save` and the HMI NG log. Replay shows values only in v1. |
 | notRun | Not in the trace. The frontend computes it per site (scan − trace), and suppresses it when the trace is truncated, the run crashed, or the scan is stale. (Load-time registration cannot work: a function-local static initializes on first execution.) |
 | `<async>` | A marker, show or check on a worker without an installed scope goes to the `<async>` scope. |
-| State / **D5** | Per-run state lives in an arena from a DLL-global pool (claimed atomically, capped); a `thread_local` pointer holds the current arena + scope (not a `run_id`-keyed table); appends check a run-generation stamp. expose gating re-queries only on a generation change; `xi.show` gating uses interned site ids, `[*]` in P1. Iterations open in `operator*`; `xi::each` owns rvalue ranges. No allocation and no auto verdict on unwind. |
+| State / **D5** | Per-run state lives in an arena from a DLL-global pool (claimed atomically, capped); a `thread_local` pointer holds the current arena + scope (not a `run_id`-keyed table); appends check a run-generation stamp. expose gating re-queries only on a generation change (the expose gate word, [contract §2.9](./step-map-ui/contract.md#29-transport-interface-p1--p0)); `xi.show` gating uses interned site ids, exact paths only (`[*]` deferred to P4, D13). Iterations open in `operator*`; `xi::each` owns rvalue ranges. No allocation and no auto verdict on unwind. |
 | **D6** | `xi.show` images reuse the ui-egress path, carry `run_uid` + `seq`, and expose evicts a show channel's retained frame on unsubscribe. |
 | **D7** | One scanner module (`ui-components/src/step-scan.mjs`) for the host, the webview and the export lint; `xi::each` only as `for (… : xi::each(…)) {`; `#if 0` ignored; shared JSON fixtures for the C++ ctest and the node tests (`protocol/fixtures/step-map/`). |
 | **D8** | The webview ↔ host protocol is frozen (incl. `focus`/`select`/`playhead` from the panel, `select` from the host); the extension side lives in `stepMapHost.ts`, so the work packages do not all edit `extension.ts`. |
@@ -282,9 +282,13 @@ the hot path, trivially destructible for hot reload). On workers it needs the
   values). Consumers subscribe to the concrete paths they display (the code map: the
   focused iteration; HMI: the bound ones).
 - **Subscription-gated building.** Building a pack copies image pixels, so the
-  library must know whether anyone listens *before* building. Needed from `expose`:
-  a cheap `subscribed` query (exchange command returning the subscribed channel set
-  + a generation counter; the library caches it per run). Phase 1 also added
+  library must know whether anyone listens *before* building. `expose` hands out,
+  once, the address of a never-freed generation word (`{command:"gate"}`); the
+  library reads it with one atomic load per run and re-queries the subscribed set
+  (`subscribed`, prefix `xi.`) only when the generation moved — no exchange per
+  probe. Show images go through ui-egress, tagged with the run's `seq` +
+  `run_uid` + step site; expose evicts a show channel's frame on unsubscribe. The
+  script-side calls are `xi_step_transport.hpp` ([contract §2.9](./step-map-ui/contract.md#29-transport-interface-p1--p0)). Phase 1 also added
   owner ref-counted subscriptions and `publish_diag`; both are kept, as a recorded
   deviation from "one addition" (see [Decisions (2026-12-12)](#decisions-2026-12-12)).
 

@@ -29,15 +29,15 @@ const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return und
 
 test('scan: qa_steps inspect.cpp + #included header, code order', () => {
     const srcs = collectStepSources([path.join(QA, 'inspect.cpp')], { read }, QA);
-    assert.deepEqual(srcs.map(s => path.basename(s.file)), ['inspect.cpp', 'inspect_steps.hpp']);
+    // qa_steps is the P1 transport E2E (its markers come from the local
+    // xi_step_stub.hpp until P0's header lands; the stub's own
+    // `#define XI_STEP(name)` is not a marker).
+    assert.deepEqual(srcs.map(s => path.basename(s.file)), ['inspect.cpp', 'xi_step_stub.hpp', 'report_step.hpp']);
     const ms = scanStepSources(srcs);
     const byName = Object.fromEntries(ms.map(m => [m.name, m]));
-    assert.deepEqual(ms.map(m => m.name), [
-        'bench/a', 'bench/b', 'pf_outer', 'pf_body',
-        'parallel/first', 'parallel/body', 'parallel/second', 'parallel/third',
-        'acquire', 'bench', 'fallback', 'measure', 'explode', 'judge', 'helper']);
-    assert.equal(path.basename(byName.helper.file), 'inspect_steps.hpp');
-    assert.equal(byName.helper.line, 9);
+    assert.deepEqual(ms.map(m => m.name), ['取像', '定位', '量測', '回報']);
+    assert.equal(path.basename(byName['回報'].file), 'report_step.hpp');
+    assert.equal(byName['回報'].line, 9);
     assert.ok(!('commented out' in byName), 'marker inside a // comment must be ignored');
     // SDK includes (<xi/...>) and out-of-root paths are not followed.
     assert.ok(srcs.every(s => s.file.startsWith(QA)));

@@ -1,95 +1,64 @@
-// qa_steps — e2e for the Step Map phase-1 markers (backend/include/xi/xi_step.hpp).
+// qa_steps — the Step Map P1 end-to-end test (transport): xi.trace/1 traces on
+// "xi.steps" through expose, the product path to record_save, the crash path
+// through expose publish_diag, levels + the OK-run rate limit, and step images
+// on "xi.show:<path>" through ui-egress, tagged with the run.
 //
-// Sequential cases (cmd:run, one at a time; k = call count):
-//   k=0  OK      acquire, measure, helper (header), judge -> all "ok"; the
-//                "fallback" marker sits in an untaken branch -> absent
-//   k=1  NG      xi::ng(2) inside "measure" is the run's last verdict write
-//                -> measure "ng", others "ok"
-//   k=2  THROW   throws inside "explode" -> run_result XI_SYS_CRASHED; trace
-//                ("x":1, explode "ng") published AT ONCE via expose publish_diag
-//   k=3  OK      its own trace only (no carried copy)
-//   k=4  BENCH   times 1,000,000 markers in-script; ns/marker in the verdict msg
-//   k=5  PF      xi::parallel_for whose body has a marker and sets NG on item 0
-//                as the run's LAST write -> "pf_body" absent, no red step. This
-//                project builds without /openmp, so the body runs serially ON
-//                THIS (inspect) thread — the strictest case: still not
-//                attributed. The multi-threaded OpenMP path is covered by the
-//                /openmp-built ctest xi_step.
-//   k=6  PF+NG   same body, then xi::ng after the region -> "pf_outer" red
-//   k=7  NG->OK  xi::ng in "measure", then xi::ok in "judge" -> no red (the
-//                host's last-write-wins verdict is OK)
-// Then (k>=8) PARALLEL: driven by `start` on 4 dispatch threads, each run doing a
-// parallel_for; the NG step is chosen by run_id % 3 so the driver can check every
-// trace against its own $seq.
+// The step markers come from xi_step_stub.hpp — a minimal stand-in for package
+// P0's <xi/xi_step.hpp> (same API names). The transport is the real one
+// (<xi/xi_step_transport.hpp>). Swap the include when P0 lands.
+//
+// Driven by params (set_param from driver.py, no recompile):
+//   mode    0 OK · 1 NG (寬度 of slot[1] out of range, code 2) · 2 THROW in
+//           slot[0]/量測 · 3 script writes xi::ok although a check failed ·
+//           4 NG on odd run ids, OK on even ones (rate-limit test)
+//   level   0 off · 1 summary · 2 full (for OK runs)
+//   ok_hz   OK-run rate limit (0 = unlimited)
+//   product 1 = also push every sent trace to the record_save instance "rec"
 #include <xi/xi.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_result.hpp>
-#include <xi/xi_step.hpp>
-#include "inspect_steps.hpp"
+#include "xi_step_stub.hpp"
+#include "report_step.hpp"   // a marker in a project header (回報)
 
-#include <atomic>
-#include <chrono>
+#include <array>
 #include <stdexcept>
-#include <string>
-#include <thread>
 
-static std::atomic<int> g_calls{0};
+static xi::Param<int>    mode{"mode", 0, {0, 9}};
+static xi::Param<int>    level{"level", 1, {0, 2}};
+static xi::Param<double> ok_hz{"ok_hz", 0.0, {0.0, 1000.0}};
+static xi::Param<int>    product{"product", 0, {0, 1}};
 
-static void bench_markers() {
-    constexpr int kIters = 500000;                 // 2 markers per iteration
-    auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kIters; ++i) {
-        XI_STEP("bench/a");
-        XI_STEP("bench/b");
-    }
-    auto t1 = std::chrono::steady_clock::now();
-    double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / (2.0 * kIters);
-    xi::ok(1, "ns_per_marker=" + std::to_string(ns));
-}
-
-static void pf_case(bool ng_after) {
-    XI_STEP("pf_outer");
-    xi::parallel_for(32, [](int i) {
-        XI_STEP("pf_body");                         // parallel code: never attributed
-        if (i == 0) xi::ng(4, "pf body");
-    });
-    if (ng_after) xi::ng(6, "after the region");
+static xi::Image gray(int seed) {
+    xi::Image im(32, 24, 1);
+    uint8_t* p = im.data();
+    for (int i = 0; i < 32 * 24; ++i) p[i] = (uint8_t)(i * 3 + seed * 37);
+    return im;
 }
 
 XI_INSPECT_ENTRY(t, frame) {
-    XI_STEP_RUN();
+    XI_TRACE_RUN({.level = (xi::step_tx::Level)(int)level, .ok_max_hz = (double)ok_hz,
+                  .product_sink = (int)product ? "rec" : nullptr});
     (void)t; (void)frame;
-    int k = g_calls.fetch_add(1);
+    const int m = mode;
+    const long long run = xi::run_id();
 
-    if (k >= 8) {                                   // PARALLEL phase
-        long long r = xi::run_id();
-        XI_STEP("parallel/first");
-        xi::parallel_for(8, [r](int i) {
-            XI_STEP("parallel/body");
-            if (r % 2 == 0 && i == 3) xi::ng(9, "body");
-        });
-        if (r % 3 == 0) xi::ng(1, "parallel/first");
-        std::this_thread::sleep_for(std::chrono::microseconds(200 + (r % 7) * 300));
-        XI_STEP("parallel/second");
-        if (r % 3 == 1) xi::ng(1, "parallel/second");
-        XI_STEP("parallel/third");
-        if (r % 3 == 2) xi::ng(1, "parallel/third");
-        return;
-    }
-    if (k == 5 || k == 6) { pf_case(k == 6); return; }
+    XI_STEP("取像");
+    xi::show("exposure_us", 1200);
+    xi::show("img", gray(0));
 
-    XI_STEP("acquire");
-    if (k == 4) { XI_STEP("bench"); bench_markers(); return; }
-    if (k < 0) {
-        XI_STEP("fallback");                        // never runs -> grey
+    std::array<double, 3> widths{6.01, (m == 1 || m == 3) ? 6.31 : 6.05, 5.97};
+    if (m == 4 && (run % 2) == 1) widths[1] = 6.31;
+    int slot_i = 0;
+    for (auto& w : xi::each("slot", widths)) {
+        XI_STEP("定位");
+        xi::show("roi", gray(slot_i + 1));
+        XI_STEP("量測");
+        if (m == 2 && slot_i == 0) throw std::runtime_error("deliberate step fault");
+        xi::show("score", 0.9 + 0.01 * slot_i);
+        xi::check("寬度", w, xi::in_range(5.8, 6.2), {.code = 2});
+        ++slot_i;
     }
-    XI_STEP("measure");
-    if (k == 1 || k == 7) xi::ng(2, "too wide");
-    if (k == 2) {
-        XI_STEP("explode");
-        throw std::runtime_error("deliberate step fault");
-    }
-    qa_helper_step();
-    XI_STEP("judge");
-    if (k != 1) xi::ok(1, "clean");
+
+    qa_report_step();
+    if (m == 3) xi::ok(1, "script says OK");
 }

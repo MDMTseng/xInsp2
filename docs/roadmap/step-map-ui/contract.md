@@ -179,13 +179,15 @@ for replay are out of scope for v1 (values only).
   script re-queries `subscribed` only when the generation changes (no exchange per
   probe). Subscriptions are ref-counted per `owner` with a `session` id (phase 1).
 - `xi.show:<concrete step path>` image shows reuse the ui-egress path, gated by
-  interned site ids and an integer matcher; `[*]` wildcards are supported in P1.
+  interned site ids and an integer matcher. Exact paths only: `[*]` wildcards are
+  deferred to P4 (D13).
   Every image carries the `run_uid` and `seq` of its trace; a viewer never shows an
   image under another run's values. expose evicts a show channel's retained frame
   on unsubscribe.
 - Crash path: `publish_diag` sends a preformatted buffer; no allocation on unwind.
 - These expose additions (`subscribed` + generation, owner ref-count,
   `publish_diag`) are a recorded deviation from "one expose addition".
+- The interface P0's header calls is §2.9.
 
 ### 2.7 Runtime state (P0, for reference)
 
@@ -232,6 +234,49 @@ check's step (the verdict step) survive, `"trunc": {"steps": 12, "vals": 7,
 **Size (measured, template sample, 21 executions):** expanded per-entry JSON
 3,478 B; `xi.trace/1` 1,557 B (`gen-fixtures.mjs` prints both). P0 re-measures on
 the real encoder (150 entries) and records the number here.
+
+### 2.9 Transport interface (P1 ↔ P0)
+
+P1 ships the script side of the transport as `backend/include/xi/xi_step_transport.hpp`
+(namespace `xi::step_tx`) plus the plugin-safe `xi_expose_gate.hpp`. P0's
+`xi_step.hpp` calls it at the edges; it never touches the arena. All of it is
+script API + plugin exchanges: no core change.
+
+| P0 calls | When | Cost / effect |
+|---|---|---|
+| `Gate& g = gate(XI_STEP_SINK)` | once (cache the reference) | cold |
+| `g.sync()` | once per run, at guard construction | one acquire load + compare; an exchange (`subscribed`, prefix `xi.`) only when expose's gen moved |
+| `g.steps_wanted()` | at flush | as `sync()`; `true` without a gate word (fail open) |
+| `g.any_show()` | every image show | one relaxed load; `false` → index entry only, no copy |
+| `g.match_show(ShowSite{step, k, depth, scope[], idx[]})` | image show while `any_show()` | compares raw names to the escaped subscribed paths (no allocation); returns a `ShowMatch` (holds its snapshot) |
+| `push_show_image(match, key, run, run_uid, site, img)` | a matched show | **the only pixel copy**: one pack to `xi.ui.egress` (`$channel`, `$key`, `$seq`, `run_uid`, `site`, image) |
+| `plan_run(Policy{level, full_on_fail, ok_max_hz, product_sink}, Outcome, steps_wanted, Rate&, now_us)` | at flush | → `Plan{level, live, product}`; level `off` sends nothing; NG/error are never rate-limited; the rate slot is used only when something is sent |
+| `build_trace_pack(json, run, run_uid, level, verdict)` + `push_trace(sink, pack)` | `plan.send()` | staged push to `XI_STEP_SINK` (`plan.live`) and `product_sink` (`plan.product`) |
+| `format_diag(buf, cap, json, run, run_uid)` + `publish_diag(sink, buf, reply, cap)` | crashed run, during unwind | preformatted into P0's buffer, sent through the raw exchange door; no allocation on the script side |
+| `format_run_uid(buf, cap, run)` | guard construction | `"<16 hex DLL nonce>-<run>"` (D13) |
+
+Gate word (D5): expose answers `{command:"gate"}` with the address of a
+never-freed `xi::ExposeGateWord {magic, dead, gen}` (process heap; it outlives the
+instance and the DLL). `gen` bumps after every change of the subscribed set; a
+destroyed instance sets `dead` and bumps `gen`, and the gate re-acquires.
+
+Trace pack (live and product): `$channel "xi.steps"`, `$seq`, str `trace`, str
+`level`, str `run_uid`, i64 `verdict` (the run's code; consumers filter or
+coalesce without parsing the trace). A crashed run reaches only the live channel
+(`publish_diag`); the host drops its staged pushes, so the product sink gets no
+crashed traces in v1.
+
+Image frame (ui-egress → expose → WS, XEX1-v3): channel `xi.show:<path>`,
+`seq` = run, image entry named after the show key, str `key`, `run_uid`, `site`.
+`site` is the **step's** `siteKey` (`file:line` of its marker). The decoder is
+`step-trace.mjs` `showFromFrame`; `showBelongsTo(show, trace, siteKey?)` is the
+D6 rule (same `run_uid` and `seq`, and the node's site when given).
+
+`#n`: the runtime cannot know a site's source-order duplicate number, so the
+matcher ignores `#n` in a subscription: `xi.show:slot[1]/量測#2` matches every
+site named `量測` in `slot[1]` and publishes on that channel. The image's `site`
+lets the viewer drop the other site's image. (Proposed: the panel's `show`
+message carries `site` too.)
 
 ## 3. Static scan output
 
@@ -358,7 +403,7 @@ and its `docs/testing.md` rows. Generated bundles (`hmi/lib/`,
 |---|---|---|
 | **P0′** (lead, done) | this contract; D12 deletions; `stepMapHost.ts` | `docs/roadmap/step-map-ui/contract.md`, `vscode-extension/src/stepMapContract.ts`, `protocol/fixtures/step-map/**` (P0 adds compile cases, §7), `vscode-extension/src/stepMapHost.ts` (later edits: P2b panel side, P2c editor side, reviewed by the lead) |
 | **P0** header | §1 runtime rules, §2.3–2.5, §2.7: arena pool, `t0/dt`, scope stack, `xi::each`/`each_index`, `step_end`, `xi::step(name, fn)`, `~k`, escaping, `check`/`show` (index only), `XI_TRACE_RUN(opts)` + `XI_STEP_RUN` alias (one release), verdict counting + auto verdict, `ran/error`, `<async>`, `each_parallel`/`StepScope`, the C++ encoder of `xi.trace/1` | `backend/include/xi/xi_step.hpp`; `backend/include/xi/xi_result.hpp` (observer); `backend/tests/test_xi_step.cpp` + its CMake lines (incl. the fixture runner, §7); `docs/guides/write-a-script.md` § Step markers; design doc § Script API … Hot path cost |
-| **P1** transport | §2.5 levels/rate/product path, §2.6 (generation gating, `xi.show` via ui-egress, wildcards, `run_uid`/`seq` on images, eviction), crash path, E2E | `toolbox/expose/**`; `toolbox/ui_egress/**` (show path); `qa/qa_steps/**` (the P1 E2E); `hmi/demo/inspect.cpp`; `ui-components/src/step-trace.mjs` (+ `.d.mts`) from here on |
+| **P1** transport | §2.5 levels/rate/product path, §2.6 (generation gating, `xi.show` via ui-egress, `run_uid`/`seq` on images, eviction; wildcards deferred, D13), crash path, §2.9, E2E | `toolbox/expose/**`; `toolbox/ui_egress/**` (show path); `qa/qa_steps/**` (the P1 E2E); `hmi/demo/inspect.cpp`; `ui-components/src/step-trace.mjs` (+ `.d.mts`, `test/step-trace.mjs`) from here on; new `backend/include/xi/xi_step_transport.hpp`, `backend/include/xi/xi_expose_gate.hpp`, `backend/tests/test_xi_step_transport.cpp` + its CMake lines |
 | **P2a** scan | §3 | `ui-components/src/step-scan.mjs` (+ `.d.mts`); `vscode-extension/src/stepMapSources.ts` (move the lexer out to `step-scan.mjs`); new `vscode-extension/src/stepMapDiagnostics.ts` (called from `stepMapHost.ts` `rescan()`, one line, lead review); `vscode-extension/test/step_map_sources.test.mjs`; new scan tests over `protocol/fixtures/step-map/*` |
 | **P2b** panel + layout | webview from `template.html` minus the code pane, §4 panel side, §5, the shared model (template § 3, join by site, not-run per site with the §1 suppression), D11 (themes, fit/zoom, capped grids, keyboard) | `vscode-extension/src/stepMapPanel.ts` (re-adds `xinsp2.openStepMap`, view type `xinsp2.stepMap`, serializer, `package.json` contribution for those two only); new `vscode-extension/media/step-map/**`; new `vscode-extension/src/stepMapLayout.ts`; new `ui-components/src/step-model.mjs` (+ `.d.mts`; pure, shared with the HMI later); panel tests + E2E; `docs/guides/extend-the-ui.md` § Step map |
 | **P2c** editor + Pipeline Graph | CodeLens in `InstanceCodeLensProvider` (spec §6), decorations (selected, replay), cursor → `select`, Problems wiring; **remove the Pipeline Graph** with **D9's fallback**: a script with no `XI_STEP` markers gets an instance overview (the `xi::use` instances as plain nodes, no wires) in the step map panel (P2c supplies the node list from `scan.uses`, P2b renders it); dataflow edges are dropped; a separate core-minimization commit deletes the `graph_capture` / `graph_snapshot` core commands + docs | `vscode-extension/src/stepMapDecorations.ts`; `vscode-extension/src/instanceCodeLens.ts`; `vscode-extension/src/extension.ts` (Pipeline Graph removal; the step map lines stay as P0′ left them); `vscode-extension/package.json` (except P2b's two contributions); backend `graph_capture`/`graph_snapshot` code + tests + `docs/reference/ws-protocol.md` rows; Pipeline Graph docs |
