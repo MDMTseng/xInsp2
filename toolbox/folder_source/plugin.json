@@ -1,0 +1,44 @@
+{
+  "name": "folder_source",
+  "description": "Test-input source: emits image files from a folder or a project testset asset (xi.testset/1, docs/contracts/testset.md) as xi.frame/1 packs marked $origin:\"inject\" with $file and $label for result correlation. Driven by its pack door tick, by exchange (next / seek / list / status), or timed at fps after start. Decodes through the xi.image.decode capability (imgcodec).",
+  "dll": "xi-folder_source.dll",
+  "factory": "xi_plugin_create",
+  "has_ui": true,
+  "readonly_commands": ["status", "get_status", "list"],
+  "contracts": {
+    "produces": ["xi.frame/1", "xi.origin/1", "xi.fault/1"],
+    "consumes": []
+  },
+  "requires": [
+    { "iface": "xi.pack", "min": 1 }
+  ],
+  "manifest": {
+    "params": [
+      { "name": "path",    "type": "string", "default": "",    "doc": "folder or testset directory (or its testset.json); relative paths resolve against the project folder, e.g. assets/testsets/<name>" },
+      { "name": "pattern", "type": "string", "default": "",    "doc": "optional glob ('*', '?', ASCII case-insensitive) on the file name, or on the relative path when it contains '/'" },
+      { "name": "loop",    "type": "bool",   "default": false, "doc": "wrap to the first item after the last" },
+      { "name": "fps",     "type": "double", "default": 0,     "doc": "timed-mode rate after exchange start (0 = on-demand only; max 1000)" }
+    ],
+    "inputs": [
+      { "key": "index", "type": "int", "required": false, "doc": "pack door tick: emit this item instead of the next one" }
+    ],
+    "outputs": [
+      { "key": "frame",   "type": "image",  "doc": "decoded xi/image blob (absent on a fault pack)" },
+      { "key": "$origin", "type": "string", "doc": "always inject" },
+      { "key": "$file",   "type": "string", "doc": "item path relative to the folder / testset root, '/'-separated" },
+      { "key": "$label",  "type": "string", "required": false, "doc": "testset label when known" },
+      { "key": "index",   "type": "int",    "doc": "item index in this source's list" }
+    ],
+    "exchange": [
+      { "command": "status",    "doc": "-> status (alias get_status): path, mode, root, total, position, current, streaming, frames, faults, missing, invalid, warnings, decoder" },
+      { "command": "list",      "doc": "{offset?, limit? (default 200, max 5000)} -> status + items [{index, file, label, state, error?}]" },
+      { "command": "next",      "doc": "emit the next item -> status + {ok, emitted {index, file, label, fault?}} or {ok:false, reason: end|empty|no_list}" },
+      { "command": "seek",      "doc": "{index, emit? (default true)} emit that item (or only move the cursor) -> as next; out of range -> reason out_of_range" },
+      { "command": "rewind",    "doc": "cursor back to item 0 without emitting" },
+      { "command": "rescan",    "doc": "re-read the folder / testset.json; cursor back to 0" },
+      { "command": "configure", "doc": "{path?, pattern?, loop?, fps?} same as set_def" },
+      { "command": "start",     "doc": "timed mode: emit at fps until stop, fps 0, or the end of the list (loop off)" },
+      { "command": "stop",      "doc": "stop timed mode" }
+    ]
+  }
+}

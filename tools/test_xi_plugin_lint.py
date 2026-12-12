@@ -88,6 +88,15 @@ class PluginLintTest(unittest.TestCase):
         for index in range(4):
             self.assertIn(f"$.requires[{index}]", output)
 
+    def test_readonly_commands(self):
+        # The schema rule carries description + uniqueItems; both must lint, not crash.
+        self.doc["readonly_commands"] = ["status", "list"]
+        self.assertIn("0 warning(s)", self.check(0, "--strict"))
+        self.doc["readonly_commands"] = ["status", "", "status"]
+        output = self.check(1, "--strict")
+        self.assertIn("$.readonly_commands[1]", output)
+        self.assertIn("$.readonly_commands[2] duplicates an earlier item", output)
+
     def test_nested_manifest(self):
         nested = self.plugin / "example" / "plugins" / "nested"
         nested.mkdir(parents=True)

@@ -24,6 +24,7 @@ unknown explicit markers conservatively. Also check [faults](fault.md).
 |---|---|
 | `mock_camera`, `synced_stereo` | Live, marker absent |
 | `cmd:run` with an injected pack, `json_source` | Stamp `inject`, overriding user input |
+| `folder_source` | Stamp `inject` on every frame and fault pack, with `$file` and `$label` from the [testset](testset.md) |
 | `record_replay` | Replace any stored marker with `replay`, including on corrupt-file faults |
 | `record_save` | Skip non-live before file creation or counting. Set `record_non_live: true` to save tagged XEX1 files |
 | `expose` | Display all origins and preserve the field for viewers |

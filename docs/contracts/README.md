@@ -37,3 +37,18 @@ C++ names live in `xi::pack_contract` in
 | [xi.overlay/1](overlay.md) | UI geometry and coordinate spaces |
 | [xi.origin/1](origin.md) | Live and non-live runs |
 | [xi.fault/1](fault.md) | Failure, provenance and sequence |
+
+## Assets
+
+A project asset is a set of plain files under `<project>/assets/` in a named,
+versioned format. Users and tools create and edit them like any project
+file. Assets travel with the project, including the working copy. The core
+never parses an asset or gives it runtime meaning. Plugins and tools read
+them, and an asset contract keeps them in agreement. Asset contracts use the
+same `xi.<name>/<major>` naming and versioning rules as pack contracts. The
+format version sits in the asset's own manifest, not in `plugin.json`
+`contracts`.
+
+| Asset | Location | Scope |
+|---|---|---|
+| [xi.testset/1](testset.md) | `assets/testsets/<name>/` | Labelled test images and expectations |

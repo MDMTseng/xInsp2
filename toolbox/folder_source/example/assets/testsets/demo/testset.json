@@ -1,0 +1,11 @@
+{
+  "schema": "xi.testset/1",
+  "name": "demo",
+  "description": "Three 64x48 parts: two clean, one with a bright 8x8 spot. scratch/unlisted.png is on disk but not listed, so it is not part of the set.",
+  "defaults": {"label": null},
+  "items": [
+    {"file": "ok/part_01.png", "label": "OK"},
+    {"file": "ng/part_02.png", "label": "NG", "tags": ["spot"], "expect": {"bright_px": {"min": 60, "max": 70}}},
+    {"file": "ok/part_03.png", "label": "OK", "expect": {"bright_px": 0}}
+  ]
+}

@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+    :root {
+        --card-bg: var(--vscode-editor-background);
+        --card-border: var(--vscode-widget-border, rgba(255,255,255,0.08));
+        --muted: var(--vscode-descriptionForeground, #888);
+        --sel: var(--vscode-list-activeSelectionBackground, rgba(80,140,255,0.25));
+        --err: var(--vscode-errorForeground, #f48771);
+        --warn: var(--vscode-editorWarning-foreground, #cca700);
+    }
+    body { font-family: var(--vscode-font-family, sans-serif); color: var(--vscode-foreground, #ccc); background: var(--vscode-sideBar-background, #1e1e1e); padding: 16px; margin: 0; font-size: 13px; line-height: 1.5; }
+    .header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; flex-wrap: wrap; }
+    .header h2 { margin: 0; font-size: 16px; font-weight: 600; }
+    .hint { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+    .card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 6px; padding: 14px 16px; margin-bottom: 12px; }
+    .card-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin: 0 0 10px; }
+    .field { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 10px; align-items: center; margin-bottom: 8px; }
+    .field label { color: var(--muted); }
+    input[type=text], input[type=number] { width: 100%; box-sizing: border-box; background: var(--vscode-input-background, #2a2a2a); color: var(--vscode-input-foreground, #ddd); border: 1px solid var(--vscode-input-border, #444); border-radius: 3px; padding: 4px 6px; font: inherit; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .now { font-family: var(--vscode-editor-font-family, monospace); word-break: break-all; }
+    .meta { color: var(--muted); font-size: 12px; }
+    .msg { font-size: 12px; min-height: 1.5em; margin-top: 6px; word-break: break-word; }
+    .msg.err { color: var(--err); }
+    .msg.warn { color: var(--warn); }
+    .table-wrap { max-height: 360px; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+    td { padding: 2px 6px; border-bottom: 1px solid var(--card-border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    td.i { width: 40px; color: var(--muted); text-align: right; }
+    td.l { width: 44px; }
+    td.s { width: 56px; color: var(--muted); }
+    tr { cursor: pointer; }
+    tr.cur { background: var(--sel); }
+    tr.bad td.s { color: var(--err); }
+    .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
+</style>
+</head>
+<body>
+    <div class="header">
+        <h2>Folder Source</h2>
+        <xi-badge id="mode-pill" variant="counter">none</xi-badge>
+        <xi-badge id="stream-pill" variant="counter">on demand</xi-badge>
+    </div>
+    <div class="hint">Feeds image files or a testset into the pipeline as injected (non-live) frames.</div>
+
+    <div class="card">
+        <div class="card-title">Source</div>
+        <div class="field"><label for="path">Path</label><input id="path" type="text" data-param="path" placeholder="assets/testsets/&lt;name&gt;"></div>
+        <div class="field"><label for="pattern">Pattern</label><input id="pattern" type="text" data-param="pattern" placeholder="*.png (optional)"></div>
+        <div class="field"><label for="fps">FPS</label><input id="fps" type="number" data-param="fps" min="0" max="1000" step="any"></div>
+        <div class="field"><label for="loop">Loop</label><span><input id="loop" type="checkbox" data-param="loop"></span></div>
+        <div class="actions">
+            <xi-button id="btn-apply" data-action="configure">Apply</xi-button>
+            <xi-button id="btn-rescan" data-action="rescan" secondary>Rescan</xi-button>
+        </div>
+        <div id="list-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+        <div class="card-title">Current</div>
+        <div class="now" id="now-file">—</div>
+        <div class="meta" id="now-meta"></div>
+        <div class="actions">
+            <xi-button id="btn-prev" data-action="prev" icon="arrow-left">Prev</xi-button>
+            <xi-button id="btn-next" data-action="next" icon="arrow-right">Next</xi-button>
+            <xi-button id="btn-rewind" data-action="rewind" secondary>Rewind</xi-button>
+            <xi-button id="btn-start" data-action="start" icon="play" secondary>Start</xi-button>
+            <xi-button id="btn-stop" data-action="stop" icon="debug-stop" secondary>Stop</xi-button>
+            <xi-button id="btn-refresh" data-action="refresh" secondary>Refresh</xi-button>
+        </div>
+        <div id="nav-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+        <div class="card-title">Items</div>
+        <div class="table-wrap" id="table-wrap"><table><tbody id="rows"></tbody></table></div>
+        <div class="pager">
+            <xi-button id="btn-page-prev" data-action="page-prev" secondary>&lt;</xi-button>
+            <span class="meta" id="page-info"></span>
+            <xi-button id="btn-page-next" data-action="page-next" secondary>&gt;</xi-button>
+        </div>
+    </div>
+
+<script>
+    const vscode = acquireVsCodeApi();
+    const PAGE = 100;
+    const $ = (id) => document.getElementById(id);
+    let st = { total: 0, current: -1, position: 0 };
+    let offset = 0;          // first row of the visible page
+    let rowsShown = [];      // indices currently rendered
+    let formDirty = false;   // user is editing the source fields
+
+    function send(cmd) { vscode.postMessage({ type: 'exchange', cmd }); }
+    function list(off) { offset = Math.max(0, off); send({ command: 'list', offset, limit: PAGE }); }
+
+    for (const id of ['path', 'pattern', 'fps', 'loop'])
+        $(id).addEventListener('input', () => { formDirty = true; });
+
+    $('btn-apply').addEventListener('click', () => {
+        const fps = Number($('fps').value);
+        send({ command: 'configure', path: $('path').value, pattern: $('pattern').value,
+               loop: $('loop').checked, fps: Number.isFinite(fps) && fps > 0 ? fps : 0 });
+        formDirty = false;
+        list(0);
+    });
+    $('btn-rescan').addEventListener('click', () => { send({ command: 'rescan' }); list(0); });
+    $('btn-next').addEventListener('click', () => send({ command: 'next' }));
+    $('btn-prev').addEventListener('click', () => {
+        if (st.current > 0) send({ command: 'seek', index: st.current - 1 });
+    });
+    $('btn-rewind').addEventListener('click', () => send({ command: 'rewind' }));
+    $('btn-start').addEventListener('click', () => send({ command: 'start' }));
+    $('btn-stop').addEventListener('click', () => send({ command: 'stop' }));
+    $('btn-refresh').addEventListener('click', () => list(offset));
+    $('btn-page-prev').addEventListener('click', () => list(offset - PAGE));
+    $('btn-page-next').addEventListener('click', () => { if (offset + PAGE < st.total) list(offset + PAGE); });
+
+    function setMsg(el, text, cls) { el.textContent = text || ''; el.className = 'msg' + (cls ? ' ' + cls : ''); }
+
+    function renderRows(items) {
+        const body = $('rows');
+        body.textContent = '';
+        rowsShown = [];
+        for (const it of items) {
+            const tr = document.createElement('tr');
+            tr.dataset.index = it.index;
+            if (it.state !== 'ok') tr.classList.add('bad');
+            const cells = [['i', String(it.index)], ['f', it.file], ['l', it.label ?? ''], ['s', it.state]];
+            for (const [cls, text] of cells) {
+                const td = document.createElement('td');
+                td.className = cls;
+                td.textContent = text;
+                if (cls === 'f' || cls === 's') td.title = it.error || it.file;
+                tr.appendChild(td);
+            }
+            tr.addEventListener('click', () => send({ command: 'seek', index: it.index }));
+            body.appendChild(tr);
+            rowsShown.push(it.index);
+        }
+        const last = Math.min(offset + PAGE, st.total);
+        $('page-info').textContent = st.total ? `${offset + 1}–${last} of ${st.total}` : 'no items';
+    }
+
+    function markCurrent() {
+        for (const tr of $('rows').children) {
+            const on = Number(tr.dataset.index) === st.current;
+            tr.classList.toggle('cur', on);
+            if (on) tr.scrollIntoView({ block: 'nearest' });
+        }
+    }
+
+    window.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || m.type !== 'status' || m.mode === undefined) return;
+        st = m;
+        if (!formDirty) {
+            $('path').value = m.path ?? '';
+            $('pattern').value = m.pattern ?? '';
+            $('fps').value = m.fps ?? 0;
+            $('loop').checked = !!m.loop;
+        }
+        $('mode-pill').textContent = m.mode === 'testset' ? `testset · ${m.name}` : m.mode;
+        $('stream-pill').textContent = m.streaming ? `streaming ${m.fps} fps` : 'on demand';
+
+        if (m.current >= 0) {
+            $('now-file').textContent = m.current_file ?? '';
+            const label = m.current_label == null ? 'no label' : `label ${m.current_label}`;
+            $('now-meta').textContent = `item ${m.current + 1} of ${m.total} · ${label}`;
+        } else {
+            $('now-file').textContent = '—';
+            $('now-meta').textContent = `${m.total} item(s) · next is #${m.position + 1}`;
+        }
+
+        const listMsg = m.list_error ? m.list_error
+            : [m.missing ? `${m.missing} missing` : '', m.invalid ? `${m.invalid} invalid` : '',
+               m.decoder ? '' : 'no decoder loaded (add an imgcodec instance)', ...(m.warnings || [])]
+              .filter(Boolean).join(' · ');
+        setMsg($('list-msg'), listMsg, m.list_error || !m.decoder ? 'err' : (listMsg ? 'warn' : ''));
+
+        if (m.error) setMsg($('nav-msg'), `${m.error}${m.key ? ' (' + m.key + ')' : ''}`, 'err');
+        else if (m.ok === false) setMsg($('nav-msg'), m.reason, 'warn');
+        else if (m.emitted) setMsg($('nav-msg'), m.emitted.fault ? `emitted with fault ${m.emitted.fault}` : 'emitted', m.emitted.fault ? 'err' : '');
+        else setMsg($('nav-msg'), '');
+
+        if (Array.isArray(m.items)) renderRows(m.items);
+        else if (m.current >= 0 && !rowsShown.includes(m.current))
+            list(Math.floor(m.current / PAGE) * PAGE);   // keep the current item on screen
+        markCurrent();
+    });
+
+    list(0);
+</script>
+</body>
+</html>

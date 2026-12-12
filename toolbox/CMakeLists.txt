@@ -322,6 +322,17 @@ set_target_properties(record_replay PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/record_replay
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/record_replay
 )
+
+# folder_source — the test-input SOURCE: emits image files from a folder or a
+# project testset asset (xi.testset/1, docs/contracts/testset.md) as xi.frame/1
+# packs marked $origin:"inject" + $file/$label. Decodes via the xi.image.decode
+# capability (imgcodec) — no decoder of its own.
+add_library(folder_source SHARED folder_source/folder_source.cpp)
+target_include_directories(folder_source PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+set_target_properties(folder_source PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/folder_source
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/folder_source
+)
 set_target_properties(blob_analysis PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/blob_analysis
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/blob_analysis
@@ -561,6 +572,27 @@ if(WIN32)
 endif()
 add_dependencies(record_replay_pack_test record_save record_replay)
 add_test(NAME record_replay_pack_test COMMAND record_replay_pack_test)
+
+# folder_source end to end against the REAL folder_source + imgcodec DLLs through
+# the REAL capability plane: generated PNG/BMP fixtures (incl. a non-ASCII
+# folder), folder vs testset.json lists, labels, pattern, missing / invalid /
+# corrupt items as sealed $fault packs, seek / loop / end, the no-decoder fault,
+# timed mode, and exchange + door + worker hammering one cursor concurrently.
+# stb_impl.cpp supplies stbi_write_png for the fixtures.
+add_executable(folder_source_test
+    folder_source/tests/folder_source_test.cpp
+    ../backend/src/stb_impl.cpp
+)
+target_include_directories(folder_source_test PRIVATE
+    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson)
+target_compile_definitions(folder_source_test PRIVATE
+    FOLDER_SOURCE_DLL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/folder_source/xi-folder_source${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    IMGCODEC_DLL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/imgcodec/xi-imgcodec${CMAKE_SHARED_LIBRARY_SUFFIX}")
+if(WIN32)
+    target_link_libraries(folder_source_test PRIVATE Ws2_32)
+endif()
+add_dependencies(folder_source_test folder_source imgcodec)
+add_test(NAME folder_source_test COMMAND folder_source_test)
 
 # Capability plane pilot (docs/new_gen/14) — xi.imgcodec end to end against
 # the REAL built DLL through the REAL host funnel: register-on-create, calls
