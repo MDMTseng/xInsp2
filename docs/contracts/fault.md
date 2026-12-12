@@ -21,7 +21,7 @@ reading data. A [report](report.md) status can mirror this signal.
 `$src` identifies the immediate producer. `$prov` lists hops oldest
 first, separated by `/`. On the process path the host short-circuits
 a fault input, minting a new fault with the hop appended, preserving
-reason, key, detail and available `$seq`, `$channel`, `$stream`, `$part`
+reason, key, detail and available `$origin`, `$seq`, `$channel`, `$stream`, `$part`
 and `$eof` metadata. See [pack mechanics](../internals/pack-plane.md).
 
 The **producer** stamps `$seq` (i64) before sealing a pack for a sink.

@@ -63,6 +63,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // "ui/cam", produced by different code, on a different thread, at a
     // different rate. Nothing here is throttled or dropped for the UI's sake.
     xi::ScriptPackBuilder b;
+    b.inherit_origin(p);
     b.add_str("$channel", "cam");
     b.add_i64("$seq", seq);
     b.add_i64("seq", seq);

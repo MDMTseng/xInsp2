@@ -43,3 +43,7 @@ pack with zero producer knowledge — see the **`expose`** plugin
 | `set_output_dir` | applies `output_dir`/`format`/`auto_save` from the payload, returns the def |
 | `save`           | returns `not_implemented` (see above)                 |
 | anything else    | `{"error":"unknown command"}`                        |
+
+## Run origin
+
+There is no pack door or external write. The save stub refuses every origin, so there is no non-live opt-in. Use `record_save` for tagged archives.

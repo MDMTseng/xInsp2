@@ -80,6 +80,7 @@ struct V3View {
     std::string channel;
     bool has_count = false; int64_t count = 0;
     bool has_score = false; double score = 0;
+    std::string origin;
     bool has_label = false; std::string label = "";
     bool has_image = false; int64_t iw = 0, ih = 0, ic = 0;
     std::vector<uint8_t> px;
@@ -118,6 +119,10 @@ static V3View decode_v3(const std::vector<uint8_t>& frame) {
                                             out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_I64; }
                 else if (fkey == "score") { xi::mp::Element v; r.next(v); out.has_score = true; out.score = v.d;
                                             out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_F64; }
+                else if (fkey == "$origin") {
+                    xi::mp::Element v; r.next(v); out.origin = as_str(v);
+                    out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_STR;
+                }
                 else if (fkey == "label") { xi::mp::Element v; r.next(v); out.has_label = true; out.label = as_str(v);
                                             out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_STR; }
                 else if (fkey == "frame") {  // xi/image self-describing BLOB (spec 30)
@@ -186,6 +191,7 @@ int main() {
         fi->builder_add_i64(b, "$seq", 7);
         fi->builder_add_i64(b, "count", 42);
         fi->builder_add_f64(b, "score", 1.5);
+        fi->builder_add_str(b, "$origin", "trial", 5);
         fi->builder_add_str(b, "label", "ok", 2);
         fi->builder_add_image(b, "frame", 2, 2, 1, pixels.data());
         return fi->builder_seal(b);
@@ -221,6 +227,7 @@ int main() {
             CHECK(d.seq == 7);               // lifted from the $seq entry
             CHECK(d.has_count && d.count == 42);
             CHECK(d.has_score && d.score == 1.5);
+            CHECK(d.origin == "trial");
             CHECK(d.has_label && d.label == "ok");
             CHECK(d.has_image && d.iw == 2 && d.ih == 2 && d.ic == 1);
             CHECK(d.px == pixels);           // pixels inlined as bin, byte-for-byte

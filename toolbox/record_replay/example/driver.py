@@ -108,10 +108,10 @@ def main() -> int:
             if src != "replay":
                 fails.append(f"seq {seq}: primary_source={src!r}, want 'replay'")
                 break
-            if (chan_ok, psum_ok, meta_ok, entries) != (1, 1, 1, 6):
+            if (chan_ok, psum_ok, meta_ok, entries) != (1, 1, 1, 7):
                 fails.append(f"seq {seq}: restore incomplete: chan={chan_ok} "
                              f"psum={psum_ok} meta={meta_ok} entries={entries} "
-                             "(want 1/1/1/6)")
+                             "(want 1/1/1/7)")
                 break
         seqs = [r[0] for r in got]
         if len(set(seqs)) != len(seqs):

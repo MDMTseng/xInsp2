@@ -291,7 +291,7 @@ private:
         if (!f.valid()) return;   // no pack plane (should not happen: caller checked)
 
         const int64_t seq = seq_.fetch_add(1);
-        f.i64(jkeys::kSeq, seq);
+        f.i64(jkeys::kSeq, seq).str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginInject);
 
         const char* err_code = nullptr;
         const char* err_key  = nullptr;
@@ -305,7 +305,7 @@ private:
             size_t i, n; yyjson_mut_val *k, *v;
             yyjson_mut_obj_foreach(base, i, n, k, v) {
                 const char* key = yyjson_mut_get_str(k);
-                if (!key) continue;
+                if (!key || xi::pack_contract::kOrigin == key) continue;
                 if (std::strcmp(key, jkeys::kSeq) == 0) continue;  // reserved
                 if (!add_field_(f, key, v, err_code, err_key, err_detail)) break;
             }
@@ -373,7 +373,7 @@ private:
                      const std::string& detail) {
         xi::PackOut f = new_pack();
         if (!f.valid()) return;
-        f.i64(jkeys::kSeq, seq);
+        f.i64(jkeys::kSeq, seq).str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginInject);
         f.fault(code, key, detail);
         emit(std::move(f));
     }

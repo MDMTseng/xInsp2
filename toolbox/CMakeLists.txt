@@ -520,6 +520,10 @@ endif()
 add_dependencies(pack_order_gate_test expose)
 add_test(NAME pack_order_gate_test COMMAND pack_order_gate_test)
 
+add_executable(data_output_save_test data_output/tests/save_test.cpp)
+target_include_directories(data_output_save_test PRIVATE ${XI_INCLUDE})
+add_test(NAME data_output_save_test COMMAND data_output_save_test)
+
 # polaris2 P3 (docs/new_gen/10) — record_save persistence parity. Drives the REAL
 # record_save DLL's pack door to persist a multi-entry pack (scalars + nested mp +
 # image) as a .xex1 file, asserts the file bytes EQUAL the shared encoder's output
@@ -542,8 +546,8 @@ add_test(NAME record_save_pack_test COMMAND record_save_pack_test)
 # polaris2 P3 — THE CLOSED LOOP (docs/new_gen/10 "persistence parity"): drives
 # BOTH real DLLs — record_save persists a multi-entry pack as cap_000001.xex1,
 # record_replay re-emits it as a sealed Pack off the TriggerBus — and asserts
-# parity at the pack level (entry-for-entry, incl. restored $channel/$seq) AND
-# the byte level (re-dump == disk == original's dump). Also the fail-loud edge:
+# payload parity, replacement of $origin, default suppression and tagged opt-in.
+# Also the fail-loud edge:
 # a corrupt file emits a sealed $fault pack and the cursor advances past it.
 add_executable(record_replay_pack_test record_replay/tests/record_replay_pack_test.cpp)
 target_include_directories(record_replay_pack_test PRIVATE

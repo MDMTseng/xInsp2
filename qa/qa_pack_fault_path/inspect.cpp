@@ -42,6 +42,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- A. PRODUCE: the script-minted upstream fault ----------------------
     xi::ScriptPackBuilder fb;
+    fb.inherit_origin(tp);
     bool built = fb.valid();
     built = fb.fault("frame_timeout", "frame", "qa: synthetic upstream drop") && built;
     built = fb.add_i64("$seq", seq) && built;
@@ -67,6 +68,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- D. plugin-minted contract fault, provenance-stamped ----------------
     xi::ScriptPackBuilder cb;
+    cb.inherit_origin(tp);
     bool cbuilt = cb.valid() && cb.add_i64("threshold", 128);   // no 'frame'
     auto cf = xi::use("det").process(cb.seal());
     const bool mint = cbuilt && cf.valid() && cf.is_fault()
@@ -81,6 +83,7 @@ XI_INSPECT_ENTRY(t, frame) {
     for (int y = 5; y < 10; ++y)
         for (int x = 5; x < 10; ++x) gray[(size_t)y * W + x] = 255;
     xi::ScriptPackBuilder hb;
+    hb.inherit_origin(tp);
     bool hbuilt = hb.valid();
     hbuilt = hb.add_image_blob("frame", W, H, 1, "u8", gray.data(), (int64_t)W * H * 1) && hbuilt;
     hbuilt = hb.add_i64("threshold", 128) && hbuilt;

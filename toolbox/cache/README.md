@@ -133,3 +133,7 @@ v12.) Run via `ctest -C Release -R cache_pack_test` from the toolbox build dir.
 
 End to end: `example/` (`python tools/run_qa.py example_cache` — asserts a
 replay run arrives with the camera stopped).
+
+## Run origin
+
+Replay retains the original sealed handle and marker. Check the cache emitter and stamp `$origin:"replay"` on rebuilt outputs as in the example. Sending the original handle directly to a writer can count replay as live. See the [ABI limitation](../../docs/contracts/origin.md#s2-implementation).

@@ -44,6 +44,12 @@ public:
     // Returns a small ack pack.
     void process(xi::PackIn& in, xi::PackOut& out) override {
         if (!enabled_)          { out.boolean("saved", false).str("reason", "disabled"); return; }
+        const auto marker = xi::pack_contract::origin(in.iface(), in.handle());
+        if (marker) out.str(xi::pack_contract::kOrigin.data(), *marker);
+        if (marker && *marker != xi::pack_contract::kOriginLive && !record_non_live_) {
+            out.boolean("saved", false).str("reason", "non_live");
+            return;
+        }
         if (output_dir_.empty()) { out.boolean("saved", false).str("reason", "no output_dir set"); return; }
 
         // Reserved fields ride the frame header (lifted, not dumped as entries).
@@ -138,10 +144,11 @@ public:
     std::string get_def() const override {
         char buf[1024];
         std::snprintf(buf, sizeof(buf),
-            R"({"output_dir":"%s","naming_rule":"%s","enabled":%s,"count":%d})",
+            R"({"output_dir":"%s","naming_rule":"%s","enabled":%s,"record_non_live":%s,"count":%d})",
             escape_for_json(output_dir_).c_str(),
             escape_for_json(naming_rule_).c_str(),
             enabled_ ? "true" : "false",
+            record_non_live_ ? "true" : "false",
             save_count_);
         return buf;
     }
@@ -152,6 +159,7 @@ public:
         if (!p) { yyjson_doc_free(doc); return false; }
         yyjson_val* od = yyjson_obj_get(p, "output_dir"); if (od && yyjson_is_str(od)) output_dir_ = yyjson_get_str(od);
         yyjson_val* nr = yyjson_obj_get(p, "naming_rule"); if (nr && yyjson_is_str(nr)) naming_rule_ = yyjson_get_str(nr);
+        if (auto* v = yyjson_obj_get(p, "record_non_live")) record_non_live_ = yyjson_is_true(v);
         yyjson_val* en = yyjson_obj_get(p, "enabled"); if (en) enabled_ = yyjson_get_bool(en);
         yyjson_doc_free(doc);
         return true;
@@ -161,6 +169,7 @@ private:
     std::string output_dir_;
     std::string naming_rule_ = "frame_{count}";
     bool enabled_ = false;
+    bool record_non_live_ = false;
     int save_count_ = 0;
 
     static std::string render_filename(const std::string& pattern, int count) {

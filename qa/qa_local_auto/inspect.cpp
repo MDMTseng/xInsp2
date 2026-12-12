@@ -25,6 +25,7 @@ XI_INSPECT_ENTRY(t, /*frame*/ frame) {
     // Surface the frame image + brightness through `expose` (channel "auto").
     // The HMI image card binds the "frame" image key.
     xi::ScriptPackBuilder b;
+    b.inherit_origin(p);
     b.add_str("$channel", "auto");
     b.add_image("frame", (int)pv->width, (int)pv->height, (int)pv->channels,
                 pv->pixels.data());

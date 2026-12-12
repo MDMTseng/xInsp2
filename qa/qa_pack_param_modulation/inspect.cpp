@@ -73,6 +73,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- LEG A: the per-frame parameter rides IN the pack (data cadence) ---
     xi::ScriptPackBuilder ba;
+    ba.inherit_origin(tp);
     bool built = ba.valid();
     built = ba.add_image_blob("frame", W, H, 1, "u8", gray.data(), (int64_t)W * H * 1) && built;
     built = ba.add_i64("threshold", thr) && built;   // THE modulated parameter
@@ -90,6 +91,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // Runs AFTER leg A: if A's per-pack threshold could leak into the
     // instance, this call would echo it. It must echo the instance.json def.
     xi::ScriptPackBuilder bb;
+    bb.inherit_origin(tp);
     bool built_b = bb.valid();
     built_b = bb.add_image_blob("frame", W, H, 1, "u8", gray.data(), (int64_t)W * H * 1) && built_b;
     auto in_b = bb.seal();
@@ -104,6 +106,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- push the per-frame evidence for the driver's staircase ------------
     xi::ScriptPackBuilder rb;
+    rb.inherit_origin(tp);
     bool rbuilt = rb.valid();
     rbuilt = rb.add_str("$channel", "qa") && rbuilt;
     rbuilt = rb.add_i64("$seq", seq) && rbuilt;

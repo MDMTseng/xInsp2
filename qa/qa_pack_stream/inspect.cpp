@@ -95,11 +95,12 @@ std::vector<std::pair<int, int>> detect(const uint8_t* px, int w, int h, int y0)
 }
 
 // ---- PRODUCER: chunk k of the strip as one ordinary sealed pack ------------
-xi::ScriptPack make_chunk(long long sid, int part, const std::vector<uint8_t>& strip,
+xi::ScriptPack make_chunk(const xi::ScriptPack& tp, long long sid, int part, const std::vector<uint8_t>& strip,
                           long long seq) {
     const int y0 = part * kStride;
     const int h  = std::min(kStride + kOverlap, kH - y0);  // overlap into the next band
     xi::ScriptPackBuilder b;
+    b.inherit_origin(tp);
     b.add_i64("$stream", sid);                 // pack_contract::kStream
     b.add_i64("$part", part);                  // pack_contract::kPart — dense, 0-based
     if (part == kParts - 1) b.add_bool("$eof", true);  // kEof: LAST chunk only
@@ -188,7 +189,7 @@ XI_INSPECT_ENTRY(t, frame) {
     StreamConsumer s1;
     bool sealed_ok = true;
     for (int k = 0; k < kParts; ++k) {
-        auto c = make_chunk(1001, k, strip, seq);
+        auto c = make_chunk(tp, 1001, k, strip, seq);
         sealed_ok = sealed_ok && c.valid();
         s1.feed(c);
     }
@@ -217,15 +218,16 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- stream 1002: deliberately injected mid-stream fault ---------------
     StreamConsumer s2;
-    s2.feed(make_chunk(1002, 0, strip, seq));
-    s2.feed(make_chunk(1002, 1, strip, seq));
+    s2.feed(make_chunk(tp, 1002, 0, strip, seq));
+    s2.feed(make_chunk(tp, 1002, 1, strip, seq));
     xi::ScriptPackBuilder fb;                        // the poison, in part 2's slot
+    fb.inherit_origin(tp);
     fb.fault("sensor_drop", "strip", "qa: injected mid-stream drop");
     fb.add_i64("$stream", 1002);
     fb.add_i64("$part", 2);
     fb.add_i64("$seq", seq);
     s2.feed(fb.seal());
-    s2.feed(make_chunk(1002, 3, strip, seq));        // straggler (carries $eof): dropped
+    s2.feed(make_chunk(tp, 1002, 3, strip, seq));        // straggler (carries $eof): dropped
     s2.finish();
     const bool s2_ok = s2.aborted && !s2.complete &&
                        s2.reason == "sensor_drop" &&          // the ORIGINAL reason
@@ -233,8 +235,8 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- stream 1003: $eof never arrives → consumer-owned timeout ----------
     StreamConsumer s3;
-    s3.feed(make_chunk(1003, 0, strip, seq));
-    s3.feed(make_chunk(1003, 1, strip, seq));
+    s3.feed(make_chunk(tp, 1003, 0, strip, seq));
+    s3.feed(make_chunk(tp, 1003, 1, strip, seq));
     s3.finish();                                     // the lane's deadline expires
     const bool s3_ok = s3.aborted && !s3.complete && s3.reason == "stream_timeout";
 
@@ -244,22 +246,24 @@ XI_INSPECT_ENTRY(t, frame) {
     // consumer 1004: neither may clear its reassembly. The stream still completes
     // on its own $eof with both features found exactly once.
     StreamConsumer s4;
-    s4.feed(make_chunk(1004, 0, strip, seq));        // binds id = 1004
-    s4.feed(make_chunk(1004, 1, strip, seq));
+    s4.feed(make_chunk(tp, 1004, 0, strip, seq));        // binds id = 1004
+    s4.feed(make_chunk(tp, 1004, 1, strip, seq));
     {
         xi::ScriptPackBuilder foreign;               // a fault for a DIFFERENT stream
+        foreign.inherit_origin(tp);
         foreign.fault("sensor_drop", "strip", "qa: fault for stream 1002");
         foreign.add_i64("$stream", 1002);
         foreign.add_i64("$part", 2);
         foreign.add_i64("$seq", seq);
         s4.feed(foreign.seal());
         xi::ScriptPackBuilder streamless;            // a fault with NO stream id
+        streamless.inherit_origin(tp);
         streamless.fault("global_glitch", "strip", "qa: stream-less fault");
         streamless.add_i64("$seq", seq);
         s4.feed(streamless.seal());
     }
-    s4.feed(make_chunk(1004, 2, strip, seq));        // reassembly must be intact
-    s4.feed(make_chunk(1004, 3, strip, seq));        // carries $eof
+    s4.feed(make_chunk(tp, 1004, 2, strip, seq));        // reassembly must be intact
+    s4.feed(make_chunk(tp, 1004, 3, strip, seq));        // carries $eof
     s4.finish();
     int s4a = 0, s4b = 0, s4other = 0;
     for (const auto& f : s4.features) {
@@ -285,6 +289,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // Surface the structural flags for the driver on the expose channel.
     xi::ScriptPackBuilder rb;
+    rb.inherit_origin(tp);
     rb.add_str("$channel", "stream");
     rb.add_i64("$seq", seq);
     rb.add_i64("seq", seq);

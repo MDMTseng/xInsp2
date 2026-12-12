@@ -18,17 +18,30 @@ External side effects must skip non-live data or tag it separately so
 it never triggers production actions, archives or yield counts. Treat
 unknown explicit markers conservatively. Also check [faults](fault.md).
 
-## S2 adoption checklist
+## S2 implementation
 
-This is a convention. Filtering and automatic forwarding are pending.
+| Path | Behaviour |
+|---|---|
+| `mock_camera`, `synced_stereo` | Live, marker absent |
+| `cmd:run` with an injected pack, `json_source` | Stamp `inject`, overriding user input |
+| `record_replay` | Replace any stored marker with `replay`, including on corrupt-file faults |
+| `record_save` | Skip non-live before file creation or counting. Set `record_non_live: true` to save tagged XEX1 files |
+| `expose` | Display all origins and preserve the field for viewers |
+| `data_output` | No pack door or writer. Every save request returns `not_implemented` |
 
-* `record_save` must skip or segregate non-live saves. It writes files
-  through its pack door even though it lacks the ordered `sink` flag.
-* `expose` is the ordered display sink. Preserve the tag for viewers
-  and ensure downstream HMI counters exclude non-live results.
-* `data_output` has a stub save operation. Apply the rule when enabling
-  actual writes. Future PLC/comms sinks must suppress production signals.
-  There is no production PLC sink in toolbox.
-* On the source side, `cache` replay and `record_replay` need to mark
-  re-emissions. Until producers and sinks adopt this convention, do not
-  assume replay is isolated from live outputs.
+**Cache limitation.** BufferReplay re-emits the original sealed handle.
+The frozen blob reader returns borrowed bytes without an adoptable handle.
+Until the host supports sharing a blob between builders, check the emitting
+cache instance with `t.primary_source()` and set `$origin` to `replay` on
+rebuilt packs, as in the [station](../../toolbox/example/inspect.cpp).
+Passing the raw cache pack to a writer can still record a replay as live.
+
+Call `builder.inherit_origin(t.pack())` once before sealing each derived pack,
+including sink pushes. Use the original trigger across intermediate calls.
+Normal `process()` results have no automatic metadata inheritance. The host
+copies the marker when short-circuiting a fault. The helper preserves unknown
+strings and maps wrong types to the non-live sentinel `unknown`.
+
+The [HMI](../reference/hmi-cards.md) excludes tagged results and matching
+tagged frames. `run_result` itself has no guaranteed origin. Future PLC
+sinks must suppress non-live actions. No production PLC sink ships here.

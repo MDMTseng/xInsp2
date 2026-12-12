@@ -561,8 +561,10 @@ top-level scalars → flat pack entries — `str`/`i64`/`f64`/`bool`; nested obj
 are not converted) and exposes it as this run's `xi::current_trigger()` — the
 script reads it via `t.pack()` (`f.get_image("frame")`, `f.get_i64(...)`, …),
 exactly as if a source had emitted it as a pack, but with no source plugin and no
-continuous mode (headless single-shot). A plain `cmd:run` (neither arg) leaves
-`current_trigger()` inactive.
+continuous mode (headless single-shot). The host stamps `$origin:"inject"`
+on the pack, overriding any `meta.$origin`, even without a loaded plugin.
+This marker belongs to the trigger pack. `run_result` does not guarantee it.
+A plain `cmd:run` (neither arg) leaves `current_trigger()` inactive.
 
 `cmd:run` is the **deterministic single-shot** path (UI "Run", step-through). It
 is rejected while continuous mode is active (`"cannot run while continuous mode

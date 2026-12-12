@@ -22,9 +22,12 @@ walk (doc 07 §2 self-description).
 |---------------|--------|------------------|-------|
 | `output_dir`  | string | `""`             | created on demand; resolved against the **backend's** working directory |
 | `naming_rule` | string | `frame_{count}`  | `{count}` / `{timestamp}` tokens |
+| `record_non_live` | bool | `false` | Save tagged non-live packs in the configured directory. By default only absent or explicit `live` passes, and skips leave the file count unchanged. |
 | `enabled`     | bool   | `false`          | the sink writes nothing until enabled |
 
-`get_def` also reports the read-only `count`.
+`get_def` also reports the read-only `count`. The sink checks the incoming
+pack only. When using a cache, follow the [cache guidance](../../docs/contracts/origin.md#s2-implementation)
+before calling the writer.
 
 ## Commands (`exchange`)
 
@@ -44,7 +47,7 @@ The door's output pack is the receipt:
 | outcome | entries |
 |---------|---------|
 | written | `saved:true`, `count`, `base_name` (`<base>.xex1`), `format:"xex1.v3"`, `bytes` |
-| refused | `saved:false`, `reason` (`disabled`, `no output_dir set`, `create_directories failed: …`, unsafe `naming_rule`, `write failed …`) |
+| refused | `saved:false`, `reason` (`non_live`, `disabled`, `no output_dir set`, `create_directories failed: …`, unsafe `naming_rule`, `write failed …`) |
 
 ## The `.xex1` v3 format
 

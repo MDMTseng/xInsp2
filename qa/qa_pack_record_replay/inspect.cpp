@@ -23,7 +23,7 @@
 //     path, same as the camera. The script verifies the restored reserved
 //     entries ($channel=="rec", $seq==seq), recomputes the pixel checksum
 //     against the recorded psum entry, checks the nested mp entry survived,
-//     counts entries (6), and re-surfaces the replayed content on wire
+//     counts entries (7 including $origin), and re-surfaces the replayed content on wire
 //     channel "rep" so the driver can compare disk bytes vs recorded wire vs
 //     replayed wire, entry-for-entry and pixel-byte-for-byte.
 //
@@ -79,6 +79,7 @@ XI_INSPECT_ENTRY(t, frame) {
         meta.key("trigger_seq"); meta.int_(seq);
 
         xi::ScriptPackBuilder b;
+        b.inherit_origin(tp);
         bool built = b.valid();
         built = b.add_str("$channel", "rec") && built;   // file header channel
         built = b.add_i64("$seq", seq) && built;         // file header seq
@@ -135,6 +136,7 @@ XI_INSPECT_ENTRY(t, frame) {
         // Re-surface the replayed content on its own wire channel: the driver
         // compares disk file vs "rec" wire vs THIS, entry- and byte-level.
         xi::ScriptPackBuilder rb;
+        rb.inherit_origin(tp);
         bool rebuilt = rb.valid();
         rebuilt = rb.add_str("$channel", "rep") && rebuilt;
         rebuilt = rb.add_i64("$seq", rseq) && rebuilt;
@@ -148,7 +150,7 @@ XI_INSPECT_ENTRY(t, frame) {
         const bool pushed = rebuilt && rep.valid() && xi::use("expose").push(rep);
 
         const bool pass = chan_ok && seq_ok && sum_ok && meta_ok &&
-                          entries == 6 && img && pushed;
+                          entries == 7 && tp.get_str("$origin") == "replay" && img && pushed;
         char msg[224];
         std::snprintf(msg, sizeof msg,
                       "rep seq=%lld chan=%d seqok=%d psum=%d meta=%d entries=%d "

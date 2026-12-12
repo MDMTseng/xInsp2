@@ -48,7 +48,7 @@ Subscribe to `ui/det` on `view` for the detector mask and contours.
 Run it, then drag `max_blobs` down to 0 in the UI: every frame turns NG and
 `.xex1` captures start appearing under `instances/saver/captures/`. Drag it back
 up and they stop. Then stop the camera and send `ring` a `replay_last` — you get
-another run on the frame already in the ring, so you can retune `threshold`
+another run tagged `replay` with no additional capture, so you can retune `threshold`
 against the exact pixels that failed.
 
 **Files**: `project.json` (five instances), `inspect.cpp`, `driver.py`.

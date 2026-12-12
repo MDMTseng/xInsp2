@@ -66,6 +66,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // the entry list and into the file's frame header (and record_replay puts
     // them back), so they are how a saved file identifies itself.
     xi::ScriptPackBuilder b;
+    b.inherit_origin(tp);
     bool built = b.valid();
     built = b.add_str("$channel", "cap") && built;
     built = b.add_i64("$seq", seq) && built;

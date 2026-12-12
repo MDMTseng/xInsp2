@@ -86,6 +86,7 @@ void xi_inspect_entry(int /*frame*/) {
     // input pack from the borrowed frame (a sealed pack is immutable).
     auto build_det_input = [&]() {
         xi::ScriptPackBuilder b;
+        b.inherit_origin(f);
         b.add_image("img", img->width, img->height, img->channels, img->pixels.data());
         return b.seal();
     };
@@ -94,6 +95,7 @@ void xi_inspect_entry(int /*frame*/) {
 
     // Surface per-inspect attribution for the driver's fan-in check (pack-plane).
     xi::ScriptPackBuilder rb;
+    rb.inherit_origin(f);
     rb.add_str("$channel",  "runs");
     rb.add_str("src",       tag_to_str(src_tag));
     rb.add_str("src_name",  source);

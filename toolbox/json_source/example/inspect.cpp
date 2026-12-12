@@ -57,6 +57,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // Surface what we read so the values show up in the UI.
     xi::ScriptPackBuilder b;
+    b.inherit_origin(p);
     b.add_str("$channel", "json");
     b.add_i64("seq", seq);
     b.add_str("part_id", *part);

@@ -30,6 +30,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!img || img->pixels.empty() || seq < 0) { xi::ng(1, "no frame"); return; }
 
     xi::ScriptPackBuilder b;
+    b.inherit_origin(f);
     b.add_str("$channel", "cam");
     b.add_i64("$seq", seq);
     b.add_i64("seq", seq);

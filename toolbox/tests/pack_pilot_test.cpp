@@ -258,6 +258,7 @@ int main() {
         CHECK(cap != XI_PACK_NULL);
         if (cap) {
             int64_t seq = -1;
+            CHECK(fi->tag_of(cap, "$origin") < 0);
             CHECK(fi->get_i64(cap, mkeys::kSeq, &seq) == 1 && seq >= 0);
             xi_pack_image rgb{};
             CHECK(fi->get_image(cap, mkeys::kFrame, &rgb) == 1 && rgb.channels == 3);

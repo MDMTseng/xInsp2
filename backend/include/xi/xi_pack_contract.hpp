@@ -119,6 +119,13 @@ inline std::optional<std::string_view> str_entry(const xi_pack_v1* fi,
     return std::string_view(p ? p : "", n > 0 ? (size_t)n : 0);
 }
 
+// Missing means live. Keep malformed explicit markers non-live on rebuild.
+inline std::optional<std::string_view> origin(const xi_pack_v1* fi, xi_pack_handle h) {
+    if (auto v = str_entry(fi, h, kOrigin.data())) return v;
+    if (fi && h && fi->tag_of && fi->tag_of(h, kOrigin.data()) >= 0) return "unknown";
+    return std::nullopt;
+}
+
 // A pack is a fault iff it carries a "$fault" entry (any type — a producer
 // that mistyped it still poisoned the pack; fail loud, don't launder it).
 inline bool is_fault(const xi_pack_v1* fi, xi_pack_handle h) {
@@ -195,6 +202,8 @@ inline xi_pack_handle propagate_fault(const xi_pack_v1* fi, xi_pack_handle in,
     // lane its frame belonged to, else a short-circuited fault loses its
     // display/record channel and stops routing to the verdict — the same reason
     // "$seq"/"$stream" are copied. Convention: copy forward when present (str).
+    if (auto v = origin(fi, in))
+        fi->builder_add_str(b, kOrigin.data(), v->data(), (int32_t)v->size());
     if (auto v = str_entry(fi, in, kChannel))
         fi->builder_add_str(b, kChannel, v->data(), (int32_t)v->size());
     std::string chain = prov_append(prov_parent(fi, in), hop_sv);

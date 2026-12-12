@@ -24,7 +24,7 @@ Asserts:
      files 1:1 by seq — values (seq, psum), decoded nested "meta", image dims
      AND pixel bytes identical (disk == recorded wire == replayed wire).
   4. >= file-count "rep ..." ok verdicts (chan=1 seqok=1 psum=1 meta=1
-     entries=6 img=1 pushed=1) — verdicts ride the run_result plane.
+     entries=7 img=1 pushed=1) — verdicts ride the run_result plane.
   5. The replay cursor ends at position == total == file count.
   6. Wire seq strictly increasing per channel.
 
@@ -239,6 +239,8 @@ def main() -> int:
             for fr in frames[ch]:
                 if fr.get("v") != 3:
                     fails.append(f"[{ch}] frame is not XEX1-v3: v={fr.get('v')}"); break
+                if (fr.get("values") or {}).get("$origin") != ("replay" if ch == "rep" else None):
+                    fails.append(f"[{ch}] unexpected origin")
                 e = frame_essence(fr)
                 if e["seq"] in seen:
                     fails.append(f"[{ch}] seq {e['seq']} surfaced twice"); break
@@ -258,7 +260,7 @@ def main() -> int:
         if len(reps) < nfiles:
             fails.append(f"too few rep ok verdicts (got {len(reps)}, want {nfiles})")
         for seq, chan, seqok, psum_ok, meta_ok, entries, img, pushed in reps:
-            if (chan, seqok, psum_ok, meta_ok, entries, img, pushed) != (1, 1, 1, 1, 6, 1, 1):
+            if (chan, seqok, psum_ok, meta_ok, entries, img, pushed) != (1, 1, 1, 1, 7, 1, 1):
                 fails.append(f"replay leg broke: seq={seq} chan={chan} seqok={seqok} "
                              f"psum={psum_ok} meta={meta_ok} entries={entries} "
                              f"img={img} pushed={pushed}")

@@ -5,23 +5,19 @@ project. `recorded/` holds five `.xex1` captures and record_replay feeds them
 into the graph one at a time:
 
 ```
-replay seq=0 src=replay chan=1 psum=1(118674) meta=1 entries=6
-replay seq=1 src=replay chan=1 psum=1(92502)  meta=1 entries=6
+replay seq=0 src=replay chan=1 psum=1(118674) meta=1 entries=7
+replay seq=1 src=replay chan=1 psum=1(92502)  meta=1 entries=7
 ...
 ```
 
-What arrives is not a "replayed frame" object with its own API. It is an
-ordinary sealed pack on an ordinary trigger — the same shape a live grab
-produces, the same script path, the same verdicts. Only `t.primary_source()`
-knows the difference. That is what makes a recorded run usable for tuning a
-recipe at your desk with no hardware on it.
+The script reads a sealed trigger pack just as it would for a camera.
+`t.primary_source()` names the replay instance and `$origin` marks the
+input as replayed.
 
-**The fidelity is exact, not approximate.**
+**Payload fidelity**
 
 - the reserved `$channel` / `$seq` the sink lifted into the file header are put
-  **back** as entries, so a capture round-trips entry-for-entry — no gains, no
-  losses (a file that never carried them replays without them, rather than
-  gaining a spurious `""`/`0` pair);
+  **back** only when present. The source also stamps `$origin:"replay"`;
 - every other entry is rebuilt by its on-wire type tag: the nested `meta` map is
   still a map, the image is still an image;
 - the pixels are the recorded pixels. The script re-adds them and compares
@@ -71,4 +67,4 @@ source that wrapped around.
 
 See also `toolbox/record_save/example/` (the recording end) and
 `qa/qa_pack_record_replay/` (record → save → replay in one graph, asserted
-byte-for-byte).
+with matching payload bytes and a replay marker).

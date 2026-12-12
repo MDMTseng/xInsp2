@@ -1,23 +1,14 @@
 //
 // record_replay_pack_test.cpp — polaris2 gate P3, THE CLOSED LOOP: record ->
-// save -> replay, byte-identical (docs/new_gen/10 "persistence parity").
+// save -> replay, payload-identical (docs/new_gen/10 "persistence parity").
 //
 // Drives BOTH real DLLs end to end:
 //
 //   original pack --record_save pack door--> cap_000001.xex1
 //                 --record_replay process()--> emitted pack (off the TriggerBus)
 //
-// and proves parity at BOTH levels:
-//
-//   * PACK level  — the replayed pack is entry-for-entry identical to the
-//     original: same keys, SAME ORDER, same tags (incl. the restored
-//     $channel/$seq reserved entries), same scalar/str/bin/mp bytes, same
-//     image dims + PIXELS.
-//   * BYTE level  — re-dumping the replayed pack through the shared encoder
-//     (encode_pack_v3, the exact walk record_save persists with) reproduces
-//     the on-disk file byte-for-byte. Since same pack -> same bytes is the
-//     canonical-profile guarantee, dump equality IS pack equality:
-//     original ≈ disk ≈ replayed, one loop, zero drift.
+// The replayed pack matches the original plus $origin. The default sink
+// skips it, and an opted-in sink writes the tagged encoder bytes.
 //
 // Also proves the fail-loud edge: a corrupt/truncated .xex1 in the replay dir
 // emits a sealed $fault pack (never a partial frame), the ack carries the
@@ -181,7 +172,7 @@ int main() {
     blobs.map(2); blobs.key("area"); blobs.int_(250); blobs.key("cx"); blobs.float_(8.0);
     std::vector<uint8_t> blobs_mp = blobs.bytes();
 
-    auto build_input = [&]() -> xi_pack_handle {
+    auto build_input = [&](bool tagged = false) -> xi_pack_handle {
         xi_pack_builder b = fi->builder_new();
         fi->builder_add_str(b, "$channel", "cam0", 4);
         fi->builder_add_i64(b, "$seq", 7);
@@ -191,6 +182,8 @@ int main() {
         fi->builder_add_bin(b, "raw", raw.data(), (int32_t)raw.size());
         fi->builder_add_mp(b, "blobs", blobs_mp.data(), (int32_t)blobs_mp.size());
         fi->builder_add_image(b, "frame", 2, 2, 1, pixels.data());
+        if (tagged) fi->builder_add_str(b, "$origin", "replay", 6);
+        else fi->builder_add_str(b, "$origin", "live", 4);
         return fi->builder_seal(b);
     };
 
@@ -240,11 +233,11 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
-    // (C) PARITY, pack level: replayed pack == original pack, entry for entry.
+    // (C) PARITY, pack level: replayed pack == original with the replacement marker.
     // -----------------------------------------------------------------------
-    SECTION("parity: replayed pack is entry-for-entry identical (incl. $channel/$seq)");
+    SECTION("parity: replayed pack is identical after replacing $origin (incl. $channel/$seq)");
     if (replayed != XI_PACK_NULL) {
-        xi_pack_handle orig = build_input();
+        xi_pack_handle orig = build_input(true);
         const xi::Pack* po = xi::PackRegistry::instance().pack(orig);
         const xi::Pack* pr = xi::PackRegistry::instance().pack(replayed);
         CHECK(po != nullptr && pr != nullptr);
@@ -253,9 +246,9 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
-    // (D) PARITY, byte level: re-dump(replayed) == disk == original's dump.
+    // (D) The real sink skips replay unless explicitly enabled.
     // -----------------------------------------------------------------------
-    SECTION("parity: re-dumping the replayed pack reproduces the file bytes");
+    SECTION("replay -> record_save skips by default and preserves the tag on opt-in");
     if (replayed != XI_PACK_NULL) {
         xi::PackIn view(fi, replayed, xi::pack_v4_iface());   // @4 door: PackIn::blob() needs it
         // Lift channel/seq exactly the way the record_save sink does.
@@ -264,8 +257,19 @@ int main() {
         CHECK(channel == "cam0");
         CHECK(seq == 7);
         std::vector<uint8_t> redump = xi::xex1::encode_pack_v3(view, channel, seq);
-        CHECK(redump == on_disk);      // replay -> save again would write the SAME file
-        CHECK(redump == expected);     // and the same bytes the original pack dumps to
+        CHECK(view.str("$origin") == "replay");
+        const auto second = outdir / "cap_000002.xex1";
+        auto ack = saver.ad->run_pack_door(replayed);
+        CHECK(ack && xi::PackIn(fi, ack).str("reason") == "non_live");
+        if (ack) fi->release(ack);
+        CHECK(!std::filesystem::exists(second));
+        CHECK(saver.ad->set_def(R"({"record_non_live":true})"));
+        ack = saver.ad->run_pack_door(replayed);
+        CHECK(ack && xi::PackIn(fi, ack).bool_or("saved", false));
+        if (ack) fi->release(ack);
+        CHECK(read_file(second.generic_string()) == redump);
+        std::filesystem::remove(second);
+        CHECK(saver.ad->set_def(R"({"record_non_live":false})"));
     }
     drain();   // release the captured replayed pack (the dispatcher's job)
 
@@ -302,6 +306,7 @@ int main() {
             CHECK(got.size() == 1);
             if (got.size() == 1 && got[0].pack != XI_PACK_NULL) {
                 const char* f = nullptr; int32_t fl = 0;
+                CHECK(xi::pack_contract::origin(fi, got[0].pack) == "replay");
                 CHECK(fi->get_str(got[0].pack, "$fault", &f, &fl) == 1);   // sealed fault pack
             }
         }
@@ -363,7 +368,7 @@ int main() {
             CHECK(fi->get_str(rp, xi::pack_contract::kChannel, &s, &sl) != 1);  // NOT injected
             CHECK(fi->get_i64(rp, xi::pack_contract::kSeq, &iv) != 1);          // NOT injected
             const xi::Pack* prp = xi::PackRegistry::instance().pack(rp);
-            CHECK(prp && prp->size() == orig_count);          // entry-for-entry, no ""/0 gain
+            CHECK(prp && prp->size() == orig_count + 1);          // entry-for-entry, no ""/0 gain
             CHECK(fi->get_i64(rp, "count", &iv) == 1 && iv == 99);
         }
         drain();

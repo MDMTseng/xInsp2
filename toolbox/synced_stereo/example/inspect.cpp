@@ -130,6 +130,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // they stay bundled on the way out, so the webUI can never show you a left
     // from one tick beside a right from another.
     xi::ScriptPackBuilder e;
+    e.inherit_origin(p);
     e.add_str("$channel", "stereo");
     e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_i64("seq", seq);

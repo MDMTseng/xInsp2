@@ -16,8 +16,7 @@
 //
 // Fidelity: the reserved $channel/$seq entries are restored FIRST (from the
 // frame header the sink lifted them into), then every frame entry in wire
-// order. Re-dumping the emitted pack through encode_pack_v3 reproduces the
-// file bytes EXACTLY (the parity proof lives in record_replay_pack_test.cpp).
+// order except $origin, which is replaced with replay before seal.
 // Copies: file bytes -> pack arena / image pool is ONE unavoidable ingress
 // copy; after seal() the pack flows through dispatch zero-copy (handle only).
 //
@@ -77,6 +76,7 @@ public:
             xi::PackOut f = new_pack();
             if (f.valid()) {
                 f.str("file", std::filesystem::path(path).filename().generic_string());
+                f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
                 f.fault("bad_replay_file", "file", pf.error);
                 emit(std::move(f));
             }
@@ -96,6 +96,7 @@ public:
 
         // Rebuild every frame entry in wire order, typed by its on-wire tag.
         for (const xi::xex1::ParsedEntry& e : pf.entries) {
+            if (e.key == xi::pack_contract::kOrigin) continue;
             const uint8_t* vp = pf.at(e.off);
             const size_t   vn = e.len;
             switch (e.tag) {
@@ -142,6 +143,7 @@ public:
                 default: break;   // unreachable: the parser refused unknown tags
             }
         }
+        f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
         emit(std::move(f));   // seal + hand to host dispatch (the graph's pack door)
     }
 

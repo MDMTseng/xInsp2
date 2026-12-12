@@ -64,10 +64,11 @@ std::vector<uint8_t> marker_canvas(int w, int h, int squares) {
 }
 
 // One line's normal hop: canvas -> det -> expose channel -> verdict.
-void run_line(const char* tag, const char* det, const char* channel,
+void run_line(const xi::ScriptPack& tp, const char* tag, const char* det, const char* channel,
               long long seq, int w, int h, int c, int expect_blobs) {
     auto px = marker_canvas(w, h, expect_blobs);
     xi::ScriptPackBuilder b;
+    b.inherit_origin(tp);
     bool built = b.valid();
     built = b.add_image("frame", w, h, 1, px.data()) && built;
     built = b.add_i64("threshold", 128) && built;
@@ -82,6 +83,7 @@ void run_line(const char* tag, const char* det, const char* channel,
         && seq >= 0 && c == 3;
 
     xi::ScriptPackBuilder eb;
+    eb.inherit_origin(tp);
     eb.add_str("$channel", channel);
     eb.add_i64("$seq", seq);
     eb.add_i64("seq", seq);
@@ -99,8 +101,9 @@ void run_line(const char* tag, const char* det, const char* channel,
 }
 
 // Line A's fault-window hop: poison pack -> detA short-circuits -> NG verdict.
-void run_line_a_fault(long long seq) {
+void run_line_a_fault(const xi::ScriptPack& tp, long long seq) {
     xi::ScriptPackBuilder fb;
+    fb.inherit_origin(tp);
     bool built = fb.valid();
     built = fb.fault("frame_timeout", "frame", "qa_multi_graph: injected line-A outage") && built;
     built = fb.add_i64("$seq", seq) && built;
@@ -118,6 +121,7 @@ void run_line_a_fault(long long seq) {
     // The data plane keeps flowing through the outage: channel "a" $seq stays
     // monotone (fault frames are marked, not dropped).
     xi::ScriptPackBuilder eb;
+    eb.inherit_origin(tp);
     eb.add_str("$channel", "a");
     eb.add_i64("$seq", seq);
     eb.add_i64("seq", seq);
@@ -154,10 +158,10 @@ XI_INSPECT_ENTRY(t, frame) {
     // on this path.
     const std::string src = t.primary_source();
     if (src == "camA") {
-        if (seq >= kFaultFrom && seq < kFaultTo) run_line_a_fault(seq);
-        else run_line("A", "detA", "a", seq, w, h, c, /*expect_blobs=*/1);
+        if (seq >= kFaultFrom && seq < kFaultTo) run_line_a_fault(tp, seq);
+        else run_line(tp, "A", "detA", "a", seq, w, h, c, /*expect_blobs=*/1);
     } else if (src == "camB") {
-        run_line("B", "detB", "b", seq, w, h, c, /*expect_blobs=*/2);
+        run_line(tp, "B", "detB", "b", seq, w, h, c, /*expect_blobs=*/2);
     }
     // any other source: not part of either graph — no verdict.
 }

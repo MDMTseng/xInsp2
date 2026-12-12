@@ -32,6 +32,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ok(1, "remove_under_load tick");
 
     xi::ScriptPackBuilder rb;
+    rb.inherit_origin(tp);
     rb.add_str("$channel", "rul");
     rb.add_i64("tick", 1);
     if (auto out = rb.seal()) xi::use("expose").push(out);
