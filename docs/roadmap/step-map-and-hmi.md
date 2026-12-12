@@ -4,7 +4,7 @@
 > click-to-code; everything else is proposal.** What exists: the script header
 > [`xi_step.hpp`](../../backend/include/xi/xi_step.hpp) (`XI_STEP_RUN()` +
 > `XI_STEP("name")`, flat steps, ok/ng status, an `xi.steps` trace pushed to
-> `expose`), the optional `xi::result` observer hook in `xi_result.hpp`, and the
+> `expose`), one of the `xi::result` observer slots in `xi_result.hpp`, and the
 > VS Code **Step Map** panel (`xinsp2.openStepMap`: static scan incl. `#include`d
 > project headers, grid in code order, green/red/grey from the latest trace,
 > click → code). On `exp/step-map-webcomp`: the web/HMI side, the
@@ -537,6 +537,17 @@ and 10 LOW issues.
   broadcast. The same path at two sites is one node: red if either site is, and
   it jumps to the first site in code order. The design's `name#2` suffix waits
   for the phase-2 DLL site table.
+
+- **Hook hygiene.** The single public `xi::g_result_hook_` slot (the last
+  installer silently won) is now `xi::detail::add_result_observer()`: a fixed
+  table of 4 observers per script DLL, registration idempotent, never replaced.
+  If the table is full, `XI_STEP_RUN()` warns once and the map colours no NG
+  step. The stale "first NG" comment is fixed (the rule is last-write-wins).
+  No ABI change (`XI_ABI_VERSION` stays 12).
+- **Experimental.** `xi_step.hpp` is marked `EXPERIMENTAL — API may change` in
+  its header and in write-a-script. `XI_STEP_SINK` (default `"expose"`) and the
+  `xi.steps` channel belong to this script-library layer, not to the core: the
+  header is built only on public script API.
 
 **Deferred: phase 2 / core decisions**
 - **Crash-safe delivery on the channel (core decision for CT, now optional).**

@@ -360,8 +360,9 @@ per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 
 ## Step markers (`XI_STEP`)
 
-> **Experimental — branch `exp/step-map-p1` only (Step Map phase 1).** Design and
-> the not-built remainder: [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md).
+> **Experimental — API may change.** Branch `exp/step-map-p1` only (Step Map
+> phase 1); `xi_step.hpp` carries the same `EXPERIMENTAL` banner. Design and the
+> not-built remainder: [`../roadmap/step-map-and-hmi.md`](../roadmap/step-map-and-hmi.md).
 
 Mark regions of the script as named **steps**; the VS Code **Step Map** panel
 (`xInsp2: Open Step Map`) shows one node per marker and colours it from the last

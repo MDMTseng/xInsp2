@@ -583,6 +583,28 @@ static void test_cost() {
     CHECK(thread_allocs <= 2 * kThreads);             // markers themselves: 0
 }
 
+// A second observer must not replace the step map's (the old single slot did,
+// silently); registration is idempotent and bounded.
+static std::atomic<int> g_obs_calls{0};
+static void obs_a(int) { g_obs_calls.fetch_add(1); }
+static void obs_b(int) { g_obs_calls.fetch_add(10); }
+static void obs_c(int) { g_obs_calls.fetch_add(100); }
+static void test_result_observers() {
+    SECTION("xi::result observers: a 2nd header adds, never replaces; idempotent; bounded");
+    using namespace xi::detail;
+    CHECK(add_result_observer(&obs_a));
+    CHECK(add_result_observer(&obs_a));                          // idempotent
+    CHECK(g_result_observers[0].load() == &xi::step_detail::on_result);   // still there
+    CHECK(add_result_observer(&obs_b));
+    CHECK(add_result_observer(&obs_c));                          // 4 of 4 used
+    CHECK(!add_result_observer(+[](int) {}));                    // full → false, nothing replaced
+    g_obs_calls = 0;
+    xi::ok(1);
+    CHECK(g_obs_calls == 111);                                   // every observer, once
+    std::string j = run1(140, [] { XI_STEP_RUN(); XI_STEP("obs"); xi::ng(1, "x"); });
+    CHECK(status_of(j, "obs") == "ng");                          // the step map still sees it
+}
+
 int main() {
     std::printf("[test] xi_step.hpp — step markers (Step Map phase 1)\n");
     xi::install_pack_abi();
@@ -596,7 +618,9 @@ int main() {
     g_run_ctx_get_fn_      = (void*)&fake_ctx_get;
     g_run_ctx_set_fn_      = (void*)&fake_ctx_set;
     g_result_fn_           = (void*)&fake_result;
-    CHECK(xi::g_result_hook_ == &xi::step_detail::on_result);   // installed at load
+    CHECK(xi::step_detail::hook_installed_);                     // registered at load
+    CHECK(xi::detail::g_result_observers[0].load() == &xi::step_detail::on_result);
+    test_result_observers();
 
     warm_cost_sites();
     test_basic();

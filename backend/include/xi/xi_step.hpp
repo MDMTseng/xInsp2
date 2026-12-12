@@ -1,10 +1,13 @@
 #pragma once
+// EXPERIMENTAL — API may change (Step Map phase 1; no stability promise yet:
+// names, the trace schema beyond v:1's path identity, and the sink defaults may
+// move — see docs/roadmap/step-map-and-hmi.md).
 //
 // xi_step.hpp — step markers for the Step Map (phase 1 of
 // docs/roadmap/step-map-and-hmi.md). A SCRIPT-side SDK header: no core
 // involvement beyond public script API (xi::use(...).push, ScriptPackBuilder,
-// xi::run_id, the run-context getter, xi::in_parallel_region, and the optional
-// observer hook in xi_result.hpp).
+// xi::run_id, the run-context getter, xi::in_parallel_region, and one of the
+// xi::result observer slots in xi_result.hpp).
 //
 //   #include <xi/xi.hpp>
 //   #include <xi/xi_use.hpp>
@@ -98,7 +101,7 @@
 #include "xi_io.hpp"           // xi::run_id()
 #include "xi_json_escape.hpp"
 #include "xi_parallel.hpp"     // xi::in_parallel_region()
-#include "xi_result.hpp"       // g_result_hook_, kResultSystemBand
+#include "xi_result.hpp"       // detail::add_result_observer, kResultSystemBand
 #include "xi_script_pack.hpp"  // ScriptPackBuilder (+ xi_use.hpp: use().push, warn_once_)
 
 #include <atomic>
@@ -306,9 +309,12 @@ inline void on_result(int code) noexcept {
     w.ctx.store(ctx, std::memory_order_release);
 }
 
-// Installed at script-DLL load; odr-used by RunGuard so the install is
-// guaranteed to have happened before the first armed run.
-inline const bool hook_installed_ = (::xi::g_result_hook_ = &on_result, true);
+// Registered at script-DLL load as one of the xi::result observers
+// (xi::detail::add_result_observer, xi_result.hpp); odr-used by RunGuard so the
+// registration has happened before the first armed run. False only when the
+// fixed observer table is already full (other headers) — RunGuard warns once and
+// the map then colours no NG step (exceptions still do).
+inline const bool hook_installed_ = ::xi::detail::add_result_observer(&on_result);
 
 // The step coloured NG for the run in `st` (nullptr ⇒ none).
 inline Site* ng_site_(const RunState& st) {
@@ -445,7 +451,14 @@ inline void finish_(const RunState& st, bool threw) {
 class RunGuard {
 public:
     explicit RunGuard(const char* entry_file) noexcept : exc_(std::uncaught_exceptions()) {
-        (void)hook_installed_;
+        if (!hook_installed_) [[unlikely]] {
+            try {
+                warn_once_(host_(), "xi_step_no_observer/", "", []() -> std::string {
+                    return "xi_step: the xi::result observer table is full (other headers took "
+                           "all slots) — the Step Map will not colour NG steps";
+                });
+            } catch (...) {}
+        }
         RunState& st = t_state;
         if (st.armed || ::xi::in_parallel_region()) {   // nested / parallel: inert
             inert_ = true;
