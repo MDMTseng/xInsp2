@@ -1,0 +1,13 @@
+{
+  "name": "async",
+  "about": "An unscoped xi::async task records <async>/背景統計 (scope <async>, no iteration index); a task that installs xi::step_context() with xi::StepScope records slot[1]/子工作. Each task is awaited before the next marker, so the append order is deterministic.",
+  "source": "scenario.cpp",
+  "compile": true,
+  "input": {
+    "slots": [1, 2, 3]
+  },
+  "trace": "trace.json",
+  "expect": {
+    "paths": ["取像", "<async>/背景統計", "slot[0]/量測", "slot[1]/量測", "slot[1]/子工作", "slot[2]/量測", "合併"]
+  }
+}

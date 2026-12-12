@@ -545,13 +545,17 @@ if(NOT MSVC)
 endif()
 add_test(NAME script_pack COMMAND test_script_pack)
 
-# Step Map phase 1 — script-side step markers (xi_step.hpp): flat steps, NG
-# attribution (host last-write-wins) through the xi_result.hpp observer hook,
-# crashed-run carry-over (C++ + SEH), parallel_for non-attribution, misuse
-# warnings, truncation, per-run isolation, and per-path marker cost + zero allocs.
-# Host-role TU like test_script_pack.
+# Step Map P0 — script-side step library (xi_step.hpp → xi.trace/1): the
+# design's Test plan 1–8, spec §17 boundaries, verdict rules D4/D13, crash path,
+# demand gating, levels, zero-alloc steady state, microbench; plus the shared
+# fixture runner: every `compile: true` case in protocol/fixtures/step-map/ is
+# compiled in (its scenario.cpp is #included by path) and must reproduce its
+# trace.json. Host-role TU like test_script_pack.
 add_executable(test_xi_step tests/test_xi_step.cpp)
 target_link_libraries(test_xi_step PRIVATE xi_core)
+target_include_directories(test_xi_step PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../protocol/fixtures/step-map)
+target_compile_definitions(test_xi_step PRIVATE
+    XI_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../protocol/fixtures/step-map")
 if(MSVC)
     target_compile_options(test_xi_step PRIVATE /openmp)   # real multi-threaded parallel_for
 else()

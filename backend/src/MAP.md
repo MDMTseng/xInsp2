@@ -60,6 +60,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_cv.hpp` | OpenCV convenience helpers with xInsp2's RGB convention baked in. |
 | `xi_dynlib.hpp` | cross-platform dynamic-module loader shim. |
 | `xi_emit_gate.hpp` | ordered-emit gate for the dispatch lanes. |
+| `xi_expose_gate.hpp` | the expose subscription GENERATION WORD (Step Map D5). |
 | `xi_fault_policy.hpp` | the per-instance POST-FAULT policy vocabulary (adoption-map item 14). |
 | `xi_graph_capture.hpp` | opt-in pipeline dataflow-graph capture (stage 2). |
 | `xi_health.hpp` | the core-owned health / state contract (schema xi.health/1). |
@@ -116,7 +117,8 @@ First sentence of each file's top comment (its responsibility).
 | `xi_sha256.hpp` | minimal SHA-256 (FIPS 180-4) for tamper-detection. |
 | `xi_status.hpp` | let an inspection script publish a short "what am I doing right now" string. |
 | `xi_status_sink.hpp` | indirection so a plugin's host_api->set_status() can reach the backend's status registry without xi_core depending on the backend. |
-| `xi_step.hpp` | step markers for the Step Map (phase 1 of docs/roadmap/step-map-and-hmi.md). |
+| `xi_step.hpp` | EXPERIMENTAL — API may change (Step Map P0 on feat/step-map). |
+| `xi_step_transport.hpp` | EXPERIMENTAL — Step Map transport, script side (work package P1; contract: docs/roadmap/step-map-ui/contract.md §2.5–§2.6 and §2.9). |
 | `xi_test.hpp` | a tiny test framework (~100 lines, zero dependencies). |
 | `xi_thread.hpp` | std::thread wrapper that installs SEH translation and catches stray exceptions at thread entry. |
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |

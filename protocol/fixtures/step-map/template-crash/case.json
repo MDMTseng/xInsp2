@@ -1,0 +1,20 @@
+{
+  "name": "template-crash",
+  "about": "The template twin throwing inside slot[0]/part[0]/量測 (input.throw_at: the first 量測). The trace goes out through publish_diag (crashed:1, verdict null, no auto verdict). Must reproduce ../crash/trace.json.",
+  "source": "../template-run/scenario.cpp",
+  "compile": true,
+  "input": {
+    "throw_at": 1,
+    "image": [1280, 960],
+    "slots": [
+      {"label": "A1", "score": 0.94, "parts": [6.01, 5.98]},
+      {"label": "A2", "score": 0.93, "parts": [6.02, 6.31]},
+      {"label": "A3", "score": 0.95, "parts": [5.97]}
+    ]
+  },
+  "scan": "../template-sample/scan.json",
+  "trace": "../crash/trace.json",
+  "expect": {
+    "notRun": "suppressed (crashed: nodes after the throw are unknown, not not-run)"
+  }
+}

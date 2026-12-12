@@ -445,12 +445,27 @@ Precise wording so the baselines aren't over-read:
   (§8: two owners, one leaves → traces continue, the last leaves → none after
   the 250 ms TTL; a connection that closed without unsubscribing is dropped by
   the next session). expose's owner ref-count is also unit-tested in ctest
-  `expose_pack_test` (E). Unit level: ctest `xi_step` (`backend/tests/test_xi_step.cpp`, built
-  `/openmp`: OMP-thread non-attribution incl. thread 0, reserved band, SEH,
-  publish_diag on crash + the throttled/escaped crash log line, result-observer
-  table, script-relative `f`, demand gating with the ns/run of the cached check,
-  truncation with NG + exception sites, and per-path cost with an allocation
-  counter on armed / truncated / unarmed-8-thread paths).
+  `expose_pack_test` (E). (`qa_steps` still drives the phase-1 trace; P1 rewrites
+  it as the `xi.trace/1` end-to-end test.)
+- **Step library, unit level (Step Map P0)** — ctest `xi_step`
+  (`backend/tests/test_xi_step.cpp`, built `/openmp`) for `xi_step.hpp` and its
+  `xi.trace/1` encoder: the **shared fixtures** (every `compile: true` case in
+  `protocol/fixtures/step-map/` is compiled in, run with its `input` and compared
+  to its `trace.json` after normalization; the template twin reproduces the lead's
+  `template-sample` / `trunc` / `crash` traces; `XI_FIXTURE_WRITE=1` rewrites a
+  case's own `trace.json`), the design's Test plan 1–8 (flat boundaries + `dt`,
+  `step_end`, scoped `xi::step`; not-run branch; nested `xi::each`, `break`,
+  empty / owned rvalue range, no phantom iteration; duplicate sites, helper in two
+  scopes, `~k`; C++ and SEH exception → `error` + `publish_diag` with zero
+  allocations on unwind; auto verdict D4/D13 incl. `check_failed_but_ok`;
+  `each_parallel` / `StepScope` / `<async>`, late async writes dropped), spec §17
+  boundaries, name escaping, 8 dispatch threads + the 16-arena pool cap, demand
+  gating through the P1 transport's gate word (no exchange while `gen` is still;
+  a dead word / no word fails open), levels (default `summary` for an OK run) /
+  rate limit / product sink, subscribed `xi.show:<path>` image packs to a fake
+  `xi.ui.egress` provider (incl. a short SSO channel name), zero allocations
+  over 200 steady-state runs, and a microbench printed against the design's Hot
+  path cost table. The same fixtures are decoded by `ui-components/test/step-trace.mjs`.
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`

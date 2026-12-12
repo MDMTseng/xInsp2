@@ -1,0 +1,13 @@
+{
+  "name": "script-verdict",
+  "about": "The script writes xi::ok(1) while the check 判定:間隙 failed: verdict src script (code 1, the script's msg), step = 回報 (open at the write), check = the failing check, warn check_failed_but_ok. The guard writes nothing.",
+  "source": "scenario.cpp",
+  "compile": true,
+  "input": {
+    "gap": 0.31
+  },
+  "trace": "trace.json",
+  "expect": {
+    "verdict": {"src": "script", "code": 1, "warn": "check_failed_but_ok"}
+  }
+}
