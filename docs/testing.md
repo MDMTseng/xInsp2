@@ -14,7 +14,7 @@ This is the live picture of test surface, organisation, and how to run.
 > data-out now goes through the shipped `expose` plugin (per-channel subscription
 > over `exchange` + one atomic `XEX1` frame per record). Suites that
 > exercised the old core paths (`ws_run_vars`, `ws_defect`, the
-> vars/JPEG-preview assertions in `ws_comprehensive`, `ws_var_dup_hint`) cover
+> vars/JPEG-preview assertions in `ws_comprehensive`) cover
 > **removed** behavior and are legacy — to be retired or rewritten. They are
 > listed below as they stand today. (`ws_preview` is already gone, and
 > `test_protocol`'s vars/preview-header cases were deleted — see the comments at
@@ -256,7 +256,6 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `ws_comprehensive.test.mjs` | compile fail, value verification, project open *(vars/JPEG-preview parts legacy)* |
 | `ws_run_vars.test.mjs` | *(legacy — removed behavior)* run → vars round-trip |
 | `ws_defect.test.mjs` | *(legacy — removed behavior)* `defect_detection.cpp` vars shape |
-| `ws_var_dup_hint.test.mjs` | *(legacy — removed behavior)* duplicate-`VAR` compile hint |
 
 ---
 
