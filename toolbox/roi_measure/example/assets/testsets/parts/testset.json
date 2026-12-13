@@ -1,0 +1,18 @@
+{
+  "schema": "xi.testset/1",
+  "name": "parts",
+  "items": [
+    {
+      "file": "0.png"
+    },
+    {
+      "file": "1.png"
+    },
+    {
+      "file": "2.png"
+    },
+    {
+      "file": "3.png"
+    }
+  ]
+}

@@ -1,0 +1,199 @@
+#pragma once
+// xi.pose/1 named pack entries and affine ROI geometry. Integer pixel centres, +y down.
+#include "xi_abi.hpp"
+#include "xi_json.hpp"
+#include "xi_mp.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace xi::pose {
+struct Point { double x, y; };
+struct Affine { double a=1, b=0, c=0, d=0, e=1, f=0; };
+
+inline Point apply(Affine m, Point p) {
+    return {m.a*p.x + m.b*p.y + m.c, m.d*p.x + m.e*p.y + m.f};
+}
+
+// compose(l,r) maps p to l(r(p)).
+inline Affine compose(Affine l, Affine r) {
+    auto t = apply(l,{r.c,r.f});
+    return {l.a*r.a+l.b*r.d, l.a*r.b+l.b*r.e, t.x,
+            l.d*r.a+l.e*r.d, l.d*r.b+l.e*r.e, t.y};
+}
+
+inline bool finite(Affine m) {
+    for (double v : {m.a,m.b,m.c,m.d,m.e,m.f})
+        if (!std::isfinite(v)) return false;
+    return true;
+}
+
+inline std::optional<Affine> invert(Affine m) {
+    double det = m.a*m.e - m.b*m.d;
+    if (!std::isfinite(det) || det == 0) return {};
+    Affine i{m.e/det,-m.b/det,0,-m.d/det,m.a/det,0};
+    auto t = apply(i,{-m.c,-m.f});
+    i.c = t.x;
+    i.f = t.y;
+    if (!finite(i)) return {};
+    return i;
+}
+
+struct Pose {
+    Affine to_cur;
+    std::string target, ref;
+    double score = 0;
+    bool valid() const {
+        return !target.empty() && target.find('\0') == target.npos && !ref.empty()
+            && std::isfinite(score) && invert(to_cur).has_value();
+    }
+};
+
+inline bool valid_name(std::string_view name) {
+    return !name.empty() && name.find('/') == name.npos && name.find('\0') == name.npos;
+}
+
+// A Pose always represents success. Failures go through PackOut::fault.
+inline bool write(PackOut& out, const std::string& name, const Pose& p) {
+    if (!out.valid() || !valid_name(name) || !p.valid()) {
+        out.fault("invalid_pose","pose");
+        return false;
+    }
+    auto k = "pose/" + name + "/";
+    auto m = p.to_cur;
+    mp::Writer w;
+    w.array(6);
+    for (double v : {m.a,m.b,m.c,m.d,m.e,m.f}) w.float_(v);
+    out.mp((k+"to_cur").c_str(), w.bytes().data(), w.bytes().size())
+       .str((k+"target").c_str(),p.target).str((k+"ref").c_str(),p.ref)
+       .f64((k+"score").c_str(),p.score).boolean((k+"ok").c_str(),true);
+    return true;
+}
+
+inline std::optional<Pose> read(const PackIn& in, const std::string& name) {
+    if (in.is_fault() || !valid_name(name)) return {};
+    auto k = "pose/" + name + "/";
+    if (!in.boolean((k+"ok").c_str()).value_or(false)) return {};
+    auto target = in.str((k+"target").c_str());
+    auto ref = in.str((k+"ref").c_str());
+    auto score = in.f64((k+"score").c_str());
+    auto bytes = in.mp((k+"to_cur").c_str());
+    if (!target || !ref || !score || !bytes) return {};
+    mp::Reader r(bytes->first,bytes->second);
+    mp::Element e;
+    if (r.next(e) != mp::Status::Ok || e.kind != mp::Kind::Array || e.len != 6) return {};
+    Affine m;
+    for (auto v : {&m.a,&m.b,&m.c,&m.d,&m.e,&m.f}) {
+        if (r.next(e) != mp::Status::Ok || e.kind != mp::Kind::Float) return {};
+        *v = e.d;
+    }
+    Pose p{m,std::string(*target),std::string(*ref),*score};
+    if (!r.at_end() || !p.valid()) return {};
+    return p;
+}
+
+struct Bounds { double left, top, right, bottom; };
+
+// Rectangles normalize to polygons. An ellipse is the affine image of
+// the unit disk. Cache its inverse for exact pixel membership tests.
+struct Roi {
+    std::string target, follow;
+    std::vector<Point> points;
+    Affine disk, to_disk;
+    Bounds bounds{};
+
+    bool update_bounds() {
+        if (points.empty()) {
+            auto i = invert(disk);
+            if (!i) return false;
+            to_disk = *i;
+            double dx = std::hypot(disk.a,disk.b), dy = std::hypot(disk.d,disk.e);
+            bounds = {disk.c-dx,disk.f-dy,disk.c+dx,disk.f+dy};
+        } else {
+            auto v = points.back();
+            bounds = {v.x,v.y,v.x,v.y};
+            double area = 0;
+            for (auto u : points) {
+                area += v.x*u.y-v.y*u.x;
+                bounds.left = std::min(bounds.left,u.x);
+                bounds.top = std::min(bounds.top,u.y);
+                bounds.right = std::max(bounds.right,u.x);
+                bounds.bottom = std::max(bounds.bottom,u.y);
+                v = u;
+            }
+            if (!std::isfinite(area) || area == 0) return false;
+        }
+        return std::isfinite(bounds.left) && std::isfinite(bounds.top)
+            && std::isfinite(bounds.right) && std::isfinite(bounds.bottom);
+    }
+
+    bool fits(int w, int h) const {
+        return w > 0 && h > 0 && bounds.left >= -0.5 && bounds.top >= -0.5 &&
+               bounds.right <= w-0.5 && bounds.bottom <= h-0.5;
+    }
+
+    bool contains(Point p) const {
+        if (points.empty()) {
+            auto q = apply(to_disk,p);
+            return q.x*q.x + q.y*q.y <= 1;
+        }
+        bool inside = false;
+        auto v = points.back();
+        for (auto u : points) {
+            double cross = (u.x-v.x)*(p.y-v.y) - (p.x-v.x)*(u.y-v.y);
+            if (cross == 0 && (p.x-v.x)*(p.x-u.x) <= 0 && (p.y-v.y)*(p.y-u.y) <= 0)
+                return true;
+            if ((v.y > p.y) != (u.y > p.y) && (cross > 0) == (u.y > v.y))
+                inside = !inside;
+            v = u;
+        }
+        return inside;
+    }
+};
+
+inline std::optional<Roi> transform(const Roi& src, const Pose& p) {
+    if (src.target != p.target || !p.valid()) return {};
+    Roi r = src;
+    if (r.points.empty()) r.disk = compose(p.to_cur,r.disk);
+    else for (auto& v : r.points) v = apply(p.to_cur,v);
+    if (!r.update_bounds()) return {};
+    return r;
+}
+
+// Parse the ROI object itself (docs/contracts/pose.md). An empty follow
+// in the parsed result denotes fixed geometry. Angles are radians.
+inline std::optional<Roi> parse_roi(const Json& j) {
+    Roi r;
+    r.target = j["target"].as_string();
+    r.follow = j["follow"].as_string();
+    if (r.target.empty() || (!j["follow"].is_null() && !valid_name(r.follow))) return {};
+    auto shape = j["shape"].as_string();
+    auto num = [&](const char* key) { return j[key].as_double(std::numeric_limits<double>::quiet_NaN()); };
+    if (shape == "circle") {
+        double radius = num("r");
+        if (!(radius > 0)) return {};
+        r.disk = {radius,0,num("cx"),0,radius,num("cy")};
+    } else if (shape == "poly") {
+        auto pts = j["pts"];
+        if (!pts.is_array() || pts.size() < 6 || pts.size()%2) return {};
+        for (int i=0; i<pts.size(); i+=2) {
+            if (!pts[i].is_number() || !pts[i+1].is_number()) return {};
+            r.points.push_back({pts[i].as_double(),pts[i+1].as_double()});
+        }
+    } else if (shape == "rect" || shape == "rrect") {
+        double x = num("w")/2, y = num("h")/2;
+        if (!(x > 0 && y > 0)) return {};
+        bool rot = shape == "rrect";
+        double a = rot ? num("a") : 0;
+        Affine m{std::cos(a),-std::sin(a),rot ? num("cx") : num("x")+x,
+                 std::sin(a),std::cos(a),rot ? num("cy") : num("y")+y};
+        r.points = {apply(m,{-x,-y}),apply(m,{x,-y}),apply(m,{x,y}),apply(m,{-x,y})};
+    } else return {};
+    if (!r.update_bounds()) return {};
+    return r;
+}
+} // namespace xi::pose

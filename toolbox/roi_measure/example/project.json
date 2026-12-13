@@ -1,0 +1,29 @@
+{
+  "schema": "xi.project/1",
+  "name": "roi_measure_example",
+  "script": "inspect.cpp",
+  "instances": [
+    {"name": "expose", "plugin": "expose"},
+    {
+      "name": "src",
+      "plugin": "folder_source"
+    },
+    {
+      "name": "codec",
+      "plugin": "imgcodec"
+    },
+    {
+      "name": "locator",
+      "plugin": "blob_pose"
+    },
+    {
+      "name": "tracked",
+      "plugin": "roi_measure"
+    },
+    {
+      "name": "fixed",
+      "plugin": "roi_measure"
+    }
+  ],
+  "plugins": {}
+}

@@ -1,0 +1,8 @@
+{
+  "plugin": "blob_pose",
+  "config": {
+    "target": "cam2",
+    "pose": "part",
+    "threshold": 100
+  }
+}

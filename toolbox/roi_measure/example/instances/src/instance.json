@@ -1,0 +1,7 @@
+{
+  "plugin": "folder_source",
+  "config": {
+    "path": "assets/testsets/parts",
+    "loop": false
+  }
+}
