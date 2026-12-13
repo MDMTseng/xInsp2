@@ -164,6 +164,10 @@ sealed pack; FR-7 mostly via the instance docs).
 - [`hotpath-perf.md`](./hotpath-perf.md) — C-1 shipped, B-1/B-2 moot; the rest
   findings-only.
 
+**Waiting for the external plugin port**
+
+- [ABI v13](./abi-v13.md) tracks the coordinated bump and plugin migration.
+
 **In progress**
 
 - [`step-map-and-hmi.md`](./step-map-and-hmi.md) — **in progress on

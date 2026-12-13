@@ -1388,11 +1388,7 @@ the full path and sidesteps search rules entirely.
 
 `VAR` / `EMIT` are **gone from the SDK headers entirely** — an old script that
 still contains `VAR(name, expr)` / `EMIT(name)` **no longer compiles** (cl.exe
-fires C3861, *identifier not found*). There was an interim era in which they
-were kept as compile-only no-ops (`VAR(name, expr)` expanded to a plain
-`auto name = expr;` declaration — which is why the backend's diagnostics still
-carry a *"duplicate VAR(count)"* hint for the redefinition errors that shim
-produced); that shim has since been deleted too. Port the script: delete the
+fires C3861, *identifier not found*). Port the script: delete the
 `EMIT(...)` lines, turn each `VAR(name, expr)` into a plain local, and surface
 whatever the UI should see through the `expose` plugin (a pack + `"$channel"` +
 `xi::use("expose").push(pack)`).
