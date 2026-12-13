@@ -74,6 +74,7 @@
 // half-built pack — no leak (xi_pack_v1.builder_abandon).
 //
 
+#include "xi_image_blob_io.hpp"
 #include "xi_mp.hpp"    // xi::mp::Writer / canonicalize (the canonical gate)
 #include "xi_use.hpp"   // ScriptPack + xi_pack_v1 (xi_abi.h) + g_use_host_api_
 
@@ -95,9 +96,7 @@ public:
         fi_ = static_cast<const xi_pack_v1*>(host->get_interface("xi.pack", 1));
         if (!fi_ || !fi_->builder_new) { fi_ = nullptr; return; }
         // The xi.pack@4 blob supplement (self-describing blob adder, spec 30).
-        // OPTIONAL: null on a host with no blob plane — the v1 adders (incl.
-        // add_image over the @1 blob-adapter slot) work regardless; add_blob
-        // then fail-closes (returns false).
+        // Scalar adders still work without @4. Image and blob adds return false.
         fi4_ = static_cast<const xi_pack_v4*>(host->get_interface("xi.pack", 4));
         // xi.imaging@1 — needed ONLY by mint_image_blob (perf/ws-lean) to drop the
         // mint's own ref after adopt. OPTIONAL: null-checked at the mint call.
@@ -180,10 +179,7 @@ public:
     // corrupt the refcount ledger. Copy is always correct.
     bool add_image(const char* key, int32_t w, int32_t h, int32_t c,
                    const void* pixels) {
-        if (!valid() || !key || !fi_->builder_add_image) return false;
-        if (w <= 0 || h <= 0 || c <= 0 || !pixels) return false;
-        fi_->builder_add_image(b_, key, w, h, c, pixels);
-        return true;
+        return valid() && add_u8_image(fi4_, b_, key, w, h, c, pixels);
     }
     bool add_image(const char* key, const Image& img) {
         if (img.empty()) return false;

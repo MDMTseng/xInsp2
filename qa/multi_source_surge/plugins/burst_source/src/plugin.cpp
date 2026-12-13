@@ -25,6 +25,7 @@
 // isolation: "in_process" (sources never own an in-flight RPC).
 
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_json.hpp>
 
 #include <atomic>
@@ -173,7 +174,8 @@ private:
         // stamped in the first 16 bytes (the script + detector read them there).
         xi::PackOut out = new_pack();
         if (!out.valid()) return;           // host has no pack plane
-        out.image("img", W, H, 1, px.data());
+        auto desc = xi::u8_image_desc(W, H, 1);
+        out.blob("img", desc.data(), int32_t(desc.size()), px.data(), int64_t(W) * H);
         xi_trigger_id   tid;
         tid.hi = MSS_TID_HI ^ src_tag_;     // separate keyspace per source
         tid.lo = seq + 1;                   // avoid (0,0)

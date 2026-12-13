@@ -442,9 +442,9 @@ void xi_inspect_entry(int frame) {
     // capture (the .json+.bmp export door was deleted with Record).
     xi::ScriptPackBuilder sb;
     sb.add_image("input", W, H, 1, img.data());
-    if (auto bin = detection.get_image("binary"))
+    if (auto bin = detection.image_blob("binary"); bin && bin->dt == "u8")
         sb.add_image("binary", bin->width, bin->height, bin->channels,
-                     bin->pixels.data());
+                     bin->payload.data());
     sb.add_i64("blob_count", n_blobs);
     sb.add_i64("frame", frame);
     auto save_result = xi::use("saver0").process(sb.seal());

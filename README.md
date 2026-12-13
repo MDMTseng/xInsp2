@@ -68,10 +68,10 @@ XI_INSPECT_ENTRY(t, frame) {
     auto& det = xi::use("detector0");         // survives hot-reload
 
     auto f = t.pack();                        // the sealed pack the cam0 source emitted
-    auto img = f.get_image("frame");          // zero-copy view: dims + pixel span
-    if (!img) { xi::result(0, "missing frame"); return; }  // NA
+    auto img = f.image_blob("frame");          // zero-copy view: dims + pixel span
+    if (!img || img->dt != "u8" || img->channels != 3) { xi::result(0, "missing RGB frame"); return; }  // NA
 
-    cv::Mat rgb(img->height, img->width, CV_8UC3, (void*)img->pixels.data());
+    cv::Mat rgb(img->height, img->width, CV_8UC3, (void*)img->payload.data());
     cv::Mat gm, bm;
     cv::cvtColor(rgb, gm, cv::COLOR_RGB2GRAY);
     int k = (int)(sigma * 2 + 1) | 1;
@@ -86,7 +86,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder e;
     e.add_str("$channel", "detection");
     e.add_i64("$seq", (int64_t)xi::run_id());
-    e.add_image("input", img->width, img->height, img->channels, img->pixels.data());
+    e.add_image("input", img->width, img->height, img->channels, img->payload.data());
     xi::use("expose").push(e.seal());
 
     if (result.get_i64("blob_count").value_or(0) <= 3) xi::ok(1, "pass");
@@ -269,12 +269,12 @@ XI_INSPECT_ENTRY(t, frame) {
     auto& det = xi::use("det0");
 
     auto f = t.pack();                     // the pack the cam0 source emitted
-    auto img = f.get_image("frame");
-    if (!img) { xi::result(0, "missing frame"); return; }  // NA
+    auto img = f.image_blob("frame");
+    if (!img || img->dt != "u8" || img->channels != 3) { xi::result(0, "missing RGB frame"); return; }  // NA
 
     xi::ScriptPackBuilder b;
     // mock_camera emits RGB. blob_analysis needs a monochrome frame.
-    cv::Mat rgb(img->height, img->width, CV_8UC3, (void*)img->pixels.data());
+    cv::Mat rgb(img->height, img->width, CV_8UC3, (void*)img->payload.data());
     cv::Mat mono;
     cv::cvtColor(rgb, mono, cv::COLOR_RGB2GRAY);
     b.add_image("frame", xi::from_cv_mat(mono));
@@ -286,7 +286,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder e;
     e.add_str("$channel", "input");
     e.add_i64("$seq", (int64_t)xi::run_id());
-    e.add_image("input", img->width, img->height, img->channels, img->pixels.data());
+    e.add_image("input", img->width, img->height, img->channels, img->payload.data());
     auto view = e.seal();
     xi::use("saver0").push(view);
     xi::use("expose").push(view);
@@ -459,7 +459,7 @@ This is the same script that produced the file on the Releases page.
 - **Pack emit** — a source plugin seals a pack (`xi::PackOut f = new_pack();
   … emit(std::move(f));`) and pushes it into the pipeline; the host stamps a
   128-bit trigger id and dispatches the inspection once per emit.
-- **Script API:** `t.pack().get_image("frame")`, `t.id_string()`,
+- **Script API:** `t.pack().image_blob("frame")`, `t.id_string()`,
   `t.sources()`, `t.timestamp_us()`.
 - **Multi-source correlation** (e.g. a synced stereo pair) is plugin
   composition, not a bus policy: a **gathering plugin** subscribes to the
@@ -497,6 +497,7 @@ Write a plugin in ~30 lines of C++:
 
 ```cpp
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_cv.hpp>
 
 class MyPlugin : public xi::Plugin {
@@ -505,14 +506,16 @@ public:
     void process(xi::PackIn& in, xi::PackOut& out) override {
         int64_t t = in.i64_or("threshold", 128);
         auto gray = in.image_blob("frame");                       // zero-copy view
-        if (!gray) {
+        if (!gray || gray->dt != "u8" || gray->channels != 1) {
             out.fault(xi::contract::kMissingInput, "frame", "need a 'frame' image");
             return;                                         // fail-loud, pack-shaped
         }
         cv::Mat src(gray->height, gray->width, CV_8UC1, (void*)gray->payload.data());
         cv::Mat dst;
         cv::threshold(src, dst, (double)t, 255, cv::THRESH_BINARY);
-        out.image("dst", gray->width, gray->height, 1, dst.data).i64("t_used", t);
+        auto desc = xi::u8_image_desc(dst.cols, dst.rows, 1);
+        out.blob("dst", desc.data(), int32_t(desc.size()), dst.data, int64_t(dst.total()));
+        out.i64("t_used", t);
     }
 };
 XI_PLUGIN_IMPL(MyPlugin)

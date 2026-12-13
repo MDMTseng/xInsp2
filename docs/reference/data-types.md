@@ -35,7 +35,7 @@ Each side of the boundary has its own facade over the same door:
   ```cpp
   auto f = t.pack();                          // ScriptPack; empty if no pack
   int64_t seq = f.get_i64("seq").value_or(0);
-  auto img = f.get_image("frame");            // zero-copy span + dims
+  auto img = f.image_blob("frame");            // zero-copy span + dims
   ```
 
   Build with `xi::ScriptPackBuilder` (`add_i64/f64/str/bool/bin`, `add_image`,
@@ -45,8 +45,8 @@ Each side of the boundary has its own facade over the same door:
   [`../guides/write-a-script.md`](../guides/write-a-script.md).
 - **Plugin side** (`xi_abi.hpp`): the pack door
   `void process(xi::PackIn& in, xi::PackOut& out)` published by
-  `XI_PLUGIN_PACK_DOOR`. `PackIn` reads (`i64(k)`, `i64_or(k, d)`, `image(k)`,
-  `mp(k)`, …); `PackOut` builds fluently (`out.i64(...).image(...).mp(...)`).
+  `XI_PLUGIN_PACK_DOOR`. `PackIn` reads (`i64(k)`, `i64_or(k, d)`, `image_blob(k)`,
+  `mp(k)`, …); `PackOut` writes images with `blob` or `blob_mint` plus `adopt_blob`.
   See [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md).
 
 Semantics worth knowing:

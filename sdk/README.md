@@ -223,8 +223,8 @@ void process(xi::PackIn& in, xi::PackOut& out) override {
     std::string lbl(in.str("label").value_or(""));
 
     // Read an image entry — zero-copy pixel span + dims. NEVER write through it.
-    if (auto src = in.image("binary")) {
-        const uint8_t* px = static_cast<const uint8_t*>(src->pixels);
+    if (auto src = in.image_blob("binary")) {
+        const uint8_t* px = src->payload.data();
         int w = src->width, h = src->height, c = src->channels;
         // ... wrap px in a cv::Mat, analyse ...
     }
@@ -237,9 +237,7 @@ void process(xi::PackIn& in, xi::PackOut& out) override {
        .boolean("pass", true)
        .str("label", "ok");
 
-    // Write an output image. Simple path: out.image(key, w, h, c, px) COPIES
-    // the pixels into an `xi/image` blob (the frozen @1 slot is now a door
-    // adapter over the blob plane; out.adopt_image copies too).
+    // Use out.blob for a copy of existing pixels.
     // Zero-copy path: mint a headed blob, write straight into its payload,
     // adopt it — the pack co-owns the buffer, no pixel memcpy:
     xi::mp::Bytes desc = xi::make_image_desc(w, h, 1);   // <xi/xi_image_blob_mint.hpp>
@@ -258,7 +256,7 @@ void process(xi::PackIn& in, xi::PackOut& out) override {
 
     // Fail-loud: a missing required input is a normal sealed pack stamped
     // "$fault", never a silent default (the host short-circuits it downstream)
-    if (!in.image("binary")) { out.fault("missing_input", "binary"); return; }
+    if (!in.image_blob("binary")) { out.fault("missing_input", "binary"); return; }
 }
 ```
 
@@ -334,19 +332,20 @@ XI_INSPECT_ENTRY(t, frame) {         // t = the trigger, passed in explicitly
     if (!t.is_active()) return;
     auto id = t.id_string();
     if (auto f = t.pack()) {                 // empty if the event carries no pack
-        auto img = f.get_image("frame");     // key matches what the source emitted
+        auto img = f.image_blob("frame");     // key matches what the source emitted
         int64_t seq = f.get_i64("seq").value_or(-1);   // metadata = ordinary entries
         // Surface results by pushing a pack to the expose sink:
         xi::ScriptPackBuilder b;
         b.add_str("$channel", "main");
-        if (img) b.add_image("frame", *img);
+        if (img) b.add_image_blob("frame", img->width, img->height, img->channels,
+                                  img->dt, img->payload.data(), int64_t(img->payload.size()));
         b.add_str("id", id);
         xi::use("expose").push(b.seal());
     }
 }
 ```
 
-`f.get_image(key)` fetches an image entry by the key the source used;
+`f.image_blob(key)` fetches an image entry by the key the source used;
 `f.get_i64/get_str/...` read metadata entries; `f.for_each(...)` enumerates
 an unknown pack. The frame is stored under whatever key the source emitted
 (`"frame"` above), so the read works identically whether the frame arrived
@@ -680,7 +679,7 @@ transfer between machines, so keep the two suites separate.
   no pixel bytes. (Forwarding an *input* blob is not zero-copy today:
   `PackIn::blob()` exposes no pool handle, so a pass-through copies via
   `out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)` — see
-  known-issues "API gap".) The `image()` / `adopt_image()` adders copy
+  known-issues "API gap".)
 - **Raw host handles** (rare): if you need RAII over an
   `xi_image_handle` — e.g. passing a frame between plugins without
   decoding it — use the `HostImage` factories from `xi_abi.hpp`:

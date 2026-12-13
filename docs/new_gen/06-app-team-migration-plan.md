@@ -70,7 +70,7 @@ Record code, and is exactly the code that survives the cut. Recommended order:
 
 1. **Read the frame as a pack** — `auto f = t.pack()` beside your existing
    `t.image()`. Typed reads return `std::optional` (absence is explicit):
-   `f.get_i64("seq")`, `f.get_image("frame")` (zero-copy span + dims — wrap it
+   `f.get_i64("seq")`, `f.image_blob("frame")` (zero-copy span + dims — wrap it
    in a `cv::Mat` directly). *(S per script)*
 2. **Build packs script-side** — `xi::ScriptPackBuilder` (`add_i64/f64/str/
    bool/bin`, `add_image`, `add_mp(xi::mp::Writer)` for one nested subtree,
@@ -110,7 +110,7 @@ migration), `qa_cap_imgcodec` (capability plane).
 
 | Today (Record) | After (Pack) |
 |---|---|
-| `auto img = t.image("frame");` | `auto f = t.pack(); auto img = f.get_image("frame");` — zero-copy pixels + dims; `cv::Mat` wraps the span directly |
+| `auto img = t.image("frame");` | `auto f = t.pack(); auto img = f.image_blob("frame");` — zero-copy pixels + dims; `cv::Mat` wraps the span directly |
 | `t.meta()["seq"].as_int(0)` | `f.get_i64("seq").value_or(0)` — metadata rides as ordinary pack entries |
 | `det.process(xi::Record().image("gray", g).set("thresh", v))` | `xi::ScriptPackBuilder b; b.add_image("frame", g); b.add_i64("threshold", v); auto r = xi::use("det0").process(b.seal());` |
 | `result["blob_count"].as_int(0)` | `r.get_i64("blob_count").value_or(0)` — typed, optional-returning |

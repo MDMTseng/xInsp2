@@ -9,8 +9,8 @@
 //   f64   "fg_pct"     — fraction of foreground pixels, 0.0 .. 1.0
 //   i64   "threshold"  — the threshold value that was applied
 //
-// Demonstrates the blessed patterns: pool_image() for a zero-copy output +
-// out.adopt_image() to hand it to the pack by refcount, the xi::as_cv_read /
+// Demonstrates the blessed patterns: out.blob_mint() for a zero-copy output +
+// out.adopt_blob() to hand it to the pack by refcount, the xi::as_cv_read /
 // xi::as_cv_write bridges, out.fault() for the fail-loud missing-input path,
 // xi::Json for parsing, and status() for the operator channel.
 //

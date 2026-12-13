@@ -49,6 +49,7 @@
 //
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for the loader below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_dynlib.hpp>
 
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter (has_pack_door / run_pack_door)
@@ -158,7 +159,7 @@ static xi_pack_handle build_square_pack(const xi_pack_v1* fi, int W = 16, int H 
     for (int y = 5; y < 10; ++y)
         for (int x = 5; x < 10; ++x) gray[(size_t)y * W + x] = 255;
     xi_pack_builder b = fi->builder_new();
-    fi->builder_add_image(b, bkeys::kFrame, W, H, 1, gray.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, bkeys::kFrame, W, H, 1, gray.data());
     fi->builder_add_i64(b, bkeys::kThreshold, 128);
     fi->builder_add_i64(b, bkeys::kMinArea, 1);
     return fi->builder_seal(b);
@@ -219,7 +220,7 @@ int main() {
         if (out) {
             CHECK(out.get_i64(bkeys::kBlobCount).value_or(-1) == 1);
             CHECK(out.get_i64(bkeys::kThresholdUsed).value_or(-1) == 128);
-            CHECK(!out.get_image("binary"));
+            CHECK(!out.image_blob("binary"));
             CHECK(!out.get_str("$fault"));                       // a real result, not a fault pack
             CHECK(out.tag_of(bkeys::kBlobCount) == XI_PACK_TAG_I64);
             CHECK(out.get_mp(bkeys::kBlobs).has_value());        // nested contour payload rode along
@@ -401,7 +402,7 @@ int main() {
         for (int y = 5; y < 10; ++y)
             for (int x = 5; x < 10; ++x) gray[(size_t)y * 16 + x] = 255;
         xi_pack_builder b = fi->builder_new();
-        fi->builder_add_image(b, bkeys::kFrame, 16, 16, 1, gray.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, bkeys::kFrame, 16, 16, 1, gray.data());
         fi->builder_add_i64(b, bkeys::kThreshold, 128);
         fi->builder_add_i64(b, bkeys::kMinArea, 1);
         fi->builder_add_str(b, "$origin", "trial", 5);
@@ -421,7 +422,7 @@ int main() {
         CHECK(result.get_str("$origin") == "trial");
         CHECK(out.fault_reason() && *out.fault_reason() == "upstream_timeout");
         CHECK(!out.get_i64(bkeys::kBlobCount));              // no results were computed
-        CHECK(!out.get_image(bkeys::kFrame));                 // the poisoned payload is NOT carried
+        CHECK(!out.image_blob(bkeys::kFrame));                 // the poisoned payload is NOT carried
         CHECK(out.get_i64("$seq").value_or(-1) == 7);        // frame identity rides along
         CHECK(out.src() && *out.src() == "det0");            // the skipped hop owns the result
         CHECK(out.prov() && *out.prov() == "det0");

@@ -145,7 +145,7 @@ XI_INSPECT_ENTRY(t, frame) {
     auto tp = t.pack();
     if (!tp) return;                                  // no pack on this tick
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
-    auto img = tp.get_image("frame");
+    auto img = tp.image_blob("frame");
     const int w = img ? img->width    : 0;
     const int h = img ? img->height   : 0;
     const int c = img ? img->channels : 0;

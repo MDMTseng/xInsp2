@@ -35,8 +35,7 @@
 #include <xi/xi_abi.h>
 #include <xi/xi_image_pool.hpp>   // ImagePool::make_host_api (the real pool)
 #include <xi/xi_pack_abi.hpp>     // install_pack_abi + pack_v1_iface/pack_v4_iface (host pack ABI)
-#include <xi/xi_mp.hpp>           // canonical msgpack Writer — the xi/image blob descriptor
-#include <xi/xi_image_blob.hpp>   // xi::read_image_blob — the xi/image blob consumer reader
+#include <xi/xi_image_blob_io.hpp>  // xi::add_u8_image + xi::read_image_blob
 #include "yyjson.h"
 
 #include <opencv2/opencv.hpp>
@@ -68,19 +67,7 @@ static bool add_image_entry(const xi_pack_v4* fi4, xi_pack_builder b,
     if (raw.channels() == 1)      out = raw.isContinuous() ? raw : raw.clone();
     else if (raw.channels() == 4) cv::cvtColor(raw, out, cv::COLOR_BGRA2RGB);
     else                          cv::cvtColor(raw, out, cv::COLOR_BGR2RGB);
-    // {"t":"xi/image","w","h","c","dt"} — the convention descriptor the @1
-    // get_image adapter and the SDK image accessors read.
-    xi::mp::Writer dw;
-    dw.map(5);
-    dw.key("t");  dw.str("xi/image");
-    dw.key("w");  dw.int_(out.cols);
-    dw.key("h");  dw.int_(out.rows);
-    dw.key("c");  dw.int_(out.channels());
-    dw.key("dt"); dw.str("u8");
-    const int64_t payload_len = (int64_t)out.cols * out.rows * out.channels();
-    if (!fi4 || fi4->builder_add_blob(b, key.c_str(), dw.bytes().data(),
-                                      (int32_t)dw.bytes().size(),
-                                      out.data, payload_len) != 1) {
+    if (!xi::add_u8_image(fi4, b, key.c_str(), out.cols, out.rows, out.channels(), out.data)) {
         err = "cannot add image blob (no xi.pack@4 plane?): " + key;
         return false;
     }
@@ -88,11 +75,11 @@ static bool add_image_entry(const xi_pack_v4* fi4, xi_pack_builder b,
 }
 
 // Save an output image entry (zero-copy view into the result pack) as PNG.
-static bool save_image(const xi_pack_image& img, const std::string& path) {
-    if (img.width <= 0 || img.height <= 0 || !img.pixels) return false;
+static bool save_image(const xi::ImageBlobView& img, const std::string& path) {
+    if (img.width <= 0 || img.height <= 0 || img.payload.empty()) return false;
     if (img.channels != 1 && img.channels != 3) return false;
     cv::Mat src(img.height, img.width, img.channels == 1 ? CV_8UC1 : CV_8UC3,
-                const_cast<void*>(img.pixels));
+                const_cast<uint8_t*>(img.payload.data()));
     cv::Mat bgr;
     if (img.channels == 3) cv::cvtColor(src, bgr, cv::COLOR_RGB2BGR);
     else                   bgr = src;
@@ -359,10 +346,7 @@ int main(int argc, char** argv) {
                 break;
             }
             case XI_PACK_TAG_BLOB: {
-                // spec 30: a non-scalar entry is a self-describing blob. Read it
-                // via the @4 get_blob + xi::read_image_blob (NOT the deprecated @1
-                // get_image adapter): a u8 "xi/image" blob saves as PNG; any other
-                // blob type is reported by its payload size.
+                // Save u8 images as PNG and report other blobs by payload size.
                 const void* dp = nullptr; int32_t dl = 0;
                 const void* pp = nullptr; int64_t pl = 0;
                 if (fi4 && fi4->get_blob(out, key.c_str(), &dp, &dl, &pp, &pl)) {
@@ -370,11 +354,8 @@ int main(int argc, char** argv) {
                         std::span<const uint8_t>(static_cast<const uint8_t*>(dp), dl > 0 ? (size_t)dl : 0),
                         std::span<const uint8_t>(static_cast<const uint8_t*>(pp), pl > 0 ? (size_t)pl : 0));
                     if (ib && ib->dt == "u8") {
-                        xi_pack_image img{};
-                        img.width = ib->width; img.height = ib->height; img.channels = ib->channels;
-                        img.pixels = ib->payload.data(); img.length = (int32_t)ib->payload.size();
                         std::string path = out_dir + "/" + key + ".png";
-                        if (save_image(img, path)) saved.push_back(path);
+                        if (save_image(*ib, path)) saved.push_back(path);
                         val = "{\"$image\":[" + std::to_string(ib->width) + "," +
                               std::to_string(ib->height) + "," + std::to_string(ib->channels) + "]}";
                     } else {

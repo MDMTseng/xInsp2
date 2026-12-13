@@ -7,7 +7,7 @@ static double measure(const Img& img) {
 
 XI_INSPECT_ENTRY(t, frame) {
   XI_TRACE_RUN();
-  xi::show("raw", t.pack().get_image("CAM"));
+  xi::show("raw", t.pack().image_blob("CAM"));
   XI_STEP("取像");
   auto img = grab(t);
   auto w = xi::step("計算", [&] {

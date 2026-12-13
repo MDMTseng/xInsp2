@@ -334,14 +334,13 @@ line re-verified at the pickup-2026-12 integration. Correctness first.
 - `trigger_policy` block in 12 `qa/*/project.json` + 6 `toolbox/*/example/project.json` (host ignores it: `xi_pm_project.hpp:442-444`).
 - Legacy `void xi_inspect_entry(int)` in 29 `qa/` `.cpp` files (22 of them `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
 - Deprecated `instance.json` `"isolation"` key in 52 `instance.json` files across 30 qa/toolbox projects.
-- `@1` image adapter (`add_image` / `builder_add_image` / `adopt_image`) in 9 qa dirs + 7 toolbox examples, plus `toolbox/mock_camera/mock_camera.cpp:285` and `toolbox/ui_egress/ui_egress.cpp:408`.
 - 41 `qa/` test dirs have no `README.md` (list: `for d in qa/*/; do [ -f $d/README.md ] || echo $d; done`).
 
 **Stale comments**
 
 - `backend/include/xi/xi_pm_project.hpp:337` (parses `trigger_policy`), `backend/include/xi/xi.hpp:26` (`use("expose").process(rec)` — it's `push(pack)`), `backend/include/xi/xi_use.hpp:443` (`VAR`), `:639` (`emit_record'd`), `backend/include/xi/xi_metrics.hpp:101` ("staged, not on master").
 - `backend/src/service_cmd_dispatch.cpp:89` ("rsp before vars"), `backend/src/service_cmd_observability.cpp:306-316` (`dropped_oldest`/`dropped_newest` — the reply emits `dropped` / `dropped_lifetime`).
-- `backend/tests/golden_plugin.cpp:3` (says ABI 11; current is 12), `sdk/templates/medium/src/plugin.cpp:12-13` (`pool_image`/`adopt_image` — the body uses the blob path), `toolbox/mock_camera/mock_camera.cpp:7-9` (`mock_camera.dll`; manifest says `xi-mock_camera.dll`), `toolbox/CMakeLists.txt:175` (dead `examples/preview_sink_demo`).
+- `backend/tests/golden_plugin.cpp:3` (says ABI 11; current is 12), `toolbox/mock_camera/mock_camera.cpp:7-9` (`mock_camera.dll`; manifest says `xi-mock_camera.dll`), `toolbox/CMakeLists.txt:175` (dead `examples/preview_sink_demo`).
 - Dead code: `toolbox/json_source/json_source.cpp:38,120` (`json_set_path` / `apply_patch`, no callers outside each other).
 - Record / `current_trigger` era: `toolbox/cache/src/cache.cpp:11`, `toolbox/record_replay/record_replay.cpp:25`, `toolbox/json_source/json_source.cpp:5,184`, `toolbox/lut_owner/example/plugins/lut_client/src/lut_client.cpp:52`.
 - `toolbox/ui_egress/ui_egress.cpp:208` — `notify_one` after a push never flushes early: the timer's `wait_for` predicate (`:223`) only checks `!run_`, so the wake just re-waits.

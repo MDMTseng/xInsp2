@@ -150,8 +150,8 @@ XI_INSPECT_ENTRY(t, frame) {
   auto f = t.pack();
 
   XI_STEP("取像");
-  auto sl = f.get_image("SL");
-  auto dl = f.get_image("DL");
+  auto sl = f.image_blob("SL");
+  auto dl = f.image_blob("DL");
   xi::show("SL", sl);  xi::show("DL", dl);
 
   if (!dl) {

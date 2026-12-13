@@ -15,7 +15,7 @@
 //      source's emit path.
 //
 // The dispatched event carries both images; a script reads them via the pack
-// (t.pack().image("left") / .image("right"), the @1 xi/image blob adapter) or
+// (t.pack().image_blob("left") / .image_blob("right"), via xi.pack@4) or
 // the expose walk.
 //
 

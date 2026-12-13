@@ -8,7 +8,7 @@ XI_INSPECT_ENTRY(t, frame) {
   auto f = t.pack();
 
   XI_STEP("取像");
-  auto img = f.get_image("CAM");
+  auto img = f.image_blob("CAM");
   xi::show("img", img);
 
   if (!img) {

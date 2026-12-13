@@ -15,11 +15,11 @@ XI_INSPECT_ENTRY(t, /*frame*/ frame) {
 
     auto p = t.pack();                          // source emits a pack keyed "frame"
     if (!p) { xi::ng(2, "no pack"); return; }
-    auto pv = p.get_image("frame");
-    if (!pv) { xi::ng(2, "no image"); return; }
+    auto pv = p.image_blob("frame");
+    if (!pv || pv->dt != "u8") { xi::ng(2, "no image"); return; }
 
     cv::Mat m((int)pv->height, (int)pv->width, CV_8UC((int)pv->channels),
-              (void*)pv->pixels.data());
+              (void*)pv->payload.data());
     double brightness = cv::mean(m)[0] / 255.0;
 
     // Surface the frame image + brightness through `expose` (channel "auto").
@@ -28,7 +28,7 @@ XI_INSPECT_ENTRY(t, /*frame*/ frame) {
     b.inherit_origin(p);
     b.add_str("$channel", "auto");
     b.add_image("frame", (int)pv->width, (int)pv->height, (int)pv->channels,
-                pv->pixels.data());
+                pv->payload.data());
     b.add_f64("brightness", brightness);
     xi::use("expose").push(b.seal());
 

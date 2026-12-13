@@ -1,6 +1,6 @@
 #pragma once
 //
-// xi_compress_sink.hpp — indirection so a plugin's host_api->compress_image()
+// xi_compress_sink.hpp — indirection so a plugin's xi.preview@1 call
 // can reach the backend's JPEG encoder without xi_core depending on the codec
 // layer. This header only declares the sink TYPE + holder; the backend
 // (service_main) installs the real function.

@@ -71,11 +71,11 @@ void xi_inspect_entry(int /*frame*/) {
     const std::string& source = srcs[0];
 
     auto f = t.pack();
-    auto img = f.get_image("img");
-    if (!img || img->pixels.size() < 16) return;
+    auto img = f.image_blob("img");
+    if (!img || img->dt != "u8" || img->payload.size() < 16) return;
 
     uint64_t seq_u64 = 0, src_tag = 0;
-    const uint8_t* d = img->pixels.data();
+    const uint8_t* d = img->payload.data();
     std::memcpy(&seq_u64, d,     sizeof(seq_u64));
     std::memcpy(&src_tag, d + 8, sizeof(src_tag));
 
@@ -87,7 +87,7 @@ void xi_inspect_entry(int /*frame*/) {
     auto build_det_input = [&]() {
         xi::ScriptPackBuilder b;
         b.inherit_origin(f);
-        b.add_image("img", img->width, img->height, img->channels, img->pixels.data());
+        b.add_image("img", img->width, img->height, img->channels, img->payload.data());
         return b.seal();
     };
     if (route_fast) (void)xi::use("detector_fast").process(build_det_input());

@@ -26,8 +26,8 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!f) return;                                  // no pack this tick → NA
 
     int64_t seq = f.get_i64("seq").value_or(-1);
-    auto    img = f.get_image("frame");
-    if (!img || img->pixels.empty() || seq < 0) { xi::ng(1, "no frame"); return; }
+    auto    img = f.image_blob("frame");
+    if (!img || img->dt != "u8" || img->payload.empty() || seq < 0) { xi::ng(1, "no frame"); return; }
 
     xi::ScriptPackBuilder b;
     b.inherit_origin(f);
@@ -37,7 +37,7 @@ XI_INSPECT_ENTRY(t, frame) {
     b.add_i64("w", img->width);
     b.add_i64("h", img->height);
     b.add_i64("c", img->channels);
-    b.add_image("img", img->width, img->height, img->channels, img->pixels.data());
+    b.add_image("img", img->width, img->height, img->channels, img->payload.data());
     if (auto out = b.seal()) xi::use("expose").push(out);
     xi::ok(1, "fwd");
 }

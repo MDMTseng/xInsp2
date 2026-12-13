@@ -51,12 +51,12 @@ XI_INSPECT_ENTRY(t, frame) {
     auto p = t.pack();
     if (!p) return;
     const long long seq = (long long)p.get_i64("seq").value_or(-1);
-    auto img = p.get_image("frame");
-    if (!img || img->pixels.empty() || seq < 0) { xi::ng(1, "no frame"); return; }
+    auto img = p.image_blob("frame");
+    if (!img || img->dt != "u8" || img->payload.empty() || seq < 0) { xi::ng(1, "no frame"); return; }
 
     unsigned long long sum = 0;
-    for (uint8_t v : img->pixels) sum += v;
-    const int mean = (int)(sum / img->pixels.size());
+    for (uint8_t v : img->payload) sum += v;
+    const int mean = (int)(sum / img->payload.size());
 
     // The PRODUCT plane: the record this inspection is accountable for. It goes
     // to `view` on channel "cam" — a different channel from the live view's
@@ -70,7 +70,7 @@ XI_INSPECT_ENTRY(t, frame) {
     b.add_i64("w", img->width);
     b.add_i64("h", img->height);
     b.add_i64("mean", mean);
-    b.add_image("img", img->width, img->height, img->channels, img->pixels.data());
+    b.add_image("img", img->width, img->height, img->channels, img->payload.data());
     auto out = b.seal();
     if (out.valid()) xi::use("view").push(out);
 

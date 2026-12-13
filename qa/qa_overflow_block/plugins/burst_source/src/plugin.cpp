@@ -10,6 +10,7 @@
 // Each trigger carries a 16x16 image with the running seq in the first 8 bytes.
 // isolation must be "in_process".
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_json.hpp>
 
 #include <atomic>
@@ -73,7 +74,8 @@ private:
         std::vector<uint8_t> px((size_t)W * H, 128);
         std::memcpy(px.data(), &seq, sizeof(seq));     // seq in first 8 bytes
         xi::PackOut out = new_pack();
-        out.image("img", W, H, 1, px.data());
+        auto desc = xi::u8_image_desc(W, H, 1);
+        out.blob("img", desc.data(), int32_t(desc.size()), px.data(), int64_t(W) * H);
         xi_trigger_id tid; tid.hi = BLOCK_TID_HI; tid.lo = seq + 1;
         emit(std::move(out), tid);
         emitted_.fetch_add(1);

@@ -163,14 +163,12 @@ export.
   payload span, valid for the call); `in.blob(k)` is the raw descriptor+payload
   view; `in.i64_or` / `in.f64` / `in.str` / `in.bin` / `in.mp` read the typed
   scalars and nested trees. Getters are **fail-closed** — absent or wrong-tag ⇒
-  `nullopt`, never coerced. (`in.image(k)` → `xi_pack_image` is the soft-retired
-  `@1` image adapter: u8-only.)
+  `nullopt`, never coerced.
 - **Build** the output through `PackOut`. The zero-copy image path is
   `out.blob_mint(desc, desc_len, payload_len, &payload)` → fill the payload in
   place → `out.adopt_blob(k, h)` → `image_release(h)` your mint ref;
-  `out.blob(k, desc, desc_len, payload, n)` is the copying convenience. The `@1`
-  adapters `out.image(...)` / `out.adopt_image(...)` both **copy** into a fresh
-  headed blob. `out.i64` / `out.f64` / `out.str` / `out.boolean` / `out.bin` /
+  `out.blob(k, desc, desc_len, payload, n)` is the copying convenience.
+  `out.i64` / `out.f64` / `out.str` / `out.boolean` / `out.bin` /
   `out.mp` add typed entries. The door seals it into a **new** `xi_pack_handle`
   the host takes ownership of (and releases).
 - **Don't release the input handle** (host owns it for the call) **or the output
@@ -217,7 +215,7 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Status | `set_status(source, text)` | Push a status line to the FE status channel → `reference/ws-protocol.md`. |
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
-| Compress cache (v9) | `compress_image(px, w, h, c, quality, out, cap)` | JPEG-encode an image **through a host-side N-rotate cache** keyed by a content hash: the same frame compressed by several plugins (or repeatedly) is encoded ONCE globally. Lets the `expose` plugin avoid linking opencv/turbojpeg and gives free global dedup. Returns bytes written / `-needed` / 0. Pair with `emit_binary` to push the result. |
+| Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 field remains for binary compatibility. |
 | Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b; the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1; see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
@@ -529,17 +527,12 @@ What it adds over v1 (and why v1's shape could not express it):
   `tag_of` an image entry now reports `XI_PACK_TAG_BLOB`, not the retired
   `IMAGE` tag.
 
-  > **LEGACY — SOFT-RETIRED (deprecated, still working).** These four `xi/image`
-  > adapter slots (`builder_add_image` / `builder_adopt_image` / `get_image`, and
-  > the script-side `ScriptPackBuilder::add_image` / `ScriptPack::get_image` that
-  > delegate to them) are **deprecated**. Behaviour is unchanged and they remain
-  > in the frozen v1 vtable — but each emits a **warn-once** stderr diagnostic
-  > per process per slot naming the replacement. New code produces with
-  > `blob_mint`/`adopt_blob` (host) or `PackOut::blob`/`blob_mint` /
-  > `ScriptPackBuilder::add_image_blob` (SDK) and consumes with `xi::read_image_blob`
-  > / `PackIn::image_blob` / `ScriptPack::image_blob` over an `xi/image` blob
-  > (docs/new_gen/30, 31). **Hard retirement is deferred to the xInsp3 cutover**;
-  > until then a vendored panel or an older plugin keeps working as-is.
+  > **ABI v13 prerequisite complete.** Only v12 compatibility code and freeze
+  > tests use the three deprecated image slots. Each still warns once per process.
+  > Scripts use `ScriptPackBuilder::add_image` (u8) or `add_image_blob` (explicit
+  > dtype) and read `ScriptPack::image_blob`. Plugins use `PackOut::blob` or
+  > `blob_mint` plus `adopt_blob` and read `PackIn::image_blob`. These paths
+  > require `xi.pack@4`. The v12 ABI layout remains frozen.
 - **Ordinal-explicit iteration** — `entry_at(i)` (the whole directory row —
   borrowed non-NUL-terminated key span, `tag`, `external` storage flag — in
   **one** call per index; same insertion order as v1 `key_at`/`tag_at`). The

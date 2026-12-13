@@ -12,7 +12,7 @@
 //     fresh, collision-free id per issue. The file's own identity (its filename)
 //     is the source's key/provenance, kept separate from the dispatch id.
 //   - The image rides ON the trigger (a pack carries it under key "frame");
-//     the script reads it back via t.pack().get_image("frame") — the same key
+//     the script reads it back via t.pack().image_blob("frame") — the same key
 //     cmd:run/replay inject under, so one script works against both.
 //
 // exchange() commands (from ui/index.html):
@@ -23,6 +23,7 @@
 //
 
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_cv.hpp>
 #include <xi/xi_json.hpp>
 #include <xi/xi_image.hpp>     // xi::Image (+ as_cv_mat). JPEG via cv::imencode
@@ -87,8 +88,10 @@ public:
             out.boolean("loaded", false).i64("index", idx);
             return;
         }
-        out.image("frame", img.width, img.height, img.channels, img.read())
-           .boolean("loaded", true).i64("index", idx)
+        auto desc = xi::u8_image_desc(img.width, img.height, img.channels);
+        out.blob("frame", desc.data(), int32_t(desc.size()), img.read(),
+                 int64_t(img.width) * img.height * img.channels);
+        out.boolean("loaded", true).i64("index", idx)
            .i64("width", img.width).i64("height", img.height);
     }
 
@@ -188,10 +191,10 @@ private:
         pk->release(req);
         xi::Image img;
         if (rc == XI_CAP_OK && rsp != XI_PACK_NULL) {
-            xi_pack_image di{};
-            if (pk->get_image(rsp, "image", &di) && di.pixels && di.width > 0)
+            xi::ImageBlobView di{};
+            if (xi::read_u8_image(pack4_iface(), rsp, "image", di))
                 img = xi::Image(di.width, di.height, di.channels,
-                                static_cast<const uint8_t*>(di.pixels));  // copies
+                                di.payload.data());  // copies
             pk->release(rsp);
         }
         return img;
@@ -213,10 +216,12 @@ private:
         if (img.empty()) return false;
         // Emit the loaded image as a fresh-id trigger, PACK-plane (polaris2 THE
         // CUT): build a pack carrying the frame under key "frame" and emit it —
-        // the script reads it back via t.pack().get_image("frame").
+        // the script reads it back via t.pack().image_blob("frame").
         xi::PackOut out = new_pack();
         if (!out.valid()) return false;            // host has no pack plane
-        out.image("frame", img.width, img.height, img.channels, img.read());
+        auto desc = xi::u8_image_desc(img.width, img.height, img.channels);
+        out.blob("frame", desc.data(), int32_t(desc.size()), img.read(),
+                 int64_t(img.width) * img.height * img.channels);
         emit(std::move(out), XI_TRIGGER_NULL);
         return true;
     }
