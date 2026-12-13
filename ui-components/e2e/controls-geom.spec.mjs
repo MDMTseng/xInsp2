@@ -23,8 +23,9 @@ async function open(page,scene,dark=false) {
   await page.route("**/settings.html", r => r.fulfill({contentType:"text/html",
     body:settings.replace("</head>",`<link rel="stylesheet" href="${kit}vscode-theme.css">
     <script type="module" src="${kit}xi-components.esm.js"></script>
-    <style>body{color:${dark?"#e1e6ef":"#242e40"};background:${dark?"#1b2029":"#fafbfe"};
-    --vscode-input-background:${dark?"#292f3a":"white"};--vscode-input-border:${dark?"#536071":"#c6ceda"}}</style></head>`)}));
+    <style>:root{--vscode-input-background:${dark?"#292f3a":"white"};--vscode-input-border:${dark?"#536071":"#c6ceda"};
+    --vscode-input-foreground:${dark?"#e1e6ef":"#242e40"}}
+    body{color:${dark?"#e1e6ef":"#242e40"};background:${dark?"#1b2029":"#fafbfe"}}</style></head>`)}));
   const follows = ["followed","missing"].includes(scene);
   const roi = {...scenes[scene],target:"cam2",follow:follows?"part":null};
   const png = readFileSync(join(REPO,"toolbox/roi_measure/example/assets/testsets/parts",
@@ -47,7 +48,7 @@ async function open(page,scene,dark=false) {
     }});
   },{roi,pose,png,scene});
   await page.goto(server.url+"/settings.html");
-  await expect(page.locator("output")).toHaveText(scene === "missing" ? "not following: no pose" :
+  await expect(page.locator("output")).toHaveText(scene === "missing" ? "Not following: no pose" :
     follows ? "Following part" : "Fixed");
   await expect(page.locator('[data-handle="move"]')).toBeVisible();
   expect(await page.locator("xi-overlay-layer").evaluate(el => el.paintNow().drawn)).toBeGreaterThan(0);
@@ -93,7 +94,7 @@ test("pin the active frame until release and discard stale pose",async ({page}) 
   await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
   await expect(page.locator("output")).toHaveText("Following part");
   await page.mouse.up();
-  await expect(page.locator("output")).toHaveText("not following: no pose");
+  await expect(page.locator("output")).toHaveText("Not following: no pose");
   const saved = await page.evaluate(() => window.writes[0].roi);
   expect(saved.x).toBeGreaterThan(rect.x);
   expect(saved.y).toBeLessThan(rect.y);

@@ -69,5 +69,5 @@ It writes once on release. Numeric edits always use template coordinates.
 Any calibrated display in mm belongs to presentation via `meta.units`.
 
 When a received image lacks a usable matching pose, the editor shows
-**not following: no pose** and uses raw image coordinates. This fallback
+**Not following: no pose** and uses raw image coordinates. This fallback
 applies only to editing. A measurement that requires the pose still faults.

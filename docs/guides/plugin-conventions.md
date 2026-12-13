@@ -83,7 +83,7 @@ in radians. Save the project to retain changes across sessions.
 
 The measured result stays read-only. Check the
 [editing rules](../contracts/pose.md#editing-a-followed-roi) before
-editing a frame marked **not following: no pose**.
+editing a frame marked **Not following: no pose**.
 
 ## Declare trial support
 

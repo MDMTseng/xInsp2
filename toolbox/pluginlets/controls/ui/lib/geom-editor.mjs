@@ -13,8 +13,9 @@ export function geomEditor(node, {doc, client, instance, state, pushDef}) {
       :host{display:block;min-width:0;font:var(--xi-font,14px system-ui);color:var(--xi-fg,inherit)}
       header,footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
       strong{font-size:1.14em;margin-right:auto}
-      output{padding:4px 9px;border-radius:6px;background:color-mix(in srgb,currentColor 10%,transparent)}
-      output[data-warning]{color:#713c04;background:#ffe2a4}
+      output{padding:2px 9px;border-radius:10px;font-size:.86em;line-height:1.4;
+        border:1px solid var(--xi-border,#cbd5e1);background:color-mix(in srgb,currentColor 8%,transparent)}
+      output[data-warning]{color:#713c04;background:#ffe2a4;border-color:#e0a530}
       .stage{position:relative;background:#11151a;isolation:isolate;border-radius:6px;overflow:hidden}
       canvas{position:absolute;image-rendering:pixelated}
       button{position:absolute;width:12px;height:12px;transform:translate(-50%,-50%);padding:0;
@@ -24,14 +25,16 @@ export function geomEditor(node, {doc, client, instance, state, pushDef}) {
       button[data-handle=move]{border-radius:50%;cursor:move;background:white;width:10px;height:10px}
       button:focus-visible,button:active{outline:3px solid #ffbc48}
       .numbers{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(85px,1fr))}
+      .numbers.poly{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+      .vertex{display:grid;gap:6px;grid-template-columns:1fr 1fr}
       label{display:grid;gap:5px;font-size:.92em}
-      input{min-width:0;font:inherit;font-variant-numeric:tabular-nums;color:inherit;
-        background:var(--xi-bg,transparent);border:1px solid var(--xi-border,#8996a5);border-radius:4px;padding:8px}
+      input{min-width:0;font:inherit;font-variant-numeric:tabular-nums;color:var(--vscode-input-foreground,inherit);
+        background:var(--xi-bg,transparent);border:1px solid var(--xi-border,#8996a5);border-radius:4px;padding:7px 6px}
       small{opacity:.8} [role=alert]{color:var(--vscode-errorForeground,#ce5424)}
     </style>
     <header><strong></strong><span></span><output></output></header>
     <div class="stage" hidden><canvas></canvas><xi-overlay-layer></xi-overlay-layer></div>
-    <footer>Template pixels <small>Drag a handle or use the arrow keys</small></footer>
+    <footer><span class="space">Template pixels</span> <small>Drag a handle or use the arrow keys</small></footer>
     <div class="numbers"></div><p role="alert"></p>`;
   const find = selector => root.querySelector(selector);
   const stage = find(".stage"), canvas = find("canvas"), layer = find("xi-overlay-layer");
@@ -41,7 +44,11 @@ export function geomEditor(node, {doc, client, instance, state, pushDef}) {
   const follow = node.follow ?? g.follow, target = node.target ?? g.target ?? "frame";
   find("strong").textContent = node.label || node.bind;
   find("span").textContent = target + " · " + g.shape;
-  badge.textContent = follow ? "not following: no pose" : "Waiting for image";
+  const NO_POSE = "Not following: no pose";
+  const NO_POSE_TIP = "No usable pose for this image: the ROI is drawn and edited in raw image coordinates.";
+  badge.textContent = follow ? NO_POSE : "Waiting for image";
+  if (follow) badge.title = NO_POSE_TIP;
+  find(".space").textContent = follow ? "Template pixels" : "Image pixels";
   badge.toggleAttribute("data-warning",!!follow);
   const scale = () => stage.getBoundingClientRect().width / frame.projection.w;
   const position = e => {
@@ -72,6 +79,8 @@ export function geomEditor(node, {doc, client, instance, state, pushDef}) {
   }
 
   const poly = g.shape === "poly";
+  find(".numbers").classList.toggle("poly",poly);
+  let vertex;
   for (const k of poly ? g.pts.keys() : fields[g.shape]) {
     const label = doc.createElement("label"), input = doc.createElement("input");
     label.textContent = poly ? "xy"[k%2]+Math.floor(k/2) : k === "a" ? "a (rad)" : k;
@@ -85,7 +94,12 @@ export function geomEditor(node, {doc, client, instance, state, pushDef}) {
       input.value = String(poly ? g.pts[k] : g[k]);
     });
     label.append(input);
-    find(".numbers").append(label);
+    if (poly && k%2 === 0) {
+      vertex = doc.createElement("div");
+      vertex.className = "vertex";
+      find(".numbers").append(vertex);
+    }
+    (poly ? vertex : find(".numbers")).append(label);
     inputs.set(k,input);
   }
 
@@ -163,7 +177,8 @@ export function geomEditor(node, {doc, client, instance, state, pushDef}) {
     const pose = poseFor({follow,target},f.values,f.key);
     map = pose || identity;
     badge.toggleAttribute("data-warning",!!follow && !pose);
-    badge.textContent = !follow ? "Fixed" : pose ? "Following " + follow : "not following: no pose";
+    badge.textContent = !follow ? "Fixed" : pose ? "Following " + follow : NO_POSE;
+    badge.title = follow && !pose ? NO_POSE_TIP : "";
     render(g);
   }
   const resize = new ResizeObserver(() => { if (!gesture) render(g); });
