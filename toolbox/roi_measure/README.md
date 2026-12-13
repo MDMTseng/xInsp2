@@ -24,6 +24,15 @@ that map. Metadata records the input key, follow name and ROI JSON string.
 Affine ellipses use a 128-segment display outline and exact disk membership
 for measurement.
 
+## Edit an instance
+
+Open a configured instance in VS Code to edit its
+[geometry leaf](../pluginlets/controls/README.md). The editor draws a
+separate outline using the template map in the same preview. See
+[Edit the ROI on the image](../../docs/guides/plugin-conventions.md#edit-the-roi-on-the-image).
+Only successful measurements publish previews. A fault produces no new
+image, so use the numeric fields to repair an out-of-bounds ROI.
+
 ## Run the example
 
 Build the backend and toolbox in Release. From the repository root run

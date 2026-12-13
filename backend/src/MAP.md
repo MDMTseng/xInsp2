@@ -208,7 +208,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `package_probe` (toolbox/_packages/example_pkg/probe/plugin.json) | — | — | — |
 | `record_replay` (toolbox/record_replay/plugin.json) | — | — | — |
 | `record_save` (toolbox/record_save/plugin.json) | `has_ui` | — | — |
-| `roi_measure` (toolbox/roi_measure/plugin.json) | — | — | — |
+| `roi_measure` (toolbox/roi_measure/plugin.json) | `has_ui` | — | — |
 | `synced_stereo` (toolbox/synced_stereo/plugin.json) | — | — | — |
 | `ui_egress` (toolbox/ui_egress/plugin.json) | `lib`, `autoload`, `reentrant` | `clear`, `stats` | `xi.ui.egress` |
 

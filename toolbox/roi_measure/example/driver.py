@@ -24,6 +24,7 @@ def check_overlay(c, index):
     assert result["target"] == template["target"] == "img"
     assert result["prims"][0]["layer"] == "results"
     assert template["prims"][0]["layer"] == "settings"
+    assert template["space"]["id"] == "template" and template["space"]["parent"] == "img"
     a, b, tx, d, e, ty = template["space"]["to_parent"]
     assert abs(d - (0, 0.7071, -0.8660)[index]) < 0.02
     pts = template["prims"][0]["pts"]
@@ -42,6 +43,21 @@ def main():
         c = connect(port)
         assert c
         c.call("open_project", {"path": str(ROOT)})
+        for name in ("fixed", "tracked"):
+            config = c.call("get_instance_def", {"name": name})
+            if isinstance(config, str):
+                config = json.loads(config)
+            leaf, = config["$schema"]["children"]
+            roi = config["roi"]
+            assert leaf["widget"] == "geom" and leaf["bind"] == "roi"
+            assert leaf["shape"] == "rect" and leaf["target"] == "cam2"
+            assert leaf.get("follow") == roi.get("follow")
+            c.call("set_instance_def", {"name": name, "def": {"roi": dict(roi, x=41)}})
+            edited = c.call("get_instance_def", {"name": name})
+            if isinstance(edited, str):
+                edited = json.loads(edited)
+            assert edited["roi"] == dict(roi, x=41)
+            c.call("set_instance_def", {"name": name, "def": {"roi": roi}})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         c.exchange_instance("expose", {"command": "subscribe", "channels": ["ui/tracked"]})
         c.call("start", {"fps": -1})

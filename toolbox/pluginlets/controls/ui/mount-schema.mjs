@@ -18,6 +18,8 @@
 //
 // Widget vocabulary + $schema shape: ../contract.ts (the single source of truth).
 
+import { geomEditor } from "./lib/geom-editor.mjs";
+
 // $schema widget -> the custom element that renders it. Every widget now has a
 // dedicated element except `numpad`, which is xi-number plus the host-owned numpad
 // surface (lib/numpad.mjs) rather than an element of its own. `range` is handled
@@ -87,8 +89,10 @@ export async function mountSchema(host, opts) {
 
   const pushDef = async (key, value) => {
     state[key] = value;
-    try { await client.setInstanceDef(instance, { ...state }); } catch { /* WS log */ }
+    try { await client.setInstanceDef(instance, { ...state }); }
+    catch { return false; }
     host.dispatchEvent(new CustomEvent("xi-change", { detail: { key, value }, bubbles: true }));
+    return true;
   };
 
   const applyBox = (el, node) => {
@@ -155,7 +159,7 @@ export async function mountSchema(host, opts) {
     const w = node.widget;
     // Registered widgets win over built-ins (that override IS the feature: it
     // lets live-view claim `view`). Per-mount `widgets` beats the global registry.
-    const impl = widgets && w in widgets ? widgets[w] : CUSTOM.get(w);
+    const impl = widgets && w in widgets ? widgets[w] : CUSTOM.get(w) ?? (w === "geom" ? geomEditor : undefined);
     if (typeof impl === "function") {
       const made = impl(node, { doc, client, instance, state, pushDef });
       const r = made && made.el ? made : { el: made };

@@ -415,6 +415,45 @@ XI_TEST(concurrent_set_and_snapshot) {
     XI_EXPECT(reads.load() > 0);
 }
 
+XI_TEST(draft_and_commit_share_validation) {
+    Controls c; build(c);
+    c.geom("tool.roi", Json::parse(R"({"target":"cam2","follow":"part","shape":"rect","x":1,"y":2,"w":3,"h":4})"));
+    const auto before = c.get_def();
+    const std::string patch = R"({"fps":500,"mode":"invalid","tool":{"roi":{"target":"cam2","follow":"part","shape":"rect","x":5,"y":2,"w":3,"h":4}}})";
+    auto sn = c.draft(patch);
+    XI_EXPECT(sn && sn.i("fps") == 60 && sn.s("mode") == "fast");
+    XI_EXPECT(sn.geom("tool.roi")["x"].as_int() == 5);
+    XI_EXPECT_EQ(c.get_def(), before);
+    for (auto bad : {"{", "[]", R"({"tool":false})", R"({"fps":9,"tool":{"roi":null}})",
+                     R"({"tool":{"roi":{"target":"cam2","follow":"part","shape":"rect","x":1,"y":2,"w":0,"h":4}}})"}) {
+        XI_EXPECT(!c.draft(bad));
+        XI_EXPECT(!c.set_def(bad));
+        XI_EXPECT_EQ(c.get_def(), before);
+    }
+    XI_EXPECT(c.set_def(patch));
+    XI_EXPECT_EQ(c.snapshot().i("fps"), sn.i("fps"));
+    XI_EXPECT_EQ(Json::parse(c.get_def())["tool"]["roi"]["x"].as_int(), 5);
+}
+
+XI_TEST(geometry_leaf_contract) {
+    Controls c;
+    c.geom("a.rr", Json::parse(R"({"shape":"rrect","cx":1,"cy":2,"w":3,"h":4,"a":0})"))
+     .geom("a.disk", Json::parse(R"({"shape":"circle","cx":1,"cy":2,"r":4})"))
+     .geom("poly", Json::parse(R"({"shape":"poly","pts":[0,0,1,0,0,1]})"))
+     .geom("line", Json::parse(R"({"shape":"line","x0":1,"x1":3,"y0":4,"y1":4})"))
+     .geom("point", Json::parse(R"({"shape":"point","x":1,"y":2})"));
+    auto d = Json::parse(c.get_def());
+    auto leaf = d["$schema"]["children"][0];
+    XI_EXPECT(leaf["widget"].as_string() == "geom" && leaf["bind"].as_string() == "a.rr");
+    XI_EXPECT(d["a"]["rr"].valid() && d["a"]["disk"].valid());
+    XI_EXPECT(c.set_def(d.dump()));
+    XI_EXPECT(!c.set_def(R"({"a":{"disk":{"shape":"circle","cx":1,"cy":2,"r":-1}}})"));
+    XI_EXPECT(!c.set_def(R"({"poly":{"shape":"poly","pts":[0,0,1,1,2,2]}})"));
+    XI_EXPECT(!c.set_def(R"({"line":{"shape":"line","x0":1,"y0":2,"x1":1,"y1":2}})"));
+    XI_EXPECT(!c.set_def(R"({"point":{"shape":"point","x":"1","y":2}})"));
+    XI_EXPECT(!c.set_def(R"({"point":{"shape":"circle","cx":1,"cy":2,"r":4}})"));
+}
+
 int main() {
     auto results = xi::test::run_all();
     for (auto& r : results) if (!r.passed) return 1;

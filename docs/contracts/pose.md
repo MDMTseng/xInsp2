@@ -56,3 +56,18 @@ checks the target and returns new geometry, leaving the template intact.
 `[-0.5,w-0.5] × [-0.5,h-0.5]`. `contains` includes the boundary and
 tests ellipses in the inverse-mapped unit disk. See the
 [locator workflow](../guides/plugin-conventions.md#roi-that-follows-a-locator).
+
+## Editing a followed ROI
+
+The [controls editor](../../toolbox/pluginlets/controls/README.md) maps each
+template handle through `to_cur` for display. A live-view projection may
+carry this validated map as `space.to_parent` in the template group with
+the matching image key and pose name in overlay settings. The editor pins
+the image and map at pointer-down, converts the pointer back to original
+image pixels and applies `invert(to_cur)` before updating template geometry.
+It writes once on release. Numeric edits always use template coordinates.
+Any calibrated display in mm belongs to presentation via `meta.units`.
+
+When a received image lacks a usable matching pose, the editor shows
+**Not following: no pose** and uses raw image coordinates. This fallback
+applies only to editing. A measurement that requires the pose still faults.

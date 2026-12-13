@@ -9,16 +9,16 @@
 /** The three operations, all riding the host's EXISTING instance-control API —
  *  no new transport, no ABI change (doc 37):
  *   - describe : GET the schema      → get_def().$schema
- *   - read     : GET current values  → get_def()  (flat keys)
+ *   - read     : GET current values  → get_def()  (scalar keys or geometry paths)
  *   - write    : set a param         → set_def({key: value})   (persists)
  *   - invoke   : press a button      → exchange({command})     (transient)
  */
 
-/** What get_def() returns. Values are FLAT top-level keys; `$schema` is the tree.
+/** What get_def() returns. Scalar values are flat, geometry uses bind paths; `$schema` is the tree.
  *  `$rev` bumps only when the STRUCTURE changes, so the renderer caches the tree
  *  and patches values in place when `$rev` is unchanged (no churn / lost focus). */
 export interface ControlsDef {
-  [valueKey: string]: unknown; // flat current values (fps, gain, mode, …)
+  [valueKey: string]: unknown; // current values (fps, gain, mode, …)
   $v: number;                  // schema version (per-plet)
   $rev: number;                // structure revision
   $schema: Node;               // the UI tree (root container)
@@ -39,8 +39,18 @@ export interface Container {
   children: Node[];
 }
 
+export type Geometry = { target?: string; follow?: string | null } & (
+  | { shape: "rect"; x: number; y: number; w: number; h: number }
+  | { shape: "rrect"; cx: number; cy: number; w: number; h: number; a: number }
+  | { shape: "circle"; cx: number; cy: number; r: number }
+  | { shape: "poly"; pts: number[] }
+  | { shape: "line"; x0: number; y0: number; x1: number; y1: number }
+  | { shape: "point"; x: number; y: number }
+);
+
 export type Widget =
   // --- value-bearing (bound to a def key) ---
+  | "geom"      // geometry object at bind, in template pixels
   | "slider"    // numeric, min/max, drag
   | "numpad"    // numeric, min/max, TOUCH keypad entry (host-owned IME)
   | "stepper"   // numeric, min/max + `step` — +/- increment (touch-precise counts)
@@ -77,6 +87,10 @@ export type Widget =
 export interface Control {
   type: "control";
   widget: Widget;
+  bind?: string;               // geom: dot-separated object path
+  shape?: Geometry["shape"];
+  target?: string;             // image key, defaults to frame
+  follow?: string;             // named xi.pose/1, absent for fixed geometry
   key?: string;                // value/readout binding key (absent for button/title/label/divider/view)
   key2?: string;               // range only: the HIGH-bound def key (`key` is the low)
   command?: string;            // button only: the exchange command to fire

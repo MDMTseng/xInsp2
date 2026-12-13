@@ -1,6 +1,6 @@
 {
   "name": "controls",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "doc": "docs/new_gen/37-pluginlet-model.md",
   "summary": "The DEFAULT plugin UI (doc 37 tier-1): declare params once as a UI tree (tabs/sections of sliders/numpads/toggles/dropdowns/buttons/readouts) and get get_def/set_def/$schema/thread-safe access. Parasitic — a plain host member, no owner identity, no ABI surface.",
   "halves": {

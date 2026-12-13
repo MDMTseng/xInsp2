@@ -40,7 +40,8 @@
 // Widget vocabulary is this pluginlet's CONTRACT, not core ABI (doc 37): a new
 // widget type is a version bump here, the frozen ABI never moves.
 //
-#include <xi/xi_json.hpp>
+#include <xi/xi_pose.hpp>
+#include <stdexcept>
 
 #include <cmath>
 #include <cstdint>
@@ -57,7 +58,7 @@ namespace xi::pluginlet {
 class Controls {
     // Declared first so the public Snapshot (below) can name Value.
     // Static = a presentation-only leaf (title / label / divider): no value, no key.
-    enum class Kind { Float, Bool, Enum, Str, Button, Readout, Static };
+    enum class Kind { Float, Bool, Enum, Str, Geom, Button, Readout, Static };
     struct Value { Kind kind = Kind::Float; double num = 0; bool b = false; std::string s; };
     struct Node {
         bool container = false;
@@ -66,6 +67,7 @@ class Controls {
         int  columns = 0;                 // grid container: column count (0 = not a grid)
         std::vector<std::unique_ptr<Node>> children;
         std::string key, command, label, widget, channel;   // leaf
+        std::string shape, target, follow;
         std::string key2;                 // range: the HIGH-bound key (key = low)
         std::string sem;                  // semantic type hint (threshold/gain/roi/…)
         Kind kind = Kind::Float;
@@ -183,6 +185,22 @@ public:
         values_[key] = Value{Kind::Str, 0, false, std::move(def)};
         return *this;
     }
+    // The default declares the shape and image/pose binding for this leaf.
+    Controls& geom(std::string bind, const Json& def) {
+        const auto shape = def["shape"].as_string();
+        if (bind.empty() || bind.front() == '.' || bind.back() == '.' ||
+            bind.find("..") != bind.npos || bind.find('[') != bind.npos ||
+            !valid_geom_(def, shape))
+            throw std::invalid_argument("invalid geometry declaration: " + bind);
+        auto* n = add_leaf_(Kind::Geom, bind, "geom");
+        n->shape = shape;
+        n->target = def["target"].as_string("frame");
+        n->follow = def["follow"].as_string();
+        values_[bind] = Value{Kind::Geom, 0, false, def.dump()};
+        v_ = 2;
+        return *this;
+    }
+
     // A button fires a named command (via the host's exchange), NOT a bound value
     // (doc 37: commands are distinct from config). No value stored.
     Controls& button(std::string command, std::string label) {
@@ -275,32 +293,11 @@ public:
     // instance.json lacking a param must default cleanly, not fail). Buttons and
     // readouts are never written here.
     bool set_def(const std::string& j) {
-        Json p = Json::parse(j);
-        if (!p.valid()) return false;
+        const auto p = Json::parse(j);
         std::unique_lock<std::shared_mutex> lk(mu_);
-        for (const auto& [key, node] : leaf_by_key_) {
-            if (node->kind == Kind::Button || node->kind == Kind::Readout) continue;
-            Json v = p[key.c_str()];
-            if (!v.valid()) continue;
-            Value& val = values_[key];
-            switch (node->kind) {
-                case Kind::Float:
-                    val.num = clampd_(v.as_double(val.num), node->lo, node->hi);
-                    break;
-                case Kind::Bool:
-                    val.b = v.as_bool(val.b);
-                    break;
-                case Kind::Enum: {
-                    std::string s = v.as_string(val.s);
-                    if (in_options_(*node, s)) val.s = s;   // reject unknown option
-                    break;
-                }
-                case Kind::Str:
-                    val.s = v.as_string(val.s);
-                    break;
-                default: break;
-            }
-        }
+        Snapshot sn{values_};
+        if (!apply_(p, sn)) return false;
+        values_.swap(sn.v);
         return true;
     }
 
@@ -318,6 +315,9 @@ public:
     // ---- hot-path read ---------------------------------------------------
     struct Snapshot {
         std::unordered_map<std::string, Value> v;
+        bool valid = true;
+        explicit operator bool() const { return valid; }
+        Json geom(const char* bind) const { return Json::parse(s(bind)); }
         int i(const char* k) const {
             auto it = v.find(k); return it == v.end() ? 0 : (int)std::llround(it->second.num);
         }
@@ -338,7 +338,67 @@ public:
         Snapshot sn; sn.v = values_; return sn;
     }
 
+    // Merge a partial definition against a consistent copy, never publish it.
+    Snapshot draft(const std::string& j) const {
+        auto sn = snapshot();
+        if (!apply_(Json::parse(j), sn)) return Snapshot{{}, false};
+        return sn;
+    }
+
 private:
+    static bool valid_geom_(const Json& obj, const std::string& shape) {
+        if (!obj.is_object() || obj["shape"].as_string() != shape) return false;
+        Json g = obj;
+        if (!g["target"].valid()) g.set("target", "frame");
+        if (shape != "line" && shape != "point") return pose::parse_roi(g).has_value();
+        if (g["target"].as_string().empty() ||
+            (!g["follow"].is_null() && !pose::valid_name(g["follow"].as_string()))) return false;
+        auto number = [&](const char* k) { return g[k].is_number() && std::isfinite(g[k].as_double()); };
+        if (shape == "point") return number("x") && number("y");
+        return number("x0") && number("y0") && number("x1") && number("y1") &&
+            (g["x0"].as_double() != g["x1"].as_double() || g["y0"].as_double() != g["y1"].as_double());
+    }
+
+    bool apply_(const Json& p, Snapshot& sn) const {
+        if (!p.is_object()) return false;
+        for (const auto& [key, node] : leaf_by_key_) {
+            if (node->kind == Kind::Button || node->kind == Kind::Readout) continue;
+            if (node->kind == Kind::Geom) {
+                for (auto dot = key.find('.'); dot != key.npos; dot = key.find('.', dot+1)) {
+                    auto parent = p[key.substr(0, dot)];
+                    if (parent.valid() && !parent.is_object()) return false;
+                }
+            }
+            Json v = p[key];
+            if (!v.valid()) continue;
+            Value& val = sn.v.at(key);
+            switch (node->kind) {
+                case Kind::Geom:
+                    if (!valid_geom_(v, node->shape) ||
+                        v["target"].as_string("frame") != node->target ||
+                        v["follow"].as_string() != node->follow) return false;
+                    val.s = v.dump();
+                    break;
+                case Kind::Float:
+                    val.num = clampd_(v.as_double(val.num), node->lo, node->hi);
+                    break;
+                case Kind::Bool:
+                    val.b = v.as_bool(val.b);
+                    break;
+                case Kind::Enum: {
+                    std::string s = v.as_string(val.s);
+                    if (in_options_(*node, s)) val.s = s;   // reject unknown option
+                    break;
+                }
+                case Kind::Str:
+                    val.s = v.as_string(val.s);
+                    break;
+                default: break;
+            }
+        }
+        return true;
+    }
+
     static std::unique_ptr<Node> mk_container_(std::string type, std::string title) {
         auto n = std::make_unique<Node>();
         n->container = true; n->type = std::move(type); n->title = std::move(title);
@@ -382,6 +442,20 @@ private:
     }
     static void emit_value_(Json& o, const std::string& key, Kind kind, const Value& val) {
         switch (kind) {
+            case Kind::Geom: {
+                Json* parent = &o;
+                Json child;
+                size_t start = 0;
+                for (auto dot = key.find('.'); dot != key.npos; dot = key.find('.', start)) {
+                    auto part = key.substr(start, dot-start);
+                    if (!(*parent)[part].valid()) parent->set(part.c_str(), Json::object());
+                    child = (*parent)[part];
+                    parent = &child;
+                    start = dot + 1;
+                }
+                parent->set(key.c_str()+start, Json::parse(val.s));
+                break;
+            }
             case Kind::Float:                       o.set(key.c_str(), val.num); break;
             case Kind::Bool:                        o.set(key.c_str(), val.b);   break;
             case Kind::Enum: case Kind::Str:
@@ -405,7 +479,10 @@ private:
             o.set("children", arr);
         } else {
             o.set("widget", n.widget.c_str());
-            if (!n.key.empty())     o.set("key", n.key.c_str());
+            if (n.kind == Kind::Geom) {
+                o.set("bind", n.key).set("shape", n.shape).set("target", n.target);
+                if (!n.follow.empty()) o.set("follow", n.follow);
+            } else if (!n.key.empty())     o.set("key", n.key.c_str());
             if (!n.key2.empty())    o.set("key2", n.key2.c_str());         // range high key
             if (!n.command.empty()) o.set("command", n.command.c_str());
             if (!n.channel.empty()) o.set("channel", n.channel.c_str());   // view slot

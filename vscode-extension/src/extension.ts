@@ -2548,7 +2548,18 @@ export function activate(context: vscode.ExtensionContext) {
 
             // Wire panel messages before loading the page so the first subscription arrives.
             panel.webview.onDidReceiveMessage(async (msg: any) => {
-                if (msg.type === 'subscribe_live_view' && panel.visible) {
+                if (msg.type === 'get_instance_def' || msg.type === 'set_instance_def') {
+                    // Bind both operations to the instance that opened this panel.
+                    const args = msg.type === 'get_instance_def' ? { name: instanceName }
+                        : { name: instanceName, def: msg.def };
+                    try {
+                        const rsp = await sendCmd(msg.type, args);
+                        panel.webview.postMessage({ type: 'instance_def_reply', id: msg.id,
+                            ok: rsp.ok, data: rsp.data, instance: instanceName });
+                    } catch {
+                        panel.webview.postMessage({ type: 'instance_def_reply', id: msg.id, ok: false });
+                    }
+                } else if (msg.type === 'subscribe_live_view' && panel.visible) {
                     livePanels.set(channel, panel);
                     liveSubscription(channel, 'subscribe');
                 } else if (isExchange(msg)) {

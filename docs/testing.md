@@ -596,6 +596,12 @@ Precise wording so the baselines aren't over-read:
 - **Pose and ROI** — backend ctest `pose` covers pack I/O and affine geometry.
   `python tools/run_qa.py example_roi_measure` checks teach, rotation, drift
   without correction, blank-frame failure and both overlay layers.
+- **Controls geometry** uses backend ctest `controls` for draft isolation
+  and validation. The ROI example also checks the instance schema and edits.
+  In `ui-components`, run `npm test` for affine handle math and
+  `npx playwright test e2e/controls-geom.spec.mjs` for the settings page
+  with simulated webview messages. Set `XI_GEOM_SCREENS` to a directory
+  to capture the light and dark, wide and narrow PNGs.
 - **Overlay pluginlet (xi.overlay/1)** — ctest `overlay_plet_test` (builder entries,
   msgpack shape, limits + `meta.trunc`, demand gate, blob_analysis UI frame through
   real imgcodec + expose; prints unsubscribed vs subscribed cost). UI half:

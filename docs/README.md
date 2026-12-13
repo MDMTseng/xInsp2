@@ -41,6 +41,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`reference/data-types.md`](./reference/data-types.md) | What crosses the boundary: Pack + Image + typed I/O. |
 | [`reference/ws-protocol.md`](./reference/ws-protocol.md) | WebSocket commands / replies / events / binary frames. |
 | [`reference/hmi-cards.md`](./reference/hmi-cards.md) | HMI card kinds, expose bindings, project layout and counter origins. |
+| [Controls pluginlet](../toolbox/pluginlets/controls/README.md) | Geometry bindings, image editing and draft definitions. |
 | [`../toolbox/pluginlets/overlay/README.md`](../toolbox/pluginlets/overlay/README.md) | Overlay pluginlet: native `Overlay` builder, demand gate, `<xi-overlay-layer>` renderer for [`xi.overlay/1`](./contracts/overlay.md). |
 | [`reference/instances.md`](./reference/instances.md) | Instance load / persist / registry / teardown + `instance.json`. |
 

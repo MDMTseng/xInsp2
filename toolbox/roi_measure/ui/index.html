@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ROI settings</title>
+  <style>
+    body { font: var(--xi-font,14px system-ui); margin:0; padding:16px; }
+    main { max-width:960px; margin:auto; }
+    h1 { font-size:1.3em; padding-bottom:12px; border-bottom:1px solid var(--xi-border,#bbc4ce); }
+  </style>
+</head>
+<body>
+<main><h1>ROI settings</h1><div id="panel"></div></main>
+<script type="module">
+  const vscode = acquireVsCodeApi();
+  const {mountSchema} = await import(document.querySelector('script[src*="xi-components"]').src);
+  const calls = new Map(), listeners = new Set();
+  let sequence = 0, latest = 0;
+  function request(type, def) {
+    return new Promise((resolve,reject) => {
+      const id = ++sequence;
+      calls.set(id,{resolve,reject});
+      vscode.postMessage({type,id,def});
+    });
+  }
+  window.addEventListener("message", async ({data:m}) => {
+    if (m.type === "instance_def_reply") {
+      const call = calls.get(m.id);
+      if (!call) return;
+      calls.delete(m.id);
+      if (!m.ok) return call.reject(new Error("Definition request failed"));
+      document.querySelector("h1").textContent = m.instance + " · ROI settings";
+      call.resolve(m.data);
+    } else if (m.type === "live_frame") {
+      const ticket = ++latest;
+      const image = new Image();
+      image.src = "data:image/jpeg;base64," + m.jpeg;
+      await image.decode();
+      if (ticket === latest) for (const receive of listeners) receive({...m,image});
+    }
+  });
+  const client = {
+    async getInstanceDef() {
+      const def = await request("get_instance_def");
+      return typeof def === "string" ? JSON.parse(def) : def;
+    },
+    setInstanceDef: (_,def) => request("set_instance_def",def),
+    onLiveFrame(_,receive) {
+      listeners.add(receive);
+      vscode.postMessage({type:"subscribe_live_view"});
+      return () => listeners.delete(receive);
+    }
+  };
+  const panel = document.getElementById("panel");
+  try {
+    if (!await mountSchema(panel,{client}))
+      panel.textContent = "Configure an ROI in the instance definition to start editing.";
+  } catch {
+    panel.textContent = "Could not load the ROI definition.";
+  }
+</script>
+</body>
+</html>
