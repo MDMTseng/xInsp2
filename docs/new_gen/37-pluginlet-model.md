@@ -3,9 +3,10 @@
 Status: **DESIGN + first reference impl** on `feat/reactive-uiview` (branched off
 `polaris2_main`, 2026-07). The native gate/dedup core (`xi::Derived`,
 `xi_reactive.hpp`), the `live-view` pluginlet's native half, and expose's viewport
-relay are landed and tested. The overlay/report model (and everything in the
-"DESIGN ONLY" list at the end) is settled design with **no code** — read the final
-section before assuming any of it exists.
+relay are landed and tested. The overlay plet's V0 is landed (see the final
+section). The report model and the rest of the "DESIGN ONLY" list at the end are
+settled design with **no code** — read the final section before assuming any of it
+exists.
 
 Revision 2 (2026-07-20) folded in a review pass that overturned three positions
 from revision 1. Revision 3 (2026-07-21) adds the overlay plet, the controls plet
@@ -774,8 +775,14 @@ the sections above as describing shipped behaviour:
 - **the `report` / `plet/<fqname>/<var>` record keying** (filter keys, ref-to-sibling
   blobs, per-plet `$v`) — agreed shape, not implemented; nothing in the pack contract
   changed. Naming style (dotted vs slashed) is an OPEN question.
-- **the overlay plet** — vocabulary (point/line/…/text + verdict styling), the native
-  `Overlay` builder, and the generic webui renderer + custom draw hook: none written.
+- **the overlay plet — V0 LANDED (2026-12-13).** Contract
+  [`xi.overlay/1`](../contracts/overlay.md) with dotted `plet/xi.overlay/*` keys,
+  native `xi::pluginlet::Overlay` (`toolbox/pluginlets/overlay/overlay.hpp`, demand gate,
+  limits, ctest `overlay_plet_test`), the renderer + draw hooks + `<xi-overlay-layer>`
+  (`toolbox/pluginlets/overlay/ui/`), the HMI image card drawing it, and `blob_analysis`
+  as the first adopter (through live-view `Input::extras`). Not yet: egress whole-pack
+  forwarding, the editing layer, `mask`/`space` rendering. See its
+  [README](../../toolbox/pluginlets/overlay/README.md).
 - **the controls plet — LANDED (native + webui renderer + a live plugin).** Native
   `xi::pluginlet::Controls` (`toolbox/pluginlets/controls/controls.hpp` + `contract.ts` +
   manifest; `test_controls`, 14 tests). Webui `mountSchema`

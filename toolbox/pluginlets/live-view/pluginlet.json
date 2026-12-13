@@ -17,6 +17,7 @@
     }
   },
   "contract": "contract.ts",
+  "extras": "LiveView::Input::extras/n_extras: any further {key, tag, canonical value} entries written into the same XEX1-v3 frame as `img` (and folded into dedup). The host hands over another plet's entries here (e.g. the overlay plet's plet/xi.overlay/*) — the plets never see each other.",
   "channels": "ui/<instance>",
   "requires": {
     "capabilities": [

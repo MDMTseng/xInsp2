@@ -593,6 +593,12 @@ Precise wording so the baselines aren't over-read:
   `format_diag` round-trip without allocation, ns per probe); `expose_pack_test`
   (F) gate word + (G) show-channel retention/eviction; `cap_ui_egress_test` RUN
   TAGS.
+- **Overlay pluginlet (xi.overlay/1)** — ctest `overlay_plet_test` (builder entries,
+  msgpack shape, limits + `meta.trunc`, demand gate, blob_analysis UI frame through
+  real imgcodec + expose; prints unsubscribed vs subscribed cost). UI half:
+  `toolbox/pluginlets/overlay/ui/lib/overlay.test.mjs` +
+  `ui/widgets/xi-overlay-layer.test.mjs` (in ui-components `npm test`); browser render
+  + screenshots: `ui-components/e2e/overlay.spec.mjs` (`OVERLAY_SCREENS=<dir>`).
 - **Step library, unit level (Step Map P0)** — ctest `xi_step`
   (`backend/tests/test_xi_step.cpp`, built `/openmp`) for `xi_step.hpp` and its
   `xi.trace/1` encoder: the **shared fixtures** (every `compile: true` case in

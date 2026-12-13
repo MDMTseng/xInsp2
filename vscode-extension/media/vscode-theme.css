@@ -27,4 +27,15 @@
 
   --xi-badge-bg: var(--vscode-badge-background, #4d4d4d);
   --xi-badge-fg: var(--vscode-badge-foreground, #fff);
+
+  /* overlay plet (xi.overlay/1): colours drawn OVER images. Verdict tokens follow
+     the test-result colours; accents follow the chart palette. The renderer adds a
+     dark halo under every stroke, so these stay readable on light and dark images. */
+  --xi-ov-ok: var(--vscode-testing-iconPassed, #22c55e);
+  --xi-ov-ng: var(--vscode-testing-iconFailed, #ef4444);
+  --xi-ov-warn: var(--vscode-charts-orange, #f59e0b);
+  --xi-ov-accent: var(--vscode-charts-blue, #38bdf8);
+  --xi-ov-accent-2: var(--vscode-charts-purple, #e879f9);
+  --xi-ov-accent-3: var(--vscode-charts-yellow, #facc15);
+  --xi-ov-accent-4: var(--vscode-charts-green, #a3e635);
 }

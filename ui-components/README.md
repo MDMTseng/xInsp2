@@ -49,8 +49,13 @@ key-bound controls (`xi-slider` / `xi-number` / `xi-toggle` / `xi-radio` /
 [`../toolbox/pluginlets/controls/ui/`](../toolbox/pluginlets/controls/ui/), and the
 canvas viewer / teach editor (`xi-image-viewer` / `xi-image-editor`, the
 `viewport.mjs` pan/zoom math and `tools.mjs` teach tools) under
-[`../toolbox/pluginlets/live-view/ui/`](../toolbox/pluginlets/live-view/ui/). The
-`xi-pluginlet-ui` vite plugin compiles them into this bundle from each
+[`../toolbox/pluginlets/live-view/ui/`](../toolbox/pluginlets/live-view/ui/), and the
+result-geometry layer (`xi-overlay-layer`, `mountOverlayLayer`, the xi.overlay/1
+decoder/renderer/hit-test) under
+[`../toolbox/pluginlets/overlay/ui/`](../toolbox/pluginlets/overlay/README.md). The HMI
+image card (`xi-card-image`) mounts that layer whenever its frame carries overlay
+entries for the shown image; `demo/overlay.html` shows it on a real blob_analysis frame.
+The `xi-pluginlet-ui` vite plugin compiles them into this bundle from each
 `pluginlet.json`, and `index.js` re-exports them, so consumers still import
 everything from `@xinsp2/components`.
 

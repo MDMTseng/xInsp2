@@ -59,6 +59,7 @@ namespace xi::pluginlet {
 namespace live_view_keys {
     inline constexpr const char* kSubscribed = "subscribed";
     inline constexpr const char* kViewport   = "viewport";   // "x,y,w,h" (i32 CSV)
+    inline constexpr const char* kImage      = "img";        // the projected image entry
 }
 
 struct Viewport {
@@ -93,15 +94,28 @@ public:
         }
     }
 
+    // One more entry for the UI frame, written beside the image under the same
+    // seq (e.g. the overlay plet's plet/xi.overlay/* entries, handed over by the
+    // HOST — the plets never see each other). value = canonical msgpack bytes.
+    struct Extra {
+        std::string_view            key;
+        uint8_t                     tag = XI_PACK_TAG_MP;
+        const std::vector<uint8_t>* value = nullptr;
+    };
+
     // All fields are borrowed synchronously through refresh. A minted
-    // xi/image handle must back exactly img. Extra is one named MP value.
+    // xi/image handle must back exactly img. Extra is one named MP value;
+    // extras/n_extras are any number of further entries (folded into dedup).
     struct Input {
         Image img;
         xi_image_handle blob = XI_IMAGE_NULL;
         std::string_view key{};
         const mp::Bytes* extra = nullptr;
         std::string_view origin{};
+        const Extra* extras = nullptr;
+        size_t n_extras = 0;
     };
+    static constexpr const char* kImage = live_view_keys::kImage;
 
     bool publish(const Image& img) {
         return publish_lazy([&] { return Input{img}; });
@@ -126,6 +140,12 @@ public:
             h = fnv1a(input.extra->data(), input.extra->size(), h);
         }
         if (!input.origin.empty()) h = fnv1a(input.origin.data(), input.origin.size(), h);
+        for (size_t i = 0; i < input.n_extras; ++i) {
+            const Extra& e = input.extras[i];
+            if (!e.value) continue;
+            h = fnv1a(e.key.data(), e.key.size(), h);
+            h = fnv1a(e.value->data(), e.value->size(), h);
+        }
         pending_ = &input;
         struct Reset { const Input*& p; ~Reset() { p = nullptr; } } reset{pending_};
         return cell_.refresh(h).served();
@@ -200,7 +220,7 @@ private:
         if (rc == XI_CAP_OK && pk_->get_bin(reply, "jpeg", &data, &len) && len > 0) {
             std::vector<xex1::V3Entry> entries(1);
             auto& v = entries.front();
-            v.key = "img";
+            v.key = live_view_keys::kImage;
             v.tag = XI_PACK_TAG_BLOB;
             v.preview = true;
             v.pv_w = img.width; v.pv_h = img.height; v.pv_c = img.channels; v.pv_q = quality_;
@@ -231,6 +251,14 @@ private:
                 extra.key = pending_->key;
                 extra.tag = XI_PACK_TAG_MP;
                 extra.value = *pending_->extra;
+            }
+            for (size_t i = 0; i < pending_->n_extras; ++i) {
+                const Extra& x = pending_->extras[i];
+                if (!x.value) continue;
+                auto& e = entries.emplace_back();
+                e.key = x.key;
+                e.tag = x.tag;
+                e.value = *x.value;
             }
             out = xex1::encode_frame_v3(channel_, ++seq_, entries);
         }

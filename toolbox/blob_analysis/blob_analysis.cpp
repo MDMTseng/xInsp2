@@ -10,11 +10,14 @@
 
 #include "blob_analysis_keys.gen.h"
 #include "../pluginlets/live-view/live_view.hpp"
+#include "../pluginlets/overlay/overlay.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 struct BlobInfo {
@@ -196,12 +199,21 @@ public:
         out.mp(keys::kBlobs, mw.bytes().data(), mw.bytes().size());
 
         // Drop a contended preview instead of blocking concurrent inspections.
+        // The UI frame (mask image + blobs + xi.overlay/1 geometry) is built only
+        // inside live-view's lazy source, i.e. only while a viewer is subscribed:
+        // the overlay costs nothing when nobody watches. Product output above is
+        // unchanged; the overlay never reaches it.
         if (std::unique_lock lock(view_mu_, std::try_to_lock); lock) {
             try {
+                std::optional<xi::pluginlet::Overlay> ov;
+                std::vector<xi::pluginlet::LiveView::Extra> extras;
                 view_.publish_lazy([&] {
+                    auto& o = ov.emplace();
+                    build_overlay_(o, blobs, w, h, thresh, min_area, max_area, inv);
+                    extras = o.live_view_extras<xi::pluginlet::LiveView::Extra>();
                     return xi::pluginlet::LiveView::Input{
                         xi::Image::view(w, h, 1, bin), bh, keys::kBlobs, &mw.bytes(),
-                        in.str("$origin").value_or("")};
+                        in.str("$origin").value_or(""), extras.data(), extras.size()};
                 });
             } catch (...) {}  // best-effort UI must never fault the product
         }
@@ -254,6 +266,31 @@ public:
     }
 
 private:
+    // xi.overlay/1 for the live-view frame: one object per blob (id = its index
+    // in the product `blobs` array) with a bounding box and a centroid marker,
+    // drawn on live-view's image entry in full-resolution pixel coordinates.
+    void build_overlay_(xi::pluginlet::Overlay& o, const std::vector<BlobInfo>& blobs,
+                        int w, int h, int thresh, int min_area, int max_area, bool inv) const {
+        using xi::pluginlet::St;
+        o.src("blob_analysis", name())
+         .setting(keys::kThreshold, thresh).setting(keys::kMinArea, min_area)
+         .setting(keys::kMaxArea, max_area).setting(keys::kInvert, inv)
+         .unit(keys::kArea, "px2")
+         .layer("blobs", "Blobs")
+         .role("bbox", "Bounds").role("centroid", "Centroid")
+         .target(xi::pluginlet::LiveView::kImage, w, h);
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            const BlobInfo& b = blobs[i];
+            const std::string id = std::to_string(i);
+            // Pixel-centre convention: the box spans pixel edges min-0.5 .. max+0.5.
+            o.rect(id, "bbox", "blobs", b.min_x - 0.5, b.min_y - 0.5,
+                   b.max_x - b.min_x + 1, b.max_y - b.min_y + 1)
+             .st(St::ok).v(keys::kArea, b.area).v(keys::kCx, b.cx).v(keys::kCy, b.cy)
+             .label("#" + id + " A=" + std::to_string(b.area));
+            o.point(id, "centroid", "blobs", b.cx, b.cy, xi::pluginlet::mk::cross);   // informational
+        }
+    }
+
     // Serialize config to JSON — caller holds mu_.
     std::string get_def_locked_() const {
         return xi::Json::object()
