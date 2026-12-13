@@ -246,6 +246,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `ws_openmp.test.mjs` | `"openmp_max_threads": 4` script: `compile_and_load` must reply (regression for the OpenMP warmup deadlocking `LoadLibraryExA` under the loader lock), then `_OPENMP` / cap / `xi::parallel_for` reduction reported via `xi::status` |
 | `ws_crash.test.mjs` | null deref / div0 / array overrun → backend survives |
 | `ws_plugins.test.mjs` | plugin scan + create_instance |
+| `ws_packages.test.mjs` | Package ABI refusal, source and prebuilt loading (requires Release `golden_plugin`), contract logs, duplicate precedence and project switching |
 | `ws_plugin_dirs.test.mjs` / `ws_plugin_dirs_compile.test.mjs` | `project.json` `plugin_dirs` + `plugins` coordinates, per-plugin `compile` flag |
 | `ws_rebuild_plugins.test.mjs` | `build: cmake` plugins + `cmd:rebuild_plugins` |
 | `ws_plugin_log_channel.test.mjs` | plugin WARN/ERROR logs forwarded to the WS `log` channel + recent-errors ring |

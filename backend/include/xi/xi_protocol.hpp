@@ -76,6 +76,7 @@ struct Rsp {
     bool        ok;
     std::string data_json;  // empty if no data
     std::string error;      // empty if ok
+    std::string packages_json; // list_plugins only, preserving its data array
 
     std::string to_json() const {
         std::string out = "{\"type\":\"rsp\",\"id\":";
@@ -94,6 +95,7 @@ struct Rsp {
             // pattern to watch — must escape `bar`.
             out += data_json;
         }
+        if (!packages_json.empty()) out += ",\"packages\":" + packages_json;
         if (!ok && !error.empty()) {
             out += ",\"error\":";
             json_escape_into(out, error);

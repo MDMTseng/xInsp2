@@ -39,6 +39,7 @@
 #include <cassert>            // door_matches_fields freeze-guard (default_host_api)
 #include <algorithm>
 #include <charconv>
+#include "xi_packages.hpp"
 #include "xi_pm_parse.hpp"     // parse_manifest / extract_string / detail_find_key
 #include "xi_plugin_export.hpp" // export_project_plugin_impl (deploy packaging, extracted leaf)
 #include "xi_cmake_build.hpp"  // xi::cmake_build:: host-side cmake invocation (extracted leaf)
@@ -125,6 +126,10 @@ public:
     // DESTRUCTIVE: the "moved" branch FreeLibrary's a plugin DLL a live adapter
     // may still hold (RT5/J2).
     int  scan_plugins(const QuiesceToken& quiesced, const std::string& plugins_dir);
+    packages::Report package_report() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return package_report_;
+    }
     void set_certify_exe(const std::string& exe);
     std::vector<OpenWarning> certify_warnings();
     bool unquarantine_plugin(const std::string& name_or_folder);
@@ -528,6 +533,10 @@ private:
     }
 
     std::mutex mu_;
+    std::map<std::filesystem::path, std::vector<packages::Package>> global_packages_;
+    std::vector<packages::Package> project_packages_;
+    packages::Report package_report_;
+    void resolve_packages_locked_(const std::filesystem::path& refreshed = {});
     std::unordered_map<std::string, PluginInfo> plugins_;
     // V3: machine-autoloaded lib providers, keyed by PLUGIN name (one machine
     // instance per autoload plugin). Distinct from project_.instances — these are

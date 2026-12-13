@@ -800,6 +800,11 @@ authoring guide (`docs/guides/write-a-plugin.md`) and
 `args: {}` → triggers an `instances` message.
 
 ### `list_plugins`
+The reply also carries a top-level `packages` array alongside `data`. Each
+entry has `name`, `version` (empty when unspecified), `path`, `ok` and
+`errors` (array of strings), for declared packages only. Rejected packages remain visible here.
+[Package discovery](packages.md) emits `error`, `warn` and `info` log messages.
+
 `args: {}` → `data:` JSON array, one entry per registered plugin:
 
 ```json

@@ -155,9 +155,11 @@ One of:
 - VS Code setting `xinsp2.extraPluginDirs = ["C:\\dev\\my_plugins"]`
 - CLI flag `xinsp-backend.exe --plugins-dir=C:\dev\my_plugins`
 - **`project.json` `plugin_dirs` + `plugins`** — see below (the portable, in-project way)
+- Bundle it in a **package** under `<project>/packages/<pkg>/` (or directly under a
+  global plugins dir) — see [Create a package](create-a-package.md)
 
 The backend's plugin scanner picks up any subfolder with a
-`plugin.json`.
+`plugin.json`, and any subfolder with a `package.json` (its listed plugin dirs).
 
 #### How plugins are declared (`plugin_dirs` + `plugins`)
 

@@ -89,6 +89,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_pack_abi.hpp` | the HOST side of the xi.pack@1 data-plane door (polaris2 wave-2, docs/new_gen/07-uniform-keyed-buffer-plane.md + 08 Wave 2). |
 | `xi_pack_contract.hpp` | the pack-plane error-path + provenance contract (polaris2 U1, docs/new_gen/15-pack-fault-semantics.md). |
 | `xi_pack_report.hpp` | the report-envelope convention helper (doc 27). |
+| `xi_packages.hpp` | Package discovery, ABI ranges and contract diagnostics at load time. |
 | `xi_parallel.hpp` | the blessed parallel-pixel-loop wrapper for inspection routines. |
 | `xi_param.hpp` | tunable values for xInsp2 inspection routines. |
 | `xi_plugin_export.hpp` | package a project plugin as a standalone deployable. |
@@ -201,6 +202,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `lut_client` (toolbox/lut_owner/example/plugins/lut_client/plugin.json) | — | — | — |
 | `lut_owner` (toolbox/lut_owner/plugin.json) | `lib`, `reentrant` | `recycle_all`, `stats` | `demo.lut.build`, `demo.lut.dump`, `demo.lut.query` |
 | `mock_camera` (toolbox/mock_camera/plugin.json) | `has_ui` | — | — |
+| `package_probe` (toolbox/_packages/example_pkg/probe/plugin.json) | — | — | — |
 | `record_replay` (toolbox/record_replay/plugin.json) | — | — | — |
 | `record_save` (toolbox/record_save/plugin.json) | `has_ui` | — | — |
 | `synced_stereo` (toolbox/synced_stereo/plugin.json) | — | — | — |

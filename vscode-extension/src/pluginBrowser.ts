@@ -38,6 +38,7 @@ export interface PBRoot {
     tree: PBTreeNode[];
 }
 export interface PBModel {
+    packages?: { name: string; version: string; path: string; ok: boolean; errors: string[] }[];
     projectName: string;
     added: PBPlugin[];
     addedPaths: string[];  // paths already declared (to mark tree nodes as added)
@@ -187,6 +188,12 @@ function draw() {
   const app = document.getElementById('app');
   app.innerHTML = '';
   app.append(el('div', { class: 'muted' }, 'Project: ' + M.projectName));
+  if (M.packages?.length) {
+    app.append(el('h2', null, 'Packages'));
+    for (const pkg of M.packages)
+      app.append(el('div', { title: pkg.path }, pkg.name + ' ' + pkg.version +
+        (pkg.ok ? '' : '  [error] ' + pkg.errors.join('; '))));
+  }
   app.append(renderAdded());
   app.append(renderRoots());
 }

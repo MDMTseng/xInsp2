@@ -67,6 +67,7 @@ function pbScanTree(dir: string, relBase: string, depth: number): PBTreeNode[] {
 // model so the browser can show runtime status the old tree used to. Supplied by
 // the extension (the pure model build degrades gracefully when it's absent).
 interface PBLive {
+    packages: PBModel['packages'];
     byName: Map<string, PluginInfo>;
     uses: (name: string) => number;
     isRemovable: (folder: string) => boolean;
@@ -96,7 +97,7 @@ function pbBuildModel(projectFolder: string, live?: PBLive): PBModel {
         return { raw: usedFallback ? raw + '  (default)' : raw, resolved, exists, removable,
                  tree: exists ? pbScanTree(resolved, '', 4) : [] };
     });
-    return { projectName: pj.name || path.basename(projectFolder), added, addedPaths: added.map((p) => p.path), roots };
+    return { packages: live?.packages, projectName: pj.name || path.basename(projectFolder), added, addedPaths: added.map((p) => p.path), roots };
 }
 
 let backend: ChildProcess | null = null;
@@ -760,7 +761,9 @@ export function activate(context: vscode.ExtensionContext) {
     // panel is created lazily by the xinsp2.pluginBrowser command; these are
     // shared so list_plugins refreshes can push fresh loaded/uses while it's open.
     let pluginBrowserPanel: vscode.WebviewPanel | undefined;
+    let packages: PBModel['packages'] = [];
     const pbLive = (): PBLive => ({
+        packages,
         byName: new Map(pluginRegistry.listPlugins().map(p => [p.name, p])),
         uses: (n) => pluginRegistry.uses(n),
         isRemovable: (f) => pluginRegistry.isRemovable(f),
@@ -974,6 +977,7 @@ export function activate(context: vscode.ExtensionContext) {
         // Pull the plugin list as soon as we're up (feeds the Plugin Browser).
         sendCmd('list_plugins').then((r: any) => {
             if (r?.ok && Array.isArray(r.data)) {
+                packages = r.packages ?? [];
                 pluginRegistry.update(r.data as PluginInfo[]);
                 setCtx('hasPlugins', r.data.length > 0);
                 refreshPluginBrowser();
@@ -1234,6 +1238,7 @@ export function activate(context: vscode.ExtensionContext) {
             // Fire-and-forget refetch in case a plugin got loaded.
             sendCmd('list_plugins').then((r: any) => {
                 if (r?.ok && Array.isArray(r.data)) {
+                    packages = r.packages ?? [];
                     pluginRegistry.update(r.data as PluginInfo[], uses);
                     cachePluginManifests(r.data);   // for the use("…") hover I/O contract
                     setCtx('hasPlugins', r.data.length > 0);
@@ -2322,6 +2327,7 @@ export function activate(context: vscode.ExtensionContext) {
     async function refreshPlugins() {
         const r = await sendCmd('list_plugins');
         if (r?.ok && Array.isArray(r.data)) {
+            packages = r.packages ?? [];
             pluginRegistry.update(r.data as PluginInfo[]);
             setCtx('hasPlugins', r.data.length > 0);
             lastPluginCount = r.data.length;
