@@ -1,12 +1,55 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withBackend } from './helpers/client.mjs';
 
+const example = fileURLToPath(new URL('../../toolbox/_packages/example_pkg', import.meta.url));
+
+function commands(c, logs = []) {
+    let id = 0;
+    return async function command(name, args = {}) {
+        c.send({ type: 'cmd', name, id: ++id, args });
+        for (;;) {
+            const m = await c.nextText(90000);
+            if (m.type === 'log') logs.push(m);
+            if (m.type === 'rsp' && m.id === id) {
+                assert.ok(m.ok, m.error);
+                return m;
+            }
+        }
+    };
+}
+
+test('parallel project plugin builds leave no compiler PDB in a shared cwd', async () => {
+    const cwd = mkdtempSync(fileURLToPath(new URL('../../backend/build/shared cwd-', import.meta.url)));
+    async function compile(client, name) {
+        const path = join(cwd, name);
+        cpSync(example, join(path, 'packages', 'example'), { recursive: true });
+        writeFileSync(join(path, 'project.json'), JSON.stringify({ name, plugin_dirs: ['./packages'] }));
+        const command = commands(client);
+        await command('open_project', { path });
+        const { data } = await command('list_plugins');
+        assert.ok(data.some(p => p.name === 'package_probe' && p.origin === 'project' && p.loaded));
+        if (process.platform === 'win32') {
+            const files = readdirSync(join(path, 'packages', 'example', 'probe', 'build'));
+            const dll = files.find(f => /^plugin_v\d+\.dll$/i.test(f));
+            assert.ok(dll, files.join(', '));
+            assert.deepEqual(files.filter(f => /\.pdb$/i.test(f)), [dll.replace(/\.dll$/i, '.pdb')]);
+        }
+    }
+    try {
+        await withBackend(a => withBackend(async b => {
+            await Promise.all([compile(a, 'first'), compile(b, 'second')]);
+            assert.deepEqual(readdirSync(cwd).filter(f => /\.pdb$/i.test(f)), []);
+        }, { cwd }), { cwd });
+    } finally {
+        rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+    }
+});
+
 test('project packages compile, report ABI refusal and shadow global plugins until project switch', async () => {
-    const example = fileURLToPath(new URL('../../toolbox/_packages/example_pkg', import.meta.url));
     const base = mkdtempSync(fileURLToPath(new URL('../../backend/build/pkg-test-', import.meta.url)));
     const project = join(base, 'project');
     const other = join(base, 'other');
@@ -45,22 +88,9 @@ test('project packages compile, report ABI refusal and shadow global plugins unt
             name: 'fallback', version: '1.0.0', abi: '12', plugins: ['tool']
         });
         manifest(join(global, 'aaa', 'tool'), 'plugin.json', { name: 'package_probe', build: 'cmake' });
-        const cwd = join(base, 'cwd');
-        mkdirSync(cwd);
         await withBackend(async c => {
-            let id = 0;
             const logs = [];
-            async function command(name, args = {}) {
-                c.send({ type: 'cmd', name, id: ++id, args });
-                for (;;) {
-                    const m = await c.nextText(90000);
-                    if (m.type === 'log') logs.push(m);
-                    if (m.type === 'rsp' && m.id === id) {
-                        assert.ok(m.ok, m.error);
-                        return m;
-                    }
-                }
-            }
+            const command = commands(c, logs);
             await command('rescan_plugins', { dir: global });
             const initial = await command('list_plugins');
             assert.ok(initial.packages.find(p => p.name === 'fallback').ok);
@@ -85,7 +115,7 @@ test('project packages compile, report ABI refusal and shadow global plugins unt
             assert.equal(restored.data.find(p => p.name === 'package_probe')?.origin, 'global');
             assert.ok(restored.packages.find(p => p.name === 'fallback').ok);
             assert.ok(!restored.packages.some(p => p.name === 'future'));
-        }, { cwd });
+        });
     } finally {
         rmSync(base, { recursive: true, force: true, maxRetries: 5 });
     }

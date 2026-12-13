@@ -72,3 +72,18 @@ plugins are already in `data`). The Plugin Browser shows one line per package.
 All of this runs on scan, project open and close; nothing is checked per run. A successful compatibility check does not guarantee a built
 or loaded DLL. Check the plugin's `loaded` flag and ordinary build diagnostics.
 See [Create a package](../guides/create-a-package.md) for a working example.
+
+## MSVC debug files
+
+The backend compiles source plugins with `/Od /Zi /RTC1` during development
+and `/O2 /Zi` for export. It directs compiler symbols to
+`<stem>_v<N>.<pid>.compile.pdb` in the build directory with `/Fd` and
+removes this intermediate file after a successful link. Separate
+backends can compile from the same working directory without competing for
+`vc140.pdb`. CMake plugins use their own CMake build tree.
+
+Scripts use `/Z7` to embed symbols in objects. Both PCH creation and reuse
+pass the same `/Fd` path (`script.compile.pdb` in the script output directory)
+so changing DLL versions preserves the PCH cache. For both scripts and
+source plugins, the linker writes `<stem>_v<N>.pdb` beside the matching DLL
+with `/DEBUG /PDB`. Use that file for debugging and crash reports.
