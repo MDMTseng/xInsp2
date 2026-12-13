@@ -226,12 +226,18 @@ SEH). Drivers waiting for run completion should listen for
 `run_finished` OR `run_error` — exactly one fires per run.
 
 `run_result` carries the run's **one verdict** (script-set via `xi::result`, or
-`0` = NA if unset): `{code, msg, run_id, ms[, source, group]}`. Code convention:
+`0` = NA if unset): `{code, msg, run_id, ms[, source, group, $origin]}`. Code convention:
 `>0` ok-class, `0` NA, `-1…` ng-class, `<= -990000` framework system-fail enum.
 It fires once per run (before `run_finished`) **and** once per
 **dropped** trigger (queue overflow → `code: -999001` `XI_SYS_DROPPED`, with no
-`run_id`/`ms`) — so a consumer sees one Result per trigger with no gaps. See
+`ms` and sometimes no `run_id`) — so a consumer sees one Result per trigger with no gaps. See
 [`roadmap/run-result.md`](../roadmap/run-result.md).
+
+`data.$origin` copies the trigger pack's [origin](../contracts/origin.md)
+(`live`, `replay`, `inject` or `trial`), including on crashes and queue drops.
+An explicit `live` stays explicit. An unmarked pack or a run without a
+trigger omits the field, which consumers interpret as live. Unknown strings
+pass through and a non-string marker becomes `"unknown"`.
 
 `compile_started` / `compile_finished` bracket the `cmd:compile_and_load`
 operation. `compile_started` fires immediately before cl.exe is invoked
@@ -577,8 +583,9 @@ script reads it via `t.pack()` (`f.get_image("frame")`, `f.get_i64(...)`, …),
 exactly as if a source had emitted it as a pack, but with no source plugin and no
 continuous mode (headless single-shot). The host stamps `$origin:"inject"`
 on the pack, overriding any `meta.$origin`, even without a loaded plugin.
-This marker belongs to the trigger pack. `run_result` does not guarantee it.
-A plain `cmd:run` (neither arg) leaves `current_trigger()` inactive.
+The resulting `run_result` includes `"$origin":"inject"` in `data`.
+A plain `cmd:run` (neither arg) leaves `current_trigger()` inactive and
+omits `$origin` from `run_result`.
 
 `cmd:run` is the **deterministic single-shot** path (UI "Run", step-through). It
 is rejected while continuous mode is active (`"cannot run while continuous mode

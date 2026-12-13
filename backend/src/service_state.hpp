@@ -38,6 +38,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -375,13 +376,15 @@ void install_health_notifier_(const std::string& health_file);
 
 // ---- per-run result --------------------------------------------------------
 void result_cb(int code, const char* msg);
+std::optional<std::string> trigger_origin(const xi::TriggerEvent& ev);
 void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                      int64_t run_id, int64_t ms,
                      const std::string& source, const std::string& group,
                      const std::string& trigger_id = std::string(),
                      const char* cls = nullptr,
                      const char* reason_code = nullptr,
-                     int64_t script_generation = 0);
+                     int64_t script_generation = 0,
+                     const std::optional<std::string>& origin = std::nullopt);
 
 // Release every host resource a finished trigger event owns (image + doc refs).
 void release_trigger_event_(xi::TriggerEvent& ev);

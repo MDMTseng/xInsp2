@@ -26,6 +26,7 @@ unknown explicit markers conservatively. Also check [faults](fault.md).
 | `cmd:run` with an injected pack, `json_source` | Stamp `inject`, overriding user input |
 | `folder_source` | Stamp `inject` on every frame and fault pack, with `$file` and `$label` from the [testset](testset.md) |
 | `record_replay` | Replace any stored marker with `replay`, including on corrupt-file faults |
+| WS [`run_result`](../reference/ws-protocol.md) | Copy the trigger's marker into `data.$origin` once per run, including failed and dropped results. Omit it for unmarked packs and triggerless runs |
 | `record_save` | Skip non-live before file creation or counting. Set `record_non_live: true` to save tagged XEX1 files |
 | `expose` | Display all origins and preserve the field for viewers |
 | `data_output` | No pack door or writer. Every save request returns `not_implemented` |
@@ -43,6 +44,6 @@ Normal `process()` results have no automatic metadata inheritance. The host
 copies the marker when short-circuiting a fault. The helper preserves unknown
 strings and maps wrong types to the non-live sentinel `unknown`.
 
-The [HMI](../reference/hmi-cards.md) excludes tagged results and matching
-tagged frames. `run_result` itself has no guaranteed origin. Future PLC
-sinks must suppress non-live actions. No production PLC sink ships here.
+The [HMI](../reference/hmi-cards.md) excludes non-live results from yield
+and throughput, even when no matching frame is visible. Future PLC sinks
+must suppress non-live actions. No production PLC sink ships here.
