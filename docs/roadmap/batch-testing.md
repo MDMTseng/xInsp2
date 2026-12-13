@@ -36,10 +36,12 @@ A Batch tab in the VS Code workbench over the same JSON:
   re-run (the `--compare` data).
 - Histogram per measurement with the LSL / USL markers.
 
+Decided (2026-12-13): the tab spawns `xi_batch.py` and reads its JSON report.
+The CLI's JSON is the contract between the two, so the statistics have one
+implementation. A field the tab needs is added to the CLI output first.
+
 Open questions for phase 2:
 
-- Should the tab drive `cmd:run` itself (in TypeScript) or spawn `xi_batch.py`
-  and read its JSON? Reusing the CLI keeps one implementation of the statistics.
 - Pausing continuous mode for a batch and resuming it afterwards. Today the
   user must stop the line.
 - Whether a result should carry the script generation and the instance defs, so
