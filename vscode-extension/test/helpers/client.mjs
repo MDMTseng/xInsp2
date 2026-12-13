@@ -98,9 +98,7 @@ export class Client {
 }
 
 // Spawn backend, connect, run fn, clean up. Handles all lifecycle.
-// `cwd`: run the backend in its own folder. Project-plugin cl.exe writes
-// vc140.pdb into the backend's cwd, so two suites compiling in parallel from
-// the same cwd collide (C1041) unless one moves.
+// Supply cwd when a test needs to inspect the backend's working directory.
 export async function withBackend(fn, { port, cwd } = {}) {
     port = port || randomPort();
     const child = spawn(backendExe, [`--port=${port}`], {

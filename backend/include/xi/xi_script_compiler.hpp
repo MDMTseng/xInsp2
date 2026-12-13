@@ -1037,6 +1037,16 @@ inline CompileResult compile(const CompileRequest& req) {
     // the plugin path force-includes a different support header.
     std::string pch_obj;
 #ifdef _WIN32
+    // /Fd controls compiler state, separate from the linker's /PDB below.
+    // /Z7 scripts embed symbols. Keep /Fd stable across /Yc and /Yu (front
+    // keys the PCH cache). /Zi plugins need a private PDB even when two
+    // backends start their version counters at zero in the same folder.
+    // TODO(linux): keep debug info in objects in the POSIX driver.
+    const auto compiler_pdb = req.mode == CompileMode::Script
+        ? std::filesystem::path(req.output_dir) / "script.compile.pdb"
+        : std::filesystem::path(req.output_dir) /
+          (versioned_stem + "." + std::to_string(GetCurrentProcessId()) + ".compile.pdb");
+    front += " /Fd" + q(compiler_pdb.string());
     if (req.mode == CompileMode::Script) {
         auto p = detail::ensure_pch(req.output_dir, front, "opencv2/opencv.hpp", cl_env, vcvars);
         if (!p.pch.empty()) {
@@ -1157,6 +1167,14 @@ inline CompileResult compile(const CompileRequest& req) {
     if (rc == 0 && std::filesystem::exists(out_dll)) {
         r.ok = true;
         r.dll_path = out_dll.string();
+
+#ifdef _WIN32
+        // The full linker PDB now owns the symbols. Version pruning alone
+        // would keep a new PID's compiler PDB on every restart at v0.
+        // TODO(linux): no separate compiler PDB in the POSIX driver.
+        if (req.mode != CompileMode::Script)
+            std::filesystem::remove(compiler_pdb, ec);
+#endif
 
         // Audit P0-E2 (Q2 decision: delete-on-success): on a clean
         // compile, prune older `<stem>_v<N>.{dll,lib,obj,log,exp,pdb}`
