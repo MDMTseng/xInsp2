@@ -872,6 +872,13 @@ public:
     static void publish_pack4_iface(const void* iface) {
         pack4_iface_slot().store(iface, std::memory_order_release);
     }
+    static std::atomic<const void*>& pack5_iface_slot() {
+        static std::atomic<const void*> slot{nullptr};
+        return slot;
+    }
+    static void publish_pack5_iface(const void* iface) {
+        pack5_iface_slot().store(iface, std::memory_order_release);
+    }
 
     // Pack-plane hardening: the PackRegistry OWNER-SWEEP bridge — the pack
     // analogue of release_all_for's leak sweep. Published by install_pack_abi
@@ -1099,6 +1106,8 @@ public:
         // wire is package C.
         if (std::strcmp(id, "xi.pack") == 0 && version == 4)
             return pack4_iface_slot().load(std::memory_order_acquire);
+        if (version == 5 && std::strcmp(id, "xi.pack") == 0)
+            return pack5_iface_slot().load(std::memory_order_acquire);
         // Capability plane (docs/new_gen/14 pilot), published via
         // install_cap_plane (slot-bridged from xi_cap_abi.hpp; null on a host
         // with no capability plane). ZERO xi_host_api slots — both directions

@@ -37,8 +37,8 @@
 //     `stop`, fps -> 0, or the end of the list (loop off).
 //
 // Decode is the xi.image.decode capability (imgcodec); this plugin adds no
-// decoder. Per frame: one file read, the decode, one copy of the decoded
-// pixels into the emitted pack. No preload, no cache.
+// decoder. Per frame: one file read, the decode, then adoption of the decoded
+// blob into the emitted pack (@4 hosts copy). No preload, no cache.
 //
 // Threads: process/exchange/set_def are serialized by the host (the plugin is
 // not reentrant); the timed worker is not, so the item list + cursor live
@@ -694,7 +694,7 @@ private:
             detail = "xi.image.decode refused the call (rc=" + std::to_string(rc) + ")";
             return;
         }
-        xi::PackIn r(pk, rsp, pack4_iface());
+        xi::PackIn r(pk, rsp, pack4_iface(), pack5_iface());
         if (auto fc = r.str(xi::pack_contract::kFault)) {
             code = "decode_failed";
             auto fd = r.str(xi::pack_contract::kFaultDetail);
@@ -709,8 +709,10 @@ private:
             detail = "decoder reply carries no xi/image blob";
             return;
         }
-        const bool ok = f.blob(xi::pack_contract::kFrame.data(), blob->desc, blob->desc_len,
-                               blob->payload, blob->payload_len);
+        const char* frame_key = xi::pack_contract::kFrame.data();
+        const bool ok = blob->handle != XI_IMAGE_NULL
+            ? f.adopt_blob(frame_key, blob->handle)
+            : f.blob(frame_key, blob->desc, blob->desc_len, blob->payload, blob->payload_len);
         pk->release(rsp);
         if (!ok) { code = "emit_failed"; detail = "cannot add the frame blob"; }
     }

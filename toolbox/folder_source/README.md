@@ -103,8 +103,8 @@ may send them.
 
 ## Cost and threading
 
-Per frame the source performs one file read, the decode and one copy of the
-decoded pixels into the emitted pack. It has no preload and no cache. The host
+Per frame the source reads the file once and adopts the decoder's blob
+into the emitted pack (@4-only hosts copy it). It has no preload and no cache. The host
 serializes `process`, `exchange` and `set_def`. The timed worker shares the list
 and cursor under one mutex. An emission works on a snapshot of the list, so a
 rescan during a decode is safe.

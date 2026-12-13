@@ -511,6 +511,12 @@ inline int32_t f4_get_blob(xi_pack_handle f, const char* key,
     if (payload_len) *payload_len = v->payload_len;
     return 1;
 }
+inline xi_image_handle f5_get_blob_handle(xi_pack_handle f, const char* key) {
+    Pack* fr = PackRegistry::instance().pack(f);
+    if (!fr || !key) return XI_IMAGE_NULL;
+    auto v = fr->get_blob(key);
+    return v ? v->handle : XI_IMAGE_NULL;
+}
 inline int32_t f4_entry_at(xi_pack_handle f, int32_t i, xi_pack_entry* out) {
     Pack* fr = PackRegistry::instance().pack(f);
     if (!fr || i < 0 || (size_t)i >= fr->size()) return 0;
@@ -626,6 +632,18 @@ inline const xi_pack_v4* pack_v4_iface() {
     return &iface;
 }
 
+inline const xi_pack_v5* pack_v5_iface() {
+    static const xi_pack_v5 iface = {
+        &pack_abi_detail::f4_blob_mint,
+        &pack_abi_detail::f4_builder_adopt_blob,
+        &pack_abi_detail::f4_builder_add_blob,
+        &pack_abi_detail::f4_get_blob,
+        &pack_abi_detail::f4_entry_at,
+        &pack_abi_detail::f5_get_blob_handle,
+    };
+    return &iface;
+}
+
 // Publish the Pack data plane so host->get_interface("xi.pack", 1) resolves it
 // (and ("xi.pack", 4) the blob supplement, spec 30), and wire the dispatch
 // releaser so a pack event's ref is dropped correctly.
@@ -634,6 +652,7 @@ inline const xi_pack_v4* pack_v4_iface() {
 inline void install_pack_abi() {
     ImagePool::publish_pack_iface(pack_v1_iface());
     ImagePool::publish_pack4_iface(pack_v4_iface());
+    ImagePool::publish_pack5_iface(pack_v5_iface());
     ImagePool::publish_pack_sweeper(&pack_abi_detail::f_sweep_packs_for);
     ImagePool::publish_pack_untagger(&pack_abi_detail::f_untag_pack_ref);
     TriggerBus::instance().set_pack_releaser(&pack_abi_detail::f_release_for_bus);

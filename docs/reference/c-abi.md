@@ -180,11 +180,10 @@ export.
 
 Zero-copy: a plugin that **produces new pixels** writes them straight into a
 minted blob payload (`blob_mint` → `adopt_blob`), so nothing is memcpy'd on the
-way out. **Re-forwarding an unchanged input image** is *not* zero-copy from plugin
-code: the `PackIn` readers expose the input blob's descriptor + payload span but
-not its pool handle, so a plugin that wants to pass an input image through copies
-it (`out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)`). Scripts route
-images between plugins by key without the plugin re-emitting them.
+way out. To forward an unchanged input blob, pass the borrowed
+`PackIn::Blob::handle` to `out.adopt_blob(k, b->handle)` on @5 (§6.1c).
+When the handle is null on @4, copy with
+`out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)`.
 
 **`xi_plugin_exchange(inst, cmd, rsp, len)`** — generic JSON-in/JSON-out RPC, for
 UI button clicks and `xi::use("name").exchange(...)`. Return `> 0` = bytes
@@ -218,7 +217,7 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
 | Compress cache (v9) | `compress_image(px, w, h, c, quality, out, cap)` | JPEG-encode an image **through a host-side N-rotate cache** keyed by a content hash: the same frame compressed by several plugins (or repeatedly) is encoded ONCE globally. Lets the `expose` plugin avoid linking opencv/turbojpeg and gives free global dedup. Returns bytes written / `-needed` / 0. Pair with `emit_binary` to push the result. |
-| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b; the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1; see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
+| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1; see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
 `xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
@@ -551,6 +550,22 @@ key / wrong tag / dead handle / invalid blob head); every builder verb
 builder/handle, pool exhausted) — nothing is added on 0. Borrowed spans follow
 v1's rule: valid until the caller's last `release` of the pack handle. Field
 order frozen from birth; a change ships as the next version.
+
+### 6.1c `xi.pack@5` (host door) — borrowed blob handles
+
+`host->get_interface("xi.pack", 5)` returns a `const xi_pack_v5*` or NULL.
+The first five slots match frozen @4. The sixth slot is
+`xi_image_handle (*get_blob_handle)(xi_pack_handle, const char* key)`.
+It returns `XI_IMAGE_NULL` for missing keys, non-blobs and invalid inputs.
+ABI v12 and the host table are unchanged.
+
+The handle identifies the same immutable buffer as `get_blob`. The read
+takes no reference. Keep the pack alive while using the borrow and never
+release the borrow itself. To keep a separate reference, call `image_addref`
+before releasing the pack and pair it with `image_release`. A successful
+`builder_adopt_blob` takes its own reference through abandon or, after
+seal, the output pack's lifetime. Refusal takes none. On @4-only hosts
+copy the descriptor and payload with `builder_add_blob`.
 
 ### 6.2 The capability plane — `xi.cap@1` / `xi.cap.provider@1`
 

@@ -141,7 +141,7 @@ inline std::vector<uint8_t> encode_pack_v3_wire(const xi::PackIn& in,
                 break;
             }
             case XI_PACK_TAG_BLOB: {
-                auto bl = in.blob(key.c_str());
+                auto bl = in.blob_bytes(key.c_str());
                 if (!bl || !bl->desc || !bl->payload) continue;
                 // Default: the whole self-describing buffer rides verbatim (the
                 // shared raw dump), contiguous [desc-8 .. payload+payload_len).

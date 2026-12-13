@@ -336,8 +336,9 @@ public:
     // fi4 (the xi.pack@4 blob supplement, spec 30) is OPTIONAL: null on a host
     // with no blob plane — every v1 reader (incl. image() over the @1 blob-
     // adapter slot) works regardless; the blob readers then report absence.
-    PackIn(const xi_pack_v1* fi, xi_pack_handle h, const xi_pack_v4* fi4 = nullptr)
-        : fi_(fi), h_(h), fi4_(fi4) {}
+    PackIn(const xi_pack_v1* fi, xi_pack_handle h, const xi_pack_v4* fi4 = nullptr,
+           const xi_pack_v5* fi5 = nullptr)
+        : fi_(fi), h_(h), fi4_(fi4), fi5_(fi5) {}
 
     bool valid() const { return fi_ && h_ != XI_PACK_NULL; }
     xi_pack_handle handle() const { return h_; }
@@ -433,8 +434,16 @@ public:
         int32_t        desc_len    = 0;
         const uint8_t* payload     = nullptr;
         int64_t        payload_len = 0;
+        xi_image_handle handle = XI_IMAGE_NULL;  // borrowed, null without @5
     };
     std::optional<Blob> blob(const char* k) const {
+        auto b = blob_bytes(k);
+        if (b && fi5_) b->handle = fi5_->get_blob_handle(h_, k);
+        return b;
+    }
+    // Byte-only consumers (preview, serialization) skip the @5 handle lookup.
+    // The returned handle is always XI_IMAGE_NULL.
+    std::optional<Blob> blob_bytes(const char* k) const {
         if (!valid() || !fi4_ || !fi4_->get_blob) return std::nullopt;
         Blob b;
         const void* d = nullptr; const void* p = nullptr;
@@ -452,7 +461,7 @@ public:
     // xi_pack_image) this carries the real dtype and needs no @1 door. Wrap it as
     // a cv::Mat with xi::as_cv_read(ImageBlobView) from <xi/xi_cv.hpp>.
     std::optional<ImageBlobView> image_blob(const char* k) const {
-        auto b = blob(k);
+        auto b = blob_bytes(k);
         if (!b) return std::nullopt;
         return read_image_blob(
             std::span<const uint8_t>(b->desc, b->desc_len > 0 ? (size_t)b->desc_len : 0),
@@ -478,11 +487,13 @@ public:
 
     const xi_pack_v1* iface() const { return fi_; }
     const xi_pack_v4* iface4() const { return fi4_; }
+    const xi_pack_v5* iface5() const { return fi5_; }
 
 private:
     const xi_pack_v1* fi_;
     xi_pack_handle    h_;
     const xi_pack_v4* fi4_ = nullptr;   // xi.pack@4 blob supplement; null with no blob plane
+    const xi_pack_v5* fi5_ = nullptr;   // xi.pack@5 (borrowed blob handle); null on @4-only hosts
 };
 
 // --- Plugin base class ---
@@ -669,6 +680,19 @@ public:
         }
         return pack4_iface_;
     }
+    // Resolve the xi.pack@5 superset ONCE (cached): @4 + get_blob_handle, the
+    // BORROWED pool handle behind a blob entry (zero-copy forwarding via
+    // PackOut::adopt_blob). Null on a host without it — PackIn::Blob::handle is
+    // then XI_IMAGE_NULL and a forwarder falls back to the copying out.blob().
+    const xi_pack_v5* pack5_iface() const {
+        if (!pack5_resolved_) {
+            pack5_resolved_ = true;
+            if (host_ && host_->get_interface)
+                pack5_iface_ = static_cast<const xi_pack_v5*>(
+                    host_->get_interface("xi.pack", 5));
+        }
+        return pack5_iface_;
+    }
     // Start building an output/emit pack (invalid if the host has no pack
     // plane). Carries the @4 blob supplement when the host publishes it, so
     // out.blob()/adopt_blob()/blob_mint() work out of the box.
@@ -683,7 +707,7 @@ public:
         if (!fi) return;
         // U1 provenance (doc 15): emit() deliberately stamps NOTHING. An
         // emitted pack's entry set is the producer's contract — record_replay
-        // re-emits disk dumps BYTE-IDENTICAL (the E3 lossless loop), and a
+        // replaces the stored origin with "replay" itself, and a
         // gatherer's published pack shape ({left,right,seq}) must not grow
         // surprise entries. A source that wants origin attribution calls
         // out.src(name()) itself; chains materialise at the first door hop.
@@ -705,7 +729,7 @@ public:
     xi_pack_handle pack_door_abi(xi_pack_handle in) {
         const xi_pack_v1* fi = pack_iface();
         if (!fi) return XI_PACK_NULL;
-        PackIn  view(fi, in, pack4_iface());
+        PackIn  view(fi, in, pack4_iface(), pack5_iface());
         PackOut out(fi, pack4_iface());
         process(view, out);
         // U1 provenance (doc 15): every NON-EMPTY door output — result or
@@ -896,6 +920,8 @@ private:
     mutable const xi_pack_v1*   pack_iface_            = nullptr;   // xi.pack@1 (wave-2)
     mutable bool                 pack4_resolved_  = false;
     mutable const xi_pack_v4*   pack4_iface_           = nullptr;   // xi.pack@4 (blob plane, spec 30)
+    mutable bool                 pack5_resolved_  = false;
+    mutable const xi_pack_v5*   pack5_iface_           = nullptr;   // xi.pack@5 (@4 + get_blob_handle)
 };
 
 

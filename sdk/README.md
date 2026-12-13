@@ -677,10 +677,24 @@ transfer between machines, so keep the two suites separate.
   source plugin's `xi::spawn_worker` capture thread that calls `emit()`)
 - **Sharing images can be free**: images live in the host pool as `xi/image`
   blobs and cross the pack by refcount — `blob_mint` + `adopt_blob` copies
-  no pixel bytes. (Forwarding an *input* blob is not zero-copy today:
-  `PackIn::blob()` exposes no pool handle, so a pass-through copies via
-  `out.blob(k, b->desc, b->desc_len, b->payload, b->payload_len)` — see
-  known-issues "API gap".) The `image()` / `adopt_image()` adders copy
+  no pixel bytes. In `process`, `in.blob(k)` returns a borrowed `handle` on
+  `xi.pack@5`. For manually constructed views pass both supplements,
+  `xi::PackIn in(pack_iface(), h, pack4_iface(), pack5_iface())`.
+  Use `in.blob_bytes(k)` for byte-only reads without a handle lookup.
+
+  ```cpp
+  auto b = in.blob("frame");
+  if (!b) return;
+  bool ok = b->handle != XI_IMAGE_NULL
+      ? out.adopt_blob("frame", b->handle)
+      : out.blob("frame", b->desc, b->desc_len, b->payload, b->payload_len);
+  if (!ok) out.fault("forward_failed", "frame");
+  ```
+
+  The @4 fallback copies. Adoption takes its own ref on success. Keep the
+  input alive until then. Never release the borrow. For an independent
+  reference use `image_addref` before dropping the input, then `image_release`
+  when done. The `image()` and `adopt_image()` adders copy.
 - **Raw host handles** (rare): if you need RAII over an
   `xi_image_handle` — e.g. passing a frame between plugins without
   decoding it — use the `HostImage` factories from `xi_abi.hpp`:

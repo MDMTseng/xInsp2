@@ -76,11 +76,9 @@ good for exercising load/timing behaviour (queue pressure, overflow) against a
 recorded traffic shape. Neither reproduces byte-identical ordering; that is
 on-disk deterministic replay, a separate feature.
 
-Re-emission re-emits the **same sealed pack handle** (zero copy) through the
-pack emit door, with the cache instance's name as the source and a **fresh**
-trigger id + `ts = now` (a replay is a new dispatch event, not a byte-copy of
-the original arrival — see the record-replay design notes if you need
-id/timestamp fidelity, which is a separate feature).
+Each replay builds a new pack with [`$origin` set to `replay`](../contracts/origin.md).
+It shares all blob buffers on `xi.pack@5` and copies their bytes on @4-only hosts.
+The cache emits under its own name with a fresh trigger id and the current timestamp.
 
 ## Reference example
 

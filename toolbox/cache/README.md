@@ -90,8 +90,9 @@ a sealed host Pack**.
   `{buffered: N}`. Retaining a sealed pack keeps it **and its pool image
   handles** alive *beyond the frame that produced it* — the whole point of a
   buffer/replay store on the pack plane.
-- **Replay** re-emits the **same sealed pack handle** through the host emit door
-  (`emit_pack`) with a **fresh trigger id** — **zero pixel copy**.
+- **Replay** builds a new pack with a fresh trigger id and `$origin:"replay"`.
+  It forwards metadata and adopts each blob by handle on `xi.pack@5`.
+  Hosts with only @4 copy the blob bytes.
   `replay_last` / `replay_all` / `replay` emit back-to-back; `replay_timed`
   replays on a background worker paced by the original inter-capture gaps
   (scaled by `speed`), one loop over the ring in capture order. `stop_replay`
@@ -100,8 +101,7 @@ a sealed host Pack**.
   retained pack — dropping the ring's owning ref, which frees the sealed pack
   and its pool buffers when no live consumer remains.
 
-**Zero-copy is proven, not asserted** (`tests/test_cache_pack.cpp`): the
-replayed event carries the *identical* handle the ring holds, and
+On @5, the replay and buffered images have identical payload pointers and
 `ImagePool::cumulative().live_now` is **unchanged** across a replay.
 
 ### Retention safety
@@ -126,7 +126,7 @@ took. The regression test lives in
 
 `tests/test_cache_pack.cpp` (ctest `cache_pack_test`) drives the real DLL:
 capture N packs → ring stats + the `PackRegistry` / `ImagePool` oracles climb by
-N; eviction and `clear` release; **zero-copy** replay (same sealed handle, fresh
+N; eviction and `clear` release; **zero-copy** replay (shared image payload, fresh
 id, stable pool live-count, identical image bytes); and destroy releases
 everything back to baseline. (The Record-era `test_cache.cpp` was deleted at
 v12.) Run via `ctest -C Release -R cache_pack_test` from the toolbox build dir.
@@ -136,4 +136,5 @@ replay run arrives with the camera stopped).
 
 ## Run origin
 
-Replay retains the original sealed handle and marker. Check the cache emitter and stamp `$origin:"replay"` on rebuilt outputs as in the example. Sending the original handle directly to a writer can count replay as live. See the [ABI limitation](../../docs/contracts/origin.md#s2-implementation).
+Use `builder.inherit_origin(t.pack())` on derived outputs, including sink pushes.
+The [origin contract](../../docs/contracts/origin.md) covers replay and other non-live input.

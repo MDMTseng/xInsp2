@@ -30,7 +30,7 @@ def drain(c, seconds: float) -> list:
         except Exception:
             break
         if ev.get("name") == "run_result":
-            out.append((ev.get("data", {}).get("code"), ev.get("data", {}).get("msg")))
+            out.append(ev.get("data", {}))
     return out
 
 
@@ -61,6 +61,9 @@ def main() -> int:
         print(f"run_results after replay_last (camera stopped): {len(replayed)}")
         if not replayed:
             fails.append("replay_last produced no run — the ring did not re-emit")
+
+        elif any(result.get("$origin") != "replay" for result in replayed):
+            fails.append("cache replay missing $origin=replay")
 
         c.call("stop")
         c.call("close_project"); c.close()

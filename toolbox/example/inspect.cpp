@@ -56,10 +56,6 @@ XI_INSPECT_ENTRY(t, frame) {
     // pixels. Do it first so a frame is recoverable even if the judge throws.
     const bool replay = t.primary_source() == "ring";
     if (!replay) xi::use("ring").process(tp);
-    // The ring emits the retained handle. Mark each new pack at this boundary.
-    auto mark = [&](xi::ScriptPackBuilder& b) {
-        return replay ? b.add_str("$origin", "replay") : b.inherit_origin(tp);
-    };
 
     // ---- 3. INSPECT: drive blob_analysis through its pack door -------------
     // Its door is strict on purpose: `frame` must be single-channel u8, and it
@@ -82,7 +78,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // with a sealed pack. The recipe travels WITH the request, so two scripts
     // can drive the same detector instance with different settings.
     xi::ScriptPackBuilder in;
-    mark(in);
+    in.inherit_origin(tp);
     in.add_image("frame", W, H, 1, gray.data());
     in.add_i64("threshold", threshold);
     in.add_i64("min_area",  min_area);
@@ -97,7 +93,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- 5. to the UI, every frame ----------------------------------------
     xi::ScriptPackBuilder v;
-    mark(v);
+    v.inherit_origin(tp);
     v.add_str("$channel", "station");
     v.add_i64("$seq", (int64_t)xi::run_id());
     v.add_image("frame", img->width, img->height, img->channels, img->payload.data());
@@ -111,7 +107,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // The station keeps only what a human will actually want to re-examine.
     if (!pass) {
         xi::ScriptPackBuilder cap;
-        mark(cap);
+        cap.inherit_origin(tp);
         cap.add_str("$channel", "ng");
         cap.add_i64("$seq", seq);
         cap.add_image("frame", img->width, img->height, img->channels, img->payload.data());

@@ -195,6 +195,14 @@ XI_FREEZE_IFACE(xi_pack_v4, builder_add_blob,   16, int32_t (*)(xi_pack_builder,
 XI_FREEZE_IFACE(xi_pack_v4, get_blob,           24, int32_t (*)(xi_pack_handle, const char*, const void**, int32_t*, const void**, int64_t*));
 XI_FREEZE_IFACE(xi_pack_v4, entry_at,           32, int32_t (*)(xi_pack_handle, int32_t, xi_pack_entry*));
 
+static_assert(sizeof(xi_pack_v5) == 6 * sizeof(void*), "xi_pack_v5 size changed (frozen @5)");
+XI_FREEZE_IFACE(xi_pack_v5, blob_mint,          0,  xi_image_handle (*)(const void*, int32_t, int64_t, void**));
+XI_FREEZE_IFACE(xi_pack_v5, builder_adopt_blob, 8,  int32_t (*)(xi_pack_builder, const char*, xi_image_handle));
+XI_FREEZE_IFACE(xi_pack_v5, builder_add_blob,   16, int32_t (*)(xi_pack_builder, const char*, const void*, int32_t, const void*, int64_t));
+XI_FREEZE_IFACE(xi_pack_v5, get_blob,           24, int32_t (*)(xi_pack_handle, const char*, const void**, int32_t*, const void**, int64_t*));
+XI_FREEZE_IFACE(xi_pack_v5, entry_at,           32, int32_t (*)(xi_pack_handle, int32_t, xi_pack_entry*));
+XI_FREEZE_IFACE(xi_pack_v5, get_blob_handle,    40, xi_image_handle (*)(xi_pack_handle, const char*));
+
 #undef XI_FREEZE_IFACE
 
 int main() {

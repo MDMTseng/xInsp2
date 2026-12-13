@@ -318,7 +318,6 @@ line re-verified at the pickup-2026-12 integration. Correctness first.
 - `toolbox/data_output/data_output.cpp:23-25` — `get_def` `snprintf`s `output_dir` into JSON unescaped (`C:\out` → invalid JSON); `:43-56` — `set_def`/`exchange` dispatch by substring `find` (any `"save"` token anywhere triggers `save`).
 - `toolbox/synced_stereo/synced_stereo.cpp:86` — `set_def` doesn't clamp `fps` (`set_fps` clamps 1..120 at `:57-58`), so `fps>1000` makes `1000/fps` = 0 ms at `:173` → busy loop; `set_fps` without `value` silently keeps the old fps (`:56`).
 - `toolbox/imgcodec/imgcodec.cpp:241-249` — a non-`u8` `xi/image` blob falls through to `missing_input` instead of `wrong_type`.
-- API gap — `xi::PackIn::Blob` (`backend/include/xi/xi_abi.hpp:431-436`) has no handle member, yet `PackOut::adopt_blob`'s comment (`:252-253`) says to adopt "the handle a PackIn::blob() view carries" → a plugin cannot forward an input blob zero-copy.
 - `sdk/templates/medium/src/plugin.cpp:75` — `COLOR_BGR2GRAY` on RGB-ordered pool pixels (should be `COLOR_RGB2GRAY`; convention in `reference/data-types.md`).
 - `toolbox/expose/plugin.json` manifest — `params: []` though expose takes `frame_wire_v3` / `preview_compress` / `preview_quality` (`src/expose.cpp:274-293`); `exchange` omits `control` / `viewport` / `clear` / `get_latest` (`:207-264`).
 

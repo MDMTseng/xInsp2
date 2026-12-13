@@ -95,7 +95,7 @@ inline std::vector<uint8_t> encode_pack_v3(const xi::PackIn& in,
                 // The descriptor + payload spans are contiguous in the pool
                 // buffer: desc sits at buffer+8, payload at buffer+payload_off, so
                 // the whole buffer runs [desc-8 .. payload+payload_len).
-                auto bl = in.blob(key.c_str());
+                auto bl = in.blob_bytes(key.c_str());
                 if (!bl || !bl->desc || !bl->payload) continue;
                 const uint8_t* buf = bl->desc - 8;
                 e.blob     = buf;
