@@ -1,6 +1,8 @@
 # Data types at the boundary — Pack, Image, typed I/O
 
 See [pack data contracts](../contracts/README.md) for versioned shapes carried in these entries.
+The [pose SDK](../contracts/pose.md) uses scalar entries and a nested
+MessagePack array to carry a named template-to-image transform.
 
 
 What crosses between a script and a plugin: a **Pack** (a sealed, keyed, typed

@@ -225,6 +225,14 @@ set_target_properties(controls_demo PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/controls_demo
 )
 
+foreach(plugin IN ITEMS blob_pose roi_measure)
+    add_library(${plugin} SHARED ${plugin}/${plugin}.cpp)
+    target_include_directories(${plugin} PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+    set_target_properties(${plugin} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/${plugin}
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/${plugin})
+endforeach()
+
 # blob_analysis
 add_library(blob_analysis SHARED blob_analysis/blob_analysis.cpp)
 target_include_directories(blob_analysis PRIVATE ${XI_INCLUDE} ${XI_VENDOR})

@@ -38,6 +38,7 @@ C++ names live in `xi::pack_contract` in
 | Contract | Scope |
 |---|---|
 | [xi.frame/1](frame.md) | Image input and UI projection |
+| [xi.pose/1](pose.md) | Named template-to-image transforms and ROI definitions |
 | [xi.report/1](report.md) | Status and producer-defined measurements |
 | [xi.overlay/1](overlay.md) | UI geometry and coordinate spaces |
 | [xi.origin/1](origin.md) | Live and non-live runs |

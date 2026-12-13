@@ -43,6 +43,7 @@ namespace pack_contract {
 // Data contracts (docs/contracts). These names carry no dispatch semantics.
 inline constexpr std::string_view kFrameContract   = "xi.frame/1";
 inline constexpr std::string_view kReportContract  = "xi.report/1";
+inline constexpr std::string_view kPoseContract    = "xi.pose/1";
 inline constexpr std::string_view kOverlayContract = "xi.overlay/1";
 inline constexpr std::string_view kOriginContract  = "xi.origin/1";
 inline constexpr std::string_view kFaultContract   = "xi.fault/1";

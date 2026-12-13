@@ -46,6 +46,10 @@ maps to the camera original (root). For example, a crop starting at
 Ignore this transform on the target itself. Without a known mapping,
 draw only on that target.
 
+For a [pose-following ROI](pose.md), the settings group can carry template
+geometry with `space.to_parent` equal to the pose's `to_cur`. Put the
+corrected result in current image coordinates in a separate group.
+
 ## Objects
 
 Every primitive has `k` (kind), `id` (object), `role` (open semantic

@@ -1,0 +1,46 @@
+{
+  "name": "roi_measure",
+  "description": "Measure monochrome intensity in a fixed or pose-following ROI",
+  "dll": "xi-roi_measure.dll",
+  "factory": "xi_plugin_create",
+  "has_ui": false,
+  "contracts": {
+    "produces": [
+      "xi.report/1",
+      "xi.overlay/1",
+      "xi.fault/1"
+    ],
+    "consumes": [
+      "xi.frame/1",
+      "xi.pose/1"
+    ]
+  },
+  "manifest": {
+    "inputs": [
+      {
+        "key": "frame",
+        "type": "image",
+        "required": false,
+        "doc": "Default image key, selected by target"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "mean",
+        "type": "double"
+      },
+      {
+        "key": "min",
+        "type": "double"
+      },
+      {
+        "key": "max",
+        "type": "double"
+      },
+      {
+        "key": "report",
+        "type": "mp"
+      }
+    ]
+  }
+}

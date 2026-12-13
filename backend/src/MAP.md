@@ -103,6 +103,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_pm_manager_core.hpp` | the PluginManager class DECLARATION. |
 | `xi_pm_parse.hpp` | JSON parsing helpers for the plugin/project layer: top-level key extraction (extract_string / detail_find_key), a tolerant boolean-flag probe (json_flag_true), and plugin.json manifest parsing… |
 | `xi_pm_project.hpp` | PluginManager project lifecycle + working-copy concern. |
+| `xi_pose.hpp` | xi.pose/1 named pack entries and affine ROI geometry. |
 | `xi_proc.hpp` | the ONE bounded win32 process spawn (leaf: std + win32 only). |
 | `xi_project.hpp` | project.json save/load for xInsp2. |
 | `xi_project_model.hpp` | the project DATA MODEL: the plain-old-data structs that describe an opened project (instances, trigger policy, parallelism / dispatch groups, compile environment). |
@@ -192,6 +193,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | Plugin | Flags | Exchange verbs | Capabilities |
 | --- | --- | --- | --- |
 | `blob_analysis` (toolbox/blob_analysis/plugin.json) | `has_ui` | — | — |
+| `blob_pose` (toolbox/blob_pose/plugin.json) | — | `teach` | — |
 | `cache` (toolbox/cache/plugin.json) | — | — | — |
 | `config_swap_probe` (toolbox/config_swap_probe/plugin.json) | — | — | — |
 | `controls_demo` (toolbox/controls_demo/plugin.json) | `has_ui` | — | — |
@@ -206,6 +208,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `package_probe` (toolbox/_packages/example_pkg/probe/plugin.json) | — | — | — |
 | `record_replay` (toolbox/record_replay/plugin.json) | — | — | — |
 | `record_save` (toolbox/record_save/plugin.json) | `has_ui` | — | — |
+| `roi_measure` (toolbox/roi_measure/plugin.json) | — | — | — |
 | `synced_stereo` (toolbox/synced_stereo/plugin.json) | — | — | — |
 | `ui_egress` (toolbox/ui_egress/plugin.json) | `lib`, `autoload`, `reentrant` | `clear`, `stats` | `xi.ui.egress` |
 

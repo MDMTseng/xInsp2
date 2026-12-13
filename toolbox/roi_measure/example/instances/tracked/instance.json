@@ -1,0 +1,14 @@
+{
+  "plugin": "roi_measure",
+  "config": {
+    "roi": {
+      "target": "cam2",
+      "shape": "rect",
+      "x": 40,
+      "y": 37,
+      "w": 6,
+      "h": 6,
+      "follow": "part"
+    }
+  }
+}

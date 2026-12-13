@@ -520,6 +520,10 @@ endif()
 add_test(NAME interface_domains COMMAND test_interface_domains)
 # <<< host-api-segregation Phase 3 end.
 
+add_executable(test_pose tests/test_pose.cpp)
+target_link_libraries(test_pose PRIVATE xi_core)
+add_test(NAME pose COMMAND test_pose)
+
 # polaris2 wave-2: the xi.pack@1 carved data-plane door (xi_pack_abi.hpp) +
 # dispatch dual-carry (TriggerEvent pack slot / TriggerBus::emit_pack). Host
 # side only — the opaque-handle build/read accessors, refcount lifecycle with

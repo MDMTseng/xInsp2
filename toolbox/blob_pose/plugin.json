@@ -1,0 +1,35 @@
+{
+  "name": "blob_pose",
+  "description": "Locate the largest bright component relative to a taught frame",
+  "dll": "xi-blob_pose.dll",
+  "factory": "xi_plugin_create",
+  "has_ui": false,
+  "contracts": {
+    "produces": [
+      "xi.pose/1",
+      "xi.fault/1"
+    ],
+    "consumes": [
+      "xi.frame/1"
+    ]
+  },
+  "manifest": {
+    "params": [
+      {"name":"threshold","type":"int","default":128},
+      {"name":"target","type":"string","default":"frame"},
+      {"name":"pose","type":"string","default":"part"}
+    ],
+    "exchange": [
+      {"command":"teach","doc":"Save latest centroid and angle under optional ref"}
+    ],
+    "inputs": [
+      {
+        "key": "frame",
+        "type": "image",
+        "required": false,
+        "doc": "Default image key, selected by target"
+      }
+    ],
+    "outputs": []
+  }
+}

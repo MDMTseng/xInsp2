@@ -24,6 +24,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`guides/write-a-plugin.md`](./guides/write-a-plugin.md) | Author a plugin (in-project + standalone) + its UI. |
 | [`guides/create-a-package.md`](./guides/create-a-package.md) | Bundle and lint a package. |
 | [`guides/plugin-conventions.md`](./guides/plugin-conventions.md) | Toolbox plugin conventions v1 and lint. |
+| [ROI that follows a locator](./guides/plugin-conventions.md#roi-that-follows-a-locator) | Teach a locator and bind an ROI to a named [pose](./contracts/pose.md). |
 | [`contracts/README.md`](./contracts/README.md) | Versioned pack data contracts. |
 | [`guides/plugin-ui.md`](./guides/plugin-ui.md) | Build a plugin's UI with the xi-components web components (playground, wiring, teach UIs, auto-panels). |
 | [`guides/plugin-caveats.md`](./guides/plugin-caveats.md) | The non-obvious gotchas to skim before shipping a plugin (concurrency, prepare/commit, UI patterns). |

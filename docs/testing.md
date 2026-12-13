@@ -593,6 +593,9 @@ Precise wording so the baselines aren't over-read:
   `format_diag` round-trip without allocation, ns per probe); `expose_pack_test`
   (F) gate word + (G) show-channel retention/eviction; `cap_ui_egress_test` RUN
   TAGS.
+- **Pose and ROI** — backend ctest `pose` covers pack I/O and affine geometry.
+  `python tools/run_qa.py example_roi_measure` checks teach, rotation, drift
+  without correction, blank-frame failure and both overlay layers.
 - **Overlay pluginlet (xi.overlay/1)** — ctest `overlay_plet_test` (builder entries,
   msgpack shape, limits + `meta.trunc`, demand gate, blob_analysis UI frame through
   real imgcodec + expose; prints unsubscribed vs subscribed cost). UI half:

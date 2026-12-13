@@ -57,6 +57,23 @@ See the [pack contract catalogue](../contracts/README.md).
    output and route faults as failures, never successful production.
    Use `builder.inherit_origin(t.pack())` for each rebuilt pack.
 
+## ROI that follows a locator
+
+1. Run [blob_pose](../../toolbox/blob_pose/README.md) on the template
+   image, then exchange `{"command":"teach","ref":"image0"}`. Save the
+   resulting definition with the project.
+2. Set [roi_measure](../../toolbox/roi_measure/README.md) to
+   `{"roi":{"target":"cam2","shape":"rect","x":40,"y":37,"w":6,"h":6,"follow":"part"}}`.
+   Keep the ROI in template coordinates. Use `follow:null` for a fixed ROI.
+3. For each frame, check the locator output for faults and pass the five
+   [pose entries](../contracts/pose.md) alongside the current image.
+   In multi-image packs select the same key in both definitions. A pose
+   for `frame` cannot correct an ROI on `cam2`. The
+   [example script](../../toolbox/roi_measure/example/inspect.cpp) shows the join.
+
+The result outline is read-only. Future P2 editing handles will map edits
+on the current image through `invert(to_cur)` before saving template points.
+
 ## Declare trial support
 
 In the root of the controls `$schema`, declare `"trial":"rerun"` for
