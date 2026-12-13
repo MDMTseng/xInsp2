@@ -245,6 +245,24 @@ export function overlayOps(o, target, options = {}, view = {}) {
   const labelled = vis.filter(({ p, faded }) => !faded && typeof p.label === "string" && p.label).length;
   const showLabels = opt.labels === "on" || (opt.labels === "auto" && labelled <= opt.labelLimit);
 
+  // Markers sized against their object's box: a cross never dominates a small
+  // blob (whole marker <= ~40 % of the box's shorter screen side).
+  const boxSide = new Map();
+  for (const { p } of vis) {
+    let side = NaN;
+    if (p.k === "rect" || p.k === "rrect") side = Math.min(Math.abs(Number(p.w)), Math.abs(Number(p.h)));
+    else if (p.k === "circle") side = 2 * Number(p.r);
+    if (Number.isFinite(side) && side > 0) {
+      const sc = side * m.s, prev = boxSide.get(p.id);
+      boxSide.set(p.id, prev === undefined ? sc : Math.min(prev, sc));
+    }
+  }
+  const markerR = (p, def) => {
+    const r = Number(p.r) > 0 ? Number(p.r) : def;
+    const side = boxSide.get(p.id);
+    return side === undefined ? r : Math.max(2, Math.min(r, side * 0.2));
+  };
+
   for (const { p, faded } of vis) {
     const color = strokeFor(p, o, opt);
     const hl = opt.highlight !== null && p.id === opt.highlight;
@@ -267,7 +285,7 @@ export function overlayOps(o, target, options = {}, view = {}) {
       case "point": {
         if (!fin(g("x"), g("y"))) break;
         const x = m.x(g("x")), y = m.y(g("y"));
-        ops.push({ op: "marker", x, y, mk: p.mk || "dot", r: Number(p.r) > 0 ? Number(p.r) : 5, ...style });
+        ops.push({ op: "marker", x, y, mk: p.mk || "dot", r: markerR(p, 5), ...style });
         anchor = { x: x + 7, y: y - 7, align: "left" };
         break;
       }

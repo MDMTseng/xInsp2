@@ -62,7 +62,8 @@ entries with a draw group whose `target` names the shown image, the card
 draws them with the overlay pluginlet's `<xi-overlay-layer>` over the
 fitted area. Set the card config `overlay` to `false` to hide it, or to
 `{"legend":true,"interactive":true,"options":{"ngOnly":true}}` to show
-the toggle bar, enable click selection and set initial options. The card
+the toggle bar above the image (never over it), enable click selection
+and set initial options. The card
 reuses the layer across frames, so toggles persist.
 For a native live-view producer sending bare JPEG bytes, set
 `source.liveView: true` on one channel only. Bare frames carry no channel ID,

@@ -11,13 +11,13 @@
 // Called by the generic pluginlet runtime (mountPluginlets: {client, instance})
 // it declines (returns null): without a host image there is nothing to draw on.
 
-import { XiOverlayLayer } from "./widgets/xi-overlay-layer.mjs";
+import { XiOverlayLayer, XiOverlayLegend } from "./widgets/xi-overlay-layer.mjs";
 
 export {
   OVERLAY_KEYS, OVERLAY_VERSION, overlayFromFrame, describe, overlayOps, drawOps, draw,
   hitTest, registerDrawHook, unregisterDrawHook, visiblePrims, strokeFor, screenToImage,
 } from "./lib/overlay.mjs";
-export { XiOverlayLayer };
+export { XiOverlayLayer, XiOverlayLegend };
 
 export function mountOverlayLayer(host, opts = {}) {
   const { frame, overlay, target, options, view, legend, interactive } = opts;

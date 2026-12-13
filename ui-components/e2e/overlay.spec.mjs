@@ -55,16 +55,19 @@ for (const [name, width, query] of STATES) {
     expect(await inked(layer)).toBeGreaterThan(500);
     const box = await layer.boundingBox();
     expect(box.width).toBeLessThanOrEqual(width);       // no horizontal overflow
-    const legend = layer.locator(".legend button");
+    const legend = page.locator("xi-overlay-legend button");
     await expect(legend.first()).toBeVisible();
+    // the legend lives above the image: it never overlaps the overlay canvas
+    const lb = await page.locator("xi-overlay-legend").boundingBox();
+    expect(lb.y + lb.height).toBeLessThanOrEqual(box.y + 0.5);
     if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
   });
 }
 
 test("legend toggles and click-to-pick", async ({ page }) => {
   const layer = await open(page, 1100, "theme=light&legend=1&interactive=1");
-  await layer.locator(".legend button", { hasText: "Labels" }).click();
-  await expect(layer.locator(".legend button", { hasText: "Labels" })).toHaveAttribute("aria-pressed", "false");
+  await page.locator("xi-overlay-legend button", { hasText: "Labels" }).click();
+  await expect(page.locator("xi-overlay-legend button", { hasText: "Labels" })).toHaveAttribute("aria-pressed", "false");
   // blob 0 = the 120×70 box at (40,40) in a 640×480 frame: click its centre.
   const box = await layer.boundingBox();
   const s = box.width / 640;

@@ -93,7 +93,13 @@ test("image card draws the xi.overlay/1 layer for its image entry and keeps it a
     const layer = el.body.querySelector("xi-overlay-layer");
     assert.ok(layer, "overlay layer mounted over the image");
     assert.equal(layer.target, "img");
-    assert.ok(layer.hasAttribute("legend"));
+    const legend = el.body.querySelector("xi-overlay-legend");
+    assert.ok(legend, "legend in the card chrome, outside the image box");
+    assert.equal(legend.layer, layer);
+
+    layer.paintNow();
+    assert.ok(legend.container.querySelector(".sum"), "chips rendered into the external legend");
+    assert.equal(layer.shadowRoot.querySelector(".legend").hidden, true, "no in-image legend");
     layer.setOptions({ ngOnly: true });
     await el.render(frame("ng"), el.revision);
     assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "same element, options kept");

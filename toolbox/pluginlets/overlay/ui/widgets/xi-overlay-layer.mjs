@@ -31,12 +31,9 @@ const PALETTE_VARS = {
   halo: "--xi-ov-halo", labelBg: "--xi-ov-label-bg", labelFg: "--xi-ov-label-fg",
 };
 
-const STYLE = `
-  :host { position:absolute; inset:0; display:block; pointer-events:none; }
-  :host([interactive]) canvas { pointer-events:auto; cursor:crosshair; }
-  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
-  .legend { position:absolute; left:6px; top:6px; right:6px; display:flex; flex-wrap:wrap;
-    gap:4px; align-items:center; pointer-events:none; font:11px/1.2 system-ui,sans-serif; }
+const CHIP_STYLE = `
+  .legend { display:flex; flex-wrap:wrap; gap:4px; align-items:center;
+    font:11px/1.2 system-ui,sans-serif; }
   .legend[hidden] { display:none; }
   button { pointer-events:auto; display:inline-flex; align-items:center; gap:4px;
     padding:2px 7px; border-radius:10px; font:inherit; cursor:pointer;
@@ -52,6 +49,12 @@ const STYLE = `
   b { font-weight:600; }
   .ng { color:var(--xi-ov-ng, #ef4444); }
 `;
+const STYLE = `
+  :host { position:absolute; inset:0; display:block; pointer-events:none; }
+  :host([interactive]) canvas { pointer-events:auto; cursor:crosshair; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  .legend { position:absolute; left:6px; top:6px; right:6px; pointer-events:none; }
+` + CHIP_STYLE;
 
 export class XiOverlayLayer extends HTMLElement {
   static observedAttributes = ["target", "legend"];
@@ -62,6 +65,7 @@ export class XiOverlayLayer extends HTMLElement {
   #ro = null;
   #raf = 0;
   #expanded = null;   // legend: null = auto (collapsed below 520 px wide)
+  #ext = null;        // an attached <xi-overlay-legend> (outside the image)
 
   constructor() {
     super();
@@ -109,6 +113,11 @@ export class XiOverlayLayer extends HTMLElement {
   get view() { return this.#currentView(); }
 
   describe() { return describe(this.#o, this.target, this.#resolved()); }
+
+  /** Render the legend into an external <xi-overlay-legend> instead of over the
+   *  image, so it can never cover prims or labels. null = back inside. */
+  attachLegend(legend) { this.#ext = legend || null; this.render(); }
+  get externalLegend() { return this.#ext; }
 
   hitTest(clientX, clientY) {
     if (!this.#o) return null;
@@ -161,8 +170,8 @@ export class XiOverlayLayer extends HTMLElement {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const opt = this.#resolved();
     const view = this.#currentView();
-    // keep auto labels out from under the legend chips
-    if (!this.legendEl.hidden && this.legendEl.getBoundingClientRect) {
+    // keep auto labels out from under in-image legend chips
+    if (!this.#ext && !this.legendEl.hidden && this.legendEl.getBoundingClientRect) {
       const me = this.getBoundingClientRect(), r = this.legendEl.getBoundingClientRect();
       const chips = [...this.legendEl.children].map((c) => c.getBoundingClientRect());
       if (r.width > 0) view.reserve = chips.map((c) => ({ x: c.left - me.left, y: c.top - me.top, w: c.width, h: c.height }));
@@ -175,9 +184,13 @@ export class XiOverlayLayer extends HTMLElement {
   }
 
   #renderLegend() {
-    const el = this.legendEl;
-    el.hidden = !this.hasAttribute("legend") || !this.#o;
+    const ext = this.#ext;
+    if (ext) { this.legendEl.hidden = true; this.legendEl.replaceChildren(); }
+    const el = ext ? ext.container : this.legendEl;
+    el.hidden = (!ext && !this.hasAttribute("legend")) || !this.#o;
+    if (ext) ext.hidden = el.hidden;
     if (el.hidden) { el.replaceChildren(); return; }
+    const widthBox = ext || this;
     const d = this.describe();
     const opts = this.#opts;
     const chip = (cls, label, pressed, onClick, swatch) => {
@@ -190,7 +203,7 @@ export class XiOverlayLayer extends HTMLElement {
       b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); this.#emitOptions(); });
       return b;
     };
-    const expanded = this.#expanded ?? (this.clientWidth === 0 || this.clientWidth >= 520);
+    const expanded = this.#expanded ?? (widthBox.clientWidth === 0 || widthBox.clientWidth >= 520);
     const sum = document.createElement("button");
     sum.type = "button";
     sum.className = "sum";
@@ -230,5 +243,31 @@ export class XiOverlayLayer extends HTMLElement {
   }
 }
 
+// <xi-overlay-legend> — the same toggle bar, placed by the host OUTSIDE the
+// image (card chrome, a toolbar). legend.layer = <xi-overlay-layer>.
+export class XiOverlayLegend extends HTMLElement {
+  #layer = null;
+  constructor() {
+    super();
+    const root = this.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = ":host{display:block}:host([hidden]){display:none}" + CHIP_STYLE;
+    this.container = document.createElement("div");
+    this.container.className = "legend";
+    this.container.setAttribute("role", "toolbar");
+    this.container.setAttribute("aria-label", "Overlay");
+    root.append(style, this.container);
+  }
+  set layer(l) {
+    if (this.#layer === l) return;
+    this.#layer?.attachLegend(null);
+    this.#layer = l || null;
+    this.#layer?.attachLegend(this);
+  }
+  get layer() { return this.#layer; }
+}
+
+if (typeof customElements !== "undefined" && !customElements.get("xi-overlay-legend"))
+  customElements.define("xi-overlay-legend", XiOverlayLegend);
 if (typeof customElements !== "undefined" && !customElements.get("xi-overlay-layer"))
   customElements.define("xi-overlay-layer", XiOverlayLayer);

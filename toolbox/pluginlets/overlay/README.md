@@ -15,7 +15,7 @@ to the host plugin. The background design is the V0 phase of
 | `contract.ts` | Types and key strings, the single source for both halves |
 | `overlay.hpp` | Native builder `xi::pluginlet::Overlay` |
 | `ui/lib/overlay.mjs` | Decode, describe, draw ops, Canvas paint, hit-test, draw hooks |
-| `ui/widgets/xi-overlay-layer.mjs` | The `<xi-overlay-layer>` custom element |
+| `ui/widgets/xi-overlay-layer.mjs` | The `<xi-overlay-layer>` and `<xi-overlay-legend>` custom elements |
 | `ui/overlay.ui.mjs` | UI entry `mountOverlayLayer` |
 | `tests/overlay_plet_test.cpp` | ctest `overlay_plet_test` |
 | `tests/fixtures/blob-frame.xex1` | A real blob_analysis UI frame, used by the demo and e2e |
@@ -123,6 +123,11 @@ attribute it shows a summary chip with toggles for layers, roles, labels
 and NG only. Below 520 px it collapses to the summary chip. With the
 `interactive` attribute a click highlights the object and fires
 `overlay-pick` with `{id, seq}`. Legend changes fire `overlay-options`.
+An in-image legend can cover prims, so a host with chrome should place
+`<xi-overlay-legend>` outside the image and set `legend.layer = layer`.
+The layer then renders its chips there. The HMI image card does this.
+Point markers are capped to about 40 % of their object's box (shorter
+screen side), so a cross never dominates a small blob.
 `mountOverlayLayer(host, opts)` wraps the element. It returns `null` when
 called by the generic pluginlet runtime without a frame, since there is no
 image to draw on.

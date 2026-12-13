@@ -75,6 +75,19 @@ test("ops: pixel-centre mapping at scale + offset (rect, point, line, polyline, 
   assert.deepEqual(back, { x: 7.25, y: 3 });
 });
 
+test("ops: a marker is capped to ~40% of its object's box (never dominates a small blob)", () => {
+  const o = overlayFromFrame(frame([
+    P({ k: "rect", id: "s", x: 0, y: 0, w: 10, h: 20 }),
+    P({ k: "point", id: "s", role: "centroid", x: 5, y: 10, mk: "cross" }),
+    P({ k: "rect", id: "b", x: 0, y: 0, w: 100, h: 100 }),
+    P({ k: "point", id: "b", role: "centroid", x: 50, y: 50, mk: "cross" }),
+    P({ k: "point", id: "lone", role: "centroid", x: 1, y: 1, mk: "cross" }),
+  ]));
+  const r = (scale) => overlayOps(o, "img", {}, { scale }).ops.filter((x) => x.op === "marker").map((x) => x.r);
+  assert.deepEqual(r(1), [2, 5, 5]);          // 10 px box -> 2*r <= 4 px; big box keeps 5; no box keeps 5
+  assert.deepEqual(r(2), [4, 5, 5]);
+});
+
 test("ops: rrect corners and text anchor", () => {
   const o = overlayFromFrame(frame([
     P({ k: "rrect", cx: 10, cy: 10, w: 4, h: 2, a: Math.PI / 2 }),
