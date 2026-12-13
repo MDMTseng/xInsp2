@@ -28,15 +28,7 @@ namespace xi {
 
 // Non-owning cv::Mat VIEW over an Image's bytes (no allocation, no copy). This
 // is the zero-copy bridge that used to be Image::as_cv_mat(); it now lives here
-// as a free function so xi::Image itself needs no OpenCV. Plugin code typically:
-//
-//   auto src = input.get_image("src");
-//   auto dst = xi::Image::create_in_pool(host(), w, h, 1);
-//   cv::GaussianBlur(xi::as_cv_mat(src), xi::as_cv_mat(dst), {0,0}, 2.0);
-//   return xi::Record().image("blurred", dst);
-//
-// Both Mats are non-owning — they hold pointers into pool memory owned by the
-// xi::Image's shared_ptr. The Mat must not outlive the xi::Image.
+// as a free function so xi::Image itself needs no OpenCV.
 inline cv::Mat as_cv_mat(const Image& img) {
     if (img.empty()) return {};
     int type = CV_8UC(img.channels);
@@ -51,10 +43,10 @@ inline cv::Mat as_cv_mat(const Image& img) {
 // SURFACE instead: as_cv_read yields a view meant for READING an input, and
 // as_cv_write a view for WRITING an output. Shortest correct plugin body:
 //
-//   const xi::Image src = in.get_image("frame");            // input view
-//   xi::Image       dst = pool_image(src.width, src.height, 1);   // output
-//   cv::threshold(xi::as_cv_read(src), xi::as_cv_write(dst), 128, 255, cv::THRESH_BINARY);
-//   return xi::Record().image("binary", dst);
+//   auto src = in.image_blob("frame");                      // input view (@4)
+//   if (!src || src->dt != "u8" || src->channels != 1) return;
+//   xi::Image dst = pool_image(src->width, src->height, 1);  // output
+//   cv::threshold(xi::as_cv_read(*src), xi::as_cv_write(dst), 128, 255, cv::THRESH_BINARY);
 
 // READ view over an INPUT (or any) image — a cv::Mat over the pixels reached via
 // Image::read(). By contract callers pass it only as a cv:: SOURCE argument; the

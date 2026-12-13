@@ -22,7 +22,7 @@
 //   if (bad_roi) rep.fault("wrong_type", "roi", "expected i64", us);   // dual-stamps
 //   else         rep.ok(1, "clean", us);
 //   rep.finish();                       // emits report; must be called once
-//   out.image("img0", w, h, c, px);     // images stay top-level
+//   out.adopt_blob("img0", blob);       // images stay top-level
 //
 #include <xi/xi_abi.hpp>
 #include <xi/xi_mp_build.hpp>

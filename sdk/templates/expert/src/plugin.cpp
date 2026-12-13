@@ -6,12 +6,12 @@
 // running it paints a frame every `interval_ms` and emits it as a sealed
 // xi.pack@1 pack; a script reads it back from the trigger:
 //     auto t = xi::current_trigger();
-//     if (auto f = t.pack()) { auto img = f.get_image("frame"); ... }
+//     if (auto f = t.pack()) { auto img = f.image_blob("frame"); ... }
 //
 // Shows the blessed source patterns — nothing hand-rolled:
 //   - xi::spawn_worker for the SEH-safe worker thread (a stray fault on a
 //     raw std::thread with no translator brings down the whole backend)
-//   - pool_image() for a zero-copy frame + new_pack()/emit() to hand it to
+//   - blob_mint() for a zero-copy frame + new_pack()/emit() to hand it to
 //     the host. emit() seals the pack, dispatches it, and drops our ref —
 //     one call that owns the whole builder_seal / emit_pack / release
 //     refcount dance, NOT the manual C-API juggling that leaks on the

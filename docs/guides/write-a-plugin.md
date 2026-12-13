@@ -498,11 +498,11 @@ encoding the **read-only-input / writable-output invariant** in the types:
 | `xi::as_cv_read(img)` | Non-owning `cv::Mat` view for **READING** an image — pass it as a cv:: **source**. Reads through `Image::read()` (the const, blessed input accessor). Use for every INPUT. |
 | `xi::as_cv_write(img)` | Non-owning `cv::Mat` view for **WRITING** a writable OUTPUT — pass it as a cv:: **destination**. Empty Mat (a loud cv:: error, not silent corruption) if `img` is an input view rather than a writable output. |
 | `xi::as_cv_mat(img)` | Legacy always-mutable view (kept for existing code). Prefer `as_cv_read` / `as_cv_write` so read-vs-write intent is visible. |
-| `Plugin::pool_image(w, h, c)` | Allocate a fresh **writable OUTPUT** slot in the host's ImagePool and return a refcounted `xi::Image` whose `write()` (and `as_cv_write()`) point straight at pool memory. Use it for scratch/intermediate images; note that a raw pool slot has **no blob head**, so putting it into the output pack via `out.adopt_image(...)` *copies* it into a headed `xi/image` blob. |
+| `Plugin::pool_image(w, h, c)` | Allocate a fresh **writable OUTPUT** slot in the host's ImagePool and return a refcounted `xi::Image` whose `write()` (and `as_cv_write()`) point straight at pool memory. Use it for scratch images. For output, mint a blob and fill its payload directly. |
 | `xi::as_cv_read(ImageBlobView)` / `xi::as_cv_write_blob(payload, w, h, c, dt)` | The blob-plane counterparts: a read view over an input `in.image_blob(key)`, and a write view over a `PackOut::blob_mint` payload. This is the **zero-copy output path** (mint → write in place → `adopt_blob`), typed by the descriptor's `dt`. |
 
 > **Input is read-only — enforced, not just documented.** A trigger/input image
-> (`in.image_blob("frame")`, or the soft-retired `in.image("frame")`) is a zero-copy view over pool memory **aliased across
+> (`in.image_blob("frame")`) is a zero-copy view over pool memory **aliased across
 > consumers**. Writing into it corrupts every other consumer's input. The type
 > system now backs the rule: an input Image's blessed accessor is the const
 > `read()` (and `as_cv_read`), while `write()` / `as_cv_write` yield a mutable
@@ -552,12 +552,6 @@ cv::GaussianBlur(xi::as_cv_read(*s), dst, {0, 0}, 2.0);  // writes every pixel
 out.adopt_blob("blurred", bh);                           // pack addrefs
 host_->image_release(bh);                                // drop the mint ref
 ```
-
-(`in.image(key)` / `out.image(key, w, h, c, px)` / `out.adopt_image(...)` still
-compile: they are the **soft-retired** `xi.pack@1` image adapter — the host
-stores/reads an `xi/image` blob behind them and warns once. `out.image` and
-`out.adopt_image` both **copy** the pixels into a fresh headed blob, so they are
-not the zero-copy path.)
 
 **Pixel order is RGB**, not OpenCV's default BGR. The `xi.image.decode`
 capability (provided by the `imgcodec` plugin) decodes with stb_image, which
@@ -918,8 +912,7 @@ seals it and forwards to `xi_pack_v1::emit_pack` with the plugin's own `name()`
 as the emitter (so a source can't pass the wrong emitter name). `id` defaults to
 `XI_TRIGGER_NULL`, which makes the host mint a fresh trigger id; `ts` 0 means
 host-now. The blob path is zero-copy (camera DMA / paint straight into the
-payload); `f.image(...)` / `f.adopt_image(...)` are the soft-retired `@1` adapter
-and **copy** the pixels into a headed blob. `emit()` deliberately stamps
+payload). `emit()` deliberately stamps
 **nothing** — an emitted pack's entry set is the producer's contract
 (`record_replay` re-emits disk dumps byte-identical), so stamp `seq` / `$src`
 yourself if you want them.

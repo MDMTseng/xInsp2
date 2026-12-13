@@ -2,8 +2,8 @@
 // invert.cpp — image-in, image-out.
 //
 // Demonstrates:
-//   - reading an image entry from the input pack (by key) — in.image() rides
-//     the frozen @1 xi/image blob adapter, so the read side is unchanged
+//   - reading an image entry from the input pack (by key) — in.image_blob() returns
+//     the dimensions, dtype and borrowed payload from xi.pack@4
 //   - producing the output image as a self-describing xi/image BLOB (spec 30):
 //     mint a headed buffer, write the inverted pixels straight into its
 //     64B-aligned payload, adopt it zero-copy — no heap-to-pool memcpy
@@ -12,7 +12,7 @@
 //
 // Script usage:
 //   auto out = xi::use("invert0").process(pack);   // pack: image "src"
-//   auto inverted = out.get_image("dst");
+//   auto inverted = out.image_blob("dst");
 //
 
 #include <xi/xi_abi.hpp>

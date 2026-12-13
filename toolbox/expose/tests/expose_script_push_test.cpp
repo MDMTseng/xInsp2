@@ -29,6 +29,7 @@
 //
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for the loader below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_dynlib.hpp>
 
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter (has_pack_door / run_pack_door)
@@ -140,7 +141,7 @@ int main() {
     fi->builder_add_i64(b, "count", 42);
     fi->builder_add_f64(b, "score", 1.5);
     fi->builder_add_str(b, "label", "ok", 2);
-    fi->builder_add_image(b, "frame", 2, 2, 1, pixels.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 2, 2, 1, pixels.data());
     xi_pack_handle pk = fi->builder_seal(b);
     CHECK(pk != XI_PACK_NULL);
 

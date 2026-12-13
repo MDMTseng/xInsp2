@@ -34,9 +34,9 @@ public:
 
         uint64_t seq     = 0;
         uint64_t src_tag = 0;
-        auto img = in.image("img");
-        if (img && img->pixels) {
-            const uint8_t* d = static_cast<const uint8_t*>(img->pixels);
+        auto img = in.image_blob("img");
+        if (img && img->dt == "u8") {
+            const uint8_t* d = img->payload.data();
             std::memcpy(&seq,     d,     sizeof(seq));
             std::memcpy(&src_tag, d + 8, sizeof(src_tag));
         }

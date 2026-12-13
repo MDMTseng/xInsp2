@@ -20,6 +20,7 @@
 //
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for the loader below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_dynlib.hpp>
 
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter (has_pack_door / run_pack_door)
@@ -169,7 +170,7 @@ int main() {
             for (int x = 5; x < 10; ++x) gray[y * W + x] = 255;   // a 5x5 white square
 
         xi_pack_builder b = fi->builder_new();
-        fi->builder_add_image(b, bkeys::kFrame, W, H, 1, gray.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, bkeys::kFrame, W, H, 1, gray.data());
         fi->builder_add_i64(b, bkeys::kThreshold, 128);
         fi->builder_add_i64(b, bkeys::kMinArea, 1);
         xi_pack_handle in = fi->builder_seal(b);
@@ -180,8 +181,8 @@ int main() {
             int64_t bc = -1, tu = -1;
             CHECK(fi->get_i64(out, bkeys::kBlobCount, &bc) == 1 && bc == 1);
             CHECK(fi->get_i64(out, bkeys::kThresholdUsed, &tu) == 1 && tu == 128);
-            xi_pack_image bin{};
-            CHECK(fi->get_image(out, "binary", &bin) == 0);
+            xi::ImageBlobView bin{};
+            CHECK(xi::read_u8_image(xi::pack_v4_iface(), out, "binary", bin) == 0);
             const void* mp = nullptr; int32_t ml = 0;
             CHECK(fi->get_mp(out, bkeys::kBlobs, &mp, &ml) == 1);
             int nblob = 0, ncontour = 0;
@@ -260,18 +261,18 @@ int main() {
             int64_t seq = -1;
             CHECK(fi->tag_of(cap, "$origin") < 0);
             CHECK(fi->get_i64(cap, mkeys::kSeq, &seq) == 1 && seq >= 0);
-            xi_pack_image rgb{};
-            CHECK(fi->get_image(cap, mkeys::kFrame, &rgb) == 1 && rgb.channels == 3);
+            xi::ImageBlobView rgb{};
+            CHECK(xi::read_u8_image(xi::pack_v4_iface(), cap, mkeys::kFrame, rgb) == 1 && rgb.channels == 3);
 
             // The gray-conversion step (a script's job) — build a "frame" pack.
             const int W = rgb.width, H = rgb.height;
             std::vector<uint8_t> gray((size_t)W * H);
-            const uint8_t* px = static_cast<const uint8_t*>(rgb.pixels);
+            const uint8_t* px = static_cast<const uint8_t*>(rgb.payload.data());
             for (int i = 0; i < W * H; ++i)
                 gray[i] = (uint8_t)(((int)px[i*3] + px[i*3+1] + px[i*3+2]) / 3);
 
             xi_pack_builder b = fi->builder_new();
-            fi->builder_add_image(b, bkeys::kFrame, W, H, 1, gray.data());
+            xi::add_u8_image(xi::pack_v4_iface(), b, bkeys::kFrame, W, H, 1, gray.data());
             fi->builder_add_i64(b, bkeys::kThreshold, 200);   // pick the bright frame-counter strokes
             fi->builder_add_i64(b, bkeys::kMinArea, 1);
             xi_pack_handle gframe = fi->builder_seal(b);

@@ -20,7 +20,7 @@
 //                       DEDUP: keyed by the image's CONTENT identity (FNV-1a
 //                       over pixels + dims, the same identity the host's
 //                       xi.preview cache uses — sealed-pack pool handles are
-//                       not exposed through xi_pack_image, so content hash is
+//                       not exposed through ImageBlobView, so content hash is
 //                       the stable identity available pre-v12) + quality. Two
 //                       consumers asking for the same sealed image encode ONCE
 //                       and receive byte-identical JPEG.
@@ -63,7 +63,7 @@
 //
 #include <xi/xi_abi.hpp>
 #include <xi/xi_image.hpp>
-#include <xi/xi_image_blob.hpp>  // xi::read_image_blob — read an xi/image blob (off the @1 adapter)
+#include <xi/xi_image_blob_io.hpp>  // xi::add_u8_image / read_image_blob (xi.pack@4)
 #include <xi/xi_jpeg.hpp>   // xi::encode_jpeg — turbojpeg (opt-in) → stb fallback
 #include <xi/xi_json.hpp>
 #include <xi/xi_mp.hpp>     // canonical msgpack Writer — the xi/image blob descriptor
@@ -227,26 +227,11 @@ private:
     xi_pack_handle encode_(xi_pack_handle in) {
         if (xi_pack_handle early = version_gate_(in)) return early;
 
-        // Read the input as an xi/image blob via @4 (off the deprecated @1
-        // get_image adapter); populate the legacy img struct so the encode below
-        // is unchanged. A u8 xi/image blob only (the 8-bit encoder's contract).
-        xi_pack_image img{};
-        {
-            const void* dp = nullptr; int32_t dl = 0;
-            const void* pp = nullptr; int64_t pl = 0;
-            if (pk4_ && pk4_->get_blob && pk4_->get_blob(in, "image", &dp, &dl, &pp, &pl)) {
-                auto ib = xi::read_image_blob(
-                    std::span<const uint8_t>(static_cast<const uint8_t*>(dp), dl > 0 ? (size_t)dl : 0),
-                    std::span<const uint8_t>(static_cast<const uint8_t*>(pp), pl > 0 ? (size_t)pl : 0));
-                if (ib && ib->dt == "u8") {
-                    img.width = ib->width; img.height = ib->height; img.channels = ib->channels;
-                    img.pixels = ib->payload.data(); img.length = (int32_t)ib->payload.size();
-                }
-            }
-        }
-        if (!img.pixels)
+        auto view = xi::PackIn(pk_, in, pk4_).image_blob("image");
+        if (!view || view->dt != "u8")
             return fault_("missing_input", "image",
                           "xi.jpeg.encode: required image entry 'image' is missing");
+        const auto& img = *view;
         if (img.channels != 1 && img.channels != 3 && img.channels != 4)
             return fault_("wrong_type", "image",
                           "xi.jpeg.encode: 'image' must be 1/3/4-channel 8-bit");
@@ -277,13 +262,13 @@ private:
             // are unaffected. Unlimited when max_concurrent_ == 0.
             EncodeSlot slot(this);
             auto fresh = std::make_shared<std::vector<uint8_t>>();
-            // xi_pack_image pixels are contiguous (w*h*c) — the encoder's native
+            // ImageBlobView pixels are contiguous (w*h*c) — the encoder's native
             // interleaved layout; wrap without copy. xi::encode_jpeg dispatches
             // turbojpeg (XINSP2_HAS_TURBOJPEG) → stb, matching the core encoder
             // byte-for-byte engine-for-engine (perf parity is the point).
             xi::Image view = xi::Image::view(
                 img.width, img.height, img.channels,
-                static_cast<const uint8_t*>(img.pixels));
+                img.payload.data());
             if (!xi::encode_jpeg(view, q, *fresh) || fresh->empty()) {
                 return fault_("encode_failed", "image",
                               "xi.jpeg.encode: encoder failed");
@@ -356,21 +341,8 @@ private:
         if (comp == 2) {
             // raw gray+alpha — the pixels ride bin "pixels" (contiguous w*h*2).
             pk_->builder_add_bin(b, "pixels", px, (int32_t)((size_t)w * h * 2));
-        } else if (pk4_ && pk4_->builder_add_blob) {
-            // Decode output as a self-describing xi/image blob via @4 (the copy
-            // from stb's buffer is inherent; add_blob mints the headed buffer +
-            // copies). Off the deprecated @1 builder_add_image adapter.
-            xi::mp::Writer dw;                       // {"t":"xi/image","w","h","c","dt"}
-            dw.map(5);
-            dw.key("t");  dw.str("xi/image");
-            dw.key("w");  dw.int_(w);
-            dw.key("h");  dw.int_(h);
-            dw.key("c");  dw.int_(comp);
-            dw.key("dt"); dw.str("u8");
-            pk4_->builder_add_blob(b, "image", dw.bytes().data(), (int32_t)dw.bytes().size(),
-                                   px, (int64_t)w * h * comp);
         } else {
-            pk_->builder_add_image(b, "image", w, h, comp, px);   // pre-@4 host fallback
+            xi::add_u8_image(pk4_, b, "image", w, h, comp, px);
         }
         pk_->builder_add_i64(b, "w", w);
         pk_->builder_add_i64(b, "h", h);
@@ -385,10 +357,10 @@ private:
         pk_->get_i64(f, key, &v);
         return v;
     }
-    static uint64_t content_key_(const xi_pack_image& img, int q) {
+    static uint64_t content_key_(const xi::ImageBlobView& img, int q) {
         const size_t n = (size_t)img.width * (size_t)img.height * (size_t)img.channels;
         uint64_t key = 1469598103934665603ull;              // FNV-1a offset basis
-        const uint8_t* p = static_cast<const uint8_t*>(img.pixels);
+        const uint8_t* p = img.payload.data();
         for (size_t i = 0; i < n; ++i) { key ^= p[i]; key *= 1099511628211ull; }
         key ^= ((uint64_t)img.width << 40) ^ ((uint64_t)img.height << 16)
              ^ (uint64_t)(img.channels * 1000 + q);

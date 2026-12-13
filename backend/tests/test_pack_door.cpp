@@ -18,7 +18,7 @@
 //   5.-8. Creator-tag owner sweep, H1 pack source identity, F1 pool-exhaustion
 //      honesty, cross-plane owner-sweep co-ownership (see each section).
 //   9. The xi.pack@4 self-describing blob door end-to-end (blob_mint -> fill ->
-//      adopt_blob zero-copy path / add_blob copy / get_blob / the @1 get_image
+//      adopt_blob zero-copy path / add_blob copy / get_blob / the @4 u8 image
 //      adapter over an xi/image blob / ordinal entry walk), driven plugin-style
 //      through host.get_interface("xi.pack", 4).
 //
@@ -26,6 +26,7 @@
 // mock_camera->blob_analysis flow are exercised in the PLUGIN test
 // (toolbox/.../pack_pilot_test) against the actually-built DLLs.
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_pack_abi.hpp>    // PackRegistry, pack_v1_iface, install_pack_abi
 #include <xi/xi_image_pool.hpp>   // ImagePool::make_host_api / cumulative().live_now
 #include <xi/xi_trigger_bus.hpp>  // TriggerBus (pack-only dispatch)
@@ -59,76 +60,8 @@ static int g_failures = 0;
 
 static int pool_live() { return xi::ImagePool::instance().cumulative().live_now; }
 
-// ---- stderr capture (fd dup/dup2) — for the @1-image-adapter warn-once pin ----
-#ifdef _WIN32
-#  include <io.h>
-#  define XI_DUP _dup
-#  define XI_DUP2 _dup2
-#  define XI_FILENO _fileno
-#  define XI_CLOSE _close
-#else
-#  include <unistd.h>
-#  define XI_DUP dup
-#  define XI_DUP2 dup2
-#  define XI_FILENO fileno
-#  define XI_CLOSE close
-#endif
-template <class Fn>
-static std::string capture_stderr_(Fn&& fn) {
-    std::fflush(stderr);
-    int saved = XI_DUP(XI_FILENO(stderr));
-    std::FILE* tmp = std::tmpfile();
-    XI_DUP2(XI_FILENO(tmp), XI_FILENO(stderr));
-    fn();
-    std::fflush(stderr);
-    XI_DUP2(saved, XI_FILENO(stderr));           // restore the real stderr
-    XI_CLOSE(saved);
-    std::rewind(tmp);
-    std::string out; char buf[512]; size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, tmp)) > 0) out.append(buf, n);
-    std::fclose(tmp);
-    return out;
-}
-static size_t count_substr_(const std::string& hay, const char* needle) {
-    size_t c = 0, p = 0, nl = std::strlen(needle);
-    while ((p = hay.find(needle, p)) != std::string::npos) { ++c; p += nl; }
-    return c;
-}
+#include "image_adapter_freeze.hpp"
 
-// ---------------------------------------------------------------------------
-// (0) @1 image adapter SOFT-RETIREMENT pin. The four @1 image slots are
-// deprecated but keep working; each warns ONCE per process per slot (CT ruling
-// 2026-07). This test deliberately drives the adapter (the compatibility pin —
-// it must NOT migrate away from the thing it tests) and captures stderr to
-// assert the warn-once fires exactly once per slot. Runs FIRST so it observes
-// the process's first adapter use (the warn-once static is process-global).
-// ---------------------------------------------------------------------------
-static void test_image_adapter_warn_once() {
-    SECTION("(0) @1 image adapter deprecation: each slot warns exactly once");
-    xi::install_pack_abi();
-    const xi_pack_v1* fi = xi::pack_v1_iface();
-    std::vector<uint8_t> gray(16, 7);
-    std::string err = capture_stderr_([&] {
-        // Drive each slot TWICE; the warn must fire only on the first.
-        for (int i = 0; i < 2; ++i) {
-            xi_pack_builder b = fi->builder_new();
-            fi->builder_add_image(b, "img", 4, 4, 1, gray.data());
-            xi_image_handle h = xi::pack_pool::alloc_bytes(gray.data(), gray.size());
-            fi->builder_adopt_image(b, "adopted", 4, 4, 1, h);
-            xi::pack_pool::release(h);            // adopt COPIES; drop our raw ref
-            xi_pack_handle f = fi->builder_seal(b);
-            xi_pack_image iv{};
-            fi->get_image(f, "img", &iv);
-            fi->release(f);
-        }
-    });
-    CHECK(count_substr_(err, "builder_add_image") == 1);
-    CHECK(count_substr_(err, "builder_adopt_image") == 1);
-    CHECK(count_substr_(err, "get_image") == 1);
-    CHECK(count_substr_(err, "LEGACY image adapter") == 3);   // one line per slot
-}
-
-// ---------------------------------------------------------------------------
 // (1) Door probe.
 // ---------------------------------------------------------------------------
 static void test_door_probe() {
@@ -188,7 +121,7 @@ static void test_build_read_roundtrip() {
     fi->builder_add_str(b, "label", "part-A", 6);
     const uint8_t blob[3] = {1, 2, 3};
     fi->builder_add_bin(b, "raw", blob, 3);
-    fi->builder_add_image(b, "gray", 4, 4, 1, gray.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, "gray", 4, 4, 1, gray.data());
     fi->builder_add_mp(b, "pts", mw.bytes().data(), (int32_t)mw.bytes().size());
 
     CHECK(pool_live() == base + 1);   // the image entry minted one pool handle
@@ -211,10 +144,10 @@ static void test_build_read_roundtrip() {
           static_cast<const uint8_t*>(bp)[2] == 3);
 
     // Image entry: dims + zero-copy pixel span.
-    xi_pack_image iv{};
-    CHECK(fi->get_image(f, "gray", &iv) == 1);
-    CHECK(iv.width == 4 && iv.height == 4 && iv.channels == 1 && iv.length == 16);
-    CHECK(iv.pixels && static_cast<const uint8_t*>(iv.pixels)[6] == 210);
+    xi::ImageBlobView iv{};
+    CHECK(xi::read_u8_image(xi::pack_v4_iface(), f, "gray", iv) == 1);
+    CHECK(iv.width == 4 && iv.height == 4 && iv.channels == 1 && iv.payload.size() == 16);
+    CHECK(iv.payload.data() && iv.payload.data()[6] == 210);
 
     // Nested msgpack pass-through, decoded back.
     const void* mp = nullptr; int32_t ml = 0;
@@ -233,7 +166,7 @@ static void test_build_read_roundtrip() {
     CHECK(fi->tag_of(f, "nope") == -1);
     CHECK(fi->tag_of(f, "threshold") == XI_PACK_TAG_I64);
     // The image entry is a self-describing "xi/image" BLOB now (the frozen @1
-    // get_image slot is a door adapter that parses it); tag_of reports BLOB.
+    // u8 reader is an SDK helper that parses it); tag_of reports BLOB.
     CHECK(fi->tag_of(f, "gray") == XI_PACK_TAG_BLOB);
 
     // Generic enumeration (the expose/record_save walk): count + key_at/tag_at.
@@ -306,7 +239,7 @@ static void test_dispatch_dual_carry() {
     std::vector<uint8_t> gray(16, 0); gray[0] = 255;
     xi_pack_builder b = fi->builder_new();
     fi->builder_add_i64(b, "seq", 11);
-    fi->builder_add_image(b, "frame", 4, 4, 1, gray.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 4, 4, 1, gray.data());
     xi_pack_handle f = fi->builder_seal(b);        // emitter's ref (rc 1)
     fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f, 0);  // event takes a 2nd ref
     fi->release(f);                                 // drop the emitter's ref (rc 1, held by event)
@@ -321,8 +254,8 @@ static void test_dispatch_dual_carry() {
         CHECK(fe->leader_source == "cam_frame");
         int64_t seq = 0;
         CHECK(fi->get_i64(fe->pack, "seq", &seq) == 1 && seq == 11);
-        xi_pack_image iv{};
-        CHECK(fi->get_image(fe->pack, "frame", &iv) == 1 && iv.width == 4);
+        xi::ImageBlobView iv{};
+        CHECK(xi::read_u8_image(xi::pack_v4_iface(), fe->pack, "frame", iv) == 1 && iv.width == 4);
     }
 
     // Release the event exactly as the dispatcher's release_trigger_event_ does.
@@ -362,7 +295,7 @@ static void test_owner_sweep_regression() {
         xi::ImagePool::OwnerGuard g(P);
         xi_pack_builder b = fi->builder_new();
         fi->builder_add_i64(b, "seq", 1);
-        fi->builder_add_image(b, "frame", 4, 4, 1, gray.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 4, 4, 1, gray.data());
         f = fi->builder_seal(b);
     }
     CHECK(f != XI_PACK_NULL);
@@ -460,7 +393,7 @@ static void test_has_source_pack_identity() {
     std::vector<uint8_t> gray(16, 0); gray[0] = 255;
     xi_pack_builder b = fi->builder_new();
     fi->builder_add_i64(b, "seq", 7);
-    fi->builder_add_image(b, "frame", 4, 4, 1, gray.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 4, 4, 1, gray.data());
     fi->builder_add_str(b, "$src", "detA", 4);
     xi_pack_handle f = fi->builder_seal(b);          // rc 1 (ours)
     CHECK(f != XI_PACK_NULL);
@@ -573,11 +506,11 @@ static void test_bin_pool_exhaustion_no_null_span() {
 //     at pool rc 1, and PackRegistry::retain bumps only the pack-registry rc —
 //     never the pool rc. So release_all_for(P) hit the rc 1->0 branch and freed
 //     the buffer while the registry's R1 guard correctly kept the pack alive
-//     for the co-owner: the pack survived but get_image returned an empty span
+//     for the co-owner: the pack survived but the u8 reader returned an empty span
 //     (generation-checked, memory-safe) — silent data loss. Post-fix the pack's
 //     buffers are minted owner-NEUTRAL (0): the image sweep skips them (swept
 //     == 0) and the pack alone governs their release. This test FAILS pre-fix
-//     (swept == 1, iv.pixels == null/length 0) and PASSES post-fix.
+//     (swept == 1, iv.payload.data() == null/length 0) and PASSES post-fix.
 // ---------------------------------------------------------------------------
 static void test_cross_plane_owner_sweep_keeps_coowned_pack_buffers() {
     SECTION("cross-plane: producer image-sweep spares a co-owned pack's minted buffers");
@@ -601,7 +534,7 @@ static void test_cross_plane_owner_sweep_keeps_coowned_pack_buffers() {
         xi::ImagePool::OwnerGuard g(P);
         xi_pack_builder b = fi->builder_new();
         fi->builder_add_i64(b, "seq", 5);
-        fi->builder_add_image(b, "frame", 4, 4, 1, gray.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 4, 4, 1, gray.data());
         fi->builder_add_bin(b, "blob", big.data(), BN);
         f = fi->builder_seal(b);
     }
@@ -621,12 +554,12 @@ static void test_cross_plane_owner_sweep_keeps_coowned_pack_buffers() {
     CHECK(xi::PackRegistry::instance().live_frames() == base_frames + 1);  // C keeps the pack
 
     // THE DATA-LOSS ASSERTION: the co-owned pack's buffers are still readable.
-    xi_pack_image iv{};
-    CHECK(fi->get_image(f, "frame", &iv) == 1);
+    xi::ImageBlobView iv{};
+    CHECK(xi::read_u8_image(xi::pack_v4_iface(), f, "frame", iv) == 1);
     CHECK(iv.width == 4 && iv.height == 4 && iv.channels == 1);
-    CHECK(iv.length == 16 && iv.pixels != nullptr);     // pre-fix: length 0 / null
-    if (iv.pixels && iv.length == 16) {
-        const uint8_t* p = static_cast<const uint8_t*>(iv.pixels);
+    CHECK(iv.payload.size() == 16 && iv.payload.data() != nullptr);     // pre-fix: length 0 / null
+    if (iv.payload.data() && iv.payload.size() == 16) {
+        const uint8_t* p = iv.payload.data();
         bool ok = true;
         for (int i = 0; i < 16; ++i) ok = ok && (p[i] == uint8_t(i * 11 + 5));
         CHECK(ok);                                      // pixels intact, not just non-null
@@ -646,7 +579,7 @@ static void test_cross_plane_owner_sweep_keeps_coowned_pack_buffers() {
     { xi::ImagePool::OwnerGuard g(C); fi->release(f); }
     CHECK(xi::PackRegistry::instance().live_frames() == base_frames);
     CHECK(pool_live() == base_live);
-    CHECK(fi->get_image(f, "frame", &iv) == 0);         // the handle is dead now
+    CHECK(xi::read_u8_image(xi::pack_v4_iface(), f, "frame", iv) == 0);         // the handle is dead now
 }
 
 // ---------------------------------------------------------------------------
@@ -655,7 +588,7 @@ static void test_cross_plane_owner_sweep_keeps_coowned_pack_buffers() {
 //     plugin does at create), building/reading through the SAME builder/handle
 //     ids as v1. Covers: blob_mint -> fill payload in place -> adopt_blob (the
 //     zero-copy producer path, 64B-aligned payload), add_blob copy convenience,
-//     get_blob (descriptor + payload), the @1 get_image adapter over an
+//     get_blob (descriptor + payload), the @4 u8 image adapter over an
 //     "xi/image" blob (+ fail-closed on a non-image blob and on get_bin), and
 //     ordinal entry_at parity with v1 key_at/tag_at.
 // ---------------------------------------------------------------------------
@@ -712,16 +645,16 @@ static void test_pack_v4_door() {
     CHECK(A != XI_PACK_NULL);
 
     // A blob's tag is XI_PACK_TAG_BLOB. v1 get_bin fails closed on it; the @1
-    // get_image adapter parses an "xi/image" blob and rejects a non-image one.
+    // u8 reader parses an "xi/image" blob and rejects a non-image one.
     CHECK(fi->tag_of(A, "img") == XI_PACK_TAG_BLOB);
     CHECK(fi->tag_of(A, "roi") == XI_PACK_TAG_BLOB);
     const void* jp = nullptr; int32_t jl = 0;
     CHECK(fi->get_bin(A, "img", &jp, &jl) == 0);             // a blob is not a plain bin
-    xi_pack_image iv{};
-    CHECK(fi->get_image(A, "img", &iv) == 1);                // xi/image adapter parses it
-    CHECK(iv.width == 3 && iv.height == 2 && iv.channels == 1 && iv.length == 6);
-    CHECK(iv.pixels && static_cast<const uint8_t*>(iv.pixels)[5] == 0x15);
-    CHECK(fi->get_image(A, "roi", &iv) == 0);                // not an xi/image blob
+    xi::ImageBlobView iv{};
+    CHECK(xi::read_u8_image(xi::pack_v4_iface(), A, "img", iv) == 1);                // xi/image adapter parses it
+    CHECK(iv.width == 3 && iv.height == 2 && iv.channels == 1 && iv.payload.size() == 6);
+    CHECK(iv.payload.data() && iv.payload.data()[5] == 0x15);
+    CHECK(xi::read_u8_image(xi::pack_v4_iface(), A, "roi", iv) == 0);                // not an xi/image blob
 
     // @4 get_blob: descriptor + payload, both zero-copy.
     const void* dptr = nullptr; int32_t dlen = 0;
@@ -736,7 +669,7 @@ static void test_pack_v4_door() {
     CHECK(fi4->get_blob(A, "roi",  &dptr, &dlen, &yptr, &ylen) == 1);
     CHECK(ylen == 4 && static_cast<const uint8_t*>(yptr)[0] == 9);
 
-    // ---- finding A①: the @1 get_image adapter must NOT lie about an xi/image
+    // ---- finding A①: the @4 u8 image adapter must NOT lie about an xi/image
     // blob it cannot faithfully present. A u16 image, or one whose payload does
     // not match w*h*c (u8), fails CLOSED rather than reporting a bogus length.
     {
@@ -756,18 +689,20 @@ static void test_pack_v4_door() {
         CHECK(fi4->builder_add_blob(b2, "mis", dmis.data(), (int32_t)dmis.size(),
                                     four, 4) == 1);
         xi_pack_handle B2 = fi->builder_seal(b2);
-        xi_pack_image iv2{};
-        CHECK(fi->get_image(B2, "u16img", &iv2) == 0);   // non-u8: door won't lie
-        CHECK(fi->get_image(B2, "mis",    &iv2) == 0);   // payload != w*h*c: fail closed
+        xi::ImageBlobView iv2{};
+        CHECK(xi::read_u8_image(xi::pack_v4_iface(), B2, "u16img", iv2) == 0);   // non-u8: door won't lie
+        CHECK(xi::read_u8_image(xi::pack_v4_iface(), B2, "mis", iv2) == 0);   // payload != w*h*c: fail closed
         CHECK(fi4->get_blob(B2, "u16img", &dptr, &dlen, &yptr, &ylen) == 1);  // @4 still serves it
         fi->release(B2);
     }
-    // finding B①: add_image refuses a non-positive dim rather than dropping it via
-    // a wrapped length (void slot, so we assert the entry never appears).
+    // The u8 writer refuses bad dimensions before computing the byte count.
     {
         xi_pack_builder b3 = fi->builder_new();
-        fi->builder_add_image(b3, "bad_w", 0, 4, 1, nullptr);   // w<=0 → refused
-        fi->builder_add_image(b3, "bad_c", 4, 4, -1, nullptr);  // c<=0 → refused
+        const uint8_t pixel = 1;
+        CHECK(!xi::add_u8_image(fi4, b3, "bad_w", 0, 4, 1, &pixel));
+        CHECK(!xi::add_u8_image(fi4, b3, "bad_c", 4, 4, -1, &pixel));
+        CHECK(!xi::add_u8_image(fi4, b3, "overflow", INT32_MAX, INT32_MAX, 8, &pixel));
+        CHECK(!xi::add_u8_image(nullptr, b3, "absent", 1, 1, 1, &pixel));
         xi_pack_handle B3 = fi->builder_seal(b3);
         CHECK(fi->count(B3) == 0);                              // neither entry added
         fi->release(B3);

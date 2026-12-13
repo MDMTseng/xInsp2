@@ -21,6 +21,7 @@
 //                      unsupported-$v reply ($fault + $versions).
 //
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 
 #include <cstdint>
 #include <string>
@@ -57,13 +58,13 @@ public:
 private:
     // type="measure": whole-image stats, scalar results only.
     void measure_(xi::PackIn& in, xi::PackOut& out) {
-        auto img = in.image("gray");
-        if (!img || !img->pixels) {
+        auto img = in.image_blob("gray");
+        if (!img || img->dt != "u8") {
             out.fault("missing_input", "gray",
                       "poly_door[measure]: required image entry 'gray' is missing");
             return;
         }
-        const auto*  px = static_cast<const uint8_t*>(img->pixels);
+        const auto*  px = img->payload.data();
         const size_t n  = (size_t)img->width * img->height * img->channels;
         uint8_t  mn = 255, mx = 0;
         uint64_t sum = 0, nz = 0;
@@ -84,14 +85,14 @@ private:
 
     // type="annotate": a DERIVED overlay entry — 0/255 mask of pixels > thr.
     void annotate_(xi::PackIn& in, xi::PackOut& out) {
-        auto img = in.image("gray");
-        if (!img || !img->pixels) {
+        auto img = in.image_blob("gray");
+        if (!img || img->dt != "u8") {
             out.fault("missing_input", "gray",
                       "poly_door[annotate]: required image entry 'gray' is missing");
             return;
         }
         const int64_t thr = in.i64_or("threshold", 128);
-        const auto*   px  = static_cast<const uint8_t*>(img->pixels);
+        const auto*   px  = img->payload.data();
         const size_t  n   = (size_t)img->width * img->height * img->channels;
         std::vector<uint8_t> overlay(n, 0);
         int64_t marked = 0;
@@ -99,9 +100,9 @@ private:
             if ((int64_t)px[i] > thr) { overlay[i] = 255; ++marked; }
         out.str("type", "annotate")
            .i64("threshold_used", thr)
-           .i64("marked", marked)
-           .image("overlay", img->width, img->height, img->channels,
-                  overlay.data());
+           .i64("marked", marked);
+        auto desc = xi::u8_image_desc(img->width, img->height, img->channels);
+        out.blob("overlay", desc.data(), int32_t(desc.size()), overlay.data(), int64_t(n));
     }
 };
 

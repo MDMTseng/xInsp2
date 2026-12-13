@@ -14,6 +14,7 @@
 //              dedup proof), i64 "dec_rc", i64 "dec_ok" (decoded dims match).
 //
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 
 class CapConsumer : public xi::Plugin {
 public:
@@ -32,8 +33,8 @@ public:
                       "cap_consumer: host publishes no capability plane");
             return;
         }
-        auto img = in.image("gray");
-        if (!img || !img->pixels) {
+        auto img = in.image_blob("gray");
+        if (!img || img->dt != "u8") {
             out.fault("missing_input", "gray",
                       "cap_consumer: required image entry 'gray' is missing");
             return;
@@ -42,8 +43,8 @@ public:
 
         // ---- encode via the capability (host-forwarded, by name) ----------
         xi_pack_builder b = pk->builder_new();
-        pk->builder_add_image(b, "image", img->width, img->height,
-                              img->channels, img->pixels);
+        xi::add_u8_image(pack4_iface(), b, "image", img->width, img->height,
+                              img->channels, img->payload.data());
         pk->builder_add_i64(b, "quality", q);
         pk->builder_add_i64(b, "$v", 1);
         xi_pack_handle req = pk->builder_seal(b);
@@ -66,8 +67,8 @@ public:
                 xi_pack_handle drsp = XI_PACK_NULL;
                 dec_rc = cap_->call("xi.image.decode", dreq, &drsp);
                 if (dec_rc == XI_CAP_OK && drsp != XI_PACK_NULL) {
-                    xi_pack_image dimg{};
-                    if (pk->get_image(drsp, "image", &dimg))
+                    xi::ImageBlobView dimg{};
+                    if (xi::read_u8_image(pack4_iface(), drsp, "image", dimg))
                         dec_ok = (dimg.width == img->width &&
                                   dimg.height == img->height) ? 1 : 0;
                     pk->release(drsp);

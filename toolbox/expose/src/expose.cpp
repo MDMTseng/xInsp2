@@ -5,7 +5,7 @@
 // the host stamps "$seq" (= wire run_id) for ordering. This sink:
 //   - keeps the latest record per channel (raw values + owned images) for pull;
 //   - for SUBSCRIBED channels only, JPEG-encodes each image through the HOST cache
-//     (host->compress_image — encoded once globally) and PUSHES the whole record
+//     (xi.preview@1 — encoded once globally) and PUSHES the whole record
 //     as ONE atomic binary frame (host->emit_binary). No subscriber → no encode,
 //     no push (subscription gating, tracked here in the plugin per the dumb-pipe
 //     core). Subscriptions are PER CONNECTION: the host stamps every WS exchange with
@@ -18,6 +18,7 @@
 //   `json` is the record's values serialized to a JSON string (display order =
 //   key order); each image is JPEG (lossy, 8-bit). msgpack is hand-rolled below
 //   (fixed shape, no dependency) but is valid msgpack wire format.
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_abi.hpp>
 #include <xi/xi_b64.hpp>            // the shared base64 leaf (pull-path frame_b64)
 #include <xi/xi_expose_gate.hpp>    // the subscription generation word (Step Map D5)
@@ -97,6 +98,7 @@ public:
     ExposeSink(const xi_host_api* host, const std::string& name)
         : xi::Plugin(host, name) {
         if (host && host->get_interface) {
+            preview_ = static_cast<const xi_preview_v1*>(host->get_interface("xi.preview", 1));
             cap_ = static_cast<const xi_cap_v1*>(host->get_interface("xi.cap", 1));
             provider_ = static_cast<const xi_cap_provider_v1*>(
                 host->get_interface("xi.cap.provider", 1));
@@ -447,7 +449,7 @@ public:
             // image-free pack never reaches — call the raw dumps directly.
             std::vector<uint8_t> frame;
             {
-                xi::PackIn in(pk, h);
+                xi::PackIn in(pk, h, pack4_iface());
                 frame = wire_v3_ ? build_v3_from_pack_(in, channel, (uint64_t)seq)
                                  : build_v1_from_pack_(in, channel, (uint64_t)seq);
             }
@@ -625,9 +627,9 @@ private:
         bool codec_down = false, raw_fallback = false;
         std::vector<uint8_t> frame = xi::xex1::encode_pack_v3_wire(
             in, channel, seq,
-            [pk, cap, quality](const uint8_t* px, int w, int h, int c, int& q,
+            [pk, blobs = pack4_iface(), cap, quality](const uint8_t* px, int w, int h, int c, int& q,
                                std::vector<uint8_t>& jpeg) {
-                return encode_one_(pk, cap, quality, px, w, h, c, q, jpeg);
+                return encode_one_(pk, blobs, cap, quality, px, w, h, c, q, jpeg);
             },
             &codec_down, &raw_fallback);
 
@@ -662,14 +664,14 @@ private:
     // (contract fact 2): negative funnel rc (-> CodecDown, a codec-wide signal),
     // a `$fault` in the (rc==0) result pack, or a zero-length jpeg bin.
     static xi::xex1::PreviewOutcome encode_one_(
-            const xi_pack_v1* pk, const xi_cap_v1* cap, int quality,
+            const xi_pack_v1* pk, const xi_pack_v4* blobs, const xi_cap_v1* cap, int quality,
             const uint8_t* px, int w, int h, int c,
             int& q_out, std::vector<uint8_t>& jpeg_out) {
         using xi::xex1::PreviewOutcome;
-        if (!pk || !cap) return PreviewOutcome::CodecDown;
+        if (!pk || !blobs || !cap) return PreviewOutcome::CodecDown;
         q_out = quality;
         xi_pack_builder b = pk->builder_new();
-        pk->builder_add_image(b, "image", w, h, c, px);
+        xi::add_u8_image(blobs, b, "image", w, h, c, px);
         pk->builder_add_i64(b, "quality", (int64_t)quality);
         pk->builder_add_i64(b, "$v", 1);
         xi_pack_handle req = pk->builder_seal(b);
@@ -721,13 +723,10 @@ private:
                 case XI_PACK_TAG_STR:
                     vals.set(key.c_str(), std::string(in.str(key.c_str()).value_or(""))); break;
                 case XI_PACK_TAG_BLOB: {
-                    // xi/image blobs (spec 30) get the legacy v1 JPEG treatment;
-                    // in.image() parses an xi/image blob via the @1 adapter and
-                    // returns nullopt for any other blob type (no v1 display form).
-                    auto im = in.image(key.c_str());
-                    if (!im || !im->pixels) break;
+                    auto im = in.image_blob(key.c_str());
+                    if (!im || im->dt != "u8") break;
                     std::vector<uint8_t> jpeg = compress_px_(
-                        static_cast<const uint8_t*>(im->pixels), im->width, im->height, im->channels);
+                        im->payload.data(), im->width, im->height, im->channels);
                     if (!jpeg.empty()) images.push_back({key, std::move(jpeg)});
                     break;
                 }
@@ -737,21 +736,15 @@ private:
         return xi::xex1::encode_frame(channel, seq, vals.dump(), images);
     }
 
-    // JPEG-encode via the host cache, through the SDK xi::Plugin::compress()
-    // wrapper: identical images are encoded once globally, and we don't link a
-    // codec ourselves. compress() resolves the frozen xi.preview@1 interface
-    // (ABI v10 capability segregation) once and caches it, falling back to the
-    // legacy host->compress_image field on a pre-v10 host — same host encoder,
-    // same bytes, same -needed/0 return convention.
-    // JPEG-through-host-cache path, from raw pixel bytes (the pack-door
-    // walk holds a borrowed pool span, not an xi::Image).
+    // V1 previews share the host encoder cache. Without xi.preview@1
+    // omit the JPEG and retain the scalar entries.
     std::vector<uint8_t> compress_px_(const uint8_t* px, int w, int h, int c) const {
-        if (!px || w <= 0 || h <= 0 || c <= 0) return {};
+        if (!preview_ || !preview_->compress || !px || w <= 0 || h <= 0 || c <= 0) return {};
         std::vector<uint8_t> jpeg(64 * 1024);
-        int n = compress(px, w, h, c, 85, jpeg.data(), (int)jpeg.size());
+        int n = preview_->compress(px, w, h, c, 85, jpeg.data(), (int)jpeg.size());
         if (n < 0) {  // buffer too small — resize to needed and retry
             jpeg.resize((size_t)(-n));
-            n = compress(px, w, h, c, 85, jpeg.data(), (int)jpeg.size());
+            n = preview_->compress(px, w, h, c, 85, jpeg.data(), (int)jpeg.size());
         }
         if (n <= 0) return {};
         jpeg.resize((size_t)n);
@@ -881,6 +874,7 @@ private:
     bool                      ui_sink_registered_ = false;
 
     // --- E2 preview state (all guarded by mu_) --------------------------------
+    const xi_preview_v1* preview_ = nullptr;
     const xi_cap_v1*  cap_ = nullptr;      // xi.jpeg.encode funnel (resolved in ctor)
     bool              preview_compress_ = true;   // knob: substitute compressed preview (default ON)
     int               preview_quality_  = 85;     // JPEG quality for previews

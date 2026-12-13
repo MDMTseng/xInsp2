@@ -267,25 +267,22 @@ private:
         // Live-UI preview push (spec 31): the painted pixels are right here in the
         // minted payload — push them to xi.ui.egress (one line, param-gated). The
         // cap writes a latest-wins slot and returns; it never blocks this loop.
-        if (ui_preview_.load()) ui_preview_push_(w, h, c, static_cast<const uint8_t*>(pp));
+        if (ui_preview_.load()) ui_preview_push_(bh);
         bool ok = f.adopt_blob(key, bh);
         host_->image_release(bh);             // pack holds its own addref now
         return ok;
     }
 
-    // Resolve-once + one-line push (spec 31). Builds {$channel, image} and calls
-    // xi.ui.egress. Cap absent => no-op. builder_add_image synthesizes the
-    // xi/image blob egress dispatches on.
-    void ui_preview_push_(int w, int h, int c, const uint8_t* px) {
-        const xi_pack_v1* pk = pack_iface();
-        if (!pk || !ui_cap_ || !px) return;
-        xi_pack_builder b = pk->builder_new();
-        pk->builder_add_str(b, xi::pack_contract::kChannel,
-                            ui_channel_.c_str(), (int32_t)ui_channel_.size());
-        pk->builder_add_image(b, "image", w, h, c, px);
-        xi_pack_handle req = pk->builder_seal(b);
+    // The preview pack shares the painted blob with the trigger pack.
+    void ui_preview_push_(xi_image_handle blob) {
+        if (!ui_cap_) return;
+        auto request = new_pack();
+        request.str(xi::pack_contract::kChannel, ui_channel_);
+        if (!request.adopt_blob("image", blob)) return;
+        xi_pack_handle req = request.seal();
         xi_pack_handle rsp = XI_PACK_NULL;
         ui_cap_->call("xi.ui.egress", req, &rsp);
+        const auto* pk = pack_iface();
         pk->release(req);
         if (rsp != XI_PACK_NULL) pk->release(rsp);
     }

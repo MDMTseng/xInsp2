@@ -1372,6 +1372,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_retired_terms.py)
     set_tests_properties(retired_terms PROPERTIES LABELS "docs")
+    add_test(NAME image_slot_guard
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_image_slots.py)
+    set_tests_properties(image_slot_guard PROPERTIES LABELS "docs")
     # backend_map_check: the freeze guard for backend/src/MAP.md, the coding-agent
     # navigation index. gen_backend_map.py DISCOVERS its inputs from source — the
     # g_cmd_table dispatch table, the cmd_*_ handler definitions across the

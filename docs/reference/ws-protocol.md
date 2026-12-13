@@ -579,7 +579,7 @@ When `frame_path` and/or `meta` are given, `cmd:run` builds a one-shot **sealed
 pack** host-side (`frame_path` → an image under the key `"frame"`; `meta`'s
 top-level scalars → flat pack entries — `str`/`i64`/`f64`/`bool`; nested objects
 are not converted) and exposes it as this run's `xi::current_trigger()` — the
-script reads it via `t.pack()` (`f.get_image("frame")`, `f.get_i64(...)`, …),
+script reads it via `t.pack()` (`f.image_blob("frame")`, `f.get_i64(...)`, …),
 exactly as if a source had emitted it as a pack, but with no source plugin and no
 continuous mode (headless single-shot). The host stamps `$origin:"inject"`
 on the pack, overriding any `meta.$origin`, even without a loaded plugin.

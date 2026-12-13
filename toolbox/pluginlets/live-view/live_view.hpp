@@ -38,6 +38,7 @@
 #include <xi/xi_reactive.hpp>
 #include <xi/xi_abi.h>
 #include <xi/xi_image.hpp>
+#include <xi/xi_image_blob_io.hpp>
 #include "../../expose/src/xex1_encode.hpp"
 #include <algorithm>
 #include <xi/xi_pack_contract.hpp>  // xi::pack_contract::kChannel
@@ -181,7 +182,7 @@ private:
         auto b = pk_->builder_new();
         if (!(full && scaled.empty() && pending_->blob && blobs_ &&
               blobs_->builder_adopt_blob(b, "image", pending_->blob)))
-            pk_->builder_add_image(b, "image", img.width, img.height, img.channels, img.read());
+            xi::add_u8_image(blobs_, b, "image", img.width, img.height, img.channels, img.read());
         pk_->builder_add_i64(b, "quality", quality_);
         auto req = pk_->builder_seal(b);
         if (!req) return false;

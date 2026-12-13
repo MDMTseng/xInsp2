@@ -23,6 +23,7 @@
 // GetProcAddress exactly as the loader does, and so the fixture has no dependency
 // on the higher-level SDK macros.
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +56,7 @@ namespace {
 // xi.pack@1 host door (data plane) + one config int.
 struct GoldenInstance {
     const xi_host_api* host = nullptr;
+    const xi_pack_v4* blobs = nullptr;
     const xi_pack_v1*  pack = nullptr;   // resolved via host->get_interface("xi.pack",1)
     int32_t            value = 7;   // default; round-tripped via get_def/set_def
 };
@@ -72,7 +74,7 @@ static xi_pack_handle golden_pack_process(void* p, xi_pack_handle /*input*/) {
     for (int i = 0; i < 16; ++i) gray[i] = static_cast<uint8_t>((i * 16) & 0xFF);
 
     xi_pack_builder b = inst->pack->builder_new();
-    inst->pack->builder_add_image(b, "out", 4, 4, 1, gray.data());
+    xi::add_u8_image(inst->blobs, b, "out", 4, 4, 1, gray.data());
     return inst->pack->builder_seal(b);
 }
 
@@ -99,8 +101,10 @@ XI_EXPORT const void* xi_plugin_get_interface(const char* id, uint32_t version) 
 XI_EXPORT void* xi_plugin_create(const xi_host_api* host, const char* /*name*/) {
     auto* inst = new GoldenInstance();
     inst->host = host;
-    if (host && host->get_interface)
+    if (host && host->get_interface) {
+        inst->blobs = static_cast<const xi_pack_v4*>(host->get_interface("xi.pack", 4));
         inst->pack = static_cast<const xi_pack_v1*>(host->get_interface("xi.pack", 1));
+    }
     return inst;
 }
 

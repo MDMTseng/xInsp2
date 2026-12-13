@@ -43,14 +43,14 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;         // skip synthetic timer ticks
     auto f = t.pack();                  // the sealed pack a source emitted
     if (!f) return;                     // no pack on this event → NA, not a crash
-    auto in = f.get_image("frame");     // std::optional<ScriptPackImage>
-    if (!in) return;                    // {width,height,channels,pixels span}
+    auto in = f.image_blob("frame");     // std::optional<ImageBlobView>
+    if (!in || in->dt != "u8" || in->channels != 3) return;
 
     // Image ops: call cv:: directly. Wrap the pack image's zero-copy pixel span
     // in a cv::Mat view (no copy); for outputs you want the next plugin to
     // consume, write into a fresh pool-backed xi::Image.
-    cv::Mat src(in->height, in->width, in->channels == 1 ? CV_8UC1 : CV_8UC3,
-                const_cast<uint8_t*>(in->pixels.data()));
+    cv::Mat src(in->height, in->width, CV_8UC3,
+                const_cast<uint8_t*>(in->payload.data()));
     cv::Mat gray_mat;
     cv::cvtColor(src, gray_mat, cv::COLOR_RGB2GRAY);
 
@@ -78,7 +78,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder out;
     out.add_str("$channel", "inspection");
     out.add_i64("$seq", (int64_t)xi::run_id());       // producer-stamped ordering
-    out.add_image("input", in->width, in->height, in->channels, in->pixels.data());
+    out.add_image("input", in->width, in->height, in->channels, in->payload.data());
     out.add_i64("blob_count", blob_count);
     xi::use("expose").push(out.seal());
 
@@ -127,7 +127,7 @@ XI_INSPECT_ENTRY(t, frame) {          // `t` is a xi::Trigger, `frame` is int
     if (!t.is_active()) return;
     auto f = t.pack();                // the source's sealed pack
     if (!f) return;
-    // ... inspect f.get_image("frame") / f.get_i64(...) ...
+    // ... inspect f.image_blob("frame") / f.get_i64(...) ...
 }
 ```
 
@@ -520,7 +520,7 @@ SDK's `c.run(frame_path=...)`), readable via `xi::current_frame_path()`:
 
 XI_INSPECT_ENTRY(t, frame) {
     if (auto f = t.pack()) {                        // decoded frame rides the pack
-        if (auto img = f.get_image("frame")) { /* ... pipeline ... */ }
+        if (auto img = f.image_blob("frame")) { /* ... pipeline ... */ }
     }
 }
 ```
@@ -564,7 +564,7 @@ if (!f) return;                                    // operator bool == valid()
 if (f.is_fault()) { xi::ng(1, "poisoned input"); return; }  // check BEFORE reading
 int64_t n  = f.get_i64("count").value_or(0);       // typed, std::optional, nullopt on miss
 bool    ok = f.get_bool("pass").value_or(false);
-auto    im = f.get_image("binary");                // std::optional<ScriptPackImage>
+auto    im = f.image_blob("binary");                // std::optional<ImageBlobView>
 auto    lbl= f.get_str("label");                   // std::optional<string_view>
 
 // Nested tree (ONE canonical-msgpack subtree, read with xi::mp::Reader):
@@ -712,10 +712,10 @@ range from silent-wrong-output to a backend crash:
 
    ```cpp
    auto f = t.pack();                                  // inspect thread
-   auto img = f.get_image("frame");
+   auto img = f.image_blob("frame");
    xi::parallel_for(rows, [&, f](int y){               // any worker thread
        // f is valid here — the ScriptPack copy keeps the pack + pixels alive
-       process_row(img->pixels, y);
+       process_row(img->payload, y);
    });
    ```
 
@@ -881,8 +881,8 @@ XI_INSPECT_ENTRY(t, frame) {
     auto f = t.pack();
     if (!f) return;
 
-    auto left  = f.get_image("cam_left");
-    auto right = f.get_image("cam_right");
+    auto left  = f.image_blob("cam_left");
+    auto right = f.image_blob("cam_right");
     if (left && right) { /* stereo_match(*left, *right) ... */ }
 }
 ```
@@ -954,7 +954,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
 For gathering sources that pack several images under distinct keys, branch on the
 image keys instead — enumerate them with `f.for_each(...)` or probe with
-`f.get_image("camera_left")`. The gathering plugin chooses the keys it emits, so
+`f.image_blob("camera_left")`. The gathering plugin chooses the keys it emits, so
 the script and the source agree without any host-side correlation policy.
 
 ### Latency: queue-wait vs inspect-time
@@ -1014,8 +1014,8 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!f) return;                          // no pack on this event → NA (not a crash)
 
     int64_t seq = f.get_i64("seq").value_or(-1);   // typed reads, std::nullopt on miss
-    if (auto img = f.get_image("frame")) {         // descriptor + zero-copy pixels
-        if (seq >= 0 && img->channels == 3) xi::ok(1);
+    if (auto img = f.image_blob("frame")) {         // descriptor + zero-copy pixels
+        if (seq >= 0 && img->dt == "u8" && img->channels == 3) xi::ok(1);
         else                                xi::ng(1, "malformed frame");
     }
 }
@@ -1030,7 +1030,7 @@ fail-loud in your hands, never a fault — the reads just return `std::nullopt`,
 always check `if (f)` before reading.
 
 Getters (all borrowed, valid for the life of the pack view): `get_i64`,
-`get_f64`, `get_bool`, `get_str`, `get_bin`, `get_image`, `get_mp`, plus
+`get_f64`, `get_bool`, `get_str`, `get_bin`, `image_blob`, `get_mp`, plus
 `count()`, `tag_of(key)`, and a generic `for_each([](std::string_view key,
 int32_t tag){ … })` walk. A returned `ScriptPack` holds its own ref on the
 pack, so it is cheap to copy and **safe to capture by value into

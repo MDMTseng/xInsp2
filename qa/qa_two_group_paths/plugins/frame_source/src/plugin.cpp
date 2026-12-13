@@ -17,6 +17,7 @@
 // one. See docs/reference/instances.md.
 
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_json.hpp>
 
 #include <atomic>
@@ -114,7 +115,8 @@ private:
             std::memcpy(px.data(), &seq, sizeof(seq));
 
             xi::PackOut out = new_pack();
-            out.image("img", W, H, 1, px.data());
+            auto desc = xi::u8_image_desc(W, H, 1);
+            out.blob("img", desc.data(), int32_t(desc.size()), px.data(), int64_t(W) * H);
             xi_trigger_id tid;
             tid.hi = BURST_TID_HI;
             tid.lo = seq + 1;            // avoid (0,0) which is NULL

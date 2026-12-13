@@ -47,6 +47,7 @@
 // the same image pushed to two channels/ticks encodes ONCE (the `encodes`
 // counter is the proof, read via exchange "stats").
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_abi.hpp>
 #include <xi/xi_blob_head.hpp>   // blob head format: kBlobMagic / blob_payload_off / put_u32_le (plugin-safe)
 #include <xi/xi_json.hpp>
@@ -438,7 +439,7 @@ private:
                           std::vector<uint8_t>& jpeg_out) {
         if (!cap_) return false;
         xi_pack_builder b = pk_->builder_new();
-        pk_->builder_add_image(b, "image", w, h, c, px);
+        xi::add_u8_image(pk4_, b, "image", w, h, c, px);
         pk_->builder_add_i64(b, "quality", (int64_t)quality);
         pk_->builder_add_i64(b, "$v", 1);
         xi_pack_handle req = pk_->builder_seal(b);
