@@ -182,7 +182,10 @@ export class ImageCard extends ChannelCard {
     const { images = [], values } = frameIn;
     const key = this.binding.key;
     const im = key ? images.find(i => i.key === key)
-      : images.find(i => i.key === "frame") || images[0];
+      : images.find(i => i.key === (values.$key || "img") && i.preview)
+        || images.find(i => i.key === "image" && i.preview)
+        || images.find(i => i.key === "frame")
+        || images.find(i => i.key === (values.$key || "img")) || images[0];
     const jpeg = im?.preview?.data ?? im?.jpeg ?? values[key || "frame"];
     const canvas = node("canvas");
     canvas.setAttribute("aria-label", this.config?.title || this.binding.channel);

@@ -121,7 +121,10 @@ Panels using live-view can request `subscribe_live_view` after installing
 their listener. The extension subscribes to `ui/<instance>` through the
 project's expose instance and releases its ownership when hidden or closed.
 The `live_frame` message contains base64 `jpeg`, [projection](../contracts/frame.md)
-and the remaining `values` from that same frame. See the blob_analysis panel.
+and the remaining `values` from that same frame. It also includes `channel`,
+`seq` and the wire image `key`. Without a JPEG the panel receives
+`live_values` with `channel`, `seq` and `values`. Never draw these updates
+over an earlier JPEG. See the blob_analysis panel for JPEG handling.
 
 ```html
 <script type="module" src="./xi-components.esm.js"></script>  <!-- vendored, see below -->

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setupDom } from "./_dom.mjs";
@@ -89,7 +90,9 @@ test("image card draws the xi.overlay/1 layer for its image entry and keeps it a
         "plet/xi.overlay/meta": { layers: [{ id: "blobs", label: "Blobs" }] },
         "plet/xi.overlay/draw": [{ target: "img", w: 4, h: 2, prims: [
           { k: "rect", id: "0", role: "bbox", layer: "blobs", st, x: -0.5, y: -0.5, w: 2, h: 2 }] }] } });
-    await el.render(frame("ok"), el.revision);
+    const multi = frame("ok");
+    multi.images.unshift({ ...multi.images[0], key: "aux" });
+    await el.render(multi, el.revision);
     const layer = el.body.querySelector("xi-overlay-layer");
     assert.ok(layer, "overlay layer mounted over the image");
     assert.equal(layer.target, "img");
@@ -109,4 +112,30 @@ test("image card draws the xi.overlay/1 layer for its image entry and keeps it a
     assert.equal(off.body.querySelector("xi-overlay-layer"), null);
     el.remove(); off.remove();
   } finally { proto.getContext = saved; }
+});
+
+// Real ui_egress -> expose broadcast, 320x240 mono, no live-view projection.
+test("one ui_egress XEX1 message feeds both the JPEG overlay and score", async (t) => {
+  let receive;
+  const client = { onBinary(fn) { receive = fn; return () => {}; },
+    onOpen: () => () => {}, onClose: () => () => {} };
+  const image = card("image", { channel: "ui/x" });
+  const score = card("value", { channel: "ui/x", key: "score" });
+  image.client = score.client = client;
+  const saved = globalThis.createImageBitmap;
+  t.after(() => { image.remove(); score.remove(); globalThis.createImageBitmap = saved; });
+  t.mock.method(HTMLCanvasElement.prototype, "getContext", () => new Proxy({}, {
+    get: () => () => {}, set: () => true,
+  }));
+  globalThis.createImageBitmap = async blob => {
+    assert.equal(blob.type, "image/jpeg");
+    assert.ok(blob.size > 100);
+    return { width: 320, height: 240, close() {} };
+  };
+  receive(readFileSync(new URL("./fixtures/ui-egress.xex1", import.meta.url)));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(score.body.textContent, /43/);
+  const layer = image.body.querySelector("xi-overlay-layer");
+  assert.equal(layer.target, "img");
+  assert.equal(layer.overlay.groups[0].prims[0].x, 1);
 });

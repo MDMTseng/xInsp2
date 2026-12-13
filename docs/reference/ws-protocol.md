@@ -437,6 +437,11 @@ reassembly — a consumer always receives a whole record atomically.
 > for **one release** via the `expose` def knob `"frame_wire_v3": false`, then is
 > deleted; a decoder should gate on `v` and handle both until then.
 
+[ui_egress](../../toolbox/ui_egress/README.md) uses this same v3 body for
+each subscribed UI pack. The header carries `$channel` and `$seq` as
+`channel` and `seq`. The frame map can contain a preview with typed siblings
+or just the siblings. Decode them together, including `plet/xi.overlay/*`.
+
 The legacy `v: 1` body (selectable via `frame_wire_v3: false`):
 
 ```

@@ -473,19 +473,55 @@ int main() {
         tagged("roi", 300);
         tagged("mask", 301);       // same channel, another key: its own slot
         CHECK(wait_stat(egress.get(), "tagged", tag0 + 2, 3000) >= tag0 + 2);
-        CHECK(jint(stats(egress.get()), "flushes") >= flu0 + 1);
+        CHECK(wait_stat(egress.get(), "flushes", flu0 + 1, 3000) >= flu0 + 1);
         for (int waited = 0; n_sent() < 2 && waited < 3000; waited += 5)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        SECTION("whole pack: identical image, fresh overlays and values, then no image");
+        const auto before = stats(egress.get());
+        std::vector<xi::mp::Bytes> overlays;
+        for (int i = 0; i < 3; ++i) {
+            xi::mp::Writer draw;
+            draw.array(1); draw.map(4);
+            draw.key("target"); draw.str("img");
+            draw.key("w"); draw.int_(16);
+            draw.key("h"); draw.int_(16);
+            draw.key("prims"); draw.array(1); draw.map(3);
+            draw.key("k"); draw.str("point");
+            draw.key("x"); draw.int_(i);
+            draw.key("y"); draw.int_(2);
+            overlays.push_back(draw.take());
+            auto b = pk->builder_new();
+            pk->builder_add_str(b, "$channel", chan, (int32_t)std::strlen(chan));
+            pk->builder_add_i64(b, "$seq", 5000 + i);
+            pk->builder_add_str(b, "$origin", "trial", 5);
+            if (i < 2) xi::add_u8_image(xi::pack_v4_iface(), b, "image", 16, 16, 1, gen(333).data());
+            pk->builder_add_i64(b, "score", 42 + i);
+            pk->builder_add_bin(b, "sample", "a\0b", 3);
+            if (i < 2) xi::add_u8_image(xi::pack_v4_iface(), b, "aux", 16, 16, 1, A.data());
+            pk->builder_add_i64(b, "plet/xi.overlay/$v", 1);
+            pk->builder_add_mp(b, "plet/xi.overlay/draw", overlays.back().data(), (int32_t)overlays.back().size());
+            auto req = pk->builder_seal(b);
+            push(cap, pk, req);
+            pk->release(req);
+            CHECK(wait_stat(egress.get(), "flushes", jint(before, "flushes") + i + 1, 3000)
+                  >= jint(before, "flushes") + i + 1);
+            CHECK(n_sent() == 3u + i);
+        }
+        CHECK(jint(stats(egress.get()), "encodes") == jint(before, "encodes") + 1);
+        CHECK(jint(stats(egress.get()), "dedup_hits") == jint(before, "dedup_hits") + 1);
         xi::binary_sink() = nullptr;      // stop capturing before reading
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         // Decode every frame sent on the show channel: key entry + str tags + seq.
-        int roi = 0, mask = 0, good = 0;
+        int roi = 0, mask = 0, good = 0, whole = 0;
         for (const auto& f : sent) {
             if (f.size() < 5 || std::memcmp(f.data(), "XEX1", 4) != 0) continue;
             xi::mp::Reader r(f.data() + 4, f.size() - 4);
             xi::mp::Element m;
             if (r.next(m) != xi::mp::Status::Ok || m.kind != xi::mp::Kind::Map) continue;
-            std::string channel, run_uid, site, key;
+            std::string channel, run_uid, site, key, original_key, origin;
+            int64_t score = -1, version = -1;
+            xi::mp::Bytes overlay;
+            bool image = false, aux = false, sample = false;
             int64_t seq = -1;
             bool has_roi = false, has_mask = false;
             std::function<bool()> skip = [&]() -> bool {
@@ -514,7 +550,32 @@ int main() {
                             if (ekey == "run_uid") run_uid = val;
                             else if (ekey == "site") site = val;
                             else if (ekey == "key") key = val;
+                            else if (ekey == "$key") original_key = val;
+                            else if (ekey == "$origin") origin = val;
+                        } else if (ekey == "sample" || ekey == "aux") {
+                            xi::mp::Element bin; r.next(bin);
+                            CHECK(bin.kind == xi::mp::Kind::Bin);
+                            if (ekey == "sample")
+                                sample = tag.i == XI_PACK_TAG_BIN && bin.len == 3 &&
+                                         std::memcmp(bin.data, "a\0b", 3) == 0;
+                            else
+                                aux = tag.i == XI_PACK_TAG_BLOB && bin.len > A.size() &&
+                                      std::memcmp(bin.data + bin.len - A.size(), A.data(), A.size()) == 0;
+                        } else if (ekey == "score" || ekey == "plet/xi.overlay/$v") {
+                            xi::mp::Element v; r.next(v);
+                            CHECK(tag.i == XI_PACK_TAG_I64);
+                            if (ekey == "score") score = v.i;
+                            else version = v.i;
+                        } else if (ekey == "plet/xi.overlay/draw") {
+                            CHECK(tag.i == XI_PACK_TAG_MP);
+                            const auto start = r.offset();
+                            CHECK(skip());
+                            overlay.assign(f.begin() + 4 + start, f.begin() + 4 + r.offset());
                         } else {
+                            if (ekey == "img") {
+                                image = true;
+                                CHECK(tag.i == XI_PACK_TAG_BLOB);
+                            }
                             if (ekey == "roi") has_roi = true;
                             if (ekey == "mask") has_mask = true;
                             if (!skip()) break;
@@ -524,12 +585,19 @@ int main() {
             }
             if (channel != chan) continue;
             roi += has_roi; mask += has_mask;
-            if (seq == 4242 && run_uid == "00000000deadbeef-4242" && site == "inspect.cpp:20" &&
+            if (seq >= 5000 && seq < 5003) {
+                const auto i = seq - 5000;
+                CHECK(origin == "trial" && score == 42 + i && version == 1);
+                CHECK(overlay == overlays[i]);
+                CHECK(sample && image == (i < 2) && aux == (i < 2));
+                ++whole;
+            }
+            if (seq == 4242 && original_key == key && run_uid == "00000000deadbeef-4242" && site == "inspect.cpp:20" &&
                 ((has_roi && key == "roi") || (has_mask && key == "mask")))
                 ++good;
         }
         CHECK(roi == 1 && mask == 1);     // two keys of one channel did not supersede each other
-        CHECK(good == 2);
+        CHECK(good == 2 && whole == 3);
         expose->exchange(std::string("{\"command\":\"unsubscribe\",\"channels\":[\"") + chan + "\"]}");
         std::string g = expose->exchange(std::string("{\"command\":\"get\",\"channel\":\"") + chan + "\"}");
         CHECK(!jfound_true(g));           // expose evicted the show frame on unsubscribe

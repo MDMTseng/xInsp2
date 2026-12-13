@@ -32,22 +32,12 @@
 namespace xi {
 namespace xex1 {
 
-// Walk a sealed input pack and dump it to the canonical XEX1-v3 frame bytes.
-// Scalars/str/bin are re-encoded through xi::mp::Writer (byte-identical to the
-// pack arena — same canonical profile), nested msgpack rides verbatim, BLOBS
-// (spec 30 — xi/image included) inline their ENTIRE self-describing buffer as
-// one `bin` (memory == wire). The reserved
-// $channel/$seq keys are LIFTED to the frame's top-level fields, not dumped as
-// entries — the caller passes them in (already read from the pack).
-// `has_channel`/`has_seq` (default true) forward to encode_frame_v3: they let a
-// caller (record_save) reflect whether the pack ACTUALLY carried $channel/$seq
-// so the never-present case does not gain a spurious ""/0 header on round-trip
-// (F5). Default true keeps every existing caller (expose) byte-identical.
-inline std::vector<uint8_t> encode_pack_v3(const xi::PackIn& in,
-                                           std::string_view channel,
-                                           uint64_t seq,
-                                           bool has_channel = true,
-                                           bool has_seq = true) {
+// Collect entries for serialization or preview substitution. Keep the input
+// alive through encode_frame_v3: blobs, binary and nested MP borrow its storage.
+// A preview producer can take a blob out of the walk and append its
+// replacement last, without looking up the same blob twice.
+template<class TakeBlob>
+inline std::vector<V3Entry> pack_entries_v3(const xi::PackIn& in, TakeBlob take_blob) {
     std::vector<xi::xex1::V3Entry> entries;
     const int n = in.count();
     entries.reserve((size_t)(n > 0 ? n : 0));
@@ -79,14 +69,17 @@ inline std::vector<uint8_t> encode_pack_v3(const xi::PackIn& in,
             }
             case XI_PACK_TAG_BIN: {
                 auto b = in.bin(key.c_str());
-                xi::mp::Writer w;
-                if (b) w.bin(b->first, (size_t)b->second); else w.bin(nullptr, 0);
-                e.value = w.take();
+                if (b && b->second) {
+                    e.blob = b->first;
+                    e.blob_len = (size_t)b->second;
+                } else {
+                    xi::mp::Writer w; w.bin(nullptr, 0); e.value = w.take();
+                }
                 break;
             }
             case XI_PACK_TAG_MP: {
                 auto m = in.mp(key.c_str());
-                if (m) e.value.assign(m->first, m->first + m->second);
+                if (m) { e.blob = m->first; e.blob_len = (size_t)m->second; }
                 break;
             }
             case XI_PACK_TAG_BLOB: {
@@ -97,6 +90,7 @@ inline std::vector<uint8_t> encode_pack_v3(const xi::PackIn& in,
                 // the whole buffer runs [desc-8 .. payload+payload_len).
                 auto bl = in.blob_bytes(key.c_str());
                 if (!bl || !bl->desc || !bl->payload) continue;
+                if (take_blob(key, *bl)) continue;
                 const uint8_t* buf = bl->desc - 8;
                 e.blob     = buf;
                 e.blob_len = (size_t)((bl->payload + bl->payload_len) - buf);
@@ -106,6 +100,26 @@ inline std::vector<uint8_t> encode_pack_v3(const xi::PackIn& in,
         }
         entries.push_back(std::move(e));
     }
+    return entries;
+}
+
+// Walk a sealed input pack and dump it to the canonical XEX1-v3 frame bytes.
+// Scalars/str/bin are re-encoded through xi::mp::Writer (byte-identical to the
+// pack arena — same canonical profile), nested msgpack rides verbatim, BLOBS
+// (spec 30 — xi/image included) inline their ENTIRE self-describing buffer as
+// one `bin` (memory == wire). The reserved
+// $channel/$seq keys are LIFTED to the frame's top-level fields, not dumped as
+// entries — the caller passes them in (already read from the pack).
+// `has_channel`/`has_seq` (default true) forward to encode_frame_v3: they let a
+// caller (record_save) reflect whether the pack ACTUALLY carried $channel/$seq
+// so the never-present case does not gain a spurious ""/0 header on round-trip
+// (F5). Default true keeps every existing caller (expose) byte-identical.
+inline std::vector<uint8_t> encode_pack_v3(const xi::PackIn& in,
+                                           std::string_view channel,
+                                           uint64_t seq,
+                                           bool has_channel = true,
+                                           bool has_seq = true) {
+    auto entries = pack_entries_v3(in, [](const auto&, const auto&) { return false; });
     return xi::xex1::encode_frame_v3(channel, seq, entries, has_channel, has_seq);
 }
 
