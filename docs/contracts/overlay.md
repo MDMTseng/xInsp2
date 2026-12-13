@@ -90,13 +90,15 @@ boundaries. Dropped primitives and points are counted in `meta.trunc`.
 
 ## Transport and current gaps
 
-Live-view carries the entries today. The host passes the builder's
-entries to `LiveView::Input::extras`, which writes them beside the
-projected image `img` in the same XEX1-v3 frame. A group drawing on
-that image uses `target:"img"`. `xi.ui.egress` still forwards only its
-`image` entry. Its whole-pack forwarding and the proposed 256 KiB
-oversize policy (drop the overlay, count it and keep the image) are not
-implemented yet. The V0 renderer has these gaps:
+Both `LiveView::Input::extras` and [ui_egress](../../toolbox/ui_egress/README.md)
+send the overlay and its sibling values in one XEX1-v3 frame. Use
+`target:"img"` for the default preview, or the actual wire image name for
+a keyed preview. Egress forwards nested MessagePack bytes unchanged on
+every flush, even when reusing a JPEG. A frame without an image carries
+no implied association with previous pixels. Egress imposes no additional
+size cap. The producer reports truncation in `meta.trunc`.
+
+The V0 renderer has these gaps:
 
 * It skips and counts `mask`, like an unknown kind.
 * It ignores `space` and draws a group only on its own target.

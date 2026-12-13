@@ -105,8 +105,10 @@ export function showFromFrame(data) {
   const path = showPathOf(body.channel);
   if (path === undefined) return undefined;
   const v = body.values || {};
-  const key = typeof v.key === "string" ? v.key : "img";
-  const im = (body.images || []).find((x) => x.key === key);
+  const key = typeof v.$key === "string" && v.$key ? v.$key
+    : typeof v.key === "string" ? v.key : "img";
+  const im = body.images.find((x) => x.key === key)
+    ?? body.images.find((x) => x.key === "image");
   if (!im) return undefined;
   const out = { channel: body.channel, path, seq: Number(body.seq), runUid: v.run_uid ?? "",
                 site: v.site ?? "", key, w: im.w, h: im.h, c: im.c };

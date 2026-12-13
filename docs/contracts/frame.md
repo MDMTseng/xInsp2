@@ -13,7 +13,10 @@ Live-view 0.2 sends an XEX1-v3 frame on `ui/<instance>`. Its `img` blob
 uses the JPEG preview arm. The following sibling entries in the same
 frame describe the projection for [overlays](overlay.md). The preview's
 own width and height describe the delivered raster. Other producers,
-including plain ui_egress, may omit projection fields.
+including [ui_egress](../../toolbox/ui_egress/README.md), may omit projection
+fields. With no projection metadata, display the full delivered raster.
+Egress converts only the optional `image` blob into a preview, preserving
+all siblings in the same frame. Its default wire name is `img`.
 
 | Field | Meaning |
 |---|---|

@@ -147,7 +147,7 @@ fixture:        OVERLAY_DUMP=<path> build/Release/overlay_plet_test.exe
 
 ## Not in V0
 
-`xi.ui.egress` whole-pack forwarding (S1) and its size cap, editing
+`xi.ui.egress` size cap, editing
 handles and `geom` leaves (V2), rendering `mask` and `space` chains,
 debug-layer demand through the expose control store, and the trial re-run
 convention.

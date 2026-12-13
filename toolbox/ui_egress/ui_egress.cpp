@@ -9,7 +9,7 @@
 // vtable.
 //
 // THE ROLE (spec 31 "Live UI data"): a producer PUSHES what only human eyes need
-// (a preview image) to a UI channel. push writes a LATEST-WINS retained slot and
+// (a UI pack with an optional preview) to a UI channel. push writes a LATEST-WINS retained slot and
 // returns immediately — it never blocks the inspection lane. An OWN TIMER THREAD
 // at the configured UI rate (default 30fps) then flushes each channel's slot:
 // handle/content-keyed LRU dedup -> dispatch by the blob descriptor "t"
@@ -24,7 +24,7 @@
 // frame carries seq = "$seq" (instead of egress's own counter) plus str entries
 // "run_uid", "site", "key" beside the image entry, which is named after the key.
 // A viewer pairs the image with the trace of the SAME run and never shows it
-// under another run's values. Untagged pushes are byte-for-byte as before
+// under another run's values. The original $key is preserved. Untagged pushes keep their defaults
 // (entry "img", egress's own seq).
 //
 // FAIL-OPEN AT EVERY SEAM: no jpeg cap -> raw fallback (mirroring expose's E2
@@ -32,7 +32,7 @@
 // $fault -> raw for that image, others unaffected.
 //
 // STATE + THREADS: egress is the first STATEFUL, own-threaded cap service. The
-// per-channel slots and the encode LRU hold RETAINED input packs (xi.pack@1
+// slots hold RETAINED input packs (xi.pack@1
 // retain — an UNTRACKED consumer ref, a plain ++rc that any thread releases with
 // a plain --rc, so the reinit/release_as(0) owner-tag hazard does NOT apply to
 // these refs). Slots + LRU are drained on teardown and on reload windows. push
@@ -67,7 +67,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "xex1_encode.hpp"   // xi::xex1::V3Entry / encode_frame_v3 (the shared wire encoder)
+#include "xex1_pack_dump.hpp"   // xi::xex1::V3Entry / encode_frame_v3 (the shared wire encoder)
 
 namespace {
 constexpr const char* kVersions = "1";
@@ -278,44 +278,73 @@ private:
             dropped_no_sub_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        // (2) Read the blob "image" (descriptor + payload).
-        const void* desc = nullptr; int32_t desc_len = 0;
-        const void* pay = nullptr;  int64_t pay_len = 0;
-        if (!pk4_->get_blob(in, "image", &desc, &desc_len, &pay, &pay_len) || !desc || !pay)
-            return;                      // no image blob -> nothing to preview
-        ImgDesc d = parse_desc((const uint8_t*)desc, (size_t)desc_len);
+        // Borrow the current pack until the synchronous wire encode completes.
+        // Only the image representation can come from a previous flush.
+        const xi::PackIn pack(pk_, in, pk4_);
+        const auto seq = pack.i64(xi::pack_contract::kSeq);
+        if (seq || !pack.str("run_uid").value_or("").empty())
+            tagged_.fetch_add(1, std::memory_order_relaxed);
 
-        // Run tags (Step Map D6): carried verbatim onto the frame.
-        Tags tags;
-        tags.key = img_key;
-        tags.has_seq = pk_->get_i64(in, xi::pack_contract::kSeq, &tags.seq) != 0;
-        tags.run_uid = pk_contract_str_(in, "run_uid");
-        tags.site    = pk_contract_str_(in, "site");
-        if (tags.has_seq || !tags.run_uid.empty()) tagged_.fetch_add(1, std::memory_order_relaxed);
+        xi::PackIn::Blob image;
+        auto entries = xi::xex1::pack_entries_v3(pack, [&](const auto& key, const auto& blob) {
+            if (key != "image") return false;
+            image = blob;
+            return true;
+        });
+        std::shared_ptr<Encoded> enc;  // pins JPEG bytes even across a concurrent clear
+        if (image.desc) {
+            // Keep the preview last so appending siblings cannot relocate its bytes.
+            // Never overwrite a producer's entry with a compatibility alias.
+            const std::string wire_key = img_key.empty() ? "img" : img_key;
+            const bool rename = !pack.has(wire_key.c_str());
+            if (!img_key.empty() && img_key != "key" && !pack.has("key")) {
+                xi::mp::Writer w;
+                w.str(img_key);
+                xi::xex1::V3Entry alias;
+                alias.key = "key";
+                alias.tag = XI_PACK_TAG_STR;
+                alias.value = w.take();
+                entries.push_back(std::move(alias));
+            }
+            xi::xex1::V3Entry v;
+            v.key = rename ? wire_key : "image";
+            v.tag = XI_PACK_TAG_BLOB;
+            enc = preview_(image);
+            if (enc && enc->is_jpeg) {
+                v.preview = true;
+                v.pv_w = enc->w; v.pv_h = enc->h; v.pv_c = enc->c; v.pv_q = enc->q;
+                v.pv_jpeg = enc->jpeg.data(); v.pv_len = enc->jpeg.size();
+            } else if (enc) {
+                frame_scratch_ = make_blob_buffer_(enc->desc, enc->raw);
+                v.blob = frame_scratch_.data(); v.blob_len = frame_scratch_.size();
+            } else {
+                v.blob = image.desc - 8;
+                v.blob_len = (size_t)(image.payload + image.payload_len - v.blob);
+            }
+            entries.push_back(std::move(v));
+        }
+        hand_to_expose_(channel, xi::xex1::encode_frame_v3(
+            channel, seq ? (uint64_t)*seq : ++seq_, entries));
+    }
 
+    struct Encoded;
+    std::shared_ptr<Encoded> preview_(const xi::PackIn::Blob& image) {
+        const auto* desc = image.desc;
+        const auto* pay = image.payload;
+        const auto desc_len = image.desc_len;
+        const auto pay_len = image.payload_len;
         int quality, downscale_mp; bool encode;
         { std::lock_guard<std::mutex> lk(cfg_mu_);
           quality = cfg_.quality; downscale_mp = cfg_.downscale_mp; encode = cfg_.encode; }
 
-        // (2b) encode=false: RAW PASSTHROUGH — ship the pushed blob verbatim
-        // (descriptor + payload as-is), bypassing dispatch AND the LRU (raw
-        // copies are big and there is no encode to memoize). One straight copy
-        // into the wire frame; the client decodes the self-describing buffer.
         if (!encode) {
             raw_passthrough_.fetch_add(1, std::memory_order_relaxed);
-            auto enc = std::make_shared<Encoded>();
-            enc->is_jpeg = false;
-            enc->desc.assign((const uint8_t*)desc, (const uint8_t*)desc + desc_len);
-            enc->raw.assign((const uint8_t*)pay, (const uint8_t*)pay + pay_len);
-            enc->w = (int32_t)d.w; enc->h = (int32_t)d.h; enc->c = (int32_t)d.c;
-            std::vector<uint8_t> frame = build_frame_(channel, enc, tags);
-            hand_to_expose_(channel, frame);
-            return;
+            return {};  // use the borrowed @4 buffer directly
         }
 
         // (3) Dedup by content identity (descriptor + payload) — reuse the memo.
-        uint64_t key = fnv1a((const uint8_t*)pay, (size_t)pay_len,
-                             fnv1a((const uint8_t*)desc, (size_t)desc_len));
+        uint64_t key = fnv1a(pay, (size_t)pay_len,
+                             fnv1a(desc, (size_t)desc_len));
         // Policy fingerprint: fold in EVERY encode-affecting config param so a
         // live set_def (quality OR downscale_mp) can't serve a preview encoded
         // under the old policy for the same content (doc 28/31 finding F6).
@@ -327,35 +356,25 @@ private:
         // channels; two independent 64-bit hashes make an accidental joint
         // collision astronomically unlikely — verified on every hit, at one
         // extra linear pass per flush (≪ an encode).
-        const uint64_t witness = fnv1a((const uint8_t*)pay, (size_t)pay_len,
-                                       fnv1a((const uint8_t*)desc, (size_t)desc_len,
+        const uint64_t witness = fnv1a(pay, (size_t)pay_len,
+                                       fnv1a(desc, (size_t)desc_len,
                                              0x9E3779B97F4A7C15ull));
         std::shared_ptr<Encoded> enc = lru_get_(key);
         if (enc && enc->witness == witness && enc->src_pay_len == pay_len) {
             dedup_hits_.fetch_add(1, std::memory_order_relaxed);
         } else {
             if (enc) dedup_collisions_.fetch_add(1, std::memory_order_relaxed);
-            enc = dispatch_encode_(d, (const uint8_t*)pay, (size_t)pay_len,
-                                   (const uint8_t*)desc, (size_t)desc_len, quality, downscale_mp);
+            enc = dispatch_encode_(parse_desc(desc, desc_len), pay, (size_t)pay_len,
+                                   desc, (size_t)desc_len, quality, downscale_mp);
             if (enc) {
                 enc->witness     = witness;
                 enc->src_pay_len = pay_len;
                 lru_put_(key, enc);      // a colliding entry is REPLACED, not served
             }
         }
-        if (!enc) return;
-
-        // (4) Build the XEX1 wire frame and hand it to expose (pure transport).
-        std::vector<uint8_t> frame = build_frame_(channel, enc, tags);
-        hand_to_expose_(channel, frame);
+        return enc;
     }
 
-    // Run tags read off a push (Step Map D6). Empty / has_seq=false = untagged.
-    struct Tags {
-        std::string key, run_uid, site;
-        int64_t     seq = 0;
-        bool        has_seq = false;
-    };
     static constexpr char kSlotSep = '';   // "<channel><key>" slot names
 
     // The encoded UI representation of one preview image.
@@ -488,43 +507,6 @@ private:
         return true;
     }
 
-    // Build the XEX1-v3 wire frame carrying the preview (the WS-preview arm for a
-    // jpeg, or a raw xi/image blob for the fail-open / metadata cases).
-    std::vector<uint8_t> build_frame_(const std::string& channel, const std::shared_ptr<Encoded>& e,
-                                      const Tags& tags) {
-        std::vector<xi::xex1::V3Entry> entries;
-        xi::xex1::V3Entry v;
-        v.key = tags.key.empty() ? "img" : tags.key;
-        v.tag = XI_PACK_TAG_BLOB;
-        if (e->is_jpeg) {
-            v.preview = true;
-            v.pv_w = e->w; v.pv_h = e->h; v.pv_c = e->c; v.pv_q = e->q;
-            v.pv_jpeg = e->jpeg.data(); v.pv_len = e->jpeg.size();
-        } else {
-            // Fail-open / metadata: ride the verbatim self-describing buffer.
-            frame_scratch_ = make_blob_buffer_(e->desc, e->raw);
-            v.blob = frame_scratch_.data(); v.blob_len = frame_scratch_.size();
-        }
-        entries.push_back(std::move(v));
-        // Run tags ride as plain str entries beside the image (absent = untagged).
-        auto add_str = [&](const char* k, const std::string& val) {
-            if (val.empty()) return;
-            xi::xex1::V3Entry s;
-            s.key = k;
-            s.tag = XI_PACK_TAG_STR;
-            xi::mp::Writer wr;
-            wr.str(val);
-            auto b = wr.take();
-            s.value.assign(b.data(), b.data() + b.size());
-            entries.push_back(std::move(s));
-        };
-        add_str("key", tags.key);
-        add_str("run_uid", tags.run_uid);
-        add_str("site", tags.site);
-        const uint64_t seq = tags.has_seq ? (uint64_t)tags.seq : ++seq_;
-        return xi::xex1::encode_frame_v3(channel, seq, entries);
-    }
-
     // Build a canonical xi/image descriptor {t,w,h,c,dt} for the EMITTED dims —
     // the raw fail-open path rebuilds this so the descriptor matches its
     // (possibly downscaled) payload. Same shape as host xi::make_image_desc,
@@ -654,7 +636,7 @@ private:
     std::atomic<bool> run_{false};
     std::mutex wake_mu_;
     std::condition_variable wake_;
-    std::vector<uint8_t> frame_scratch_;   // outlives encode_frame_v3 in build_frame_
+    std::vector<uint8_t> frame_scratch_;   // outlives encode_frame_v3 in flush_channel_
     uint64_t seq_ = 0;
 
     std::atomic<int64_t> pushes_{0}, flushes_{0}, encodes_{0}, dedup_hits_{0},

@@ -30,7 +30,7 @@
       {
         "name": "xi.ui.egress",
         "versions": "1",
-        "doc": "Pack in: str '$channel' (UI channel; default ui/<instance>), blob 'image' (an xi/image or xi/jpeg self-describing blob), or bool '$probe'. Writes a latest-wins retained slot for the channel and returns {i64 'ok':1} immediately (never blocks). The own timer thread encodes + fans out to expose at the UI rate."
+        "doc": "Pack in: str '$channel' (UI channel; default ui/<instance>), optional blob 'image' (xi/image or xi/jpeg) and arbitrary sibling entries, or bool '$probe'. Writes a latest-wins retained slot for the channel and returns {i64 'ok':1} immediately (never blocks). The own timer thread encodes + fans out to expose at the UI rate."
       }
     ],
     "exchange": [

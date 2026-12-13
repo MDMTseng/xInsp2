@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { livePanelMessage } from './liveFrame';
 import { decodeXEX1 } from '../../ui-components/src/xex1.mjs';
 import * as path from 'path';
 import * as net from 'net';
@@ -804,11 +805,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (frame?.v !== 3) return;
         const panel = livePanels.get(frame.channel);
         if (!panel) return;
-        const preview = frame.images.find(im => im.key === 'img')?.preview;
-        const { w, h, crop, scale, ...values } = frame.values;
-        if (preview?.enc !== 'jpeg' || !w || !h || !crop || !scale) return;
-        panel.webview.postMessage({ type: 'live_frame', projection: { w, h, crop, scale },
-            values, jpeg: Buffer.from(preview.data).toString('base64') });
+        panel.webview.postMessage(livePanelMessage(frame));
     }
     // pluginName -> manifest object (the free-form schema from plugin.json's
     // `manifest` block: params / inputs / outputs / exchange). Fed from

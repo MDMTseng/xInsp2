@@ -151,7 +151,7 @@ struct V3Entry {
     std::string          key;
     uint8_t              tag = XI_PACK_TAG_MP;
     std::vector<uint8_t> value;              // canonical bytes (scalar/str/bin/mp)
-    const uint8_t*       blob = nullptr;     // whole self-describing buffer (BLOB only)
+    const uint8_t*       blob = nullptr;     // borrowed BLOB buffer, BIN payload or canonical MP
     size_t               blob_len = 0;
 
     // --- WS-wire preview substitution (E2) — expose's SEND path ONLY ----------
@@ -233,6 +233,10 @@ inline std::vector<uint8_t> encode_frame_v3(
                 // validates the head (blob_head_validate) and rebuilds.
                 w.bin(e.blob, e.blob_len);
             }
+        } else if (e.tag == XI_PACK_TAG_BIN && e.blob) {
+            w.bin(e.blob, e.blob_len);
+        } else if (e.tag == XI_PACK_TAG_MP && e.blob) {
+            w.raw_canonical(e.blob, e.blob_len);
         } else {
             // Splice the entry's canonical value bytes onto the wire unchanged —
             // the memory ≈ wire identity (doc 07). One complete canonical value.
