@@ -22,6 +22,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`guides/write-a-script.md`](./guides/write-a-script.md) | Write the inspection script for a project. |
 | [`guides/instance-lifecycle.md`](./guides/instance-lifecycle.md) | Operator tour: plugin folder → create instance → use from script → delete. |
 | [`guides/write-a-plugin.md`](./guides/write-a-plugin.md) | Author a plugin (in-project + standalone) + its UI. |
+| [`guides/create-a-package.md`](./guides/create-a-package.md) | Bundle and lint a package. |
 | [`guides/plugin-conventions.md`](./guides/plugin-conventions.md) | Toolbox plugin conventions v1 and lint. |
 | [`contracts/README.md`](./contracts/README.md) | Versioned pack data contracts. |
 | [`guides/plugin-ui.md`](./guides/plugin-ui.md) | Build a plugin's UI with the xi-components web components (playground, wiring, teach UIs, auto-panels). |
@@ -34,6 +35,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 ## Exact contracts (`reference/`)
 | Reference | Subject |
 |---|---|
+| [`reference/packages.md`](./reference/packages.md) | Package format, discovery order and ABI compatibility. |
 | [`reference/c-abi.md`](./reference/c-abi.md) | Plugin DLL exports + the `xi_host_api` service table + the `get_interface` planes (`xi.pack@1`, the capability plane) + optional script exports — one ABI doc. |
 | [`reference/data-types.md`](./reference/data-types.md) | What crosses the boundary: Pack + Image + typed I/O. |
 | [`reference/ws-protocol.md`](./reference/ws-protocol.md) | WebSocket commands / replies / events / binary frames. |

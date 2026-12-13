@@ -26,6 +26,38 @@ class PluginLintTest(unittest.TestCase):
         self.assertEqual(status, run.returncode, run.stdout + run.stderr)
         return run.stdout
 
+    def package(self, **changes):
+        doc = dict(name="fixture", version="1.2.3-beta.1+build", abi=">=12 <14",
+                   plugins=["probe"], contracts=dict(produces=[], consumes=["xi.frame/1"]))
+        doc.update(changes)
+        (self.root / "package.json").write_text(json.dumps(doc), encoding="utf8")
+
+    def test_package(self):
+        self.package(extra=True)
+        self.check(0, "--strict")
+        del self.doc["factory"]
+        self.assertIn("factory", self.check(1, "--strict"))
+
+    def test_package_schema(self):
+        self.package(version="01.2.3", abi=">=12 <", plugins=[7])
+        result = self.check(1, "--strict")
+        for key in ("version", "abi", "plugins[0]"):
+            self.assertIn(key, result)
+
+    def test_package_paths(self):
+        self.package(plugins=["probe", "empty", "../outside"], plets=["controls"], assets=["samples"])
+        (self.root / "empty").mkdir()
+        result = self.check(1, "--strict")
+        for key in ("empty/plugin.json", "outside", "controls", "samples"):
+            self.assertIn(key, result)
+
+    def test_package_contract_docs(self):
+        self.package(abi="12", contracts=dict(produces=["xi.widget/1"], consumes=[]))
+        self.assertIn("widget.md", self.check(1, "--strict"))
+        (self.root / "contracts").mkdir()
+        (self.root / "contracts/widget.md").write_text("# xi.widget/1")
+        self.check(0, "--strict")
+
     def test_clean(self):
         self.doc["provides"] = ["probe.frame@1"]
         self.doc["requires"] = ["xi.ui.egress@1", {"iface": "xi.pack", "min": 1},

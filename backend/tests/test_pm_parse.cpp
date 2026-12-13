@@ -12,6 +12,7 @@
 #include <string>
 
 #include <xi/xi_pm_parse.hpp>
+#include <xi/xi_packages.hpp>
 
 static int g_failures = 0;
 #define CHECK(cond)                                                            \
@@ -193,7 +194,83 @@ static void test_parse_pluginlets() {
     // (parse_manifest wires pi.pluginlets = parse_pluginlets(content).)
 }
 
+static void test_packages() {
+    using namespace xi::packages;
+    CHECK(compatible(">=12 <14", 12));
+    CHECK(compatible(">=12 <14", 13));
+    CHECK(!compatible(">=12 <14", 14));
+    CHECK(compatible("12", 12));
+    CHECK(!compatible("12", 13));
+    for (auto malformed : {"", ">=12 <", "12junk", "=>12", "12.0", "999999999999"})
+        CHECK(!compatible(malformed, 12));
+
+    auto dir = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path()
+             / "toolbox/_packages/example_pkg";
+    auto pkg = read(dir, true);
+    CHECK(pkg.name == "example_pkg" && pkg.version == "1.0.0");
+    CHECK(pkg.plugins.size() == 1 && pkg.errors.empty());
+    auto global = pkg;
+    global.project = false;
+    global.path = "a";
+    global.plugins = {{"package_probe", "other"}};
+    pkg.produces.push_back("xi.frame/2");
+    Report report;
+    report.entries = {global, pkg};
+    report.resolve();
+    CHECK(report.selected.at("package_probe") == dir / "probe");
+    CHECK(report.entries.back().errors.size() == 1);
+    CHECK(std::any_of(report.diagnostics.begin(), report.diagnostics.end(), [](auto& d) {
+        return d.level == "warn" && d.message.find("xi.frame/1") != std::string::npos;
+    }));
+
+    // Same folder reached twice is not a conflict; loose-vs-loose shadowing is
+    // info only; a declared package losing a name clash gets the error.
+    Package a, b, c;
+    a.name = "a"; a.loose = true; a.project = true; a.path = "p/a"; a.plugins = {{"dup", "p/a"}};
+    b.name = "b"; b.loose = true; b.path = "g/b"; b.plugins = {{"dup", "g/b"}};
+    c.name = "c"; c.path = "g/c"; c.plugins = {{"dup", "p/a"}};
+    Report shadow;
+    shadow.entries = {b, c, a};
+    shadow.resolve();
+    CHECK(shadow.selected.at("dup") == "p/a");
+    for (auto& e : shadow.entries) CHECK(e.errors.empty());
+    CHECK(std::any_of(shadow.diagnostics.begin(), shadow.diagnostics.end(), [](auto& d) {
+        return d.level == "info" && d.message.find("shadowed") != std::string::npos;
+    }));
+    CHECK(shadow.json().find("\"name\":\"c\"") != std::string::npos);   // declared only
+    CHECK(shadow.json().find("\"name\":\"a\"") == std::string::npos);
+
+    // ABI-refused / malformed package.json on disk: no plugins, one clear error.
+    auto tmp = std::filesystem::temp_directory_path() / "xi_pkg_parse_test";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp / "future" / "tool");
+    std::filesystem::create_directories(tmp / "broken");
+    std::filesystem::create_directories(tmp / "noabi");
+    auto put = [](const std::filesystem::path& f, const char* text) {
+        FILE* fp = std::fopen(f.string().c_str(), "wb");
+        std::fputs(text, fp);
+        std::fclose(fp);
+    };
+    put(tmp / "future" / "package.json",
+        R"({"name":"future","version":"1.0.0","abi":">=99","plugins":["tool"],"x-unknown":1})");
+    put(tmp / "future" / "tool" / "plugin.json", R"({"name":"future_tool","dll":"t.dll"})");
+    put(tmp / "broken" / "package.json", "{ not json");
+    put(tmp / "noabi" / "package.json", R"({"name":"noabi","version":"1.0.0"})");
+    auto found = discover(tmp, false);
+    CHECK(found.size() == 3);
+    for (auto& f : found) {
+        CHECK(f.plugins.empty());
+        CHECK(f.errors.size() == 1);
+        if (f.name == "future")
+            CHECK(f.errors[0].find(">=99") != std::string::npos &&
+                  f.errors[0].find("host ABI " + std::to_string(XI_ABI_VERSION)) != std::string::npos);
+        if (f.name == "noabi") CHECK(f.errors[0].find("missing \"abi\"") != std::string::npos);
+    }
+    std::filesystem::remove_all(tmp);
+}
+
 int main() {
+    test_packages();
     test_json_flag_true_toplevel_only();
     test_parse_manifest_reentrant();
     test_reinit_combo_guard();

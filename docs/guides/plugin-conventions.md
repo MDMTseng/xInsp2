@@ -3,6 +3,9 @@
 Use these rules for new plugins and migrations. The lint validates
 `plugin.json` offline against the [SDK plugin schema](../../sdk/plugin.schema.json).
 
+For distribution with other plugins, pluginlets or assets, see the
+[package format](../reference/packages.md).
+
 ## Declare the interface
 
 ```json

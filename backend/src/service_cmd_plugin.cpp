@@ -78,7 +78,23 @@ void cmd_list_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             out += "}";
         }
         out += "]";
-        send_rsp_ok(srv, id, out);
+        xp::Rsp reply;
+        reply.id = id;
+        reply.ok = true;
+        reply.data_json = std::move(out);
+        reply.packages_json = g_eng.plugin_mgr().package_report().json();
+        srv.reply_text(reply.to_json());
+}
+
+void log_package_diagnostics(xi::ws::Server& srv) {
+    auto report = g_eng.plugin_mgr().package_report();
+    for (auto& d : report.diagnostics) {
+        xp::LogMsg log;
+        log.level = d.level;
+        log.msg = d.message;
+        srv.send_text(log.to_json());
+        if (d.level == "error") push_recent_error("packages", d.message);
+    }
 }
 
 void cmd_rescan_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -96,6 +112,7 @@ void cmd_rescan_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
             // certify subprocess can't stall the emit hot path.)
             auto _rescan_guard = quiesce_dispatch_for_lifecycle_op_("rescan_plugins", &srv);
             n = g_eng.plugin_mgr().scan_plugins(_rescan_guard.token(), dir);
+            log_package_diagnostics(srv);
         }
         std::string out = "{\"scanned\":";
         xp::json_escape_into(out, dir);

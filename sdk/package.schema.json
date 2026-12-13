@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "xInsp2 package.json",
+  "type": "object",
+  "required": [
+    "name",
+    "version",
+    "abi"
+  ],
+  "properties": {
+    "name": {
+      "$ref": "#/$defs/nonblank"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(?![\\s\\S])"
+    },
+    "abi": {
+      "type": "string",
+      "pattern": "^\\s*([<>]=?)?[0-9]+(\\s+([<>]=?)?[0-9]+)*\\s*$"
+    },
+    "description": {
+      "type": "string"
+    },
+    "contracts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "produces": {
+          "$ref": "#/$defs/contractList"
+        },
+        "consumes": {
+          "$ref": "#/$defs/contractList"
+        }
+      }
+    },
+    "plugins": {
+      "$ref": "#/$defs/paths"
+    },
+    "plets": {
+      "$ref": "#/$defs/paths"
+    },
+    "assets": {
+      "$ref": "#/$defs/paths"
+    }
+  },
+  "$defs": {
+    "paths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/nonblank"
+      }
+    },
+    "nonblank": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "contractList": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^xi\\.[a-z][a-z0-9_.-]*/[1-9][0-9]*(?![\\s\\S])"
+      }
+    }
+  }
+}

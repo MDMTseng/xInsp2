@@ -382,6 +382,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // Surface skip-bad-instance warnings to the user. The project
             // open still succeeds; bad instances are simply absent from
             // the runtime registry. Extension can show a toast.
+            log_package_diagnostics(srv);
             auto warns = g_eng.plugin_mgr().open_warnings();
             if (!warns.empty()) {
                 std::string s = "project opened with " + std::to_string(warns.size())

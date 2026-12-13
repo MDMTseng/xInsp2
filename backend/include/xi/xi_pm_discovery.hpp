@@ -22,8 +22,8 @@
 
 namespace xi {
 
-// Scan a directory for plugin folders. Each subfolder with a plugin.json
-// is registered. An already-loaded plugin (handle != nullptr) keeps its
+// Expand packages and loose plugins before the ordinary certification pass.
+// An already-loaded plugin (handle != nullptr) keeps its
 // handle and resolved factory — we refresh only manifest metadata so
 // rescan_plugins doesn't leak the prior HMODULE.
 inline int PluginManager::scan_plugins(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
@@ -41,21 +41,19 @@ inline int PluginManager::scan_plugins(const QuiesceToken& /*quiesced: proof the
     // off-lock precertify_folder_ never touches the member.
     std::string certify_exe;
     { std::lock_guard<std::mutex> lk(mu_); certify_exe = certify_exe_; }
-    for (auto& entry : std::filesystem::directory_iterator(plugins_dir)) {
-        if (!entry.is_directory()) continue;
-        const std::string folder = entry.path().string();
-        auto manifest = std::filesystem::path(folder) / "plugin.json";
-        if (!std::filesystem::exists(manifest)) continue;
-        auto info = parse_manifest(manifest.string(), folder);
-        if (info.name.empty()) continue;
-        precertify_folder_(folder, info, certify_exe);   // up-to-30s subprocess, OFF mu_
+    namespace fs = std::filesystem;
+    auto root = fs::absolute(plugins_dir).lexically_normal();
+    if (!root.has_filename()) root = root.parent_path();
+    auto batch = packages::discover(root, false);
+    for (auto& pkg : batch) {
+        for (auto& [name, dir] : pkg.plugins) {
+            auto info = parse_manifest((dir / "plugin.json").string(), dir.string());
+            precertify_folder_(dir.string(), info, certify_exe);
+        }
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    int count = 0;
-    for (auto& entry : std::filesystem::directory_iterator(plugins_dir)) {
-        if (!entry.is_directory()) continue;
-        const std::string folder = entry.path().string();
+    auto gated = [&](const std::string& folder) {
         // Part III G1.3 — gate discovery on the cached certify verdict. A
         // plugin whose last certification CRASHED a throwaway child process
         // (its DllMain/factory faulted) is SKIPPED + surfaced, so scanning
@@ -82,7 +80,7 @@ inline int PluginManager::scan_plugins(const QuiesceToken& /*quiesced: proof the
                     std::fprintf(stderr, "[xinsp2] %s\n", reason.c_str());
                     last_certify_warnings_.push_back({info.name, info.name, reason});
                     gated_folders_[info.name] = folder;   // G2.3 un-quarantine lookup
-                    continue;   // do NOT register/arm a known-bad DLL
+                    return true;   // do NOT register/arm a known-bad DLL
                 }
                 if (verdict == certify::Verdict::quarantined) {
                     std::string reason =
@@ -93,13 +91,60 @@ inline int PluginManager::scan_plugins(const QuiesceToken& /*quiesced: proof the
                     std::fprintf(stderr, "[xinsp2] %s\n", reason.c_str());
                     last_certify_warnings_.push_back({info.name, info.name, reason});
                     gated_folders_[info.name] = folder;   // G2.3 un-quarantine lookup
-                    continue;   // do NOT register/arm a quarantined DLL
+                    return true;   // do NOT register/arm a quarantined DLL
                 }
             }
         }
-        if (register_plugin_folder_locked_(folder)) count++;
+        return false;
+    };
+    for (auto& pkg : batch) {
+        auto& plugins = pkg.plugins;
+        plugins.erase(std::remove_if(plugins.begin(), plugins.end(), [&](auto& item) {
+            if (!gated(item.second.string())) return false;
+            pkg.errors.push_back("certification blocked plugin '" + item.first + "'");
+            return true;
+        }), plugins.end());
     }
+    global_packages_[root] = std::move(batch);
+    resolve_packages_locked_(root);
+    int count = 0;
+    for (auto& pkg : package_report_.entries)
+        if (!pkg.project && pkg.path.parent_path() == root)
+            count += static_cast<int>(pkg.plugins.size());
     return count;
+}
+
+// Recompute from pristine declarations so shadowing lasts only for this project.
+// Global folders here have already passed the ordinary certification gate.
+inline void PluginManager::resolve_packages_locked_(const std::filesystem::path& refreshed) {
+    packages::Report next;
+    next.entries = project_packages_;
+    for (auto& [root, batch] : global_packages_)
+        next.entries.insert(next.entries.end(), batch.begin(), batch.end());
+    next.resolve();
+    for (auto& [name, old] : package_report_.selected) {
+        auto it = next.selected.find(name);
+        if (it != next.selected.end() && it->second == old) continue;
+        if (!plugins_.count(name)) continue;
+        if (project_provides_plugin_locked_(name)) {
+            // A live adapter still owns code pointers. Retry removal on close.
+            next.selected[name] = old;
+            next.diagnostics.push_back({"warn", "plugin '" + name + "' is in use until project close"});
+            continue;
+        }
+        unload_module_locked_(name);
+        plugins_.erase(name);
+    }
+    for (auto& pkg : next.entries) {
+        if (pkg.project) continue;
+        for (auto& [name, dir] : pkg.plugins)
+            if (next.selected.at(name) == dir &&
+                (pkg.path.parent_path() == refreshed || !plugins_.count(name)))
+                register_plugin_folder_locked_(dir.string());
+    }
+    for (auto& d : next.diagnostics)
+        std::fprintf(stderr, "[xinsp2] %s: %s\n", d.level.c_str(), d.message.c_str());
+    package_report_ = std::move(next);
 }
 
 // The exe used to certify a plugin in a throwaway child (any binary that
@@ -268,15 +313,16 @@ inline std::string PluginManager::expand_plugin_root_(std::string r, const std::
 //   true  = treat the folder exactly like a `<project>/plugins/` one —
 //           cl.exe-compile source / load cmake-prebuilt, TRUSTED (no cert),
 //           recompile/rebuild-able. The "plugin toolbox" dev case.
-// Unresolved refs become open warnings listing the roots searched. Runs AFTER
-// project-local plugins are built so a same-named project plugin wins. Relative
+// Unresolved refs become open warnings listing the roots searched. Resolve all
+// declarations before compiling so duplicate losers never load. Relative
 // roots resolve against the project folder (so a local `plugins` root needs no
 // `./`). mu_ MUST be held.
 inline void PluginManager::resolve_external_project_plugins_locked_(
         const std::string& project_folder,
         const std::vector<std::string>& dirs_raw,
         const std::vector<ProjectInfo::PluginRef>& refs) {
-    if (refs.empty()) return;
+    project_packages_ = packages::discover(std::filesystem::path(project_folder) / "packages", true);
+    std::set<std::filesystem::path> compile;
     std::vector<std::string> roots;
     roots.reserve(dirs_raw.size());
     for (auto& d : dirs_raw) roots.push_back(expand_plugin_root_(d, project_folder));
@@ -321,11 +367,32 @@ inline void PluginManager::resolve_external_project_plugins_locked_(
         }
         std::fprintf(stderr, "[xinsp2] resolved plugin '%s' -> %s%s\n",
                      ref.label.c_str(), found.string().c_str(), ref.compile ? " (compile)" : "");
-        if (ref.compile) {
-            to_compile.emplace_back(found);   // build + register as a trusted project plugin
-        } else if (!register_plugin_folder_locked_(found.string(), /*track_as_project=*/true)) {
-            last_open_warnings_.push_back({ref.label, "",
-                "resolved folder has no valid plugin.json: " + found.string()});
+        found = found.lexically_normal();
+        // A coordinate inside a package must not bypass its ABI gate or
+        // register a second copy of a listed plugin as a loose plugin.
+        auto owned = [&](const packages::Package& pkg) {
+            auto rel = std::filesystem::absolute(found).lexically_relative(std::filesystem::absolute(pkg.path));
+            return !rel.empty() && *rel.begin() != ".." && (!pkg.loose || rel == ".");
+        };
+        if (std::any_of(project_packages_.begin(), project_packages_.end(), owned)) continue;
+        bool packaged = false;
+        for (auto& [root, batch] : global_packages_)
+            if (std::any_of(batch.begin(), batch.end(), [&](auto& pkg) { return !pkg.loose && owned(pkg); }))
+                packaged = true;
+        if (packaged) continue;
+        auto loose = packages::read(found, true, true);
+        if (loose.plugins.empty())
+            last_open_warnings_.push_back({ref.label, "", "resolved folder has no valid plugin.json: " + found.string()});
+        project_packages_.push_back(std::move(loose));
+        if (ref.compile) compile.insert(found);
+    }
+    resolve_packages_locked_();
+    for (auto& pkg : package_report_.entries) {
+        if (!pkg.project) continue;
+        for (auto& [name, dir] : pkg.plugins) {
+            if (!pkg.loose || compile.count(dir))
+                to_compile.emplace_back(dir);
+            else register_plugin_folder_locked_(dir.string(), true);
         }
     }
     if (!to_compile.empty()) compile_plugin_folders_locked_(to_compile);

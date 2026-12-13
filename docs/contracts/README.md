@@ -12,7 +12,12 @@ or requiring a new field) need a new major. Within a major, add optional
 fields only. Readers ignore unknown fields and tolerate missing additions.
 The major is independent of ABI and plugin schema versions.
 
-Declare support at the top level of `plugin.json`. For example, a detector
+For an explicit [package](../reference/packages.md), put the combined
+`contracts` object in `package.json`. Loose plugins use their own declarations.
+Document `xi.widget/1` in `docs/contracts/widget.md` or the package's
+`contracts/widget.md`. Package lint checks both locations.
+
+For a loose plugin, declare support at the top level of `plugin.json`. For example, a detector
 that accepts frames and can return faults declares
 
 ```json

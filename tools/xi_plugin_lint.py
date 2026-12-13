@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Advisory checks for toolbox plugin conventions v1. No build or dependencies needed."""
+"""Advisory checks for packages and toolbox plugin conventions v1. No build or dependencies needed."""
 import argparse
 import json
 import os
@@ -21,7 +21,7 @@ LEGACY = re.compile(r"\b(?:xi::Record\b|XI_PACK_TAG_IMAGE\b|in\s*\.\s*image\s*\(
 
 
 def validate(value, rule, definitions, path="$"):
-    """Yield errors for the JSON Schema subset used by sdk/plugin.schema.json."""
+    """Yield errors for the JSON Schema subset used by the SDK manifests."""
     if rule is False:
         yield path, "is not allowed"
         return
@@ -140,7 +140,48 @@ def lint_source(path):
                 yield number, "imencode inside get_preview"
 
 
+def lint_package(root):
+    path = root / "package.json"
+    schema = json.loads(SCHEMA_PATH.with_name("package.schema.json").read_text(encoding="utf-8"))
+    try:
+        errors = list(lint_manifest(path, schema))
+        if errors:
+            for line, message in errors:
+                yield path, line, message
+            return
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError) as exc:
+        yield path, 1, str(exc)
+        return
+    for key in ("plugins", "plets", "assets"):
+        for rel in doc.get(key, []):
+            target = root / rel
+            if "\0" in rel or Path(rel).anchor or not target.resolve().is_relative_to(root.resolve()):
+                yield path, 1, f"{key}: path must stay inside the package: {rel}"
+            elif not target.exists():
+                yield path, 1, f"{key}: missing path {rel}"
+            elif key == "plugins":
+                if not (target / "plugin.json").is_file():
+                    yield path, 1, f"missing {rel}/plugin.json"
+                else:
+                    yield from lint_plugins(target)
+
+    contracts = doc.get("contracts", {})
+    for contract in sorted(set(contracts.get("produces", []) + contracts.get("consumes", []))):
+        name = contract.split("/")[0].removeprefix("xi.")
+        folders = (root / "contracts", SCHEMA_PATH.parents[1] / "docs" / "contracts")
+        if not any((folder / f"{name}.md").is_file() for folder in folders):
+            yield path, 1, f"missing contract docs for {contract} (contracts/{name}.md)"
+
+
 def lint(root):
+    if (root / "package.json").is_file():
+        yield from lint_package(root)
+    else:
+        yield from lint_plugins(root)
+
+
+def lint_plugins(root):
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     manifests = sorted(root.glob("*/plugin.json"))
     if (root / "plugin.json").is_file():

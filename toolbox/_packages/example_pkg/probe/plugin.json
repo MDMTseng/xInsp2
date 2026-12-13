@@ -1,0 +1,8 @@
+{
+  "name": "package_probe",
+  "description": "Report a missing frame.",
+  "dll": "package_probe.dll",
+  "factory": "xi_plugin_create",
+  "has_ui": false,
+  "manifest": {"inputs": [], "outputs": []}
+}

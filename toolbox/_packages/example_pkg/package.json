@@ -1,0 +1,10 @@
+{
+  "name": "example_pkg",
+  "version": "1.0.0",
+  "abi": ">=12 <14",
+  "description": "Sample source plugin that checks for a frame.",
+  "plugins": ["probe"],
+  "plets": [],
+  "assets": [],
+  "contracts": {"produces": ["xi.fault/1"], "consumes": ["xi.frame/1"]}
+}

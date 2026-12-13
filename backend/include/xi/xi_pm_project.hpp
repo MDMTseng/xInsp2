@@ -121,6 +121,8 @@ inline void PluginManager::close_project(const QuiesceToken& /*quiesced: proof t
     project_loaded_plugins_.clear();
     project_plugin_origin_.clear();
     project_ = ProjectInfo{};
+    project_packages_.clear();
+    resolve_packages_locked_();
     // V3: machine-autoloaded lib providers are machine-scoped — they survive the
     // project teardown above (never in project_.instances / project_loaded_
     // plugins_). Reinstate any that THIS project had displaced with its own
@@ -667,7 +669,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                          corrupt.string().c_str());
         }
     }
-    // Declarative plugin model: EVERY plugin (local + external) comes from the
+    // Alongside packages/, loose plugins (local + external) come from the
     // project.json `plugins` declarations, resolved against `plugin_dirs`. There
     // is NO auto-discovery of <project>/plugins/* — a folder there does nothing
     // until it's listed in `plugins`. `plugin_dirs` falls back to ["./plugins"]
