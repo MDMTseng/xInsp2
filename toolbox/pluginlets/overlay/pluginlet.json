@@ -1,0 +1,43 @@
+{
+  "name": "overlay",
+  "version": "0.1.0",
+  "doc": "docs/contracts/overlay.md",
+  "summary": "Result geometry (xi.overlay/1) for an image in the same UI pack: a demand-gated native builder writing plet/xi.overlay/{$v,meta,draw}, and a canvas renderer + <xi-overlay-layer> with layer/role toggles, NG-only, labels and hit-test. Parasitic (doc 37) — no owner identity, no cap registration; bills the host plugin.",
+  "halves": {
+    "native": {
+      "entry": "overlay.hpp",
+      "symbol": "xi::pluginlet::Overlay",
+      "include": "<overlay/overlay.hpp>",
+      "delivery": "header — #include'd into the host plugin DLL at compile time"
+    },
+    "ui": {
+      "entry": "ui/overlay.ui.mjs",
+      "symbol": "mountOverlayLayer",
+      "delivery": "JS module — bundled into the webui at build time"
+    }
+  },
+  "contract": "contract.ts",
+  "channels": "rides the host's UI frame (ui/<instance>); no channel of its own",
+  "requires": {
+    "capabilities": [
+      "xi.ui.sink"
+    ],
+    "planes": [
+      "xi.cap",
+      "xi.pack"
+    ]
+  },
+  "build": {
+    "ui": {
+      "entry": "ui/overlay.ui.mjs",
+      "widgets": [
+        "ui/widgets/xi-overlay-layer.mjs"
+      ],
+      "note": "SOURCE form — the webui build compiles these; the plet ships no artifact."
+    }
+  },
+  "tests": {
+    "native": "tests/overlay_plet_test.cpp (ctest overlay_plet_test)",
+    "ui": "ui/lib/overlay.test.mjs, ui/widgets/xi-overlay-layer.test.mjs (ui-components npm test)"
+  }
+}

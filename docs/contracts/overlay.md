@@ -1,6 +1,8 @@
 # xi.overlay/1
 
-This is the planned overlay pluginlet vocabulary. The host plugin puts
+The vocabulary of the [overlay pluginlet](../../toolbox/pluginlets/overlay/README.md).
+Its native builder (`xi::pluginlet::Overlay`) writes these entries and its
+renderer (`<xi-overlay-layer>`) draws them. The host plugin puts
 the projection and its target image in **one UI pack** on `ui/<instance>`
 with the same `$seq`. Never put overlay geometry in the product report
 or burn it into image pixels. A readout can carry a copy of `report`.
@@ -73,16 +75,30 @@ Custom kinds use a registered draw hook. Skip and count unsupported
 kinds. Result primitives are read-only. Interactive edit handles come
 from current definition geometry, separate from the measured result.
 
-## Metadata and proposed limits
+## Metadata and limits
 
 `meta` carries `src:{plugin,instance}`, a flat `settings` snapshot from
 the run, `units` by value key, overall `status`, `layers` in drawing
 order (`id,label,debug?`), and `roles` by role id (`label,style?`).
 When dropping data include `trunc:{prims,points}` counts.
 
-The draft budgets 4096 primitives and 100000 points, simplifying paths
-at 0.5 px before truncating and rounding coordinates to 0.01 px. Limit
+The native builder enforces 4096 primitives and 100000 points. It
+simplifies a polyline at 0.5 px (Douglas-Peucker) before dropping it,
+rounds coordinates to 0.01 px and drops non-finite geometry. It clips
 `id` to 32 UTF-8 bytes and `label` and `text` to 64 each at character
-boundaries. Proposed egress policy drops an oversized overlay (default
-256 KiB), counts it and keeps the image. These limits and whole-pack
-forwarding await implementation.
+boundaries. Dropped primitives and points are counted in `meta.trunc`.
+
+## Transport and current gaps
+
+Live-view carries the entries today. The host passes the builder's
+entries to `LiveView::Input::extras`, which writes them beside the
+projected image `img` in the same XEX1-v3 frame. A group drawing on
+that image uses `target:"img"`. `xi.ui.egress` still forwards only its
+`image` entry. Its whole-pack forwarding and the proposed 256 KiB
+oversize policy (drop the overlay, count it and keep the image) are not
+implemented yet. The V0 renderer has these gaps:
+
+* It skips and counts `mask`, like an unknown kind.
+* It ignores `space` and draws a group only on its own target.
+* It only lists and toggles a layer marked `debug`, which is hidden by
+  default. The builder has no debug-layer demand gate yet.

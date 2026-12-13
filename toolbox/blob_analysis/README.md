@@ -25,6 +25,16 @@ as the `img` JPEG preview with [projection fields](../../docs/contracts/frame.md
 and the matching `blobs` array in one XEX1-v3 frame. The panel draws
 contours in original coordinates. Identical views are deduplicated.
 
+The same frame carries [xi.overlay/1](../../docs/contracts/overlay.md)
+entries from the [overlay pluginlet](../pluginlets/overlay/README.md).
+Each blob is one object whose id is its index in `blobs`. It has a
+`bbox` rect with `st:"ok"`, `v` values `area`, `cx` and `cy`, a label
+`#i A=area`, and an informational `centroid` cross. Both draw on the
+`img` target in original pixels on the `blobs` layer. `meta.settings`
+records the threshold, area limits and invert flag that produced them.
+The HMI image card draws this overlay. The overlay is built only inside
+live-view's subscribed path and never reaches the product pack.
+
 Detection always needs the mask. It thresholds directly into a pool blob.
 Only a subscriber triggers hashing and encoding. The codec request adopts
 the same handle for an unscaled full frame. Cropping or resizing creates

@@ -1,0 +1,78 @@
+// overlay.spec.mjs — the overlay plet (xi.overlay/1) drawn by the HMI image card
+// over a REAL blob_analysis live-view frame (fixture captured by overlay_plet_test),
+// in a real browser canvas: light/dark × narrow/wide, NG-only, labels off, pick.
+// OVERLAY_SCREENS=<dir> also saves a PNG per state for visual review.
+import { test, expect } from "@playwright/test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { serveStatic, REPO } from "./_serve.mjs";
+
+let site;
+test.beforeAll(async () => { site = await serveStatic(REPO); });
+test.afterAll(async () => site.close());
+
+const SHOTS = process.env.OVERLAY_SCREENS;
+if (SHOTS) mkdirSync(SHOTS, { recursive: true });
+
+async function open(page, width, query) {
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.setViewportSize({ width, height: 900 });
+  await page.goto(`${site.url}/ui-components/demo/overlay.html?${query}`);
+  const layer = page.locator("xi-overlay-layer");
+  await expect(layer).toHaveCount(1);
+  await expect(layer).toHaveAttribute("data-drawn", /\d+/);
+  // let the ResizeObserver-driven repaint settle
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  expect(errors).toEqual([]);
+  return layer;
+}
+
+// Count opaque overlay pixels of a colour family on the layer canvas.
+const inked = (layer) => layer.evaluate((el) => {
+  const c = el.canvas, d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+  let n = 0;
+  for (let i = 3; i < d.length; i += 4) if (d[i] > 200) n++;
+  return n;
+});
+
+const STATES = [
+  ["light-wide", 1100, "theme=light&legend=1"],
+  ["dark-wide", 1100, "theme=dark&legend=1"],
+  ["light-narrow", 360, "theme=light&legend=1"],
+  ["dark-narrow", 360, "theme=dark&legend=1"],
+  ["ng-mixed-dark", 1100, "theme=dark&legend=1&ng=1"],
+  ["ng-only-light", 1100, "theme=light&legend=1&ng=1&ngOnly=1"],
+  ["labels-off-dark", 1100, "theme=dark&legend=1&labels=off"],
+];
+
+for (const [name, width, query] of STATES) {
+  test(`overlay ${name}`, async ({ page }) => {
+    const layer = await open(page, width, query);
+    const drawn = Number(await layer.getAttribute("data-drawn"));
+    if (query.includes("ngOnly")) expect(drawn).toBeGreaterThan(0), expect(drawn).toBeLessThan(14);
+    else expect(drawn).toBe(14);                       // 7 blobs × (bbox + centroid)
+    expect(await inked(layer)).toBeGreaterThan(500);
+    const box = await layer.boundingBox();
+    expect(box.width).toBeLessThanOrEqual(width);       // no horizontal overflow
+    const legend = page.locator("xi-overlay-legend button");
+    await expect(legend.first()).toBeVisible();
+    // the legend lives above the image: it never overlaps the overlay canvas
+    const lb = await page.locator("xi-overlay-legend").boundingBox();
+    expect(lb.y + lb.height).toBeLessThanOrEqual(box.y + 0.5);
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+  });
+}
+
+test("legend toggles and click-to-pick", async ({ page }) => {
+  const layer = await open(page, 1100, "theme=light&legend=1&interactive=1");
+  await page.locator("xi-overlay-legend button", { hasText: "Labels" }).click();
+  await expect(page.locator("xi-overlay-legend button", { hasText: "Labels" })).toHaveAttribute("aria-pressed", "false");
+  // blob 0 = the 120×70 box at (40,40) in a 640×480 frame: click its centre.
+  const box = await layer.boundingBox();
+  const s = box.width / 640;
+  await page.mouse.click(box.x + 100 * s, box.y + 75 * s);
+  await expect(page.locator("#pick")).toHaveText("picked object #0");
+  expect(await layer.evaluate((el) => el.options.highlight)).toBe("0");
+  if (SHOTS) await page.screenshot({ path: join(SHOTS, "picked-light.png"), fullPage: true });
+});

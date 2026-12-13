@@ -632,6 +632,22 @@ endif()
 add_dependencies(cap_ui_egress_test ui_egress imgcodec expose)
 add_test(NAME cap_ui_egress_test COMMAND cap_ui_egress_test)
 
+# overlay pluginlet (xi.overlay/1, docs/contracts/overlay.md): the native builder's
+# entries + msgpack shape + limits, its demand gate, and blob_analysis's UI frame
+# end to end through the REAL imgcodec + expose + blob_analysis DLLs.
+add_executable(overlay_plet_test pluginlets/overlay/tests/overlay_plet_test.cpp)
+target_include_directories(overlay_plet_test PRIVATE
+    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson)
+target_compile_definitions(overlay_plet_test PRIVATE
+    BLOB_DLL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/blob_analysis/xi-blob_analysis${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    IMGCODEC_DLL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/imgcodec/xi-imgcodec${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    EXPOSE_DLL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/expose/xi-expose${CMAKE_SHARED_LIBRARY_SUFFIX}")
+if(WIN32)
+    target_link_libraries(overlay_plet_test PRIVATE Ws2_32)
+endif()
+add_dependencies(overlay_plet_test blob_analysis imgcodec expose)
+add_test(NAME overlay_plet_test COMMAND overlay_plet_test)
+
 # polaris2 CORE-CODEC EVICTION (stage 1) — the HOST's read_image_file
 # (backend/src/xi_image_io.cpp, linked in so its static installer runs)
 # delegating decode to xi.image.decode with an stb fallback: byte-equivalence

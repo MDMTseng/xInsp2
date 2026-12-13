@@ -217,3 +217,4 @@ Parasitic UI/logic halves compiled into a host, not standalone plugins (docs/new
 | --- | --- | --- |
 | `controls` (toolbox/pluginlets/controls/pluginlet.json) | `xi::pluginlet::Controls` | `ui/mount-schema.mjs` |
 | `live-view` (toolbox/pluginlets/live-view/pluginlet.json) | `xi::pluginlet::LiveView` | `ui/live-view.ui.ts` |
+| `overlay` (toolbox/pluginlets/overlay/pluginlet.json) | `xi::pluginlet::Overlay` | `ui/overlay.ui.mjs` |

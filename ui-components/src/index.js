@@ -11,6 +11,7 @@
 // xi-pluginlet-ui vite plugin — adding one needs no edit here:
 //   controls  → xi-slider / xi-number / xi-toggle / xi-radio / xi-dropdown / xi-text
 //   live-view → xi-image-viewer / xi-image-editor
+//   overlay   → xi-overlay-layer
 import "virtual:xi-pluginlet-ui";
 
 // APP-OWNED widgets (this library's own, not tied to a pluginlet).
@@ -59,6 +60,11 @@ export { TOOLS, registerTool, makeTool } from "../../toolbox/pluginlets/live-vie
 // the one mountSchema doesn't read (the ⚠ placeholder will say so).
 export { mountSchema, registerWidget, unregisterWidget }
   from "../../toolbox/pluginlets/controls/ui/mount-schema.mjs";
+// Overlay plet (xi.overlay/1): decode + renderer + <xi-overlay-layer> mount. The
+// HMI image card already draws it over its frame; other hosts mount it themselves.
+export { mountOverlayLayer, overlayFromFrame, describe as describeOverlay,
+         overlayOps as overlayDrawOps, hitTest as hitTestOverlay, registerDrawHook }
+  from "../../toolbox/pluginlets/overlay/ui/overlay.ui.mjs";
 // The live-view mount, the canonical thing to register under "view".
 export { mountLiveView } from "../../toolbox/pluginlets/live-view/ui/live-view.ui";
 // REFERENCE app-custom widget: a plain-Svelte composed panel (TeachPanel) whose
@@ -76,5 +82,5 @@ export { mountDashboard } from "./dashboard/dashboard.mjs";
 export const XI_COMPONENTS = [
   "xi-slider", "xi-number", "xi-toggle", "xi-radio", "xi-dropdown",
   "xi-text", "xi-button", "xi-badge",
-  "xi-trace", "xi-image-viewer", "xi-image-editor", "xi-step-map",
+  "xi-trace", "xi-image-viewer", "xi-image-editor", "xi-step-map", "xi-overlay-layer",
 ];

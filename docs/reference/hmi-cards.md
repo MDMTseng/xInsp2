@@ -57,6 +57,14 @@ Send [projection fields](../contracts/frame.md) alongside the image. The
 display fits the original `w` by `h` area and places the raster at the crop
 offset. Explicit crop dimensions take precedence over dimensions inferred
 from delivered size divided by `scale`. A full image fills the fitted area.
+When the frame also carries [xi.overlay/1](../contracts/overlay.md)
+entries with a draw group whose `target` names the shown image, the card
+draws them with the overlay pluginlet's `<xi-overlay-layer>` over the
+fitted area. Set the card config `overlay` to `false` to hide it, or to
+`{"legend":true,"interactive":true,"options":{"ngOnly":true}}` to show
+the toggle bar above the image (never over it), enable click selection
+and set initial options. The card
+reuses the layer across frames, so toggles persist.
 For a native live-view producer sending bare JPEG bytes, set
 `source.liveView: true` on one channel only. Bare frames carry no channel ID,
 so the viewer ignores them when multiple such channels are visible.

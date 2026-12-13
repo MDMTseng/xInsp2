@@ -72,3 +72,47 @@ test("counters exclude explicit non-live origins, including early and late pack 
   assert.equal(y.ok, 2);
   assert.equal(rate.stamps.length, 2);
 });
+
+test("image card draws the xi.overlay/1 layer for its image entry and keeps it across frames", async () => {
+  const proto = HTMLCanvasElement.prototype, saved = proto.getContext;
+  proto.getContext = () => new Proxy({}, {
+    get: (t, k) => (k in t ? t[k] : k === "createImageData" ? (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) })
+      : k === "measureText" ? () => ({ width: 10 }) : () => {}),
+    set: (t, k, v) => { t[k] = v; return true; },
+  });
+  try {
+    const el = card("image", { channel: "ui/blob0" });
+    el.config = { title: "blob", overlay: { legend: true } };
+    const frame = (st) => ({ seq: 1, images: [{ key: "img", w: 4, h: 2, c: 1, dt: "u8", pixels: new Uint8Array(8) }],
+      values: { w: 4, h: 2, scale: 1, crop: { x: 0, y: 0, w: 4, h: 2 },
+        "plet/xi.overlay/$v": 1,
+        "plet/xi.overlay/meta": { layers: [{ id: "blobs", label: "Blobs" }] },
+        "plet/xi.overlay/draw": [{ target: "img", w: 4, h: 2, prims: [
+          { k: "rect", id: "0", role: "bbox", layer: "blobs", st, x: -0.5, y: -0.5, w: 2, h: 2 }] }] } });
+    await el.render(frame("ok"), el.revision);
+    const layer = el.body.querySelector("xi-overlay-layer");
+    assert.ok(layer, "overlay layer mounted over the image");
+    assert.equal(layer.target, "img");
+    const legend = el.body.querySelector("xi-overlay-legend");
+    assert.ok(legend, "legend in the card chrome, outside the image box");
+    assert.equal(legend.layer, layer);
+
+    layer.paintNow();
+    assert.ok(legend.container.querySelector(".sum"), "chips rendered into the external legend");
+    assert.equal(layer.shadowRoot.querySelector(".legend").hidden, true, "no in-image legend");
+    layer.setOptions({ ngOnly: true });
+    await el.render(frame("ng"), el.revision);
+    assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "same element, options kept");
+    assert.equal(layer.options.ngOnly, true);
+    assert.equal(layer.describe().status.ng, 1);
+    // a frame without overlay entries, or config.overlay:false, mounts nothing
+    const plain = frame("ok"); delete plain.values["plet/xi.overlay/$v"];
+    await el.render(plain, el.revision);
+    assert.equal(el.body.querySelector("xi-overlay-layer"), null);
+    const off = card("image", { channel: "ui/blob0" });
+    off.config = { overlay: false };
+    await off.render(frame("ok"), off.revision);
+    assert.equal(off.body.querySelector("xi-overlay-layer"), null);
+    el.remove(); off.remove();
+  } finally { proto.getContext = saved; }
+});

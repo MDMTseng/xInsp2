@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Overlay layer demo</title>
+  <!--
+    Overlay plet (xi.overlay/1) over a REAL blob_analysis live-view frame: the
+    fixture is the XEX1 frame captured by overlay_plet_test (OVERLAY_DUMP). Serve
+    the REPO ROOT (e2e/overlay.spec.mjs does) and open /ui-components/demo/overlay.html.
+    Query: theme=light|dark, legend=1, ngOnly=1, labels=on|off, interactive=1,
+    ng=1 (demo only: marks blobs with area < 3000 px as NG to exercise verdict styling).
+  -->
+  <style>
+    :root { --page:#f3f4f6; --xi-bg:#ffffff; --xi-fg:#1f2937; --xi-muted:#6b7280; --xi-border:#d1d5db; }
+    [data-theme=dark] { --page:#111214; --xi-bg:#1e1e1e; --xi-fg:#e5e7eb; --xi-muted:#a1a1aa; --xi-border:#3f3f46;
+      --xi-ov-legend-bg: rgba(30,30,30,.86); }
+    body { margin:0; padding:16px; background:var(--page); color:var(--xi-fg); font:14px/1.4 system-ui,sans-serif; }
+    h1 { font-size:15px; font-weight:600; margin:0 0 10px; }
+    p { margin:0 0 12px; color:var(--xi-muted); font-size:12px; }
+    xi-card-image { height:min(calc((100vw - 32px) * 0.75 + 34px), 720px); }
+    #pick { margin-top:8px; font-size:12px; color:var(--xi-muted); min-height:1.4em; }
+  </style>
+</head>
+<body>
+  <h1>blob_analysis · ui/blob0</h1>
+  <p id="sub"></p>
+  <div id="host"></div>
+  <div id="pick"></div>
+  <script type="module">
+    import { decodeXEX1 } from "/ui-components/dist/xi-components.esm.js";
+    const q = new URLSearchParams(location.search);
+    document.documentElement.dataset.theme = q.get("theme") || "light";
+    const bytes = new Uint8Array(await (await fetch("/toolbox/pluginlets/overlay/tests/fixtures/blob-frame.xex1")).arrayBuffer());
+    const frame = decodeXEX1(bytes);
+    if (q.get("ng")) {
+      const prims = frame.values["plet/xi.overlay/draw"][0].prims;
+      const area = new Map(prims.filter((p) => p.v).map((p) => [p.id, p.v.area]));
+      for (const p of prims) if (area.get(p.id) < 3000) p.st = "ng";
+    }
+    const options = {};
+    if (q.get("ngOnly")) options.ngOnly = true;
+    if (q.get("labels")) options.labels = q.get("labels");
+    const card = document.createElement("xi-card-image");
+    card.config = { title: "Station image", overlay: { legend: !!q.get("legend"), interactive: !!q.get("interactive"), options } };
+    card.binding = { channel: "ui/blob0" };
+    card.lang = "en";
+    document.getElementById("host").append(card);
+    document.getElementById("sub").textContent =
+      `seq ${frame.seq} · ${frame.values.w}×${frame.values.h} · ${frame.values["plet/xi.overlay/draw"][0].prims.length} prims` +
+      (q.get("ng") ? " · demo NG marking (area < 3000 px)" : "");
+    card.addEventListener("overlay-pick", (e) => {
+      document.getElementById("pick").textContent = e.detail.id === null ? "no object" : `picked object #${e.detail.id}`;
+    });
+    card.show(frame);
+    window.__ready = true;
+  </script>
+</body>
+</html>
