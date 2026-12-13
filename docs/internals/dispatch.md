@@ -26,7 +26,7 @@ emit and hands it to the worker; the script reads it via `xi::current_trigger()`
 auto t = xi::current_trigger();
 if (!t.is_active()) return;            // false for synthetic timer ticks
 if (auto f = t.pack()) {               // the event's sealed pack (ScriptPack)
-    auto img    = f.get_image("cam_left");        // image entry by key
+    auto img    = f.image_blob("cam_left");        // image entry by key
     int64_t seq = f.get_i64("seq").value_or(0);   // metadata = ordinary entries
 }
 auto id = t.id_string();               // the emit id
@@ -35,7 +35,7 @@ auto id = t.id_string();               // the emit id
 There is **no correlation**: a source that wants several frames inspected
 together puts them in the SAME pack (a *gathering* source — see multi-camera
 below). `id == XI_TRIGGER_NULL` asks the host to mint one. The frame is read by
-whatever key the source used (`f.get_image("cam_left")`); a producer-agnostic
+whatever key the source used (`f.image_blob("cam_left")`); a producer-agnostic
 sink enumerates the pack with `f.for_each(...)`.
 
 ### Trigger metadata (rides the pack)

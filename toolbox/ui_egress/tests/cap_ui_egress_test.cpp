@@ -35,6 +35,7 @@
 // + install_cap_plane; each factory runs under a pre-allocated owner scope the
 // adapter adopts (the PM create path).
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_abi.h>
 #include <xi/xi_cap_abi.hpp>
 #include <xi/xi_cabi_adapter.hpp>
@@ -131,7 +132,7 @@ static xi_pack_handle build_push(const xi_pack_v1* pk, const char* chan,
                                  const std::vector<uint8_t>& px) {
     xi_pack_builder b = pk->builder_new();
     pk->builder_add_str(b, "$channel", chan, (int32_t)std::strlen(chan));
-    pk->builder_add_image(b, "image", 16, 16, 1, px.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, "image", 16, 16, 1, px.data());
     return pk->builder_seal(b);
 }
 static void push(const xi_cap_v1* cap, const xi_pack_v1* pk, xi_pack_handle req) {
@@ -464,7 +465,7 @@ int main() {
             pk->builder_add_i64(b, "$seq", 4242);
             pk->builder_add_str(b, "run_uid", "00000000deadbeef-4242", 21);
             pk->builder_add_str(b, "site", "inspect.cpp:20", 14);
-            pk->builder_add_image(b, "image", 16, 16, 1, px.data());
+            xi::add_u8_image(xi::pack_v4_iface(), b, "image", 16, 16, 1, px.data());
             xi_pack_handle req = pk->builder_seal(b);
             push(cap, pk, req);
             pk->release(req);

@@ -64,6 +64,7 @@
 //   regression gate, NOT a p99 claim) + the env fingerprint (05 #3), wired exactly
 //   like perf_image_pool / perf_record (SKIP-with-reason off the capture machine).
 //
+#include <xi/xi_image_blob_io.hpp>
 #include "perf_fingerprint.hpp"
 
 #include "xi/xi_abi.h"
@@ -205,10 +206,10 @@ static Result run_scenario(const Config& cfg) {
 
                 // --- read the frame back off the pack (the real consume path), then
                 //     the fixed tiny inspect, timed exactly like run_inspection_compute_
-                xi_pack_image iv{};
-                pk->get_image(ev.pack, "frame", &iv);
+                xi::ImageBlobView iv{};
+                xi::read_u8_image(xi::pack_v4_iface(), ev.pack, "frame", iv);
                 auto t0 = clk::now();
-                tiny_inspect((const uint8_t*)iv.pixels, (size_t)iv.length, cfg.work);
+                tiny_inspect((const uint8_t*)iv.payload.data(), (size_t)iv.payload.size(), cfg.work);
                 double dt_us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
                 xi::MetricsRegistry::instance().record_frame(dt_us / 1000.0, /*ok=*/true);
 
@@ -269,7 +270,7 @@ static Result run_scenario(const Config& cfg) {
             std::this_thread::sleep_for(std::chrono::microseconds(cfg.pace_us));
         }
         // A real source hands the bus an ALREADY-captured pooled frame, sealed into
-        // an xi.pack@1 pack. create() the pooled frame; builder_add_image COPIES its
+        // an xi.pack@1 pack. create() the pooled frame; add_u8_image COPIES its
         // pixels into the pack's own pooled image (the realistic capture→pack hop),
         // so we drop our create ref right after. seal → emit_pack (the host forwarder
         // takes its OWN event ref) → release our seal ref, exactly the door pattern
@@ -277,7 +278,7 @@ static Result run_scenario(const Config& cfg) {
         // event; the worker frees it via release_pack_.
         xi_image_handle h = pool.create(cfg.width, cfg.height, cfg.channels);
         xi_pack_builder b = pk->builder_new();
-        pk->builder_add_image(b, "frame", cfg.width, cfg.height, cfg.channels, pool.data(h));
+        xi::add_u8_image(xi::pack_v4_iface(), b, "frame", cfg.width, cfg.height, cfg.channels, pool.data(h));
         xi_pack_handle f = pk->builder_seal(b);   // seal ref (rc 1)
         pool.release(h);                          // pack copied the pixels; drop create ref
         int64_t t_emit = xi::mono_us();

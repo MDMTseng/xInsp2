@@ -241,7 +241,8 @@ ordinal iteration) is **retired by the blob cut** (spec 30): `xi.pack@4` — the
 blob door (`blob_mint` / `builder_adopt_blob` / `builder_add_blob` / `get_blob`
 + ordinal `entry_at`) — replaced it, and the frozen `xi.pack@1` image slots are
 now thin door adapters that synthesize an `xi/image` descriptor over the blob
-representation. The door re-cut (**package B**) has landed; the `xi.pack@4`
+representation. In-tree producers and consumers use @4 directly, including
+script image helpers and preview requests. The `xi.pack@4`
 vtable and its @5 superset are documented in [the C ABI](../reference/c-abi.md) §6.1b–c.
 The @5 getter returns the handle from the pack's existing `BlobView`.
 Adoption shares the pool buffer across independently sealed packs.

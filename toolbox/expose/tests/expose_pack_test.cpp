@@ -19,6 +19,7 @@
 //
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for the loader below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_dynlib.hpp>
 
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter (has_pack_door / run_pack_door)
@@ -58,17 +59,17 @@ static void capture_binary(const void* data, int len) {
 }
 
 // --- a tiny XEX1 body walker (canonical msgpack) ----------------------------
-static bool skip_value(xi::mp::Reader& r) {
+static bool skip_wire_value(xi::mp::Reader& r) {
     xi::mp::Element e;
     if (r.next(e) != xi::mp::Status::Ok) return false;
     if (e.kind == xi::mp::Kind::Array) {
-        for (uint32_t i = 0; i < e.len; ++i) if (!skip_value(r)) return false;
+        for (uint32_t i = 0; i < e.len; ++i) if (!skip_wire_value(r)) return false;
     } else if (e.kind == xi::mp::Kind::Map) {
-        for (uint32_t i = 0; i < e.len; ++i) { if (!skip_value(r)) return false; if (!skip_value(r)) return false; }
+        for (uint32_t i = 0; i < e.len; ++i) { if (!skip_wire_value(r)) return false; if (!skip_wire_value(r)) return false; }
     }
     return true;
 }
-static std::string as_str(const xi::mp::Element& e) {
+static std::string wire_str(const xi::mp::Element& e) {
     return std::string(reinterpret_cast<const char*>(e.data), e.len);
 }
 
@@ -96,19 +97,19 @@ static V3View decode_v3(const std::vector<uint8_t>& frame) {
     for (uint32_t i = 0; i < top.len; ++i) {
         xi::mp::Element k;
         if (r.next(k) != xi::mp::Status::Ok || k.kind != xi::mp::Kind::Str) return out;
-        std::string key = as_str(k);
+        std::string key = wire_str(k);
         if (key == "v" || key == "seq") {
             xi::mp::Element v; if (r.next(v) != xi::mp::Status::Ok) return out;
             (key == "v" ? out.v : out.seq) = v.i;
         } else if (key == "channel") {
             xi::mp::Element v; if (r.next(v) != xi::mp::Status::Ok || v.kind != xi::mp::Kind::Str) return out;
-            out.channel = as_str(v);
+            out.channel = wire_str(v);
         } else if (key == "frame") {
             xi::mp::Element fm; if (r.next(fm) != xi::mp::Status::Ok || fm.kind != xi::mp::Kind::Map) return out;
             for (uint32_t j = 0; j < fm.len; ++j) {
                 xi::mp::Element fk;
                 if (r.next(fk) != xi::mp::Status::Ok || fk.kind != xi::mp::Kind::Str) return out;
-                std::string fkey = as_str(fk);
+                std::string fkey = wire_str(fk);
                 // v3: every entry is a [tag, value] pair.
                 xi::mp::Element arr;
                 if (r.next(arr) != xi::mp::Status::Ok || arr.kind != xi::mp::Kind::Array || arr.len != 2) return out;
@@ -120,10 +121,10 @@ static V3View decode_v3(const std::vector<uint8_t>& frame) {
                 else if (fkey == "score") { xi::mp::Element v; r.next(v); out.has_score = true; out.score = v.d;
                                             out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_F64; }
                 else if (fkey == "$origin") {
-                    xi::mp::Element v; r.next(v); out.origin = as_str(v);
+                    xi::mp::Element v; r.next(v); out.origin = wire_str(v);
                     out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_STR;
                 }
-                else if (fkey == "label") { xi::mp::Element v; r.next(v); out.has_label = true; out.label = as_str(v);
+                else if (fkey == "label") { xi::mp::Element v; r.next(v); out.has_label = true; out.label = wire_str(v);
                                             out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_STR; }
                 else if (fkey == "frame") {  // xi/image self-describing BLOB (spec 30)
                     out.tags_ok = out.tags_ok && tag == XI_PACK_TAG_BLOB;
@@ -139,16 +140,16 @@ static V3View decode_v3(const std::vector<uint8_t>& frame) {
                     xi::mp::Reader dr(bin.data + 8, desc_len);
                     xi::mp::Element dm; dr.next(dm);   // the descriptor map
                     for (uint32_t m = 0; m < dm.len; ++m) {
-                        xi::mp::Element ik; dr.next(ik); std::string ikey = as_str(ik);
+                        xi::mp::Element ik; dr.next(ik); std::string ikey = wire_str(ik);
                         xi::mp::Element iv; dr.next(iv);
                         if (ikey == "w") out.iw = iv.i;
                         else if (ikey == "h") out.ih = iv.i;
                         else if (ikey == "c") out.ic = iv.i;
                     }
                     out.px.assign(bin.data + payload_off, bin.data + bin.len);
-                } else if (!skip_value(r)) return out;   // opaque entry value (e.g. mp)
+                } else if (!skip_wire_value(r)) return out;   // opaque entry value (e.g. mp)
             }
-        } else if (!skip_value(r)) return out;
+        } else if (!skip_wire_value(r)) return out;
     }
     out.ok = true;
     return out;
@@ -193,7 +194,7 @@ int main() {
         fi->builder_add_f64(b, "score", 1.5);
         fi->builder_add_str(b, "$origin", "trial", 5);
         fi->builder_add_str(b, "label", "ok", 2);
-        fi->builder_add_image(b, "frame", 2, 2, 1, pixels.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 2, 2, 1, pixels.data());
         return fi->builder_seal(b);
     };
 
@@ -238,6 +239,15 @@ int main() {
     // (C) v1 default: without the opt-in, the same walk emits a v1 frame.
     // ---------------------------------------------------------------------
     SECTION("v1 default: opt-out emits the legacy display frame (v:1)");
+    static int encode_calls = 0;
+    xi::compress_sink() = [](const void* px, int w, int h, int c, int q, void* dst, int cap) {
+        ++encode_calls;
+        CHECK(w == 2 && h == 2 && c == 1 && q == 85);
+        CHECK(static_cast<const uint8_t*>(px)[3] == 40);
+        if (cap < 1) return -1;
+        *static_cast<uint8_t*>(dst) = 42;
+        return 1;
+    };
     CHECK(expose->set_def("{\"frame_wire_v3\":false}"));
     g_emitted.clear();
     {
@@ -255,6 +265,28 @@ int main() {
             CHECK(d.v == 1);
         }
     }
+
+    CHECK(encode_calls == 1);
+    SECTION("missing xi.preview@1 skips JPEG even with a host encoder installed");
+    {
+        auto no_preview = host;
+        no_preview.get_interface = [](const char* id, uint32_t version) -> const void* {
+            if (id && std::strcmp(id, "xi.preview") == 0) return nullptr;
+            return xi::ImagePool::get_interface_impl(id, version);
+        };
+        auto sink = std::make_unique<xi::CAbiInstanceAdapter>(
+            "no_preview", "no_preview", dll, factory(&no_preview, "no_preview"));
+        CHECK(sink->set_def(R"({"frame_wire_v3":false})"));
+        sink->exchange(R"({"command":"subscribe","channels":["cam0"]})");
+        g_emitted.clear();
+        auto in = build_input();
+        auto ack = sink->run_pack_door(in);
+        if (ack) fi->release(ack);
+        fi->release(in);
+        CHECK(encode_calls == 1);
+        CHECK(g_emitted.size() == 1 && decode_v3(g_emitted.front()).v == 1);
+    }
+    xi::compress_sink() = nullptr;
 
     // ---------------------------------------------------------------------
     // (D) Subscription gating: an unsubscribed channel emits nothing.
@@ -368,7 +400,7 @@ int main() {
             xi_pack_builder b = fi->builder_new();
             fi->builder_add_str(b, "$channel", chan, (int32_t)std::strlen(chan));
             fi->builder_add_i64(b, "$seq", 9);
-            fi->builder_add_image(b, "roi", 2, 2, 1, pixels.data());
+            xi::add_u8_image(xi::pack_v4_iface(), b, "roi", 2, 2, 1, pixels.data());
             xi_pack_handle in = fi->builder_seal(b);
             xi_pack_handle ack = expose->run_pack_door(in);
             if (ack) fi->release(ack);

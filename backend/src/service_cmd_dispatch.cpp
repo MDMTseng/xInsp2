@@ -9,6 +9,7 @@
 // sibling-named service_dispatch.cpp. The guarded_plugin_call / script_grow_retry
 // fault boundaries live in service_guard.hpp.
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -136,16 +137,12 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
                     // --autoload-lib). 0 handle ⇒ nothing to inject.
                     if (auto fn = xi::ImagePool::decode_image_fn()) {
                         if (xi_image_handle h = fn(frame_path.c_str())) {
-                            int32_t w = 0, hh = 0, c = 0;
-                            {
-                                const xi_host_api* ha = script_host_api_();
-                                w  = ha->image_width(h);
-                                hh = ha->image_height(h);
-                                c  = ha->image_channels(h);
-                            }
-                            // adopt_image consumes OUR pool ref into the pack.
-                            pf->builder_adopt_image(pb, "frame", w, hh, c, h);
-                            inject = true;
+                            const xi_host_api* ha = script_host_api_();
+                            // The decoded handle owns raw pixels. Copy into a headed blob.
+                            inject = xi::add_u8_image(xi::pack_v4_iface(), pb, "frame",
+                                ha->image_width(h), ha->image_height(h), ha->image_channels(h),
+                                ha->image_data(h));
+                            ha->image_release(h);
                         }
                     }
                 }

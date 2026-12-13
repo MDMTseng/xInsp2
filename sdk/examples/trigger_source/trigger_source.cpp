@@ -8,7 +8,7 @@
 // release refcount dance). The host dispatches the inspection script exactly
 // once per emitted pack; the script reads the frame back via
 //     auto t = xi::current_trigger();
-//     if (auto f = t.pack()) { auto img = f.get_image("frame"); ... }
+//     if (auto f = t.pack()) { auto img = f.image_blob("frame"); ... }
 //
 // Each emitted pack carries a 128-bit trigger id. Pass XI_TRIGGER_NULL (the
 // default) and the host mints a fresh one — that alone makes every frame
@@ -120,8 +120,8 @@ private:
             // starts a host-side builder carrying the @4 blob supplement; emit()
             // seals + dispatches. Default id = XI_TRIGGER_NULL → host mints a
             // fresh trigger id; default ts = 0 → host stamps now(). The script
-            // reads this frame back as current_trigger().pack().get_image("frame")
-            // (the @1 xi/image blob adapter).
+            // reads this frame back as current_trigger().pack().image_blob("frame")
+            // (an xi/image blob read over xi.pack@4).
             xi::PackOut f = new_pack();
             f.i64("seq", seq);
             add_image_blob_(f, "frame", W, H, 1, [&](xi::Image& img) {

@@ -25,6 +25,8 @@
 #endif
 
 #include <xi/xi_abi.hpp>
+#include <xi/xi_image_blob_io.hpp>
+
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter (has_pack_door / run_pack_door / process)
 #include <xi/xi_image_pool.hpp>     // make_host_api + cumulative().live_now
 #include <xi/xi_pack_abi.hpp>      // install_pack_abi + pack_v1_iface + PackRegistry
@@ -78,7 +80,7 @@ static std::vector<Captured> g_events;
 static xi_pack_handle make_pack(int seq, uint8_t fill, int W = 64, int H = 64) {
     std::vector<uint8_t> px((size_t)W * H, fill);
     xi_pack_builder b = g_fi->builder_new();
-    g_fi->builder_add_image(b, "img", W, H, 1, px.data());
+    xi::add_u8_image(xi::pack_v4_iface(), b, "img", W, H, 1, px.data());
     g_fi->builder_add_i64(b, "seq", seq);
     if (seq == 1) g_fi->builder_add_str(b, "$origin", "inject", 6);
     g_fi->builder_add_bool(b, "flag", 0);
@@ -152,13 +154,13 @@ int main() {
     // ---------------------------------------------------------------------
     SECTION("capture 3 packs -> count/packs == 3, live_frames + pool climb by 3");
     CHECK(adapter->set_def(xi::cache::Config().capacity(8)));
-    xi_pack_image originals[3]{};
+    xi::ImageBlobView originals[3]{};
     for (int i = 0; i < 3; ++i) {
         auto input = make_pack(i, uint8_t(10 * (i + 1)));
-        CHECK(g_fi->get_image(input, "img", &originals[i]) == 1);
+        CHECK(xi::read_u8_image(xi::pack_v4_iface(), input, "img", originals[i]));
         xi::PackIn view(g_fi, input, xi::pack_v4_iface(), xi::pack_v5_iface());
         auto blob = view.blob("img");
-        CHECK(blob && blob->handle != XI_IMAGE_NULL && blob->payload == originals[i].pixels);
+        CHECK(blob && blob->handle != XI_IMAGE_NULL && blob->payload == originals[i].payload.data());
         capture_pack(*adapter, input, i + 1);
     }
     {
@@ -206,11 +208,12 @@ int main() {
             // Identical sealed content: the seq marker + image bytes survive.
             int64_t seq = -1;
             CHECK(g_fi->get_i64(g_events[i].pack, "seq", &seq) == 1 && seq == (int64_t)i);
-            xi_pack_image img{};
-            CHECK(g_fi->get_image(g_events[i].pack, "img", &img) == 1);
-            CHECK(i < 3 && img.pixels == originals[i].pixels);
+            xi::ImageBlobView img{};
+            CHECK(xi::read_u8_image(xi::pack_v4_iface(), g_events[i].pack, "img", img) == 1);
+            // Zero copy: the replayed pack's payload IS the ring pack's payload.
+            CHECK(i < 3 && img.payload.data() == originals[i].payload.data());
             CHECK(img.width == 64 && img.height == 64 && img.channels == 1);
-            const uint8_t* px = static_cast<const uint8_t*>(img.pixels);
+            const uint8_t* px = static_cast<const uint8_t*>(img.payload.data());
             const uint8_t expect = (uint8_t)(10 * (i + 1));   // 10,20,30
             CHECK(px && px[0] == expect && px[(64 * 64) - 1] == expect);
         }

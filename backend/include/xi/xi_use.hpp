@@ -23,7 +23,7 @@
 #include "xi_clock.hpp"
 #include "xi_pack_contract.hpp"  // reserved $-keys + fault/provenance helpers (U1, doc 15)
 #include "xi_image.hpp"
-#include "xi_image_blob.hpp"     // xi::ImageBlobView + read_image_blob (xi/image consumer)
+#include "xi_image_blob_io.hpp"     // xi::ImageBlobView + read_image_blob (xi/image consumer)
 #include "xi_script.hpp"   // XI_SCRIPT_EXPORT (A4 entry export macro)
 
 #include <chrono>
@@ -205,7 +205,7 @@ using TriggerLeaderFn  = int32_t (*)(char* buf, int32_t buflen);
 //       auto f = t.pack();                       // borrowed; empty if no pack
 //       if (f) {
 //           int64_t seq = f.get_i64("seq").value_or(-1);
-//           if (auto img = f.get_image("frame")) xi::ok(1);   // verdict on it
+//           if (auto img = f.image_blob("frame")) xi::ok(1);   // verdict on it
 //       }
 //   }
 //
@@ -281,12 +281,9 @@ public:
                    : std::nullopt;
     }
     std::optional<ScriptPackImage> get_image(const char* key) const {
-        if (!valid() || !fi_->get_image) return std::nullopt;
-        xi_pack_image im{};
-        if (fi_->get_image(h_, key, &im) != 1) return std::nullopt;
-        return ScriptPackImage{ im.width, im.height, im.channels,
-            std::span<const uint8_t>(static_cast<const uint8_t*>(im.pixels),
-                                     im.length > 0 ? (size_t)im.length : 0) };
+        ImageBlobView im;
+        if (!valid() || !read_u8_image(pack4_(), h_, key, im)) return std::nullopt;
+        return ScriptPackImage{im.width, im.height, im.channels, im.payload};
     }
     // Opaque nested msgpack pass-through (arrays/maps a producer emitted).
     std::optional<std::span<const uint8_t>> get_mp(const char* key) const {
@@ -307,7 +304,7 @@ public:
     // the host's "xi.pack"@4 door per call (cheap strcmp resolver); std::nullopt
     // on a host with no blob plane — the same absent-pack fail-loud discipline as
     // every getter above. Decode the descriptor with xi::mp::Reader ("t" names
-    // the type); get_image above is the xi/image-convention accessor over @1.
+    // the type); get_image above is the xi/image-convention accessor over @4.
     std::optional<ScriptPackBlob> get_blob(const char* key) const {
         const xi_pack_v4* f4 = pack4_();
         if (!valid() || !f4 || !f4->get_blob) return std::nullopt;
@@ -322,7 +319,7 @@ public:
     // 30): parse the descriptor's {w,h,c,dt} + payload into an ImageBlobView in
     // ONE fail-loud call (nullopt on absent key, non-blob entry, "t" != "xi/image",
     // or a malformed/undersized descriptor). Carries the real dtype (get_image
-    // above is the u8-assuming xi/image accessor over the @1 adapter). Wrap it as
+    // above is the u8-assuming xi/image accessor over @4). Wrap it as
     // a cv::Mat with xi::as_cv_read(ImageBlobView) from <xi/xi_cv.hpp>.
     std::optional<ImageBlobView> image_blob(const char* key) const {
         auto b = get_blob(key);
@@ -420,10 +417,11 @@ public:
     }
     template <int Slot> std::optional<ScriptPackImage> get_image() const {
         static_assert(Slot >= 0 && Slot < (int)Schema::keys.size(), "slot not declared in schema");
-        return f_.get_image(std::string(Schema::keys[Slot]).c_str());
+        auto im = image_blob<Slot>();
+        if (!im || im->dt != "u8") return std::nullopt;
+        return ScriptPackImage{im->width, im->height, im->channels, im->payload};
     }
-    // Blob-plane sibling of get_image<Slot> (spec 30): the xi/image blob view
-    // (w/h/c + dtype + payload), off the deprecated @1 get_image adapter.
+    // Typed xi/image view including the element dtype.
     template <int Slot> std::optional<ImageBlobView> image_blob() const {
         static_assert(Slot >= 0 && Slot < (int)Schema::keys.size(), "slot not declared in schema");
         return f_.image_blob(std::string(Schema::keys[Slot]).c_str());

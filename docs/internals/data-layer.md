@@ -61,22 +61,21 @@ there is **no serialize on the live path and no shared-mutable state to protect*
 — the property the retired doc plane spent the `DocRegistry` + COW + leak-over-UAF
 machinery to approximate falls out for free once the payload is sealed.
 
-## The accessor vtable — `xi_pack_v1` (`xi_abi.h`)
+## Pack interfaces (`xi_abi.h`)
 
-Everything a plugin, the script SDK and the host funnel do to a pack goes through
-one process-stable C vtable, resolved once via
-`host->get_interface("xi.pack", 1)` and cached (`Plugin::pack_iface()`). Its
-address and every fn-pointer are stable for the host's life (a Meyers singleton,
-`pack_v1_iface()` in `xi_pack_abi.hpp`). Two halves:
+Plugins resolve `xi.pack@1` for builders, lifetime and scalar entries, and
+`xi.pack@4` for blobs. The SDK caches both interfaces per plugin instance
+through `Plugin::pack_iface()` and `Plugin::pack4_iface()`. They share builder
+and pack handles.
 
-- **builder side (produce):** `builder_new` → `builder_add_i64/f64/str/bin/
-  image/mp`, `builder_adopt_image` (+ `builder_add_bool` on the additive tail) →
+- **builder side (produce):** `builder_new` → `builder_add_i64/f64/str/bin/mp`,
+  `@4 builder_add_blob` or `builder_adopt_blob` (+ `builder_add_bool` on the additive tail) →
   `builder_seal` (mints a handle, refcount 1) or
   `builder_abandon`. The SDK sugar is `xi::PackOut` (`xi_abi.hpp`), which owns the
   builder and calls these; a source seals + dispatches with `Plugin::emit()`.
 - **accessor side (consume):** `count`, `key_at`/`tag_at` (generic index walk —
   the self-description a producer-agnostic sink enumerates), `tag_of`, and the
-  typed reads `get_i64/f64/str/bin/image/mp` (+ `get_bool` on the tail). The SDK sugar is `xi::PackIn`
+  typed reads `get_i64/f64/str/bin/mp` and `@4 get_blob` (+ `get_bool` on the tail). The SDK sugar is `xi::PackIn`
   (plugin door) and `xi::ScriptPack` (`t.pack()`, script side); both return
   `std::optional` so absence is explicit. `retain`/`release` are the refcount, and
   `emit_pack` is the source dispatch verb.
@@ -92,18 +91,12 @@ consumers).
 
 ### Storage duality (D1)
 
-A binary or image entry lives either **inline in the slab** (small payloads) or
-in a **pool buffer** (large / image pixels, adopted by refcount so a source's
-painted frame crosses into the pack with no heap→pool copy — `adopt_image`).
-The slab side holds a 16-byte `ExtRecord {handle, total_len}` per EXTERN entry
-(the image dims moved into the blob descriptor — spec 30). The consumer never
-sees the difference: `get_bin`/`get_image`
-resolve both to one borrowed span. Image pixels ride the same zero-copy
-`ImagePool` slots the image plane uses, so `get_image` yields a pixel span +
-dims a `cv::Mat` can wrap directly. Self-describing **blobs**
-(`add_blob`/`get_blob`, including the `xi/image` convention type behind the
-`image`-named door adapters) use the same pooled storage in-process; the blob
-door accessor is the **`xi.pack@4`** interface. The earlier first-class `tensor`
+Small binary entries can live inline in the slab. Images use pooled blobs.
+A source paints directly into a minted payload and calls `adopt_blob` to share
+it by refcount. The slab holds a 16-byte `ExtRecord {handle, total_len}` per
+external entry. The `xi.pack@4` accessor `get_blob` borrows the descriptor and
+payload. The SDK's `image_blob` returns dimensions, dtype and a pixel span
+that a `cv::Mat` can wrap directly. The earlier first-class `tensor`
 and typed-user-blob entries and the `xi.pack@3` door were **deleted** by the
 blob cut (spec 30).
 

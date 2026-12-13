@@ -142,12 +142,12 @@ static void test_build_read_canonical() {
         CHECK(sp.get_str("label").value_or("") == "part-A");
         auto bin = sp.get_bin("raw");
         CHECK(bin && bin->size() == 3 && (*bin)[2] == 3);
-        auto img = sp.get_image("gray");
+        auto img = sp.image_blob("gray");
         CHECK(img && img->width == 4 && img->height == 4 && img->channels == 1);
-        CHECK(img && img->pixels.size() == 16 && img->pixels[6] == 210);
+        CHECK(img && img->payload.size() == 16 && img->payload[6] == 210);
         CHECK(sp.tag_of("seq") == XI_PACK_TAG_I64);
-        // add_image stores an "xi/image" self-describing blob (spec 30); get_image
-        // above reads it back through the @1 adapter, but the raw tag is BLOB.
+        // The u8 convenience writes an ordinary @4 blob.
+        CHECK(img && img->dt == "u8");
         CHECK(sp.tag_of("gray") == XI_PACK_TAG_BLOB);
         CHECK(sp.tag_of("pass") == XI_PACK_TAG_BOOL);   // native bool entry
 

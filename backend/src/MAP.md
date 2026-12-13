@@ -54,7 +54,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_cli_args.hpp` | command-line / environment argument parsing for the backend entrypoint. |
 | `xi_clock.hpp` | the single home for time. |
 | `xi_cmake_build.hpp` | host-side cmake invocation for "build": "cmake" plugins. |
-| `xi_compress_sink.hpp` | indirection so a plugin's host_api->compress_image() can reach the backend's JPEG encoder without xi_core depending on the codec layer. |
+| `xi_compress_sink.hpp` | indirection so a plugin's xi.preview@1 call can reach the backend's JPEG encoder without xi_core depending on the codec layer. |
 | `xi_config_validate.hpp` | validate an instance's `config` JSON against the plugin's manifest.params declarations (-> OpenWarning diagnostics). |
 | `xi_contract.hpp` | the shared data-contract VOCABULARY (reason codes, declared types, and the string-channel fault shape) a plugin's typed-io headers reuse. |
 | `xi_crash_dump.hpp` | minidump + crash-report forensics for the compute core. |
@@ -67,6 +67,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_health_mirror.hpp` | the FE health-mirror file write, factored out so it is (a) concurrency-safe and (b) unit-testable without the Engine. |
 | `xi_image.hpp` | the Image type for xInsp2 inspection routines. |
 | `xi_image_blob.hpp` | the CONSUMER-side reader for the `xi/image` convention type carried in a self-describing Pack blob's descriptor (spec 30, docs/new_gen/30-self-describing-blob-plane.md). |
+| `xi_image_blob_io.hpp` | SDK helpers for contiguous u8 xi/image entries on the xi.pack@4 blob plane. |
 | `xi_image_blob_mint.hpp` | the PRODUCER-side (write) helpers for the `xi/image` convention type carried in a self-describing Pack blob (spec 30, docs/new_gen/30-self-describing-blob-plane.md). |
 | `xi_image_dt.hpp` | the ONE `xi/image` "dt" element-size table (spec 30, doc 28 finding A②). |
 | `xi_image_pool.hpp` | host-side refcounted image pool (mostly lock-free). |

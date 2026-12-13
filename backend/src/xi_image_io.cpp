@@ -29,6 +29,7 @@
 // itself — that refusal now yields 0 like every other miss.
 
 #include <xi/xi_image_pool.hpp>
+#include <xi/xi_image_blob_io.hpp>
 
 #include <atomic>
 #include <cstdio>
@@ -65,6 +66,8 @@ bool read_via_capability(const char* path, xi_image_handle* out_h) {
     // a host without the pack/cap planes (headless unit tests): fallback.
     const auto* cap = static_cast<const xi_cap_v1*>(
         ImagePool::cap_iface_slot().load(std::memory_order_acquire));
+    const auto* blobs = static_cast<const xi_pack_v4*>(
+        ImagePool::pack4_iface_slot().load(std::memory_order_acquire));
     const auto* pk = static_cast<const xi_pack_v1*>(
         ImagePool::pack_iface_slot().load(std::memory_order_acquire));
     if (!cap || !pk || !cap->available || !cap->call) return false;
@@ -113,10 +116,10 @@ bool read_via_capability(const char* path, xi_image_handle* out_h) {
     int32_t w = 0, h = 0, c = 0;
     const void* px = nullptr;
     size_t n = 0;
-    xi_pack_image img{};
-    if (pk->get_image(out, "image", &img) && img.pixels) {
+    ImageBlobView img{};
+    if (read_u8_image(blobs, out, "image", img)) {
         w = img.width; h = img.height; c = img.channels;
-        px = img.pixels; n = (size_t)img.length;
+        px = img.payload.data(); n = img.payload.size();
     } else {
         // The raw 2-channel form: bin "pixels" + dims.
         const void* bin = nullptr; int32_t bl = 0;

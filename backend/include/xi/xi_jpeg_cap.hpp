@@ -27,6 +27,7 @@
 //
 #include <xi/xi_image.hpp>
 #include <xi/xi_image_pool.hpp>
+#include <xi/xi_image_blob_io.hpp>
 
 #include <cstdint>
 #include <cstring>
@@ -50,6 +51,8 @@ inline bool encode_via_capability(const Image& img, int quality,
     // host without the pack/cap planes (headless unit tests): fallback.
     const auto* cap = static_cast<const xi_cap_v1*>(
         ImagePool::cap_iface_slot().load(std::memory_order_acquire));
+    const auto* blobs = static_cast<const xi_pack_v4*>(
+        ImagePool::pack4_iface_slot().load(std::memory_order_acquire));
     const auto* pk = static_cast<const xi_pack_v1*>(
         ImagePool::pack_iface_slot().load(std::memory_order_acquire));
     if (!cap || !pk || !cap->available || !cap->call) return false;
@@ -58,7 +61,7 @@ inline bool encode_via_capability(const Image& img, int quality,
     // Image in → jpeg bin out. xi::Image is row-major contiguous interleaved
     // (w*h*c), the same layout the pack image type carries.
     xi_pack_builder b = pk->builder_new();
-    pk->builder_add_image(b, "image", img.width, img.height, img.channels, img.data());
+    xi::add_u8_image(blobs, b, "image", img.width, img.height, img.channels, img.data());
     pk->builder_add_i64(b, "quality", (int64_t)quality);
     xi_pack_handle in = pk->builder_seal(b);
     if (in == XI_PACK_NULL) return false;

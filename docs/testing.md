@@ -1,5 +1,10 @@
 # Testing
 
+Backend CTest `image_slot_guard` runs `python tools/check_image_slots.py` across
+source files, embedded scripts and authoring examples. It rejects v12 image
+adapter calls and direct legacy preview access. The ABI implementation and its
+compatibility tests retain those slots until v13.
+
 The `ctest` stage of `tools/gate.py` runs `python tools/test_xi_plugin_lint.py`,
 `python tools/test_xi_batch.py` (the batch tool's stats / confusion / compare /
 testset-loader units) and the advisory `python tools/xi_plugin_lint.py toolbox`

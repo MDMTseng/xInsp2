@@ -61,15 +61,15 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;                 // synthetic tick, nothing to check
     auto f = t.pack();
     if (!f) { xi::result(-3, "no pack"); return; }
-    auto left  = f.get_image("left");
-    auto right = f.get_image("right");
-    if (!left || !right) { xi::result(-2, "missing image"); return; }
+    auto left  = f.image_blob("left");
+    auto right = f.image_blob("right");
+    if (!left || !right || left->dt != "u8" || right->dt != "u8") { xi::result(-2, "missing image"); return; }
 
     // Each frame has the seq number embedded in the first 4 bytes; the pack
     // also carries it as the "seq" entry — all three must agree.
     int seqL = 0, seqR = 0;
-    std::memcpy(&seqL, left->pixels.data(),  sizeof(int));
-    std::memcpy(&seqR, right->pixels.data(), sizeof(int));
+    std::memcpy(&seqL, left->payload.data(),  sizeof(int));
+    std::memcpy(&seqR, right->payload.data(), sizeof(int));
     long long seq = f.get_i64("seq").value_or(-1);
     bool matched = (seqL == seqR) && (seqL == (int)seq);
     xi::result(matched ? (seqL + 1) : -1,

@@ -14,6 +14,7 @@
 // install_pack_abi + install_cap_plane; the factory runs under a pre-allocated
 // owner scope and the adapter adopts it (the PM create path).
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_abi.h>
 #include <xi/xi_cap_abi.hpp>
 #include <xi/xi_cabi_adapter.hpp>
@@ -126,7 +127,7 @@ int main() {
         for (int x = 0; x < W; ++x)
             gray[(size_t)y * W + x] = (uint8_t)((x * 8 + y * 3) & 0xFF);
     xi_pack_builder ib = pk->builder_new();
-    pk->builder_add_image(ib, "image", W, H, 1, gray.data());
+    xi::add_u8_image(xi::pack_v4_iface(), ib, "image", W, H, 1, gray.data());
     pk->builder_add_i64(ib, "quality", 90);
     pk->builder_add_i64(ib, "$v", 1);
     xi_pack_handle req = pk->builder_seal(ib);
@@ -166,7 +167,7 @@ int main() {
     SECTION("params are part of the identity: a different quality re-encodes");
     {
         xi_pack_builder b = pk->builder_new();
-        pk->builder_add_image(b, "image", W, H, 1, gray.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, "image", W, H, 1, gray.data());
         pk->builder_add_i64(b, "quality", 30);
         xi_pack_handle req30 = pk->builder_seal(b);
         xi_pack_handle out = XI_PACK_NULL;
@@ -186,14 +187,14 @@ int main() {
         xi_pack_handle out = XI_PACK_NULL;
         CHECK(cap->call("xi.image.decode", dreq, &out) == XI_CAP_OK);
         CHECK(pstr(pk, out, "$fault").empty());
-        xi_pack_image img{};
-        CHECK(pk->get_image(out, "image", &img) == 1);
+        xi::ImageBlobView img{};
+        CHECK(xi::read_u8_image(xi::pack_v4_iface(), out, "image", img) == 1);
         CHECK(img.width == W && img.height == H);
         // stb's JPEG writer emits 3-component YCbCr even for grayscale input,
         // so a gray source may legitimately round-trip as 1 OR 3 channels
         // (encoder-dependent — turbojpeg would keep TJSAMP_GRAY).
         CHECK(img.channels == 1 || img.channels == 3);
-        CHECK(img.pixels != nullptr && img.length == W * H * img.channels);
+        CHECK(img.payload.data() != nullptr && img.payload.size() == W * H * img.channels);
         pk->release(out); pk->release(dreq);
     }
 
@@ -212,7 +213,7 @@ int main() {
         pk->release(preq);
 
         b = pk->builder_new();
-        pk->builder_add_image(b, "image", W, H, 1, gray.data());
+        xi::add_u8_image(xi::pack_v4_iface(), b, "image", W, H, 1, gray.data());
         pk->builder_add_i64(b, "$v", 7);
         xi_pack_handle vreq = pk->builder_seal(b);
         xi_pack_handle out = XI_PACK_NULL;

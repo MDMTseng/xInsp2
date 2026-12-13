@@ -71,7 +71,7 @@ XI_INSPECT_ENTRY(t, frame) {
     auto out = xi::use("det").process(in);
     const long long blobs = (long long)out.get_i64("blob_count").value_or(-1);
     const long long thr   = (long long)out.get_i64("threshold_used").value_or(-1);
-    auto bin = out.get_image("binary");
+    auto bin = out.image_blob("binary");
     const bool fault   = out.get_str("$fault").has_value();
     const bool door_ok = out.valid() && !fault && blobs == 1 && thr == 128 &&
                          !bin;

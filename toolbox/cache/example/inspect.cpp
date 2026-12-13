@@ -27,8 +27,8 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
 
     auto p = t.pack();
-    auto img = p.get_image("frame");
-    if (!img) { xi::result(0, "no frame in this trigger"); return; }
+    auto img = p.image_blob("frame");
+    if (!img || img->dt != "u8") { xi::result(0, "no frame in this trigger"); return; }
 
     // Retain THIS pack in the ring. Cheap: the ring holds a reference to the
     // sealed pack, it does not copy pixels.
@@ -38,7 +38,7 @@ XI_INSPECT_ENTRY(t, frame) {
     // A trivial "inspection" whose answer depends on the tunable, so a replay
     // with a different bright_limit gives a different verdict on identical
     // pixels — the point of the loop.
-    const uint8_t* px = img->pixels.data();
+    const uint8_t* px = img->payload.data();
     const size_t n = (size_t)img->width * img->height * img->channels;
     unsigned long long sum = 0;
     for (size_t i = 0; i < n; ++i) sum += px[i];
@@ -48,7 +48,7 @@ XI_INSPECT_ENTRY(t, frame) {
     e.inherit_origin(p);
     e.add_str("$channel", "cache");
     e.add_i64("$seq", (int64_t)xi::run_id());
-    e.add_image("frame", img->width, img->height, img->channels, img->pixels.data());
+    e.add_image("frame", img->width, img->height, img->channels, img->payload.data());
     e.add_i64("mean", mean);
     e.add_i64("bright_limit", bright_limit);
     xi::use("expose").push(e.seal());

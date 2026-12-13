@@ -70,10 +70,7 @@ public:
     // that corrupts every other consumer's view of the same pool slot.
     //
     // The zero-copy producer path is blob_mint -> fill payload in place ->
-    // adopt_blob (the pack addrefs the pool buffer; you drop your mint ref). The
-    // frozen @1 out.image(key, w, h, c, px) / out.adopt_image(...) door still
-    // works but COPIES the pixels into a headed xi/image blob (a raw pool buffer
-    // has no self-describing head), so an in-tree producer mints the blob itself.
+    // adopt_blob (the pack addrefs the pool buffer; you drop your mint ref).
     //
     // Leaving `out` untouched seals an EMPTY pack — the door's "no output"
     // sentinel. A contract failure is a NORMAL sealed pack stamped with

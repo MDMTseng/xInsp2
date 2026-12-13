@@ -21,6 +21,7 @@
 //      (OwnerGuard + CallScope), exactly as the dispatch worker drives it.
 //   4. assert the produced image's geometry + deterministic pixel ramp.
 //
+#include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_cabi_adapter.hpp>
 #include <xi/xi_image_pool.hpp>
 #include <xi/xi_pack_abi.hpp>     // install_pack_abi + pack_v1_iface (xi.pack@1)
@@ -150,15 +151,15 @@ int main() {
         // (4) Frozen behaviour: one image "out", 4x4x1, pixel[i] == i*16, read
         // back through the pack accessor (same deterministic ramp as before).
         CHECK(out != XI_PACK_NULL);
-        xi_pack_image iv{};
-        bool got = out != XI_PACK_NULL && pk && pk->get_image(out, "out", &iv) == 1;
+        xi::ImageBlobView iv{};
+        bool got = out != XI_PACK_NULL && pk && xi::read_u8_image(xi::pack_v4_iface(), out, "out", iv) == 1;
         CHECK(got);
         if (got) {
             CHECK(iv.width == 4);
             CHECK(iv.height == 4);
             CHECK(iv.channels == 1);
-            CHECK(iv.length == 16);
-            const auto* px = static_cast<const uint8_t*>(iv.pixels);
+            CHECK(iv.payload.size() == 16);
+            const auto* px = static_cast<const uint8_t*>(iv.payload.data());
             CHECK(px != nullptr);
             if (px) {
                 bool ramp_ok = true;
