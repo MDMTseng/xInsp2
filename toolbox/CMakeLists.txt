@@ -233,6 +233,8 @@ foreach(plugin IN ITEMS blob_pose roi_measure)
         LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/${plugin})
 endforeach()
 
+xi_wire_pluginlets(roi_measure roi_measure)
+
 # blob_analysis
 add_library(blob_analysis SHARED blob_analysis/blob_analysis.cpp)
 target_include_directories(blob_analysis PRIVATE ${XI_INCLUDE} ${XI_VENDOR})

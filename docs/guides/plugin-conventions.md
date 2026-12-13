@@ -71,8 +71,19 @@ See the [pack contract catalogue](../contracts/README.md).
    for `frame` cannot correct an ROI on `cam2`. The
    [example script](../../toolbox/roi_measure/example/inspect.cpp) shows the join.
 
-The result outline is read-only. Future P2 editing handles will map edits
-on the current image through `invert(to_cur)` before saving template points.
+### Edit the ROI on the image
+
+Open the tracked instance in VS Code and run a frame with expose enabled.
+Check **Following part**. Drag the centre to move the ROI or a corner to
+resize it. The round handle rotates an oriented rectangle or sets the
+radius of a circle. Drag polygon vertices individually. Arrow keys nudge
+the focused handle by one current-image pixel. Release to commit the edit.
+Use the numeric fields for precise template coordinates, including angles
+in radians. Save the project to retain changes across sessions.
+
+The measured result stays read-only. Check the
+[editing rules](../contracts/pose.md#editing-a-followed-roi) before
+editing a frame marked **not following: no pose**.
 
 ## Declare trial support
 

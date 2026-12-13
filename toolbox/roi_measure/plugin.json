@@ -3,7 +3,8 @@
   "description": "Measure monochrome intensity in a fixed or pose-following ROI",
   "dll": "xi-roi_measure.dll",
   "factory": "xi_plugin_create",
-  "has_ui": false,
+  "has_ui": true,
+  "pluginlets": ["controls"],
   "contracts": {
     "produces": [
       "xi.report/1",

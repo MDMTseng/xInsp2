@@ -117,6 +117,14 @@ A plugin's `ui/index.html` talks to the backend **through the extension bridge**
 `exchange_instance` and posts the reply back as `{type:"status", …}`; a
 `{type:"request_process"}` message gets `{type:"process_result", …}`).
 
+A settings panel can send `{type:"get_instance_def",id}` and
+`{type:"set_instance_def",id,def}` through the same bridge. The extension
+uses the instance that opened the panel and responds with
+`{type:"instance_def_reply",id,ok,data,instance}` on success or `ok:false`
+on failure. The [ROI panel](../../toolbox/roi_measure/ui/index.html)
+adapts these messages and live frames to the
+[controls pluginlet](../../toolbox/pluginlets/controls/README.md).
+
 Panels using live-view can request `subscribe_live_view` after installing
 their listener. The extension subscribes to `ui/<instance>` through the
 project's expose instance and releases its ownership when hidden or closed.

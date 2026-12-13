@@ -1,5 +1,5 @@
 // Measure pixel centres inside an optional pose-corrected ROI.
-#include <xi/xi_pose.hpp>
+#include <controls/controls.hpp>
 #include <xi/xi_contract.hpp>
 #include <xi/xi_pack_report.hpp>
 #include "../pluginlets/live-view/live_view.hpp"
@@ -89,8 +89,17 @@ public:
     }
 
     std::string get_def() const override {
-        std::lock_guard lock(config_mu_);
-        return settings_ ? "{\"roi\":" + settings_->json + "}" : "{}";
+        std::shared_ptr<const Settings> current;
+        {
+            std::lock_guard lock(config_mu_);
+            current = settings_;
+        }
+        if (!current) return "{}";
+        // Shape and binding belong to the persisted ROI. Build the panel only
+        // on request, keeping the compiled Settings on the measurement path.
+        xi::pluginlet::Controls panel;
+        panel.geom("roi", xi::Json::parse(current->json)).caption("Measurement ROI");
+        return panel.get_def();
     }
 
     void process(xi::PackIn& in, xi::PackOut& out) override {
