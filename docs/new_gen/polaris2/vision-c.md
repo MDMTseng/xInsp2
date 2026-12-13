@@ -287,10 +287,8 @@ OpenCV umbrella is PCH'd (`ensure_pch`, `xi_script_compiler.hpp:517-548`); the
 raw-`#pragma omp` guard (`raw_omp_pragma_lines`, `:343-370`) rejects the one
 construct that would silently escape SEH crash isolation and leak owner=0 pool
 images, and steers the author to `xi::parallel_for`. Diagnostics are transcoded
-to UTF-8 for non-English toolchains (`ensure_utf8`, `:138-163`) and
-`VAR`-redefinition errors are augmented with the exact duplicate line numbers
-(`augment_var_redefinitions`, `:261-316`). This is a *product*, not a build step.
-Keep all of it verbatim.
+to UTF-8 for non-English toolchains (`ensure_utf8`, `:138-163`). The duplicate-name
+hint for the old `VAR` shim was later retired.
 
 **Where I lean harder:** the JIT is the framework's best differentiator and it
 should be the delivery vehicle for §3.2's typed contract. When a script writes

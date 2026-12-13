@@ -27,7 +27,7 @@
 
 # --- rebuilt 2026-07-02 on polaris_master (two strict runs; P4's example ports
 # --- cleared the 12 dead-API quarantines - 21/25 now pass strict) ---
-qa_reentrancy: flaky on master base (pass->fail across identical runs, review 07 #8 class); deterministic-failing on polaris_master so far - reclassify to strict once it proves stable
+qa_reentrancy: flaky historically, passed every full run since rendezvous fix 66e5814d. Remove after 3 more clean gates.
 #
 # UN-QUARANTINED 2026-07-15 on qa/flaky-trio (root-caused + fixed, kept SERIAL):
 #   * qa_cpu_affinity: the multi-core-SPREAD check was a fixed 4s window that
