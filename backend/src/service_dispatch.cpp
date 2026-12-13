@@ -187,11 +187,12 @@ static void warn_frame_drop_(uint64_t dropped, const std::string& group, const c
 // counter must be touched under the lane lock.
 static void account_dropped_frame_(xi::TriggerEvent& ev, uint64_t warn_count,
                                    int64_t aid, const char* policy, const char* reason) {
+    const auto origin = trigger_origin(ev);
     release_trigger_event_(ev);            // the dropped event's image + doc refs
     warn_frame_drop_(warn_count, ev.group, policy);
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, reason, aid, -1, ev.leader_source, ev.group,
-                        trigger_id_hex(ev.id), "dropped", "queue_full");
+                        trigger_id_hex(ev.id), "dropped", "queue_full", 0, origin);
 }
 
 // Per-lane enqueue with that lane's queue_depth/overflow policy.
@@ -333,6 +334,7 @@ static bool enqueue_to_lane_(xi::TriggerEvent ev) {
     int64_t dropped_aid = front.arrival_id;   // the dropped (oldest) frame's slot
     std::string ds = front.leader_source, dg = front.group;   // the dropped (oldest) event
     std::string dt = trigger_id_hex(front.id);                // its trigger id (additive)
+    const auto origin = trigger_origin(front);
     release_trigger_event_(front);   // the evicted front (a different event, in-queue)
     lane->q.pop_front(); ev.arrival_id = ++g_eng.run_id; lane->q.push_back(std::move(ev)); guard.dismiss();   // ev → queue
     lane->cv.notify_one(); ++lane->dropped; ++g_eng.dropped_lifetime;   // P1-8
@@ -340,7 +342,7 @@ static bool enqueue_to_lane_(xi::TriggerEvent ev) {
     lk.unlock();
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, "dropped: queue full (drop_oldest)", dropped_aid, -1, ds, dg,
-                        dt, "dropped", "queue_full");
+                        dt, "dropped", "queue_full", 0, origin);
     return true;
 }
 

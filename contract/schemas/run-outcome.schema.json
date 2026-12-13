@@ -19,6 +19,7 @@
     "ms": { "type": "integer", "description": "Legacy integer-ms inspect COMPUTE time (not cycle latency). Absent on dropped frames." },
     "source": { "type": "string", "description": "Emitting source instance name, or \"@script\" for a script-driven run." },
     "group": { "type": "string", "description": "Dispatch group name." },
+    "$origin": { "type": "string", "description": "Trigger pack origin (xi.origin/1). Absence means live." },
     "trigger_id": {
       "type": "string",
       "format": "hex",

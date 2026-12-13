@@ -675,12 +675,15 @@
       }
     },
     "run-outcome.schema.json": {
-      "sha256": "62f44b63d5f25667bd49a3473567244a0a5cc40d5a1a93a1755e06a6a49566d9",
+      "sha256": "7e48fe6275aafd211daf8be8d9f1395f287b6fef425db63ade62a7f86d8e5bdd",
       "shape": {
         "$id": "https://xinsp.dev/contract/schemas/run-outcome.schema.json",
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": true,
         "properties": {
+          "$origin": {
+            "type": "string"
+          },
           "boot_id": {
             "type": "string"
           },

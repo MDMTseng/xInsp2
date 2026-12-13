@@ -73,6 +73,7 @@ struct RunOutcome {
     std::string run_error_what;      // run_error payload (empty on success)
     int64_t     dt_us = 0;           // inspect latency, measured once after inspect
     std::string rr_source, rr_group; // Result provenance snapshot (this thread's trigger)
+    std::optional<std::string> rr_origin;
     std::string rr_trigger_hex;      // this run's 128-bit trigger id as hex (additive; empty if none)
     int64_t     rr_script_gen = 0;   // active-script generation snapshotted at run start (0 = unknown)
 };
@@ -126,6 +127,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     if (g_current_trigger) {
         out.rr_source = g_current_trigger->leader_source;
         out.rr_group  = g_current_trigger->group;
+        out.rr_origin = trigger_origin(*g_current_trigger);
         out.rr_trigger_hex = trigger_id_hex(g_current_trigger->id);   // additive: this run's trigger id
     }
 
@@ -337,7 +339,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
             emit_run_result(srv, rr_code, rr_msg,
                             run_id, dt_ms, out.rr_source, out.rr_group,
                             out.rr_trigger_hex, nullptr, nullptr,
-                            out.rr_script_gen);   // class derived from code (ok/ng/na/no_verdict)
+                            out.rr_script_gen, out.rr_origin);   // class derived from code (ok/ng/na/no_verdict)
             // run_finished carries the run's INSPECT COMPUTE time. `ms` is the legacy
             // integer-ms field (kept, unchanged wire value) — it is inspect compute
             // ONLY (excludes queue wait, emit-gate wait, staged sink flush, JPEG
@@ -362,7 +364,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
         emit_run_result(srv, XI_SYS_CRASHED, "inspect error", run_id, dt_ms,
                         out.rr_source, out.rr_group,
                         out.rr_trigger_hex, "crashed", "inspect_error",
-                        out.rr_script_gen);
+                        out.rr_script_gen, out.rr_origin);
         emit_run_event_(srv, run_id, "run_error", out.run_error_what);
     }
     turn.complete();   // advance the gate now (dtor would otherwise do it at fn exit)

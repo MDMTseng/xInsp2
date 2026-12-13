@@ -11,7 +11,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { writeFileSync, rmSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { withBackend } from './helpers/client.mjs';
@@ -43,8 +43,7 @@ async function runResult(c) {
 }
 
 test('cmd:run injects inline meta as pack entries readable via t.pack()', { timeout: 120000 }, async () => {
-    const dir = join(tmpdir(), `xi_inject_${Date.now()}`);
-    mkdirSync(dir, { recursive: true });
+    const dir = mkdtempSync(join(tmpdir(), 'xi_inject_'));
     const path = join(dir, 'inspect.cpp');
     writeFileSync(path, SCRIPT);
     try {
@@ -59,6 +58,7 @@ test('cmd:run injects inline meta as pack entries readable via t.pack()', { time
             const r1 = await runResult(c);
             console.log('injected-meta run_result:', JSON.stringify(r1));
             assert.equal(r1.code, 42, 'recipe 42 surfaced via t.pack().get_i64');
+            assert.equal(r1.$origin, 'inject', 'host overrides the supplied live marker');
             assert.equal(r1.msg, 'topcheck', 'command topcheck surfaced via t.pack().get_str');
 
             // Control: a plain run carries no pack → trigger inactive.
@@ -67,8 +67,52 @@ test('cmd:run injects inline meta as pack entries readable via t.pack()', { time
             const r2 = await runResult(c);
             console.log('plain-run run_result:', JSON.stringify(r2));
             assert.equal(r2.code, -100, 'plain run: trigger inactive, no injected pack');
+            assert.equal(Object.hasOwn(r2, '$origin'), false);
         });
     } finally {
         try { rmSync(dir, { recursive: true }); } catch {}
+    }
+});
+
+test('continuous dispatch reports json_source origin only on triggered runs', { timeout: 120000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'xi_origin_'));
+    try {
+        await withBackend(async (c) => {
+            await c.nextText(); // hello
+            const path = join(dir, 'inspect.cpp');
+            c.send({ type: 'cmd', id: 1, name: 'create_project', args: { folder: dir, name: 'origin' } });
+            assert.equal((await rsp(c, 1)).ok, true, 'create project');
+            c.send({ type: 'cmd', id: 2, name: 'create_instance', args: { name: 'src', plugin: 'json_source' } });
+            assert.equal((await rsp(c, 2)).ok, true, 'create json_source');
+            writeFileSync(path, `#include <xi/xi.hpp>
+#include <xi/xi_use.hpp>
+#include <xi/xi_script_pack.hpp>
+#include <xi/xi_result.hpp>
+XI_INSPECT_ENTRY(t, frame) {
+    if (t.is_active()) { xi::result(1, "trigger"); return; }
+    xi::ScriptPackBuilder tick;
+    xi::use("src").process(tick.seal());
+    xi::result(0, "timer");
+}
+`);
+            c.send({ type: 'cmd', id: 3, name: 'compile_and_load', args: { path: slash(path) } });
+            assert.equal((await rsp(c, 3)).ok, true, 'compile');
+            c.send({ type: 'cmd', id: 4, name: 'start', args: { fps: 5 } });
+            assert.equal((await rsp(c, 4)).ok, true, 'start');
+            let timer, trigger;
+            for (let i = 0; i < 6 && !(timer && trigger); ++i) {
+                const result = await runResult(c);
+                if (result.msg === 'timer') timer = result;
+                if (result.msg === 'trigger') trigger = result;
+            }
+            c.send({ type: 'cmd', id: 5, name: 'stop' });
+            assert.equal((await rsp(c, 5)).ok, true, 'stop');
+            assert.equal(trigger?.source, 'src');
+            assert.equal(trigger.$origin, 'inject');
+            assert.ok(timer);
+            assert.equal(Object.hasOwn(timer, '$origin'), false);
+        });
+    } finally {
+        rmSync(dir, { recursive: true });
     }
 });

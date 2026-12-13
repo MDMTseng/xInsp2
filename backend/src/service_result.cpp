@@ -13,6 +13,8 @@
 #include "service_state.hpp"
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_use.hpp>
+#include <xi/xi_pack_abi.hpp>
+#include <xi/xi_pack_contract.hpp>
 
 // ---- Status registry -------------------------------------------------------
 // Sticky last-value status per component: instance name, or "@script" for the
@@ -217,6 +219,12 @@ std::string trigger_id_hex(xi_trigger_id id) {   // decl in header (cross-TU)
 // outcome_class_for_code (code → class mapping) lives in xi_result_class.hpp,
 // shared with the headless runner.
 
+// Own the snapshot: dropped triggers release their pack before emission.
+// All xi.origin/1 markers fit in the small string buffer.
+std::optional<std::string> trigger_origin(const xi::TriggerEvent& ev) {
+    return std::optional<std::string>(xi::pack_contract::origin(xi::pack_v1_iface(), ev.pack));
+}
+
 // Emit a `run_result` wire event. Fields ride directly in the event data (same
 // envelope shape as run_finished). Used by the inspect path (run_id >= 0) and the
 // drop path (run_id < 0 → omitted; code = XI_SYS_DROPPED). ms < 0 omits "ms".
@@ -238,13 +246,15 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                             const std::string& trigger_id,
                             const char* cls,
                             const char* reason_code,
-                            int64_t script_generation) {
+                            int64_t script_generation,
+                            const std::optional<std::string>& origin) {
     std::string data = "{\"code\":" + std::to_string(code) + ",\"msg\":";
     xp::json_escape_into(data, msg);
     if (run_id >= 0) data += ",\"run_id\":" + std::to_string((long long)run_id);
     if (ms >= 0)     data += ",\"ms\":" + std::to_string((long long)ms);
     if (!source.empty()) { data += ",\"source\":"; xp::json_escape_into(data, source); }
     if (!group.empty())  { data += ",\"group\":";  xp::json_escape_into(data, group); }
+    if (origin) { data += ",\"$origin\":"; xp::json_escape_into(data, *origin); }
     // --- additive identity fields ---
     if (!trigger_id.empty()) { data += ",\"trigger_id\":"; xp::json_escape_into(data, trigger_id); }
     if (!g_eng.boot_id.empty()) { data += ",\"boot_id\":"; xp::json_escape_into(data, g_eng.boot_id); }
