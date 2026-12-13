@@ -580,6 +580,28 @@ typedef struct xi_pack_v4 {
     int32_t (*entry_at)(xi_pack_handle f, int32_t i, xi_pack_entry* out);
 } xi_pack_v4;
 
+/* xi.pack@5 - get_interface("xi.pack", 5). Same five verbs as frozen
+ * @4, then a BORROWED, immutable pool handle valid while the pack lives.
+ * Missing key, non-blob or invalid input returns XI_IMAGE_NULL. Do not
+ * release the borrow. To keep it independently, image_addref before pack
+ * release and later image_release. Successful builder_adopt_blob takes
+ * its own ref, held by the builder and transferred to the sealed pack.
+ * On @4-only hosts use get_blob + builder_add_blob to copy instead. */
+typedef struct xi_pack_v5 {
+    xi_image_handle (*blob_mint)(const void* desc, int32_t desc_len,
+                                 int64_t payload_len, void** payload_out);
+    int32_t (*builder_adopt_blob)(xi_pack_builder b, const char* key,
+                                  xi_image_handle h);
+    int32_t (*builder_add_blob)(xi_pack_builder b, const char* key,
+                                const void* desc, int32_t desc_len,
+                                const void* payload, int64_t payload_len);
+    int32_t (*get_blob)(xi_pack_handle f, const char* key,
+                        const void** desc, int32_t* desc_len,
+                        const void** payload, int64_t* payload_len);
+    int32_t (*entry_at)(xi_pack_handle f, int32_t i, xi_pack_entry* out);
+    xi_image_handle (*get_blob_handle)(xi_pack_handle f, const char* key);
+} xi_pack_v5;
+
 /* PACK-DOOR LAYOUT GUARD — the same discipline the xi_host_api guard below
  * carries, applied to the slot-published pack vtables. These are resolved by
  * version via get_interface (not by struct offset in xi_host_api), so the
@@ -598,6 +620,9 @@ static_assert(sizeof(xi_pack_v1) == 25 * sizeof(void*),
 static_assert(offsetof(xi_pack_v1, get_bool) == 24 * sizeof(void*),
               "xi_pack_v1.get_bool is no longer the last field — a verb was "
               "inserted mid-struct, rewiring every compiled pack plugin's vtable.");
+static_assert(sizeof(xi_pack_v5) == 6 * sizeof(void*) &&
+              offsetof(xi_pack_v5, get_blob_handle) == sizeof(xi_pack_v4),
+              "xi_pack_v5 layout changed");
 static_assert(sizeof(xi_pack_v4) == 5 * sizeof(void*),
               "xi_pack_v4 layout changed: blob door is frozen from birth (spec "
               "30) — append-only; update this count only for an intentional "

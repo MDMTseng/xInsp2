@@ -123,7 +123,7 @@ ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
 
 ## C++ unit tests
 
-Toolbox origin coverage includes `record_replay_pack_test` (real replay and
+Toolbox origin coverage includes `cache_pack_test` (shared payloads, marker replacement and @4 copy fallback), `record_replay_pack_test` (real replay and
 save DLLs, default skip and tagged opt-in), `record_save_pack_test`,
 `expose_pack_test` and `data_output_save_test` (config-only save refusal).
 `folder_source_test` drives the real folder_source and imgcodec DLLs over

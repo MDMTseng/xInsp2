@@ -733,7 +733,28 @@ static void test_pack_v4_door() {
           == XI_IMAGE_NULL);
     CHECK(pp == nullptr);
 
+    SECTION("xi.pack@5: borrowed blob, independent adoption and explicit keep");
+    const auto* fi5 = static_cast<const xi_pack_v5*>(host.get_interface("xi.pack", 5));
+    CHECK(fi5 && fi5 == xi::pack_v5_iface());
+    CHECK(fi5->get_blob_handle(A, "missing") == XI_IMAGE_NULL);
+    CHECK(fi5->get_blob_handle(A, "seq") == XI_IMAGE_NULL);
+    CHECK(fi5->get_blob_handle(A, nullptr) == XI_IMAGE_NULL);
+    const auto borrowed = fi5->get_blob_handle(A, "img");
+    CHECK(borrowed == h);
+    const auto keep = fi5->get_blob_handle(A, "roi");
+    host.image_addref(keep);
+    auto next = fi->builder_new();
+    CHECK(fi5->builder_adopt_blob(next, "forwarded", borrowed) == 1);
     fi->release(A);
+    CHECK(pool_live() == base_live + 2);
+    host.image_release(keep);
+    CHECK(pool_live() == base_live + 1);
+    auto forwarded = fi->builder_seal(next);
+    CHECK(fi5->get_blob_handle(forwarded, "forwarded") == h);
+    const void* shared = nullptr;
+    CHECK(fi5->get_blob(forwarded, "forwarded", nullptr, nullptr, &shared, nullptr) == 1);
+    CHECK(shared == pptr);
+    fi->release(forwarded);
     CHECK(pool_live() == base_live);                         // exactly-once release, no leak
     CHECK(xi::PackRegistry::instance().live_frames() == base_frames);
 }

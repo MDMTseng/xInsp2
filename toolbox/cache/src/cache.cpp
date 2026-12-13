@@ -25,10 +25,8 @@
 // reference to a sealed host Pack (xi.pack@1; the wave-2 bilingual Record
 // variant went with the Record plane). Retaining a sealed pack keeps it — and
 // its pool image handles — alive BEYOND the frame that produced it; replay
-// re-emits the SAME sealed pack handle with a fresh trigger id (zero pixel
-// copy — proven by a stable pool live-count across replay). Eviction / clear /
-// teardown release every retained pack, exactly as `release()` on the ring's
-// owning ref; replay_timed paces one loop over the ring in capture order.
+// builds a fresh pack with $origin=replay and shares blobs on @5.
+// Eviction, clear and teardown release the ring refs; replay_timed paces one loop over the ring in capture order.
 // See README § "Pack retention".
 
 #include <xi/xi_abi.hpp>
@@ -258,12 +256,62 @@ private:
         if (fi) for (auto h : hs) fi->release(h);
     }
 
-    // Re-emit ONE buffered entry with a fresh trigger id. It re-emits the SAME
-    // sealed pack handle via the host emit door (emit_pack takes its own event
-    // ref — zero copy, the snapshot/ring refs are untouched).
+    // Copy one entry of the retained pack into the replay builder, keyed and
+    // typed as stored. The caller's snapshot ref pins every borrowed span/handle
+    // until the new pack owns its entries (adopt addrefs, adders copy).
+    bool forward_entry_(const xi::PackIn& in, xi::PackOut& out, const char* k, int tag) {
+        switch (tag) {
+        case XI_PACK_TAG_I64:
+            if (auto v = in.i64(k)) { out.i64(k, *v); return true; }
+            break;
+        case XI_PACK_TAG_F64:
+            if (auto v = in.f64(k)) { out.f64(k, *v); return true; }
+            break;
+        case XI_PACK_TAG_BOOL:
+            if (auto v = in.boolean(k)) { out.boolean(k, *v); return true; }
+            break;
+        case XI_PACK_TAG_STR:
+            if (auto v = in.str(k)) { out.str(k, *v); return true; }
+            break;
+        case XI_PACK_TAG_BIN:
+            if (auto v = in.bin(k)) { out.bin(k, v->first, v->second); return true; }
+            break;
+        case XI_PACK_TAG_MP:
+            if (auto v = in.mp(k)) { out.mp(k, v->first, v->second); return true; }
+            break;
+        case XI_PACK_TAG_BLOB:
+            // @5: adopt the BORROWED handle (the pack addrefs; no pixel copy).
+            // Only the handle is needed, so skip the payload lookup. @4-only
+            // host (or a refused adopt): copy the bytes — same entry, same order.
+            if (auto* fi5 = pack5_iface()) {
+                const xi_image_handle h = fi5->get_blob_handle(in.handle(), k);
+                if (h != XI_IMAGE_NULL && out.adopt_blob(k, h)) return true;
+            }
+            if (auto v = in.blob_bytes(k))
+                return out.blob(k, v->desc, v->desc_len, v->payload, v->payload_len);
+            break;
+        }
+        return false;
+    }
+
+    // Re-emit ONE buffered entry as a NEW pack with a fresh trigger id: every
+    // entry forwarded in stored order (blobs shared by handle on @5) except
+    // $origin, which is replaced by "replay" (docs/contracts/origin.md). The
+    // retained ring pack itself is untouched. A forwarding failure drops this
+    // emission rather than emitting a partial pack.
     void emit_entry_(const Entry& e) {
-        if (const xi_pack_v1* fi = pack_iface())
-            fi->emit_pack(name().c_str(), XI_TRIGGER_NULL, e.pack, 0);  // fresh id, ts = now
+        xi::PackIn in(pack_iface(), e.pack, pack4_iface(), pack5_iface());
+        auto out = new_pack();
+        const int n = in.count();
+        for (int i = 0; i < n; ++i) {
+            auto key = in.key_at(i);
+            if (!key) return;
+            if (*key == xi::pack_contract::kOrigin) continue;
+            if (!forward_entry_(in, out, std::string(*key).c_str(), in.tag_at(i)))
+                return;  // never emit a partial replay
+        }
+        out.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
+        emit(std::move(out));
     }
 
     // Emit each snapshot entry, then release the snapshot's retained pack refs.

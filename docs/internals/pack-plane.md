@@ -243,7 +243,9 @@ blob door (`blob_mint` / `builder_adopt_blob` / `builder_add_blob` / `get_blob`
 now thin door adapters that synthesize an `xi/image` descriptor over the blob
 representation. In-tree producers and consumers use @4 directly, including
 script image helpers and preview requests. The `xi.pack@4`
-vtable is documented in [`../reference/c-abi.md`](../reference/c-abi.md) §6.1b.
+vtable and its @5 superset are documented in [the C ABI](../reference/c-abi.md) §6.1b–c.
+The @5 getter returns the handle from the pack's existing `BlobView`.
+Adoption shares the pool buffer across independently sealed packs.
 
 Host-side, **`PackRegistry`** is the handle table: a sealed pack is single-owner
 in C++ but **refcounted across the ABI** (the dispatch event and the emitter can

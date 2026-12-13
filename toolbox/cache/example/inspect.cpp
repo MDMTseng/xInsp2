@@ -45,8 +45,7 @@ XI_INSPECT_ENTRY(t, frame) {
     const int mean = n ? (int)(sum / n) : 0;
 
     xi::ScriptPackBuilder e;
-    if (replay) e.add_str("$origin", "replay");
-    else e.inherit_origin(p);
+    e.inherit_origin(p);
     e.add_str("$channel", "cache");
     e.add_i64("$seq", (int64_t)xi::run_id());
     e.add_image("frame", img->width, img->height, img->channels, img->payload.data());

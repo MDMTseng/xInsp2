@@ -26,8 +26,7 @@ walk (doc 07 §2 self-description).
 | `enabled`     | bool   | `false`          | the sink writes nothing until enabled |
 
 `get_def` also reports the read-only `count`. The sink checks the incoming
-pack only. When using a cache, follow the [cache guidance](../../docs/contracts/origin.md#s2-implementation)
-before calling the writer.
+pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md).
 
 ## Commands (`exchange`)
 

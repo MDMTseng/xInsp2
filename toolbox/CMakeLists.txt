@@ -441,8 +441,8 @@ add_test(NAME config_swap_probe_pack_test COMMAND config_swap_probe_pack_test)
 
 # cache (BufferReplay) pack-door test (polaris2 wave-2, docs/new_gen/10 gate P1)
 # — the xi.pack@1 side end to end against the REAL built DLL: pack retention
-# across frames, eviction/clear/teardown release, zero-copy replay (same sealed
-# handle, fresh id, stable pool live-count), and a mixed records+packs ring
+# across frames, eviction/clear/teardown release, zero-copy replay (shared image
+# payload, fresh id, stable pool live-count), and a pack ring
 # replayed in order. Needs the built cache DLL + a host ImagePool
 # (make_host_api + install_pack_abi + install_trigger_hook) and the pack ABI.
 add_executable(cache_pack_test cache/tests/test_cache_pack.cpp)
