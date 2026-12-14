@@ -15,11 +15,11 @@ import { writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import WebSocket from 'ws';
 import { tmpProject } from './helpers/tmp.mjs';
+import { spawnBackend as spawnBackendOnFreePort } from './helpers/client.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
 const slash = (p) => p.replace(/\\/g, '/');
-function randomPort() { return 30000 + Math.floor(Math.random() * 20000); }
 
 class Client {
     constructor(url) {
@@ -51,8 +51,7 @@ class Client {
 }
 
 async function spawnBackend() {
-    const port = randomPort();
-    const child = spawn(backendExe, [`--port=${port}`], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const { child, port } = await spawnBackendOnFreePort([]);
     for (let i = 0; i < 30; ++i) {
         await sleep(100);
         const c = new Client(`ws://127.0.0.1:${port}`);

@@ -25,12 +25,12 @@ import { writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import WebSocket from 'ws';
 import { tmpProject } from './helpers/tmp.mjs';
+import { spawnBackend } from './helpers/client.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
 const commDir = resolve(__dirname, '../../sdk/examples/comm');   // pack-door ordered sink
 const slash = (p) => p.replace(/\\/g, '/');
-function randomPort() { return 30000 + Math.floor(Math.random() * 20000); }
 
 class Client {
     constructor(url) {
@@ -54,8 +54,7 @@ class Client {
 }
 
 async function withBackend(fn) {
-    const port = randomPort();
-    const child = spawn(backendExe, [`--port=${port}`], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const { child, port } = await spawnBackend([]);
     let client;
     for (let i = 0; i < 30; ++i) {
         await sleep(100);

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket from 'ws';
 import {
-    withBackend, compileScript, scriptPath, randomPort, Client
+    withBackend, compileScript, scriptPath, Client
 } from './helpers/client.mjs';
 
 // In continuous mode the worker streams `vars` frames that can arrive before a

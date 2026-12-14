@@ -12,8 +12,37 @@ export const backendExe = resolve(__dirname, '../../../backend/build/Release/xin
 export const examplesDir = resolve(__dirname, '../fixtures');
 export const scriptPath = (name) => resolve(examplesDir, name);
 
+// DEPRECATED for backend spawns — use spawnBackend() (--port=0). A random
+// 30000-50000 guess can land in a Windows excluded port range (Hyper-V/WinNAT
+// reservations) or an in-use ephemeral port and flake with "failed to bind".
+// Kept only for tests that need a port number that is not a backend.
 export function randomPort() {
     return 30000 + Math.floor(Math.random() * 20000);
+}
+
+// Spawn the backend on --port=0 (the OS picks a free port) and resolve
+// { child, port } from its "listening on ws://host:PORT" stderr line (same
+// approach as ui-components/test/ws-client.health.mjs). stderr is forwarded to
+// ours; `stdout` is 'inherit' (default), 'ignore' or 'pipe'.
+export function spawnBackend(args = [], { stdout = 'inherit', cwd, exe = backendExe, ms = 30000 } = {}) {
+    const child = spawn(exe, ['--port=0', ...args], {
+        stdio: ['ignore', stdout, 'pipe'],
+        ...(cwd ? { cwd } : {}),
+    });
+    return new Promise((res, rej) => {
+        let buf = '', done = false;
+        const fail = (e) => { if (done) return; done = true; clearTimeout(t); try { child.kill(); } catch {} rej(e); };
+        const t = setTimeout(() => fail(new Error('backend did not report a listening port')), ms);
+        child.stderr.on('data', (d) => {
+            process.stderr.write(d);
+            if (done) return;
+            buf += d.toString();
+            const m = /listening on ws:\/\/[^:\s]+:(\d+)/.exec(buf);
+            if (m) { done = true; clearTimeout(t); buf = ''; res({ child, port: Number(m[1]) }); }
+            else if (/failed to bind/.test(buf)) fail(new Error(buf.trim()));
+        });
+        child.once('exit', (code) => fail(new Error(`backend exited (${code}) before listening`)));
+    });
 }
 
 export class Client {
@@ -99,12 +128,17 @@ export class Client {
 
 // Spawn backend, connect, run fn, clean up. Handles all lifecycle.
 // Supply cwd when a test needs to inspect the backend's working directory.
+// (--port=0 via spawnBackend; an explicit `port` is still honoured.)
 export async function withBackend(fn, { port, cwd } = {}) {
-    port = port || randomPort();
-    const child = spawn(backendExe, [`--port=${port}`], {
-        stdio: ['ignore', 'inherit', 'inherit'],
-        ...(cwd ? { cwd } : {}),
-    });
+    let child;
+    if (port) {
+        child = spawn(backendExe, [`--port=${port}`], {
+            stdio: ['ignore', 'inherit', 'inherit'],
+            ...(cwd ? { cwd } : {}),
+        });
+    } else {
+        ({ child, port } = await spawnBackend([], { cwd }));
+    }
     let client;
     for (let i = 0; i < 30; ++i) {
         await sleep(100);

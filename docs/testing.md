@@ -710,7 +710,13 @@ from `helpers/tmp.mjs`).
    `add_test(NAME <name> COMMAND test_<name>)` registers it for ctest.
 2. **Node integration** → drop a new `*.test.mjs` under
    `vscode-extension/test/`. Use the existing
-   `helpers/client.mjs` for spawning a backend.
+   `helpers/client.mjs` for spawning a backend: `withBackend(fn)` or
+   `spawnBackend(args, {stdout, cwd})`, which start it on `--port=0` and read
+   the real port back from its `listening on ws://host:PORT` stderr line.
+   Never guess a random port — a 30000–50000 pick can land in a Windows
+   excluded port range (Hyper-V/WinNAT reservations) or an in-use ephemeral
+   port and flake with `failed to bind`. (The standalone `run*.mjs` launchers
+   still pick random ports.)
 3. **E2E** → add a `cjs` under `vscode-extension/test/e2e/`, dispatch
    from `e2e/index.cjs`, write a `runFoo.mjs` launcher. Use
    `journey_helpers.cjs` for screenshot + `editAndSave` patterns.
