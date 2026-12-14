@@ -436,6 +436,20 @@ hardware/backend/build, or an old baseline with no fingerprint) is **skipped
 with a reason**, not failed. Re-capture on a machine with
 `-DUPDATE_BASELINE=ON` (see `backend/tests/perf_gate.cmake`).
 
+**Core pinning (gate mode).** On a hybrid P/E-core CPU the gate medians were
+bimodal from thread placement alone (`perf_hotpath` p50 2 µs vs 5-6 µs; the
+slow mode shows whenever the bench threads spread over several physical cores,
+even all-P-core ones). So every bench's `--gate` mode first calls
+`xi_perf::pin_to_performance_cores(n)` (`backend/tests/perf_fingerprint.hpp`):
+top `EfficiencyClass`, then the OS-preferred `SchedulingClass`, then the first
+`n` physical cores (all SMT siblings) as a hard affinity mask. `bench_hotpath`,
+`bench_image_pool` and `bench_jpeg` use 1 core; `bench_pack` uses 2 (its
+closed-loop lane needs a second core: 8 µs on one). Thresholds are unchanged.
+The bench prints `# perf-pin: ... logical processors: ...`; set
+`XINSP_PERF_NO_PIN=1` to disable. Windows only (`TODO(linux)` stub prints
+"unpinned"). Measured after the change: 10/10 consecutive `ctest -R perf_`
+runs passed, `perf_hotpath` 2 µs on every run.
+
 ### JPEG encode (q=85)
 
 *Not gated.* Since v12 the backend has no JPEG encoder (encode is the

@@ -427,7 +427,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](int def) { return i + 1 < argc ? std::atoi(argv[++i]) : def; };
-        if      (a == "--gate")     return gate_main();
+        if      (a == "--gate")     { xi_perf::pin_to_performance_cores(2); return gate_main(); }
         else if (a == "--parallel") { cli.parallel = next(cli.parallel); have_cli = true; }
         else if (a == "--frames")   { cli.frames   = next(cli.frames);   have_cli = true; }
         else if (a == "--inflight") { cli.inflight = next(cli.inflight); have_cli = true; }

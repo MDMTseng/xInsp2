@@ -163,7 +163,7 @@ static int mt_main(int w, int h, double secs) {
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
-        if (std::string_view(argv[i]) == "--gate") return gate_main();
+        if (std::string_view(argv[i]) == "--gate") { xi_perf::pin_to_performance_cores(); return gate_main(); }
 
     // --mt [W H] [secs]: multi-thread scaling sweep.
     for (int i = 1; i < argc; ++i) {
