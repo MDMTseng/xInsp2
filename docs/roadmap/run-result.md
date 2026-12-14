@@ -110,6 +110,18 @@ consumers are unaffected; the numeric `code` is UNCHANGED for every case):**
   run start** (under the same lock as the script handle), so an in-flight run
   that began under generation `N` reports `N` even if a swap to `N+1` lands
   mid-run. Omitted on the drop path (no run ran) and when `0`/unknown.
+- `workflow` — the workflow that ran (P2b-1, production-ready-core.md §1.3). In
+  P2b-1 every triggered frame (and every drop) is `main`.
+- `prov` — provenance by reference: `{workflow, wf_seq, wf_gen, script_generation}`.
+  `wf_seq` is a per-workflow counter, gapless per boot (survives script swaps),
+  assigned where the result is emitted — drops get one too, so a consumer-side gap
+  means lost delivery. `wf_gen` is the workflow's config generation read at run
+  start (expanded from `history/workflows.jsonl`; omitted when 0). Named `prov`,
+  not `$prov` (the pack key `$prov` is the hop chain).
+- `class: "bad_io"` with `code` `XI_SYS_BAD_IO` = **-999006** — a workflow's
+  declared I/O was violated, checked once at the boundary: `reason_code`
+  `missing_input:<key>` / `bad_type:<key>` / `missing_output:<key>`. Never a
+  silent default.
 
 **Optional (line / MES / traceability — add later):**
 - `part_id` / `serial` — physical part (barcode)
@@ -216,7 +228,7 @@ now emit their reserved system codes, so the numeric `code` and the derived
 Notes for the cutover:
 - **Actual enum values** (source of truth is `backend/src/service_main.cpp`):
   `XI_SYS_DROPPED = -999001`, `XI_SYS_CRASHED = -999002`, `XI_SYS_NO_VERDICT =
-  -999005`. (The design sketch above uses illustrative values that predate the
+  -999005`, `XI_SYS_BAD_IO = -999006` (P2b-1, `backend/src/xi_result_class.hpp`). (The design sketch above uses illustrative values that predate the
   implementation; the source enum is authoritative.)
 - A script that **explicitly** sets a verdict — including a legitimate NA (`0`) via
   `xi::result(0, …)` — is passed through unchanged. Only the *absence* of a verdict

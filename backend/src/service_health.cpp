@@ -125,6 +125,9 @@ void install_health_notifier_(const std::string& health_file) {
     // back into health and never blocks).
     xi::health().set_row_notifier([](const std::string& row) {
         if (auto* j = journal_()) j->append(xi::journal::kInstanceState, row);
+        // P2b-1: a row change may move a workflow's propagated health. Called
+        // under the registry lock, so only post (the reconcile reads rows).
+        wf_reconcile_async_();
     });
     xi::ImagePool::publish_health_forget(&health_forget_);
     xi::ImagePool::publish_health_bind(&health_bind_);
@@ -229,6 +232,7 @@ void health_project_replaced_(bool ok) {
     std::set<std::string> live;
     for (auto& [n, p] : instance_plugins_()) if (live_adapter_(n)) live.insert(n);
     if (ok) {
+        wf_project_closed_();   // P2b-1: a different instance set; reset the use-traces
         const auto failed = open_load_failures_();
         for (auto& n : H.row_names())
             if (!live.count(n) && !failed.count(n)) H.remove_row(n);
@@ -298,7 +302,8 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
                 v.reason = xi::kReasonPrepareFailed; v.health = xi::CompHealth::Failed;
             }
             std::string extra = ",\"crash_count\":" + std::to_string(crashes)
-                              + xi::HealthRegistry::row_extra(v);
+                              + xi::HealthRegistry::row_extra(v)
+                              + ",\"used_by\":" + wf_used_by_json_(iname);   // P2b-1 use-trace
             sep();
             xi::HealthRegistry::append_component(out, xi::kKindInstance, iname, v.health,
                                                  v.reason, v.since_ms, extra);
@@ -347,6 +352,10 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
                                                      xi::CompHealth::Ok, "", 0, extra);
             }
         }
+
+        // --- workflows (P2b-1, production-ready-core.md §1.2): state + propagated
+        //     health from the use-trace; `health` is the legacy projection.
+        wf_append_health_components_(out, first);
 
         out += "]}";
         send_rsp_ok(srv, id, out);

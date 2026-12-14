@@ -436,7 +436,9 @@ std::optional<std::string> config_def_at_(const std::string& target, uint64_t ge
 }
 
 uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
-                               const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen) {
+                               const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen,
+                               const std::vector<std::string>& workflows,
+                               std::map<std::string, uint64_t>* wf_gens) {
     const auto project = config_project_();
     std::optional<std::string> old_def;
     if (config_history_open.load()) {
@@ -450,7 +452,8 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
     extra.plugin = std::string();
     try {
         if (config_history_open.load())
-            s = config_history.record_script(project, script_generation, src, std::filesystem::u8path(dll), principal);
+            s = config_history.record_script(project, script_generation, src, std::filesystem::u8path(dll), principal,
+                                             workflows);
     } catch (const std::exception& e) {
         // The swap is live: still a change (history_error-style warning), not a failure.
         extra.warning = std::string("script history write failed: ") + e.what();
@@ -458,6 +461,7 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
         s.source_hash = src.hash;
     }
     if (wf_gen) *wf_gen = s.wf_gen;
+    if (wf_gens) *wf_gens = s.wf_gens;
     auto def = xi::Json::object();
     def.set("script_generation", (int64_t)script_generation);
     if (s.source_hash.empty()) def.set_null("source_hash"); else def.set("source_hash", s.source_hash);
@@ -541,6 +545,7 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"toolchain_health", cmd_toolchain_health_},
     {"set_toolchain_override", cmd_set_toolchain_override_},
     {"get_health", cmd_get_health_},
+    {"list_workflows", cmd_list_workflows_},   // P2b-1 (service_workflows.cpp)
     {"claim_control", cmd_claim_control_},
 };
 

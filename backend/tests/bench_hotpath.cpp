@@ -77,6 +77,7 @@
 #include "xi/xi_metrics.hpp"
 #include "xi/xi_pack_abi.hpp"
 #include "xi/xi_trigger_bus.hpp"
+#include "xi/xi_workflow_table.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -203,6 +204,10 @@ static Result run_scenario(const Config& cfg) {
         permit_cv.notify_one();
     };
 
+    // P2b-1: the workflow record every run of `main` touches (immortal, per name).
+    xi::wf::WorkflowRt* wf_main = xi::wf::Registry::instance().get("main");
+    const uint32_t wf_idx = xi::wf::TraceIndex::instance().index_of("bench_inst");
+    wf_main->note_use(wf_idx);   // the trace is warm (steady state)
     // ---- workers: the real dequeue→inspect→ordered-emit→release loop ----------
     for (int w = 0; w < cfg.parallel; ++w) {
         lane.workers.emplace_back([&] {
@@ -239,16 +244,24 @@ static Result run_scenario(const Config& cfg) {
                 // built for the WS send either way and then MOVED into the ring). A
                 // realistic run_result-sized body is built and moved, while one live
                 // subscriber thread (below) copies slots out of the ring.
+                // P2b-1 per-run delta: wf_gen load at run start, one use() trace
+                // check (steady state: no growth), wf_seq fetch_add + the
+                // workflow/prov tags on the body (emit_run_result).
+                const uint64_t wf_gen = wf_main->gen.load(std::memory_order_relaxed);
+                wf_main->note_use(wf_idx);
                 {
                     std::string body;
-                    body.reserve(320);
+                    body.reserve(400);
                     body += "{\"code\":1,\"msg\":\"\",\"run_id\":";
                     body += std::to_string(rid);
                     body += ",\"ms\":0,\"vars\":[{\"name\":\"verdict\",\"kind\":\"bool\",\"value\":true},"
                             "{\"name\":\"count\",\"kind\":\"number\",\"value\":12},"
                             "{\"name\":\"area\",\"kind\":\"number\",\"value\":1834.25},"
                             "{\"name\":\"label\",\"kind\":\"string\",\"value\":\"part-OK-0001\"},"
-                            "{\"name\":\"frame\",\"kind\":\"image\",\"gid\":7}]}";
+                            "{\"name\":\"frame\",\"kind\":\"image\",\"gid\":7}]";
+                    body += ",\"workflow\":\"main\",\"prov\":{\"workflow\":\"main\",\"wf_seq\":";
+                    body += std::to_string(wf_main->next_seq());
+                    body += ",\"wf_gen\":" + std::to_string(wf_gen) + ",\"script_generation\":1}}";
                     journal.append(xi::journal::kRunResult, std::move(body));
                 }
                 // "emit the result": stamp end-to-end latency for this frame.

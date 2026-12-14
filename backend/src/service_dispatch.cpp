@@ -19,6 +19,7 @@
 #endif
 
 #include "service_cmds.hpp"
+#include <xi/xi_workflow_table.hpp>   // P2b-1 wf_main_rt_()
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -192,7 +193,8 @@ static void account_dropped_frame_(xi::TriggerEvent& ev, uint64_t warn_count,
     warn_frame_drop_(warn_count, ev.group, policy);
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, reason, aid, -1, ev.leader_source, ev.group,
-                        trigger_id_hex(ev.id), "dropped", "queue_full", 0, origin);
+                        trigger_id_hex(ev.id), "dropped", "queue_full", 0, origin,
+                        wf_main_rt_(), wf_main_rt_()->gen.load(std::memory_order_relaxed));   // P2b-1: drops carry wf_seq
 }
 
 // Per-lane enqueue with that lane's queue_depth/overflow policy.
@@ -342,7 +344,8 @@ static bool enqueue_to_lane_(xi::TriggerEvent ev) {
     lk.unlock();
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, "dropped: queue full (drop_oldest)", dropped_aid, -1, ds, dg,
-                        dt, "dropped", "queue_full", 0, origin);
+                        dt, "dropped", "queue_full", 0, origin,
+                        wf_main_rt_(), wf_main_rt_()->gen.load(std::memory_order_relaxed));   // P2b-1: drops carry wf_seq
     return true;
 }
 

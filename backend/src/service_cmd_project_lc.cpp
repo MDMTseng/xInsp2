@@ -591,6 +591,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         const std::string closed_folder = std::move(g_eng.project_folder);
         g_eng.project_folder.clear();
         journal_lifecycle_("project_close", xi::Json::object().set("folder", closed_folder).dump());
+        wf_project_closed_();   // P2b-1: the instances are gone; reset the use-traces
         send_rsp_ok(srv, id, "{\"closed\":true}");
 }
 

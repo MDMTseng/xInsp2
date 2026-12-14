@@ -86,12 +86,14 @@ the natural time for plugins to adopt them:
 - `xi.control@1` — in-process control commands through the WS command table
   and role gate (`submit` / `call`).
 - `xi.events@1` — in-process subscription to the host event journal.
-- Contracts: `xi.health/1` row fields (instance rows shipped in P2a; `used_by` and `kind: workflow` are P2b), `xi.run-outcome/1` `workflow` + `prov`
-  + system code `XI_SYS_BAD_IO`, `xi.frame/1` optional `acq`, reserved pack key
+- Contracts: `xi.health/1` row fields (instance rows shipped in P2a; `used_by` and `kind: workflow` shipped in P2b-1), `xi.run-outcome/1` `workflow` + `prov`
+  + system code `XI_SYS_BAD_IO` (**shipped on v12, P2b-1**), `xi.frame/1` optional `acq`, reserved pack key
   `$tag`, new `xi.event/1`.
 - Script side (not the plugin ABI): an optional workflow-table export from
-  `XI_WORKFLOW` plus host thunks for `xi::workflow(...).call` / `call_async`.
-  Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
+  `XI_WORKFLOW` (**shipped on v12, P2b-1**: `xi_script_workflows`,
+  [`../reference/c-abi.md`](../reference/c-abi.md#63-optional-script-dll-exports-polaris2) §6.3) plus host thunks for `xi::workflow(...).call` / `call_async` (P2b-3).
+  The workflow entry takes the same `int32_t frame` as `xi_inspect_entry`, so it
+  widens with it at v13. Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
 
 ## Manifest warnings — pending
 

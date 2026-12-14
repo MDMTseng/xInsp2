@@ -164,6 +164,54 @@ legacy form; the `XI_INSPECT_ENTRY(t, frame) { … }` form is a drop-in swap whe
 
 ---
 
+## Workflows — `XI_WORKFLOW` (named entries with declared I/O)
+
+A **workflow** is a named function in the script whose inputs and outputs are
+declared pack keys ([production-ready-core §1.2](../roadmap/production-ready-core.md#12-workflows)).
+Include `<xi/xi_workflow.hpp>`:
+
+```cpp
+#include <xi/xi.hpp>
+#include <xi/xi_use.hpp>
+#include <xi/xi_workflow.hpp>
+
+XI_WORKFLOW(top_insp,
+            XI_IN(image, img),            // required input
+            XI_IN(json,  cfg, "{}"),      // optional, default given as JSON text
+            XI_OUT(json, report)) {
+    auto im = wf.in.tag_of("img");        // the checked input pack (wf.t = the Trigger); read blobs via xi_image_blob_io.hpp
+    const char* cfg = wf.in.tag_of("cfg") < 0 ? wf.default_of("cfg") : nullptr;
+    (void)im; (void)cfg;
+    wf.out.add_str("report", "{\"ok\":true}");   // declared outputs go to wf.out
+    xi::result(1, "ok");
+}
+```
+
+- **Types** are the generic pack entry types: `image`, `json` (nested value or
+  JSON text), `str`, `i64`, `f64` (accepts an `i64` too), `bool`, `bytes`,
+  `blob`. A misspelled type is a compile error.
+- **Checked once, at the boundary.** The host checks the declared inputs against
+  the input pack before the body runs and the declared outputs against `wf.out`
+  after it returns. A missing required input, a wrong entry type or an unset
+  declared output is the run outcome `XI_SYS_BAD_IO` (`-999006`, class `bad_io`)
+  with `reason_code` `missing_input:<key>` / `bad_type:<key>` /
+  `missing_output:<key>` — never a silent default.
+- **`main`.** Every triggered frame runs the workflow `main` (P2b-1; routing other
+  workflows to sources is P2b-2, `xi::workflow(...).call` is P2b-3). A script
+  without `XI_WORKFLOW(main)` keeps its `XI_INSPECT_ENTRY` / `xi_inspect_entry`
+  as `main`, so existing scripts are unchanged. `XI_WORKFLOW(main, …)` replaces
+  the entry (its input pack is the trigger's; `cmd:run` has none). Declaring both
+  fails the load.
+- **Discovery.** `xi::workflows()` lists the script's own table (name, inputs,
+  outputs); the WS command [`list_workflows`](../reference/ws-protocol.md#list_workflows)
+  adds state (`ready`/`running`/`error`), the propagated health of the instances
+  each workflow actually `use()`d, `wf_gen` and the last `wf_seq`. Every
+  `run_result` carries `workflow` + `prov {wf_seq, wf_gen, script_generation}`.
+- A workflow's use-trace is recorded at runtime, so its health is `unknown` until
+  it has run once and grows as rarely-taken branches execute.
+
+---
+
 ## Lifecycle
 
 ```

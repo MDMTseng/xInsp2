@@ -8,6 +8,7 @@
 
 #include "xi_image_pool.hpp"
 #include "xi_seh.hpp"        // xi::install_seh_translator (handed to the OpenMP warmup)
+#include "xi_workflow_table.hpp" // P2b-1 optional workflow table export + parser
 
 #include <cstdint>
 #include <cstdio>
@@ -113,7 +114,12 @@ struct LoadedScript {
     KvSchemaVersionFn  kv_schema_version = nullptr;
     KvChangeFn         kv_change         = nullptr;
 
-    bool ok() const { return handle && (inspect || inspect_tv); }
+    // P2b-1: optional workflow table export (xi_workflow_abi.h). A table that
+    // declares `main` is an entry on its own (no xi_inspect_entry needed).
+    xi_script_workflows_fn workflows = nullptr;
+    bool has_main_workflow = false;   // the table declares `main` (set by load_script)
+
+    bool ok() const { return handle && (inspect || inspect_tv || has_main_workflow); }
 };
 
 inline bool load_script(const std::string& dll_path, LoadedScript& out, std::string& err) {
@@ -163,8 +169,26 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
     out.set_kv               = reinterpret_cast<LoadedScript::SetKvFn>(GetProcAddress(h, "xi_script_kv_set"));
     out.kv_schema_version    = reinterpret_cast<LoadedScript::KvSchemaVersionFn>(GetProcAddress(h, "xi_script_kv_schema_version"));
     out.kv_change            = reinterpret_cast<LoadedScript::KvChangeFn>(GetProcAddress(h, "xi_script_kv_change"));
-    if (!out.inspect && !out.inspect_tv) {
-        err = "script missing xi_inspect_entry / xi_inspect_entry_tv export";
+    out.workflows = reinterpret_cast<xi_script_workflows_fn>(GetProcAddress(h, "xi_script_workflows"));
+    if (out.workflows) {
+        std::vector<xi::wf::Decl> decls;
+        std::string perr;
+        if (!xi::wf::parse_table(out.workflows(), decls, perr)) {
+            err = "workflow table: " + perr;
+            FreeLibrary(h);
+            out.handle = nullptr;
+            return false;
+        }
+        for (auto& d : decls) if (d.name == "main") out.has_main_workflow = true;
+    }
+    if (out.has_main_workflow && (out.inspect || out.inspect_tv)) {
+        err = "script declares both XI_WORKFLOW(main) and an xi_inspect_entry: keep one";
+        FreeLibrary(h);
+        out.handle = nullptr;
+        return false;
+    }
+    if (!out.inspect && !out.inspect_tv && !out.has_main_workflow) {
+        err = "script missing xi_inspect_entry / xi_inspect_entry_tv export (or XI_WORKFLOW(main))";
         FreeLibrary(h);
         out.handle = nullptr;
         return false;

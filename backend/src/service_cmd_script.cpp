@@ -378,6 +378,9 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             // publication happens-before via g_eng.script_mu, which every run
             // also holds when it snapshots the script + generation.
             g_eng.script_generation.fetch_add(1, std::memory_order_relaxed);
+            // P2b-1: the new script's workflow table (run-side `main` decl swaps
+            // under the same script_mu every run snapshots it under).
+            workflows_swap_locked_(g_eng.script());
             // Output-sink subscriptions live entirely in the plugin (e.g. the
             // `expose` plugin tracks subscribed channels) — the core holds no
             // per-viewer subscription state across a recompile swap; binary frames
@@ -536,11 +539,15 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // the source tree once per hash, and append the `main` workflow generation.
         // Outside run_mu/script_mu (the archive copies files).
         uint64_t wf_gen = 0;
+        std::map<std::string, uint64_t> wf_gens;
         const int64_t script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
         const uint64_t def_gen = config_record_script_(config_principal_(srv), script_gen,
-                                                       src_snapshot, res.dll_path, &wf_gen);
+                                                       src_snapshot, res.dll_path, &wf_gen,
+                                                       workflows_names_(), &wf_gens);
         journal_lifecycle_("script_swap", "{\"script_generation\":" + std::to_string(script_gen) +
                                           ",\"def_gen\":" + std::to_string(def_gen) + "}");
+        // P2b-1: workflow generations + `workflow` added/removed journal events.
+        workflows_after_swap_(wf_gens, script_gen);
         // Health contract: the script component is healthy again.
         xi::health().set_script(xi::CompHealth::Ok, "",
                                 std::filesystem::path(*src).filename().string());
@@ -553,6 +560,17 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         if (reload_guard.was_continuous) data += ",\"resumed_continuous\":true";
         data += ",\"script_generation\":" + std::to_string(script_gen) +
                 ",\"def_gen\":" + std::to_string(def_gen) + ",\"wf_gen\":" + std::to_string(wf_gen);
+        {
+            data += ",\"workflows\":{";
+            bool first = true;
+            for (auto& [n, g] : wf_gens) {
+                if (!first) data += ",";
+                first = false;
+                xp::json_escape_into(data, n);
+                data += ":" + std::to_string((unsigned long long)g);
+            }
+            data += "}";
+        }
         data += "}";
         send_rsp_ok(srv, id, data);
 }

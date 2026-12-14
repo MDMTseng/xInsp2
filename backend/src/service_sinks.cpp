@@ -125,6 +125,14 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
 // StagedEmit struct moved to service_state.hpp; g_staged DEFINED here.
 thread_local std::vector<StagedEmit> g_staged;
 
+// P2b-1 use-trace (production-ready-core.md §1.2): record that the running
+// workflow used this instance. Steady state: a TLS read, one relaxed load and a
+// branch; the fetch_or happens only the first time a workflow uses an instance.
+static inline void wf_note_use_(const xi::CAbiInstanceAdapter* a) {
+    const RunContext* c = g_run_ctx;
+    if (c && c->wf && a) c->wf->note_use(a->trace_idx());
+}
+
 // ---- polaris2 gate P2: expose-from-script (use(sink).push(pack)) ----------------
 // Deliver a SEALED pack to `name`'s xi.pack@1 door NOW, on this thread. The pack
 // handle is BORROWED (caller keeps its ref; run_pack_door borrows too) and crosses
@@ -183,6 +191,7 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     if (!inst) return -1;
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!a || !a->has_pack_door()) return -4;
+    wf_note_use_(a);
     if (a->is_sink()) {
         // Our staged ref: the script's own ScriptPack ref may die right after
         // push() returns, so retain BEFORE returning. Balanced by
@@ -225,6 +234,7 @@ int use_exchange_cb(const char* name, const char* cmd,
     // quarantine/reinit state — guarded_plugin_call skips the gates/policy for
     // a null adapter but keeps the culprit stamp + catch + stack recovery.
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+    wf_note_use_(adapter);
     int n = 0;
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "exchange()",
                                  /*gate_quarantined=*/true, [&] {
@@ -281,6 +291,7 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter) return -4;                       // non-C-ABI instance: no door
+    wf_note_use_(adapter);
     // U3: static misuse — checked BEFORE the fault gates (the plugin is never
     // entered, no health/quarantine state is touched).
     if (adapter->is_sink()) return -5;

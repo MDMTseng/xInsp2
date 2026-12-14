@@ -19,6 +19,7 @@
 #include "xi_health.hpp"        // FaultStreak (P2a)
 #include "xi_image_pool.hpp"
 #include "xi_instance.hpp"
+#include "xi_workflow_table.hpp"  // P2b-1 use-trace index
 
 #include <atomic>
 #include <condition_variable>
@@ -279,7 +280,8 @@ public:
                         int max_concurrency = 0, bool is_sink = false)
         : name_(std::move(name)), plugin_name_(std::move(plugin_name)),
           dll_(dll), inst_(inst), reentrant_(reentrant), is_sink_(is_sink),
-          owner_id_(ImagePool::alloc_owner_id()) {
+          owner_id_(ImagePool::alloc_owner_id()),
+          trace_idx_(xi::wf::TraceIndex::instance().index_of(name_)) {
         max_concurrency_ = (max_concurrency > 0 ? max_concurrency : 0);
         // Resolve function pointers
         exchange_fn_ = reinterpret_cast<xi_plugin_exchange_fn>(GetProcAddress(dll_, "xi_plugin_exchange"));
@@ -571,6 +573,8 @@ public:
     // reply ended a latched streak, 0 otherwise.
     void set_fault_streak(int n) { fault_streak_.n = n > 0 ? n : 0; }
     int  fault_streak_n() const { return fault_streak_.n; }
+    // P2b-1 use-trace: this instance's dense index (xi_workflow_table.hpp).
+    uint32_t trace_idx() const { return trace_idx_; }
     int  note_reply_fault(bool fault) { return fault_streak_.note(fault); }
     const FaultStreak& fault_streak() const { return fault_streak_; }
 
@@ -787,6 +791,7 @@ private:
     xi_plugin_get_interface_fn plugin_get_iface_fn_ = nullptr;  // wave-2, optional
     const xi_pack_proc_v1*    frame_proc_          = nullptr;  // xi.pack@1 door (null = absent)
     ImagePoolOwnerId      owner_id_ = 0;
+    uint32_t              trace_idx_ = 0xFFFFFFFFu;   // P2b-1 use-trace index (after owner_id_: init order)
 
     // ---- item 14: post-fault policy state -----------------------------------
     OnFault                on_fault_ = OnFault::Reuse;   // effective policy (from PM)

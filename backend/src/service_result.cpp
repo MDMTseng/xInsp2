@@ -12,6 +12,7 @@
 
 #include "service_state.hpp"
 #include "service_cmds.hpp"   // journal_()
+#include <xi/xi_workflow_table.hpp>   // P2b-1 WorkflowRt (wf_seq)
 #include <xi/xi_event_journal.hpp>
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_use.hpp>
@@ -152,6 +153,7 @@ void* run_ctx_snapshot_cb() {
     if (!g_run_ctx) return nullptr;
     auto* s = new RunContext(*g_run_ctx);
     s->result_slot = nullptr;   // detached: no live run slot to route into
+    s->wf = nullptr;            // P2b-1: a detached worker may outlive the run; not traced
     return s;                   // owner_tid stays the PARENT's (A4 symmetry, above)
 }
 void run_ctx_install_worker_cb(void* s) {
@@ -249,7 +251,9 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                             const char* cls,
                             const char* reason_code,
                             int64_t script_generation,
-                            const std::optional<std::string>& origin) {
+                            const std::optional<std::string>& origin,
+                            xi::wf::WorkflowRt* wf,
+                            uint64_t wf_gen) {
     std::string data = "{\"code\":" + std::to_string(code) + ",\"msg\":";
     xp::json_escape_into(data, msg);
     if (run_id >= 0) data += ",\"run_id\":" + std::to_string((long long)run_id);
@@ -273,6 +277,18 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     // produced this result. Omitted when 0/unknown (no script loaded, or the
     // drop path where no run ran). Unchanged across a failed compile.
     if (script_generation > 0) data += ",\"script_generation\":" + std::to_string((long long)script_generation);
+    // P2b-1 result tags (production-ready-core.md §1.3): the workflow that ran and
+    // its provenance by reference. wf_seq is assigned HERE, where the result is
+    // actually emitted (drops included), so it is gapless per workflow per boot:
+    // one relaxed fetch_add. wf_gen was read at run start (0 = no history: omitted).
+    if (wf) {
+        data += ",\"workflow\":"; xp::json_escape_into(data, wf->name);
+        data += ",\"prov\":{\"workflow\":"; xp::json_escape_into(data, wf->name);
+        data += ",\"wf_seq\":" + std::to_string((unsigned long long)wf->next_seq());
+        if (wf_gen > 0) data += ",\"wf_gen\":" + std::to_string((unsigned long long)wf_gen);
+        if (script_generation > 0) data += ",\"script_generation\":" + std::to_string((long long)script_generation);
+        data += "}";
+    }
     data += "}";
     // P1: the run_result is a journal event (xi.event/1). The legacy WS broadcast is
     // built from the same body (copied into the frame as before), then the body is
