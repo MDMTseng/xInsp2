@@ -33,6 +33,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_image_io.cpp` | Out-of-line installer of the backend's internal image-decode function. |
 | `service_audit.hpp` | Command audit records, recent tail and bounded background JSONL writer. |
 | `service_cmds.hpp` | PRIVATE command / dispatch layer for the service_*.cpp TUs. |
+| `service_config.hpp` | Config history: def generations, content-addressed def store, script archive and rollback lookup. |
 | `service_guard.hpp` | the fault-boundary templates shared by every backend TU that enters plugin or script-DLL code: guarded_plugin_call (the ONE plugin-entry SEH/exception boundary with the item-14 quarantine/on-fault… |
 | `service_identity.hpp` | Machine directory resolution, WS principals and role policy. |
 | `service_state.hpp` | PRIVATE shared ENGINE STATE for the split service_*.cpp TUs. |
@@ -157,6 +158,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `get_instance_def` | `cmd_get_instance_def_` | `backend/src/service_cmd_project.cpp` |
 | `get_plugin_ui` | `cmd_get_plugin_ui_` | `backend/src/service_cmd_plugin.cpp` |
 | `get_state` | `cmd_get_state_` | `backend/src/service_cmd_observability.cpp` |
+| `history` | `cmd_history_` | `backend/src/service_main.cpp` |
 | `image_pool_stats` | `cmd_image_pool_stats_` | `backend/src/service_cmd_observability.cpp` |
 | `list_instances` | `cmd_list_instances_` | `backend/src/service_cmd_project.cpp` |
 | `list_params` | `cmd_list_params_` | `backend/src/service_cmd_project.cpp` |
@@ -174,6 +176,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `remove_instance` | `cmd_remove_instance_` | `backend/src/service_cmd_project.cpp` |
 | `rename_instance` | `cmd_rename_instance_` | `backend/src/service_cmd_project.cpp` |
 | `rescan_plugins` | `cmd_rescan_plugins_` | `backend/src/service_cmd_plugin.cpp` |
+| `rollback` | `cmd_rollback_` | `backend/src/service_cmd_dispatch.cpp` |
 | `run` | `cmd_run_` | `backend/src/service_cmd_dispatch.cpp` |
 | `save_instance_config` | `cmd_save_instance_config_` | `backend/src/service_cmd_project.cpp` |
 | `save_project` | `cmd_save_project_` | `backend/src/service_cmd_project_lc.cpp` |

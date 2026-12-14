@@ -537,7 +537,13 @@ plane.
 `args: { "path": "C:/.../inspect.cpp" }`
 → `data: { "dll": "C:/.../inspect_v3.dll",
            "diagnostics": [...],
-           "resumed_continuous": true (optional) }`
+           "resumed_continuous": true (optional),
+           "script_generation": N, "def_gen": N, "wf_gen": N }`
+
+A successful swap is a [config change](#config-history-and-rollback) of target
+`$script`: the source tree hash and DLL hash go to `history/scripts.jsonl`, the
+tree is archived once per hash and the `main` workflow generation (`wf_gen`) is
+appended to `history/workflows.jsonl`.
 
 Invokes the C++ compiler (see M5), loads the resulting .dll, runs any global
 constructors (which populate the registries). On compile failure the rsp
@@ -991,10 +997,14 @@ All instances and scripts run in-process, so every handle is counted
 here — there is a single host ImagePool.
 
 ### `set_param`
-`args: { "name": "sigma", "value": 3.5 }` → `ok: true`
+`args: { "name": "sigma", "value": 3.5 }` → `data: { "def_gen": N }`. Recorded as a
+[config change](#config-history-and-rollback) of target `$param:<name>` with def
+`{"value": ...}`.
 
 ### `set_instance_def`
-`args: { "name": "cam0", "def": { ... } }` → `ok: true`
+`args: { "name": "cam0", "def": { ... } }` → `data: { "def_gen": N }`, the
+instance's new [config generation](#config-history-and-rollback). A failed
+`set_def` writes an `ok:false` config record and does not bump `def_gen`.
 
 ### `get_instance_def`
 Symmetric read of `set_instance_def` — returns an instance's full def JSON.
@@ -1080,12 +1090,16 @@ that exists but has had no host-visible transition yet reads `created`.
 ### `prepare_instance`
 Orchestrator **stage**: load a new config's heavy assets into an instance's
 background staging slot, off the critical path — the live config keeps running.
-`args: { "name": "cam0", "def": { ... }, "folder"?: "..." }` → `ok: true`. For a
+`args: { "name": "cam0", "def": { ... }, "folder"?: "..." }` → `data: { "def_gen": N }`
+(backend instances; a script instance returns its exchange reply). For a
 plugin that opted into the ABI v7 `XI_PLUGIN_STAGED` path this calls its **ungated**
 `prepare()` (runs concurrent with `process()`); otherwise it falls back to a gated
 `set_def` (immediate swap — the tier-1 path). Pair with `commit_group` to swap the
 staged config in frame-perfectly. Resolves backend instances first, then script-
 loaded ones (which keep the `exchange {command:"prepare"}` convention).
+A staged plugin's live def does not change at prepare, so no config record is
+written and `def_gen` is unchanged. The tier-1 fallback changes the live def at
+once and is recorded as `op:"prepare_instance"`.
 
 ### `commit_group`
 Orchestrator **drain-barrier**: call the first-class `commit()` on a GROUP of
@@ -1094,7 +1108,9 @@ in-flight runs so no `process()` is mid-flight, commits every target in that one
 no-process window (no run ever sees a half-committed group), then resumes dispatch
 at the prior fps — a config switch must not stop the stream.
 `args: { "instances"?: ["a","b"], "group"?: "line1", "plugin"?: "binarize",
-"cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "result" }, ... ] }`.
+"cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
+Each target whose live def changed gets one config record (`op:"commit_group"`)
+and a new `def_gen`. A failed target gets an `ok:false` record.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
 script-loaded ones.
 
@@ -1567,10 +1583,10 @@ in full detail above. One-line purpose per entry; args follow the same
 |---|---|
 | `create_project` `args: { "folder": "...", "name": "..." }` | Create a new empty project folder with a stub `project.json` and `inspect.cpp`. |
 | `close_project` | Tear down all instances and the dispatch lanes. Does not unload script or plugin DLLs. |
-| `create_instance` `args: { "plugin": "blob_analysis", "name": "det0" }` | Add a new instance to the open project (creates folder, calls `xi_plugin_create`, writes `instance.json`). |
+| `create_instance` `args: { "plugin": "blob_analysis", "name": "det0" }` | Add a new instance to the open project (creates folder, calls `xi_plugin_create`, writes `instance.json`). The reply (the project JSON) gains `def_gen`; so do `remove_instance` and `rename_instance`. |
 | `remove_instance` `args: { "name": "det0", "delete_folder"?: bool }` | Remove an instance from the registry and call `xi_plugin_destroy`. `"delete_folder": true` deletes the on-disk folder. Default (`false`) keeps the folder but moves its `instance.json` aside to `instance.json.removed` — open_project discovers instances by folder scan, so the removal still has to persist or the instance would resurrect on reopen; the tombstone keeps the config/assets recoverable. |
 | `rename_instance` `args: { "name": "det0", "new_name": "detector" }` | Rename an instance (moves its folder, updates the registry). On a disk-save failure the runtime is still renamed; the reply is an error noting it may revert on restart (not "rename failed"). |
-| `save_instance_config` `args: { "name": "det0" }` | Write the current `get_def()` output for one instance to `instance.json` without a full `save_project`. |
+| `save_instance_config` `args: { "name": "det0" }` | Write the current `get_def()` output for one instance to `instance.json` without a full `save_project`. Without a working copy this flips the instance's history head to `persisted:true`. |
 | `get_plugin_ui` `args: { "plugin": "blob_analysis" }` | Returns `ui_path` (the source folder's `ui` directory) for plugins with `has_ui` or `contributes`. Resolve `contributes.panel.entry` from its parent. If the reply includes `has_ui: false`, only an explicit panel may open. Otherwise the fallback is `ui/index.html`. |
 
 #### Dispatch stats
@@ -1681,6 +1697,71 @@ with the 64 hexadecimal digits of SHA-256 over the raw bearer token bytes
   selects a single `default` principal with role `control` instead of file
   credentials. Without either a file or a secret, connections are `anonymous`
   with role `control`. Headless autostart always runs as `host` with role `control`.
+
+### Config history and rollback
+
+Every def mutation goes through one core choke point. It writes a `config`
+audit record next to the command records (same file, same `audit_tail`) and is
+the only code that bumps `def_gen`:
+
+```json
+{"type":"config","ts":1797292800000,"boot_id":"...","principal":"alice","target":"cam0","op":"set_instance_def","old":{"value":1},"new":{"value":2},"truncated":false,"def_gen":42,"ok":true}
+```
+
+`old`/`new` are the canonical effective defs (`null` when there is none, e.g.
+create/remove). Above 2048 bytes a def becomes a text prefix with
+`truncated:true`. Failed attempts are recorded `ok:false` with `error` and the
+unchanged `def_gen`. `rename_instance` adds `from`.
+
+| Command | `op` | Target |
+|---|---|---|
+| `set_instance_def` | `set_instance_def` | instance |
+| `prepare_instance` (tier-1 fallback only) / `commit_group` | `prepare_instance` / `commit_group` | instance (only when its live def changed) |
+| `rollback` | `rollback` | instance (exactly one record) |
+| `create_instance` / `remove_instance` / `rename_instance` | same name | instance (`rename`: the new name) |
+| `open_project` / `discard_working_copy` / `load_project` | same name | each (re)loaded instance or param |
+| `set_param` | `set_param` | `$param:<name>` |
+| `compile_and_load` | `compile_and_load` | `$script` |
+| on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host` |
+
+**`def_gen`** comes from one global, monotonically increasing counter that
+resumes from the index after a restart. An instance's generation is the counter
+value of its latest change, so a `(instance, def_gen)` pair is unique across boots
+and per-instance generations increase but are not contiguous.
+
+**History layout** under `<machine-dir>/history/` (all append-only):
+
+| Path | Content |
+|---|---|
+| `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, written once per hash |
+| `index.jsonl` | `{def_gen, instance, op, hash, layer:"project", principal, ts, boot_id, persisted[, from]}`; `hash:null` = no def (removed) |
+| `scripts.jsonl` | `{script_generation, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
+| `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`), archived once per hash |
+| `workflows.jsonl` | `{workflow:"main", wf_gen, script_generation, used:[]}` per script swap (`used` arrives with workflows, P2) |
+
+History records the live config whether or not it is saved. `persisted` starts
+`false` (or `true` when the command itself wrote the canonical project:
+create/remove/rename without a working copy, `open_project`,
+`discard_working_copy`). A
+`commit_working_copy`, a `save_instance_config` without a working copy, or a
+`save_project` (its params and script instances) appends a new line for the
+current head with `persisted:true`. History is keyed by instance name across
+projects. Rotation and retention are not implemented yet.
+
+### `history`
+`args: { "instance": "cam0", "limit"?: 50 }` → `data: { "def_gen": <current>,
+"entries": [index entries, oldest first] }`. The newest `limit` index lines for
+the target (also `$param:<name>`, `$script`). Control seat; like `audit_tail` it
+is not on the observer list.
+
+### `rollback`
+`args: { "instance": "cam0", "to_gen": 17 }` → `data: { "status", "instance",
+"to_gen", "from_gen", "def_gen", "results": [...] }` (the `commit_group` shape).
+Reads the def stored for that generation and applies it through the normal
+`prepare_instance` → `commit_group` path, drain barrier included, so a partial
+failure halts dispatch exactly like `commit_group`. Writes exactly one config
+record with `op:"rollback"`, also when the def already matches. Only instances
+can be rolled back (not `$param:` / `$script`). Mutating: control seat + role.
 
 ## Remote mode & auth
 

@@ -51,6 +51,18 @@ void cmd_shutdown_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
 }
 
 // ---- project + working-copy lifecycle --------------------------------------
+// Config choke point for a project (re)load: every backend instance's def now comes
+// from disk, so each gets one record (persisted:true — it is what the project holds).
+static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
+    const std::string principal = config_principal_(srv);
+    std::vector<std::string> names;
+    for (auto& [k, v] : g_eng.plugin_mgr().project().instances) names.push_back(k);
+    for (auto& n : names) {
+        ConfigExtra extra; extra.persisted = true;
+        apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
+    }
+}
+
 void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         auto path = xp::get_string_field(parsed->args_json, "path");
         if (!path) { send_rsp_err(srv, id, "missing path"); return; }
@@ -87,6 +99,19 @@ void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         std::string existing = xi::project::read_text(*path);
         std::string content = xi::project::merge_project_json(existing, params_json, inst_json);
         if (xi::project::write_text(*path, content)) {
+            // The params and script instances just written are persisted.
+            std::vector<std::string> saved;
+            {
+                std::lock_guard<std::mutex> lk(g_eng.script_mu);
+                for (auto& [k, v] : g_eng.param_cache) saved.push_back("$param:" + k);
+            }
+            if (yyjson_doc* d = yyjson_read(inst_json.data(), inst_json.size(), 0)) {
+                size_t i, n; yyjson_val* it;
+                if (yyjson_is_arr(yyjson_doc_get_root(d))) yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, it)
+                    if (auto nm = yyjson_get_str(yyjson_obj_get(it, "name"))) saved.push_back(nm);
+                yyjson_doc_free(d);
+            }
+            for (auto& t : saved) config_mark_persisted_(&t);
             send_rsp_ok(srv, id);
         } else {
             send_rsp_err(srv, id, "failed to write " + *path);
@@ -112,6 +137,7 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             send_rsp_err(srv, id, "failed to persist instance '" + save_fail +
                          "' before commit (disk full / read-only?)");
         } else if (g_eng.plugin_mgr().commit_working_copy(_wc_commit_guard.token())) {
+            config_mark_persisted_(nullptr);   // every live def is now in the canonical project
             send_rsp_ok(srv, id, "{\"committed\":true,\"canonical\":" +
                         ([]{ std::string s; xp::json_escape_into(s, g_eng.plugin_mgr().canonical_path()); return s; }()) + "}");
         } else {
@@ -128,6 +154,7 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         }
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv);  // resumes at block end
         if (g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token())) {
+            record_loaded_instances_(srv, "discard_working_copy");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
         } else {
             send_rsp_err(srv, id, "discard failed");
@@ -166,6 +193,8 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // otherwise the operator thinks the full recipe loaded while some params
         // silently kept their old/default values (a fail-reads-as-pass for recipes).
         std::vector<std::string> param_warnings;
+        // Applied {target, def}: routed through the config choke point at the end.
+        std::vector<std::pair<std::string, std::string>> loaded;
         yyjson_val* params = yyjson_obj_get(root, "params");
         if (params && yyjson_is_arr(params)) {
             size_t _i, _n; yyjson_val* item;
@@ -189,7 +218,11 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     std::lock_guard<std::mutex> lk(g_eng.script_mu);
                     if (g_eng.script().ok() && g_eng.script().set_param) {
                         int rc = g_eng.script().set_param(yyjson_get_str(nm), vbuf);
-                        if (rc == 0) g_eng.param_cache[yyjson_get_str(nm)] = vbuf;
+                        if (rc == 0) {
+                            g_eng.param_cache[yyjson_get_str(nm)] = vbuf;
+                            loaded.push_back({std::string("$param:") + yyjson_get_str(nm),
+                                              std::string("{\"value\":") + vbuf + "}"});
+                        }
                         else param_warnings.push_back(std::string(yyjson_get_str(nm)) +
                                  (rc == -1 ? ": no such param" : ": value rejected"));
                     } else {
@@ -225,6 +258,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     if (inst) {
                         if (!inst->set_def(def_str))
                             instance_warnings.push_back(std::string(iname) + ": set_def returned false");
+                        else loaded.push_back({iname, std::string()});
                     } else {
                         // Not a backend plugin-manager instance — try the script DLL's
                         // own registry (where script-declared instances live).
@@ -235,7 +269,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             // later compile_and_load replays THIS recipe's def, not a stale
                             // pre-load value — else editing the script + recompiling reverts
                             // the just-loaded instance to the source default.
-                            if (rc == 0) g_eng.instance_def_cache[iname] = def_str;
+                            if (rc == 0) { g_eng.instance_def_cache[iname] = def_str; loaded.push_back({iname, std::string()}); }
                             else
                                 instance_warnings.push_back(std::string(iname) + ": set_instance_def failed");
                         } else {
@@ -256,6 +290,12 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         }
 
         yyjson_doc_free(doc);
+        {
+            const std::string principal = config_principal_(srv);
+            for (auto& [target, def] : loaded)
+                apply_config_change_(principal, target, "load_project", std::nullopt,
+                                     def.empty() ? snapshot_def_(target) : std::optional<std::string>(def));
+        }
         // Honest result (review 04 #2/#3, P0). status distinguishes:
         //   "ok"      — every param + instance applied (warnings empty)  -> ok:true
         //   "partial" — some applied, some failed (warnings non-empty)   -> ok:false
@@ -414,6 +454,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // (IDE IntelliSense config: the VS Code extension writes
             // <project>/.vscode/c_cpp_properties.json itself, reading the compile
             // paths via cmd:toolchain_health — the core no longer touches .vscode.)
+            record_loaded_instances_(srv, "open_project");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
         } else {
             // Prefer a specific hard-refusal reason (e.g. an unrecognized future

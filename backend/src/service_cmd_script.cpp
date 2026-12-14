@@ -526,6 +526,14 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // "@compile" entry's seq/ts_ms double as a running-def generation+recency
         // stamp, so a client can tell a fresh good load from a stale "ok".
         set_status_internal("@compile", "ok");
+        // Config choke point + script history (production-ready-core.md §2.3): the
+        // swap above bumped script_generation; record source + DLL hashes, archive
+        // the source tree once per hash, and append the `main` workflow generation.
+        // Outside run_mu/script_mu (the archive copies files).
+        uint64_t wf_gen = 0;
+        const int64_t script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
+        const uint64_t def_gen = config_record_script_(config_principal_(srv), script_gen,
+                                                       prebuilt ? std::string() : *src, res.dll_path, &wf_gen);
         // Health contract: the script component is healthy again.
         xi::health().set_script(xi::CompHealth::Ok, "",
                                 std::filesystem::path(*src).filename().string());
@@ -536,6 +544,8 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         xp::json_escape_into(data, res.dll_path);
         data += ",\"diagnostics\":" + build_diag_json();
         if (reload_guard.was_continuous) data += ",\"resumed_continuous\":true";
+        data += ",\"script_generation\":" + std::to_string(script_gen) +
+                ",\"def_gen\":" + std::to_string(def_gen) + ",\"wf_gen\":" + std::to_string(wf_gen);
         data += "}";
         send_rsp_ok(srv, id, data);
 }

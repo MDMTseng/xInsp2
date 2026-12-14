@@ -31,6 +31,34 @@
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_ws_server.hpp>
 
+// ---- config snapshots (choke-point old/new defs) ----------------------------
+std::optional<std::string> snapshot_def_(const std::string& name) {
+    if (auto inst = xi::InstanceRegistry::instance().find(name)) {
+        auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        std::string def;
+        auto r = guarded_plugin_call(name.c_str(), adapter, inst->plugin_name(),
+                                     "get_def()", /*gate_quarantined=*/false, [&] { def = inst->get_def(); });
+        if (r.kind != PluginCallResult::Kind::Ok) return std::nullopt;
+        return def.empty() ? std::string("{}") : def;
+    }
+    std::lock_guard<std::mutex> lk(g_eng.script_mu);
+    if (!g_eng.script().ok() || !g_eng.script().get_instance_def) return std::nullopt;
+    try {
+        std::vector<char> buf(256 * 1024);
+        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true, [&](char* b, int len) {
+            return g_eng.script().get_instance_def(name.c_str(), b, len);
+        });
+        if (n >= 0) return std::string(buf.data(), (size_t)n);
+    } catch (const seh_exception& e) {
+        xi::recover_seh_stack_or_die(e.code, "config snapshot get_instance_def");
+    } catch (const std::exception&) {}
+    return std::nullopt;
+}
+
+static std::string param_def_(const std::optional<std::string>& raw) {
+    return raw ? "{\"value\":" + *raw + "}" : std::string("null");
+}
+
 // ---- project-CRUD ----------------------------------------------------------
 void cmd_list_params_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // If a script is loaded, delegate to its own registry thunk so we
@@ -78,8 +106,10 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
         // xi_script_set_param contract: 0 = set, -1 = no such param, -2 = the param
         // exists but rejected this value (set_from_json failed).
         int rc = 0; bool called = false;
+        std::optional<std::string> old_val;
         {
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
+            if (auto it = g_eng.param_cache.find(*pname); it != g_eng.param_cache.end()) old_val = it->second;
             if (g_eng.script().ok() && g_eng.script().set_param) {
                 called = true;
                 rc = g_eng.script().set_param(pname->c_str(), val.c_str());
@@ -89,7 +119,13 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
             }
         }
         if (!called) { send_rsp_err(srv, id, "set_param: no script loaded"); return; }
-        if (rc == 0) { send_rsp_ok(srv, id); return; }
+        if (rc == 0) {
+            const auto old_def = old_val ? std::optional<std::string>(param_def_(old_val)) : std::nullopt;
+            uint64_t gen = apply_config_change_(config_principal_(srv), "$param:" + *pname, "set_param",
+                                                old_def, param_def_(val));
+            send_rsp_ok(srv, id, with_def_gen_("{}", gen));
+            return;
+        }
         if (rc == -1) { send_rsp_err(srv, id, std::string("no such param: ") + *pname); return; }
         send_rsp_err(srv, id, "set_param: '" + *pname + "' rejected the value (out of range / wrong type)");
 }
@@ -163,6 +199,14 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         } else {
             def_str = "{}";
         }
+        // Config choke point: one record per attempt; def_gen bumps on success only.
+        const std::string principal = config_principal_(srv);
+        auto old_def = snapshot_def_(*iname);
+        auto record = [&](bool ok, const std::string& err) {
+            ConfigExtra extra; extra.ok = ok; extra.error = err;
+            return apply_config_change_(principal, *iname, "set_instance_def", old_def,
+                                        ok ? snapshot_def_(*iname) : std::optional<std::string>(def_str), extra);
+        };
         // Try backend's InstanceRegistry first (plugin-manager instances)
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         if (inst) {
@@ -185,9 +229,10 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             case PluginCallResult::Kind::Ok:
                 if (ok) {
                     set_inst_state(*iname, InstState::Active);
-                    send_rsp_ok(srv, id);
+                    send_rsp_ok(srv, id, with_def_gen_("{}", record(true, "")));
                 } else {
                     set_inst_state(*iname, InstState::Faulted, "set_def returned false");
+                    record(false, "set_def returned false");
                     send_rsp_err(srv, id, "set_def returned false");
                 }
                 break;
@@ -198,17 +243,24 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                 std::snprintf(msg, sizeof(msg), "set_def '%s' crashed: 0x%08X (%s)",
                              iname->c_str(), r.seh_code, r.what.c_str());
                 set_inst_state(*iname, InstState::Faulted, msg);
+                record(false, msg);
                 send_rsp_err(srv, id, msg);
                 break;
             }
             case PluginCallResult::Kind::Threw: {
                 std::string em = "set_def error: " + r.what;
                 set_inst_state(*iname, InstState::Faulted, em);
+                record(false, em);
                 send_rsp_err(srv, id, em);
                 break;
             }
             }
         } else {
+            // Script instance. The choke-point record is written after script_mu is
+            // released (snapshot_def_ takes it).
+            enum { NotFound, Applied, Failed } outcome = NotFound;
+            std::string em;
+            {
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().set_instance_def) {
                 try {
@@ -216,24 +268,26 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                     // Cache an accepted def so compile_and_load replays it into the next
                     // DLL load (else the new DLL's file-scope ctor silently reverts it).
                     if (rc == 0) g_eng.instance_def_cache[*iname] = def_str;
-                    if (rc == 0) { set_inst_state(*iname, InstState::Active); send_rsp_ok(srv, id); }
+                    if (rc == 0) { set_inst_state(*iname, InstState::Active); outcome = Applied; }
                     else { set_inst_state(*iname, InstState::Faulted, "set_instance_def failed");
-                           send_rsp_err(srv, id, "set_instance_def failed"); }
+                           outcome = Failed; em = "set_instance_def failed"; }
                 } catch (const seh_exception& e) {
                     char msg[256];
                     std::snprintf(msg, sizeof(msg), "script set_instance_def '%s' crashed: 0x%08X (%s)",
                                  iname->c_str(), e.code, e.what());
                     set_inst_state(*iname, InstState::Faulted, msg);
-                    send_rsp_err(srv, id, msg);
+                    outcome = Failed; em = msg;
                     xi::recover_seh_stack_or_die(e.code, "cmd script set_instance_def");
                 } catch (const std::exception& e) {
-                    std::string em = std::string("script set_instance_def error: ") + e.what();
+                    em = std::string("script set_instance_def error: ") + e.what();
                     set_inst_state(*iname, InstState::Faulted, em);
-                    send_rsp_err(srv, id, em);
+                    outcome = Failed;
                 }
-            } else {
-                send_rsp_err(srv, id, "instance not found: " + *iname);
             }
+            }
+            if (outcome == Applied) send_rsp_ok(srv, id, with_def_gen_("{}", record(true, "")));
+            else if (outcome == Failed) { record(false, em); send_rsp_err(srv, id, em); }
+            else send_rsp_err(srv, id, "instance not found: " + *iname);
         }
 }
 
@@ -329,8 +383,12 @@ void cmd_create_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         auto* ii = g_eng.plugin_mgr().create_instance(_create_guard.token(), *iname, *plugin, &create_err);
         if (ii) {
             // create_instance records the Created state internally (atomic with the
-            // instance add) — no separate set_inst_state needed.
-            send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+            // instance add) — no separate set_inst_state needed. create_instance
+            // also writes it to disk, so a non-working-copy create is persisted.
+            ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
+            uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "create_instance",
+                                                std::nullopt, snapshot_def_(*iname), extra);
+            send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
             send_rsp_err(srv, id, create_err.empty() ? "failed to create instance" : create_err);
         }
@@ -351,13 +409,17 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         // remaining instances comes back on scope exit. Closes the ledger
         // mis-attribution UAF window and narrows the cap-plane transient.
         auto _rm_guard = quiesce_dispatch_for_lifecycle_op_("remove_instance", &srv);
+        auto old_def = xi::InstanceRegistry::instance().find(*iname) ? snapshot_def_(*iname) : std::nullopt;
         if (g_eng.plugin_mgr().remove_instance(_rm_guard.token(), *iname, delete_folder)) {
             // remove_instance drops the lifecycle state internally (atomic with the
             // unregister) — no separate drop_inst_state needed. Health contract:
             // drop any runtime-fault overlay for the removed instance so it no
             // longer holds the top-level state `degraded`.
             xi::health().clear_instance_degraded(*iname);
-            send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+            ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
+            uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
+                                                old_def, std::nullopt, extra);
+            send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
             send_rsp_err(srv, id, "instance not found: " + *iname);
         }
@@ -387,11 +449,16 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // old key (a renamed crash-quarantined instance recovers — operator
             // re-runs; the overlay repopulates under the new name on the next fault).
             xi::health().clear_instance_degraded(*old_name);
+            ConfigExtra extra;
+            extra.from = *old_name;
+            extra.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();
+            uint64_t gen = apply_config_change_(config_principal_(srv), *new_name, "rename_instance",
+                                                std::nullopt, snapshot_def_(*new_name), extra);
             if (rr == RR::NotPersisted)
                 send_rsp_err(srv, id, "renamed in memory but could not persist to disk "
                                       "(disk full / read-only?) — may revert on restart");
             else
-                send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+                send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         }
 }
 
@@ -402,6 +469,9 @@ void cmd_save_instance_config_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         auto iname = xp::get_string_field(parsed->args_json, "name");
         if (!iname) { send_rsp_err(srv, id, "missing name"); return; }
         if (g_eng.plugin_mgr().save_instance(*iname)) {
+            // Written to the canonical project only without a working copy (with one,
+            // commit_working_copy is what persists).
+            if (!g_eng.plugin_mgr().has_working_copy()) config_mark_persisted_(&*iname);
             send_rsp_ok(srv, id);
         } else {
             send_rsp_err(srv, id, "instance not found: " + *iname);

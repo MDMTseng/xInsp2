@@ -160,6 +160,36 @@ private:
 
 DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws::Server* srv);
 
+// ---- config choke point (production-ready-core.md §2.2/§2.3; service_main.cpp) ----
+// EVERY def mutation funnels through apply_config_change_. It writes one `config`
+// audit record and, when `extra.ok`, the history index entry (+ the def into the
+// content-addressed store). It is the ONLY code that bumps def_gen. Returns the new
+// def_gen (0 when !ok or the history write failed). Control plane only.
+// Targets: an instance name, "$param:<name>" (script params) or "$script".
+struct ConfigExtra {
+    bool ok = true;
+    std::string error;
+    std::string from;        // rename: the old name
+    bool persisted = false;  // the change is already on disk in the canonical project
+    bool keep_hash = false;  // no def snapshot: reuse the target's current hash (reinit)
+};
+uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
+                              std::optional<std::string> old_def, std::optional<std::string> new_def,
+                              const ConfigExtra& extra = {});
+// The calling connection's principal ("host" for conn 0 / non-WS callers).
+std::string config_principal_(xi::ws::Server& srv);
+// Current effective def of a backend or script instance (nullopt if unknown/unreadable).
+std::optional<std::string> snapshot_def_(const std::string& name);
+uint64_t config_gen_(const std::string& target);
+// Flip persisted for the current head of one target (or all when null).
+void config_mark_persisted_(const std::string* target);
+// Record a script swap (scripts.jsonl + archive + workflows.jsonl) and route it through
+// the choke point as target "$script". Returns the new def_gen.
+uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
+                               const std::string& source, const std::string& dll, uint64_t* wf_gen);
+// Splice "def_gen":N first into a JSON object reply.
+std::string with_def_gen_(std::string json_obj, uint64_t gen);
+
 // ---- command handlers (dispatch table entries; defined across service_cmd_*.cpp) ----
 void cmd_ping_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_version_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
@@ -224,3 +254,6 @@ void cmd_get_plugin_ui_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
 void cmd_toolchain_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_set_toolchain_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+// History lookup for rollback (service_main.cpp): the stored def of `target` at `gen`.
+std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err);

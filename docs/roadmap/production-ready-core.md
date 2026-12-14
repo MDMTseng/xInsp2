@@ -1,6 +1,6 @@
 # Production-ready core — state, audit, overrides, event stream, plugin control
 
-> **Status:** P0a shipped (2026-12-15). The remaining phases are planned. This covers items
+> **Status:** P0a and P0b shipped (2026-12-15). The remaining phases are planned. This covers items
 > 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
@@ -729,6 +729,15 @@ port can adopt them in the same pass.
 **P0a done.** [Machine directory and identity](../reference/ws-protocol.md#machine-directory-and-authjson)
 and [command audit](../reference/ws-protocol.md#audit_tail) shipped. P0b owns
 config history and rollback. P1 moves the temporary JSONL writer onto the journal.
+
+**P0b done.** [Config choke point, `def_gen`, history and `rollback`](../reference/ws-protocol.md#config-history-and-rollback).
+`def_gen` is one global counter (per-instance generations are its values).
+Deferred: `exchange_instance` is not routed (a plugin command may change the
+def; snapshotting every non-read-only exchange would cost two `get_def` calls per
+UI call); `rebuild_plugins` / `recompile_project_plugin` reload instances with
+unchanged defs and are not recorded; history is keyed by instance name, not by
+project; no retention (P1); `workflows.jsonl` gets the `main` entry per script
+swap only (P2 fills `used` and bumps `wf_gen` on def changes).
 
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`

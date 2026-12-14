@@ -14,6 +14,7 @@ restate it.
 | Area | Where it's documented |
 |---|---|
 | P0a — machine directory, principals, roles and command audit | [WS protocol](../reference/ws-protocol.md#machine-directory-and-authjson) |
+| P0b — config choke point, `def_gen`, content-addressed history, script archive, `rollback` | [WS protocol](../reference/ws-protocol.md#config-history-and-rollback) |
 | C ABI **v12** (`XI_ABI_VERSION 12`, `backend/include/xi/xi_abi.h`), plugin loading, instances | [`../reference/c-abi.md`](../reference/c-abi.md), [`../reference/instances.md`](../reference/instances.md) |
 | **Pack plane** — the one plugin data plane (`xi.pack@1` door via `get_interface`; sources `emit_pack`); images/tensors as tag-8 self-describing blobs (spec 30, `xi.pack@4`); `$fault` propagation; producer-stamped `$seq` | [`../internals/pack-plane.md`](../internals/pack-plane.md), [`../reference/data-types.md`](../reference/data-types.md), [`../internals/data-layer.md`](../internals/data-layer.md), [`../new_gen/30-self-describing-blob-plane.md`](../new_gen/30-self-describing-blob-plane.md) |
 | Typed I/O + contract codegen over sealed packs | [`../internals/typed-io.md`](../internals/typed-io.md) |
@@ -122,13 +123,13 @@ test surface: [`../testing.md`](../testing.md).
 The gap list from the 2026-12-14 platform-roles review (13-vendor survey,
 one production-line analysis, three independent reviews). Roles and
 principles: [`../architecture-roles.md`](../architecture-roles.md). Status
-codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 2 is partially shipped (P0a). Items 1–5 have one combined design:
+codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 2 is shipped (P0a + P0b). Items 1–5 have one combined design:
 [`production-ready-core.md`](./production-ready-core.md).
 
 | # | Item | Layer | Status | CT decision / note |
 |---|---|---|---|---|
 | 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), **workflows**, result tags (per-workflow seq, `prov`), shared instances | core, contract | D | Workflow = named script function with declared typed I/O (`XI_WORKFLOW`; none = `main`). Triggered by subscribing to sources (zero-copy fan-out, per-workflow lane) or called (`call`/`call_async`, per-call cancel). Core owns workflow state, seq, health propagation (runtime use-trace), switch scope; no aggregation, no pairing. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
-| 2 | Auth + core-written audit + config history / rollback | core | T | P0a shipped. P0b remains for the single def mutation entry, history and rollback. |
+| 2 | Auth + core-written audit + config history / rollback | core | T | P0a and P0b shipped. |
 | 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
 | 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | Sequencer + journal in core, consumers are plugins. Retention / backpressure / pack release are answered in the design (§4.2). |
 | 5 | `xi.control@1` — plugins issue control commands in-process | core | D | Same command table + seat/role allow-list + audit. Permissions: open all now, tighten later. |

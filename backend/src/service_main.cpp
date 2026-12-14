@@ -77,6 +77,7 @@ namespace xp = xi::proto;
 #include "service_cmds.hpp"
 #include "service_identity.hpp"
 #include "service_audit.hpp"
+#include "service_config.hpp"
 #include <xi/xi_health.hpp>
 
 // The Engine struct + all shared globals/structs/constants/helpers moved to the
@@ -298,6 +299,111 @@ static void cmd_machine_info_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         .set("principal", user.principal).set("role", user.role).dump());
 }
 
+// ---- config choke point (production-ready-core.md §2.2/§2.3) ----------------
+// History I/O is serialized inside xi::config::History; the audit writer is
+// multi-producer. Callers: the command thread, plus the on_fault reinit path on a
+// worker (fault path only, never per frame).
+static xi::config::History config_history;
+static std::atomic<bool> config_history_open{false};
+
+std::string config_principal_(xi::ws::Server& srv) { return srv.current_identity().principal; }
+
+uint64_t config_gen_(const std::string& target) { return config_history.gen(target); }
+
+std::string with_def_gen_(std::string json_obj, uint64_t gen) {
+    if (json_obj.empty() || json_obj.front() != '{') json_obj = "{}";
+    std::string field = "\"def_gen\":" + std::to_string(gen);
+    if (json_obj.size() > 2) field += ',';
+    return json_obj.insert(1, field);
+}
+
+static std::optional<std::string> canonical_or_raw_(std::optional<std::string> def) {
+    if (!def) return def;
+    if (auto c = xi::config::canonical(*def)) return c;
+    return def;   // not JSON: kept verbatim (still hashed and stored)
+}
+
+uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
+                              std::optional<std::string> old_def, std::optional<std::string> new_def,
+                              const ConfigExtra& extra) {
+    xi::config::Record rec;
+    rec.boot_id = g_eng.boot_id;
+    rec.principal = principal;
+    rec.target = target;
+    rec.op = op;
+    rec.from = extra.from;
+    rec.old_def = canonical_or_raw_(std::move(old_def));
+    rec.new_def = canonical_or_raw_(std::move(new_def));
+    rec.ok = extra.ok;
+    rec.error = extra.error;
+    if (rec.ok && config_history_open.load()) {
+        try {
+            rec.def_gen = config_history.commit(target, op, principal, rec.new_def, extra.persisted,
+                                                extra.from, extra.keep_hash);
+        } catch (const std::exception& e) {
+            rec.ok = false;
+            rec.error = std::string("config history write failed: ") + e.what();
+            std::fprintf(stderr, "[xinsp2] WARNING: %s (target '%s')\n", rec.error.c_str(), target.c_str());
+        }
+    } else if (rec.ok) {
+        rec.def_gen = 0;   // history not open (startup failure); still audited
+    } else {
+        rec.def_gen = config_history.gen(target);   // unchanged
+    }
+    if (audit_writer) audit_writer->append_line(rec.ts, rec.line());
+    return rec.ok ? rec.def_gen : 0;
+}
+
+void config_mark_persisted_(const std::string* target) {
+    if (!config_history_open.load()) return;
+    try { config_history.mark_persisted(target); }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "[xinsp2] WARNING: config history persisted flag not written: %s\n", e.what());
+    }
+}
+
+std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err) {
+    if (!config_history_open.load()) { err = "config history unavailable"; return std::nullopt; }
+    return config_history.def_at(target, gen, err);
+}
+
+uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
+                               const std::string& source, const std::string& dll, uint64_t* wf_gen) {
+    std::string old_hash = config_history.hash("$script");
+    std::optional<std::string> old_def;
+    if (!old_hash.empty()) {
+        std::string err;
+        old_def = config_history.def_at("$script", config_history.gen("$script"), err);
+    }
+    xi::config::History::Script s;
+    ConfigExtra extra;
+    try {
+        if (config_history_open.load())
+            s = config_history.record_script(script_generation, std::filesystem::u8path(source),
+                                             std::filesystem::u8path(dll), principal);
+    } catch (const std::exception& e) {
+        extra.ok = false;
+        extra.error = std::string("script history write failed: ") + e.what();
+        std::fprintf(stderr, "[xinsp2] WARNING: %s\n", extra.error.c_str());
+    }
+    if (wf_gen) *wf_gen = s.wf_gen;
+    auto def = xi::Json::object();
+    def.set("script_generation", (int64_t)script_generation);
+    if (s.source_hash.empty()) def.set_null("source_hash"); else def.set("source_hash", s.source_hash);
+    if (s.dll_hash.empty()) def.set_null("dll_hash"); else def.set("dll_hash", s.dll_hash);
+    return apply_config_change_(principal, "$script", "compile_and_load", std::move(old_def), def.dump(), extra);
+}
+
+// history {instance, limit}: the index entries of one target, oldest first.
+static void cmd_history_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
+    auto name = xp::get_string_field(cmd->args_json, "instance");
+    if (!name) return send_rsp_err(srv, id, "history: missing instance");
+    double n = xp::get_number_field(cmd->args_json, "limit").value_or(50);
+    if (!(n >= 0)) return send_rsp_err(srv, id, "history: expected nonnegative limit");
+    if (!config_history_open.load()) return send_rsp_err(srv, id, "config history unavailable");
+    send_rsp_ok(srv, id, config_history.entries_json(*name, size_t(std::min(n, 10000.0))));
+}
+
 static void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     double n = xp::get_number_field(cmd->args_json, "n").value_or(50);
     if (!(n >= 0)) return send_rsp_err(srv, id, "expected nonnegative n");
@@ -310,6 +416,8 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"version", cmd_version_},
     {"machine_info", cmd_machine_info_},
     {"audit_tail", cmd_audit_tail_},
+    {"history", cmd_history_},
+    {"rollback", cmd_rollback_},
     {"crash_reports", cmd_crash_reports_},
     {"clear_crash_reports", cmd_clear_crash_reports_},
     {"set_watchdog_ms", cmd_set_watchdog_ms_},
@@ -857,6 +965,12 @@ int main(int argc, char** argv) {
                      policy.source().c_str());
     }
     audit_writer.emplace(xi::audit::daily_file(machine_dir / "audit"));
+    try {
+        config_history.open(machine_dir / "history", g_eng.boot_id);
+        config_history_open = true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[xinsp2] WARNING: config history unavailable: %s\n", e.what());
+    }
 
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);
     if (g_eng.watchdog_ms.load() > 0) {
