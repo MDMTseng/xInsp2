@@ -21,6 +21,8 @@
 #pragma once
 
 #include "service_state.hpp"
+#include "service_config.hpp"   // SourceSnapshot (config_record_script_)
+#include <set>
 
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter — apply_*_policy_ hook args + direct use in handler TUs
 
@@ -164,29 +166,55 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
 // EVERY def mutation funnels through apply_config_change_. It writes one `config`
 // audit record and, when `extra.ok`, the history index entry (+ the def into the
 // content-addressed store). It is the ONLY code that bumps def_gen. Returns the new
-// def_gen (0 when !ok or the history write failed). Control plane only.
-// Targets: an instance name, "$param:<name>" (script params) or "$script".
+// def_gen (0 when !ok or history is disabled). A change that went live always
+// consumes a generation, even when its history write fails (the audit record then
+// carries history_error). Control plane only.
+// History identity: (open project, target). Targets: an instance name,
+// "$param:<name>" (script params) or "$script".
 struct ConfigExtra {
     bool ok = true;
     std::string error;
     std::string from;        // rename: the old name
     bool persisted = false;  // the change is already on disk in the canonical project
-    bool keep_hash = false;  // no def snapshot: reuse the target's current hash (reinit)
+    bool keep_hash = false;  // no def snapshot: reuse the target's current hash
+    std::string warning;     // live, with a caveat (e.g. a restore the plugin rejected)
+    std::optional<std::string> plugin;   // plugin name; default: looked up from the live instance
 };
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,
                               const ConfigExtra& extra = {});
 // The calling connection's principal ("host" for conn 0 / non-WS callers).
 std::string config_principal_(xi::ws::Server& srv);
+// History identity of the open project (normalized canonical folder; "" = none).
+std::string config_project_();
+// Plugin name of a live backend instance ("" for script instances / $targets).
+std::string config_plugin_of_(const std::string& target);
 // Current effective def of a backend or script instance (nullopt if unknown/unreadable).
 std::optional<std::string> snapshot_def_(const std::string& name);
+// Effective value of a script param (raw JSON token from list_params); takes script_mu.
+std::optional<std::string> param_value_(const std::string& name);
 uint64_t config_gen_(const std::string& target);
-// Flip persisted for the current head of one target (or all when null).
-void config_mark_persisted_(const std::string* target);
+// Record `name`'s effective def when it differs from its history head (or when
+// `warning` is set). Returns the new def_gen or 0. Used after restores/rebuilds.
+uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
+                           const std::string& warning = {});
+// Flip persisted for the heads of `targets` in the open project (and, with
+// `removed`, every unpersisted removal head of it).
+void config_mark_persisted_(const std::set<std::string>& targets, bool removed = false);
+// Working copy: a target saved into scratch (persisted only at commit).
+void config_wc_note_saved_(const std::string& target);
+// commit_working_copy succeeded: persist `saved` + noted targets + removals.
+void config_wc_commit_(std::set<std::string> saved);
+void config_wc_discard_();
+// The stored def of `target` at `gen` in the open project (hash-verified);
+// `plugin` receives the entry's plugin name.
+std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err,
+                                          std::string* plugin = nullptr);
 // Record a script swap (scripts.jsonl + archive + workflows.jsonl) and route it through
-// the choke point as target "$script". Returns the new def_gen.
+// the choke point as target "$script". `src` is the source tree read BEFORE the
+// compile. Returns the new def_gen.
 uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
-                               const std::string& source, const std::string& dll, uint64_t* wf_gen);
+                               const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen);
 // Splice "def_gen":N first into a JSON object reply.
 std::string with_def_gen_(std::string json_obj, uint64_t gen);
 
@@ -255,5 +283,3 @@ void cmd_toolchain_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
 void cmd_set_toolchain_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
-// History lookup for rollback (service_main.cpp): the stored def of `target` at `gen`.
-std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err);

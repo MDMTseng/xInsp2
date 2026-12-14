@@ -490,6 +490,10 @@ public:
     // on_fault=reinit) is DEFUSED at load — set_on_fault downgrades reinit→reuse for a
     // prepare-exporting (or reentrant) instance — so reinit() never runs here. If that
     // guard is ever lifted, prepare() MUST take shared_lock(cap_gate_) + re-read inst_.
+    // True when prepare() stages off the live slot (XI_PLUGIN_STAGED); false = the
+    // tier-1 fallback where prepare() is an immediate set_def.
+    bool staged() const { return prepare_fn_ != nullptr && commit_fn_ != nullptr; }
+
     bool prepare(const std::string& def, const std::string& folder) override {
         if (!prepare_fn_ || !inst_) return InstanceBase::prepare(def, folder);
         ImagePool::OwnerGuard g(owner_id_);
@@ -608,6 +612,9 @@ public:
     // instance. Returns true on a clean rebuild; false leaves the OLD instance
     // live (corrupt but runnable), mirroring recompile's restore-against-old.
     // Clears the reinit-pending bit regardless.
+    // Did the last reinit() restore the committed def (set_def accepted it)?
+    bool last_restore_ok() const { return restore_ok_; }
+
     bool reinit() {
         reinit_pending_.store(false, std::memory_order_release);
         if (!reinit_factory_ || !reinit_host_) return false;   // not armed → reuse
@@ -659,9 +666,12 @@ public:
         // sweep the old instance's leaked pool images here — both share owner_id_,
         // so a sweep would also free the fresh ctor's images; the rare residual is
         // reclaimed when the adapter is finally destroyed.)
+        // restore_ok_ (review #11): false when the plugin rejected or threw on the
+        // restore, so the caller can record the def that is actually live.
+        restore_ok_ = true;
         if (set_def_fn_ && !committed_def_.empty()) {
             ImagePool::OwnerGuard og(owner_id_);
-            try { set_def_fn_(inst_, committed_def_.c_str()); } catch (...) {}
+            try { restore_ok_ = set_def_fn_(inst_, committed_def_.c_str()) == 0; } catch (...) { restore_ok_ = false; }
         }
         return true;
     }
@@ -765,6 +775,7 @@ private:
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM
+    bool                   restore_ok_ = true;                // last reinit() restored committed_def_
     std::string            committed_def_;               // last accepted config (for reinit)
     // A1/A2 reinit gate: cap calls take it SHARED, reinit's destroy takes it
     // EXCLUSIVE (see cap_reinit_gate()).

@@ -55,6 +55,34 @@ std::optional<std::string> snapshot_def_(const std::string& name) {
     return std::nullopt;
 }
 
+// The effective value of a script param as the DLL reports it (list_params), as a
+// raw JSON token; nullopt when unknown. Takes script_mu — call without it held.
+std::optional<std::string> param_value_(const std::string& name) {
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lk(g_eng.script_mu);
+        if (!g_eng.script().ok() || !g_eng.script().list_params) return std::nullopt;
+        std::vector<char> buf(64 * 1024);
+        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
+            [&](char* b, int len) { return g_eng.script().list_params(b, len); });
+        if (n <= 0) return std::nullopt;
+        json.assign(buf.data(), (size_t)n);
+    }
+    std::optional<std::string> out;
+    if (yyjson_doc* d = yyjson_read(json.data(), json.size(), 0)) {
+        size_t i, n; yyjson_val* it;
+        if (yyjson_is_arr(yyjson_doc_get_root(d))) yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, it) {
+            const char* nm = yyjson_get_str(yyjson_obj_get(it, "name"));
+            yyjson_val* v = yyjson_obj_get(it, "value");
+            if (!nm || name != nm || !v) continue;
+            if (char* w = yyjson_val_write(v, 0, nullptr)) { out = std::string(w); std::free(w); }
+            break;
+        }
+        yyjson_doc_free(d);
+    }
+    return out;
+}
+
 static std::string param_def_(const std::optional<std::string>& raw) {
     return raw ? "{\"value\":" + *raw + "}" : std::string("null");
 }
@@ -106,10 +134,13 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
         // xi_script_set_param contract: 0 = set, -1 = no such param, -2 = the param
         // exists but rejected this value (set_from_json failed).
         int rc = 0; bool called = false;
-        std::optional<std::string> old_val;
+        // Review #18: record the EFFECTIVE values the DLL reports (a ranged param
+        // clamps), before and after — not the requested token or a cache miss.
+        std::optional<std::string> old_val = param_value_(*pname);
         {
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
-            if (auto it = g_eng.param_cache.find(*pname); it != g_eng.param_cache.end()) old_val = it->second;
+            if (!old_val)
+                if (auto it = g_eng.param_cache.find(*pname); it != g_eng.param_cache.end()) old_val = it->second;
             if (g_eng.script().ok() && g_eng.script().set_param) {
                 called = true;
                 rc = g_eng.script().set_param(pname->c_str(), val.c_str());
@@ -120,9 +151,16 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
         }
         if (!called) { send_rsp_err(srv, id, "set_param: no script loaded"); return; }
         if (rc == 0) {
+            auto new_val = param_value_(*pname);
+            if (new_val) {
+                std::lock_guard<std::mutex> lk(g_eng.script_mu);
+                g_eng.param_cache[*pname] = *new_val;   // replay the effective value
+            } else {
+                new_val = val;
+            }
             const auto old_def = old_val ? std::optional<std::string>(param_def_(old_val)) : std::nullopt;
             uint64_t gen = apply_config_change_(config_principal_(srv), "$param:" + *pname, "set_param",
-                                                old_def, param_def_(val));
+                                                old_def, param_def_(new_val));
             send_rsp_ok(srv, id, with_def_gen_("{}", gen));
             return;
         }
@@ -410,6 +448,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         // mis-attribution UAF window and narrows the cap-plane transient.
         auto _rm_guard = quiesce_dispatch_for_lifecycle_op_("remove_instance", &srv);
         auto old_def = xi::InstanceRegistry::instance().find(*iname) ? snapshot_def_(*iname) : std::nullopt;
+        const std::string old_plugin = config_plugin_of_(*iname);
         if (g_eng.plugin_mgr().remove_instance(_rm_guard.token(), *iname, delete_folder)) {
             // remove_instance drops the lifecycle state internally (atomic with the
             // unregister) — no separate drop_inst_state needed. Health contract:
@@ -417,6 +456,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // longer holds the top-level state `degraded`.
             xi::health().clear_instance_degraded(*iname);
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
+            extra.plugin = old_plugin;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
                                                 old_def, std::nullopt, extra);
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
@@ -471,7 +511,8 @@ void cmd_save_instance_config_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         if (g_eng.plugin_mgr().save_instance(*iname)) {
             // Written to the canonical project only without a working copy (with one,
             // commit_working_copy is what persists).
-            if (!g_eng.plugin_mgr().has_working_copy()) config_mark_persisted_(&*iname);
+            if (!g_eng.plugin_mgr().has_working_copy()) config_mark_persisted_({*iname});
+            else config_wc_note_saved_(*iname);
             send_rsp_ok(srv, id);
         } else {
             send_rsp_err(srv, id, "instance not found: " + *iname);

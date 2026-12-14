@@ -1,6 +1,6 @@
 # Production-ready core — state, audit, overrides, event stream, plugin control
 
-> **Status:** P0a and P0b shipped (2026-12-15). The remaining phases are planned. This covers items
+> **Status:** P0a and P0b shipped (2026-12-15; P0b without workflow provenance, which moved to P2). The remaining phases are planned. This covers items
 > 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
@@ -730,14 +730,26 @@ port can adopt them in the same pass.
 and [command audit](../reference/ws-protocol.md#audit_tail) shipped. P0b owns
 config history and rollback. P1 moves the temporary JSONL writer onto the journal.
 
-**P0b done.** [Config choke point, `def_gen`, history and `rollback`](../reference/ws-protocol.md#config-history-and-rollback).
-`def_gen` is one global counter (per-instance generations are its values).
-Deferred: `exchange_instance` is not routed (a plugin command may change the
-def; snapshotting every non-read-only exchange would cost two `get_def` calls per
-UI call); `rebuild_plugins` / `recompile_project_plugin` reload instances with
-unchanged defs and are not recorded; history is keyed by instance name, not by
-project; no retention (P1); `workflows.jsonl` gets the `main` entry per script
-swap only (P2 fills `used` and bumps `wf_gen` on def changes).
+**P0b done for instance, param and script history.** [Config choke point, `def_gen`, history and `rollback`](../reference/ws-protocol.md#config-history-and-rollback)
+for instances, `$param:` and `$script`, scoped per project. `def_gen` is one global
+counter (per-target generations are its values). NOT done in P0b (moved to P2):
+workflow provenance and workflow rollback. `workflows.jsonl` only gets the `main`
+entry per script swap; `used` stays empty and `wf_gen` does not move when an
+instance used by the workflow changes, so a workflow-level rollback cannot restore
+a configuration tuple yet. Also deferred: retention (P1).
+
+**P0b review fixes** (post-merge review, all fixed): per-project identity +
+plugin check on rollback; non-readonly `exchange_instance` routed through the
+choke point (reserved script `prepare`/`commit`); tier-1 rollback inside the drain
+barrier; script commit/rollback verified against the staged def; torn-tail
+repair; durable, hash-verified def store; a live change always consumes a
+generation (`history_error` when its write failed); `persisted` only for heads a
+save wrote (working-copy removals included, resumed scratch excluded); rollback
+records its own change; reinit / plugin reload record the effective def;
+script replay cache refreshed; script archive from the pre-compile snapshot;
+exclusive history lock; effective `set_param` values; `load_project` per
+transition; explicit snapshot-failure outcome; tail reads for `history`.
+Not covered by a regression test: a pending on_fault reinit racing a rollback.
 
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
