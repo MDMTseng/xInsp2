@@ -13,6 +13,9 @@
 //   exchange {"command":"fail_packs","on":true}   process() answers xi.fault/1
 //                                  packs (drives the opt-in fault_streak)
 //   exchange {"command":"get_status"}   {bound, last_rc, proc}
+//   exchange {"command":"spam","on":true}   a plugin thread reports non-stop
+//                                  until "on":false or destroy (joins it there)
+//   def {"startup_service":N,"startup_reason":"..."}   report from set_def
 //
 // The token is bound in set_def/exchange (any entry point works). A report
 // returns the host's rc: 0 applied/coalesced, -1 stale/unbound, -2 bad arg.
@@ -28,8 +31,19 @@
 class HealthProbe : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
+    ~HealthProbe() override { stop_spam_(); }
 
-    bool set_def(const std::string&) override { hs_.bind(host()); return true; }
+    // def {"startup_service":N,"startup_reason":".."}: report from inside set_def
+    // (the initial set_def at open runs before the instance is in the registry —
+    // the report must still land; P2a review #14).
+    bool set_def(const std::string& def) override {
+        hs_.bind(host());
+        auto j = xi::Json::parse(def);
+        if (j["startup_service"].as_int(-1) >= 0)
+            last_rc_ = hs_.report(j["startup_service"].as_int(0),
+                                  j["startup_reason"].as_string().c_str(), "set_def");
+        return true;
+    }
     std::string get_def() const override { return "{}"; }
 
     void process(xi::PackIn&, xi::PackOut& out) override {
@@ -68,6 +82,20 @@ public:
             fail_.store(j["on"].as_bool(true));
             return "{\"ok\":true}";
         }
+        if (command == "spam") {          // a plugin-owned thread reporting non-stop
+            stop_spam_();
+            if (j["on"].as_bool(true)) {
+                spam_on_ = true;
+                spam_ = std::thread([this] {
+                    int k = 0;
+                    while (spam_on_.load(std::memory_order_relaxed)) {
+                        hs_.report(((k++ >> 12) & 1) ? 1 : 0, "spam", "");   // mostly coalesced repeats
+                        std::this_thread::yield();
+                    }
+                });
+            }
+            return "{\"ok\":true}";
+        }
         if (command == "get_status")
             return xi::Json::object().set("bound", hs_.bound()).set("last_rc", last_rc_.load())
                 .set("proc", (long long)proc_.load()).dump();
@@ -75,7 +103,13 @@ public:
     }
 
 private:
+    void stop_spam_() {
+        spam_on_ = false;
+        if (spam_.joinable()) spam_.join();
+    }
     xi::HealthSelf    hs_;
+    std::thread       spam_;
+    std::atomic<bool> spam_on_{false};
     std::atomic<int>  last_rc_{0};
     std::atomic<bool> fail_{false};
     std::atomic<long long> proc_{0};

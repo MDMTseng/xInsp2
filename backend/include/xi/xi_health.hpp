@@ -142,10 +142,16 @@ inline void health_json_str(std::string& out, const std::string& s) {
 // Owned per instance by the adapter. n == 0 = off: the caller branches on `n`
 // and never calls note(). note() returns +1 when this fault reply reaches N (the
 // latch edge), -1 when a non-fault reply ends a latched streak, else 0. One
-// relaxed RMW per reply while on.
+// relaxed RMW per reply while on. Edges from concurrent workers can be
+// published out of order, so the edge HANDLER (HealthRegistry::streak_edge)
+// never trusts the edge's sign: under the registry lock it re-reads `count` and
+// raises iff the streak is currently latched (count >= n), else clears. Every
+// threshold crossing produces an edge, and the last handler to take the lock
+// runs after the last crossing, so the published state converges (review #20).
 struct FaultStreak {
     int n = 0;
     std::atomic<int> count{0};
+    bool latched() const { return n > 0 && count.load(std::memory_order_relaxed) >= n; }
     int note(bool fault) {
         if (fault) return count.fetch_add(1, std::memory_order_relaxed) + 1 == n ? 1 : 0;
         if (count.load(std::memory_order_relaxed) == 0) return 0;
@@ -184,6 +190,11 @@ public:
         if (s == state_) return false;
         state_ = s;
         state_since_ms_ = xi::wall_ms();
+        // Entering running re-derives from the EXISTING rows (review #11): an
+        // outage reported while the project was merely loaded must make `start`
+        // land in `degraded`, not a healthy `running` that a coalesced repeat
+        // report would never correct.
+        recompute_locked_();
         emit_(lk, nullptr);
         return true;
     }
@@ -266,11 +277,17 @@ public:
         set_core_service(name, s, reason);
     }
 
-    // Set the core slot. Coalesces an identical value.
+    // Set the core slot. Coalesces an identical value. An active quarantine is
+    // only lifted by an explicit clear (clear_instance_degraded — operator
+    // re-commit / successful reinit / fresh adapter): a later crash or a failed
+    // recovery attempt (prepare_failed) never downgrades it, because the adapter
+    // stays gated (review #12).
     void set_core_service(const std::string& name, Service s, const std::string& reason) {
         std::unique_lock<std::mutex> lk(mu_);
         Row& r = rows_[name];
         if (r.c_svc == s && r.c_reason == reason) { prune_if_default_(name); return; }
+        if (s != Service::Ok && r.c_reason == kReasonQuarantined &&
+            service_rank(s) <= service_rank(r.c_svc)) { prune_if_default_(name); return; }
         r.c_svc = s;
         r.c_reason = (s == Service::Ok) ? std::string() : reason;
         changed_(lk, name);
@@ -310,6 +327,23 @@ public:
         it->second.c_reason.clear();
         changed_(lk, name);
         return true;
+    }
+
+    // A fault_streak edge (P2a opt-in). The edge's sign is only a hint: under the
+    // lock re-read the streak and publish what it is NOW (see FaultStreak).
+    void streak_edge(const std::string& name, const FaultStreak& fs) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Row& r = rows_[name];
+        if (fs.latched()) {
+            if (r.c_svc != Service::Ok) { prune_if_default_(name); return; }   // never masks
+            r.c_svc = Service::Degraded; r.c_reason = kReasonFaultStreak;
+        } else {
+            if (r.c_svc == Service::Ok || r.c_reason != kReasonFaultStreak) {
+                prune_if_default_(name); return;
+            }
+            r.c_svc = Service::Ok; r.c_reason.clear();
+        }
+        changed_(lk, name);
     }
 
     // Drop every core slot (legacy: project open). One row event per change.
@@ -356,23 +390,28 @@ public:
     bool plugin_report(const std::string& name, Service s, const std::string& reason,
                        const std::string& detail) {
         std::unique_lock<std::mutex> lk(mu_);
-        Row& r = rows_[name];
-        const std::string rs = (s == Service::Ok) ? std::string() : clip_(reason, 64);
-        const std::string ds = (s == Service::Ok) ? std::string() : clip_(detail, 512);
-        if (r.p_svc == s && r.p_reason == rs && r.p_detail == ds) { prune_if_default_(name); return false; }
-        r.p_svc = s; r.p_reason = rs; r.p_detail = ds;
-        changed_(lk, name);
-        return true;
+        return plugin_report_locked_(lk, name, 0, s, reason, detail);
     }
 
     bool plugin_set_custom(const std::string& name, const std::string& token) {
         std::unique_lock<std::mutex> lk(mu_);
-        Row& r = rows_[name];
-        const std::string t = clip_(token, 64);
-        if (r.custom == t) { prune_if_default_(name); return false; }
-        r.custom = t;
+        return plugin_set_custom_locked_(lk, name, 0, token);
+    }
+
+    // Reset the plugin-owned fields unless they were written through a token
+    // that is still bound (= by a live adapter). Used after a reload/reopen: the
+    // dead plugin object's report goes, while a report the FRESH adapter made
+    // during its initial set_def or right after insertion survives (review #14).
+    void clear_stale_plugin_fields(const std::string& name) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = rows_.find(name);
+        if (it == rows_.end()) return;
+        Row& r = it->second;
+        if (r.p_token != 0 && tokens_.count(r.p_token)) return;
+        if (r.p_svc == Service::Ok && r.custom.empty()) return;
+        r.p_svc = Service::Ok; r.p_reason.clear(); r.p_detail.clear(); r.custom.clear();
+        r.p_token = 0;
         changed_(lk, name);
-        return true;
     }
 
     // Reset the plugin-owned fields (a fresh plugin object: reinit). Emits once.
@@ -383,6 +422,7 @@ public:
         Row& r = it->second;
         if (r.p_svc == Service::Ok && r.custom.empty()) return;
         r.p_svc = Service::Ok; r.p_reason.clear(); r.p_detail.clear(); r.custom.clear();
+        r.p_token = 0;
         changed_(lk, name);
     }
 
@@ -447,50 +487,51 @@ public:
     }
 
     // --- xi.health@1 tokens ---------------------------------------------------
-    // A token is the instance's owner id (ImagePool owner context). Bound lazily
-    // to the instance name through the resolver the service installs (scan of the
-    // live instances); forgotten when the adapter is destroyed, after which the
-    // resolver no longer finds it and the token is stale (-1).
-    using TokenResolver = std::function<std::string(uint64_t token)>;
-    void set_token_resolver(TokenResolver fn) {
+    // A token is the instance adapter's ImagePool owner id. Owner ids come from
+    // one monotonic counter and are never reused, so the token IS a generation
+    // tag: a removed-then-recreated instance gets a new token and the old one
+    // can never address the new row. Binding is EXPLICIT: the adapter binds its
+    // id when it adopts it (before its initial set_def, so a startup report is
+    // kept — review #14) and forgets it in its dtor. There is no lazy resolver:
+    // resolving + mutating happen under ONE acquisition of mu_, touching only
+    // this map — a plugin-owned reporting thread never holds (or extends the
+    // lifetime of) any adapter (reviews #2 / #9). remove_row drops every token
+    // bound to the row, so a late report from a removed instance answers -1 and
+    // cannot resurrect it.
+    void bind_token(uint64_t token, const std::string& name) {
+        if (token == 0 || name.empty()) return;
         std::lock_guard<std::mutex> lk(mu_);
-        resolver_ = std::move(fn);
+        tokens_[token] = name;
     }
     void forget_token(uint64_t token) {
         std::lock_guard<std::mutex> lk(mu_);
         tokens_.erase(token);
     }
-    // Returns the bound instance name, or "" for a stale/unknown token.
-    std::string resolve_token(uint64_t token) {
-        if (token == 0) return {};
-        TokenResolver res;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = tokens_.find(token);
-            if (it != tokens_.end()) return it->second;
-            res = resolver_;
-        }
-        std::string name = res ? res(token) : std::string();
-        if (name.empty()) return {};
+    // The bound instance name, or "" for a stale/unknown token (introspection).
+    std::string bound_name(uint64_t token) const {
         std::lock_guard<std::mutex> lk(mu_);
-        tokens_[token] = name;
-        return name;
+        auto it = tokens_.find(token);
+        return it == tokens_.end() ? std::string() : it->second;
     }
     // The xi.health@1 verbs. 0 = applied or coalesced, -1 = stale/unknown token,
     // -2 = bad argument.
     int32_t token_report(uint64_t token, int32_t service, const char* reason,
                          const char* detail) {
         if (service < 0 || service > 3) return -2;
-        std::string name = resolve_token(token);
-        if (name.empty()) return -1;
-        plugin_report(name, static_cast<Service>(service), reason ? reason : "",
-                      detail ? detail : "");
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = tokens_.find(token);
+        if (token == 0 || it == tokens_.end()) return -1;
+        const std::string name = it->second;
+        plugin_report_locked_(lk, name, token, static_cast<Service>(service),
+                              reason ? reason : "", detail ? detail : "");
         return 0;
     }
     int32_t token_set_custom(uint64_t token, const char* custom) {
-        std::string name = resolve_token(token);
-        if (name.empty()) return -1;
-        plugin_set_custom(name, custom ? custom : "");
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = tokens_.find(token);
+        if (token == 0 || it == tokens_.end()) return -1;
+        const std::string name = it->second;
+        plugin_set_custom_locked_(lk, name, token, custom ? custom : "");
         return 0;
     }
 
@@ -577,6 +618,7 @@ private:
         Lifecycle   lc = Lifecycle::Starting;
         Service     p_svc = Service::Ok;      // plugin slot
         std::string p_reason, p_detail;
+        uint64_t    p_token = 0;              // token that last wrote the plugin fields (0 = direct)
         Service     c_svc = Service::Ok;      // core slot
         std::string c_reason;
         int64_t     c_since = 0;
@@ -587,8 +629,44 @@ private:
         int64_t     eff_since = 0;
     };
 
-    static std::string clip_(const std::string& s, size_t n) {
-        return s.size() <= n ? s : s.substr(0, n);
+public:
+    // Clip to at most `n` bytes without splitting a UTF-8 sequence (review #24):
+    // back off over continuation bytes so the cut lands on a lead byte.
+    static std::string clip_utf8(const std::string& s, size_t n) {
+        if (s.size() <= n) return s;
+        size_t k = n;
+        while (k > 0 && (static_cast<unsigned char>(s[k]) & 0xC0) == 0x80) --k;
+        return s.substr(0, k);
+    }
+private:
+    static std::string clip_(const std::string& s, size_t n) { return clip_utf8(s, n); }
+
+    // Unlock-safe: both may end in changed_ -> emit_, which releases `lk`.
+    bool plugin_report_locked_(std::unique_lock<std::mutex>& lk, const std::string& name,
+                               uint64_t token, Service s, const std::string& reason,
+                               const std::string& detail) {
+        Row& r = rows_[name];
+        const std::string rs = (s == Service::Ok) ? std::string() : clip_(reason, 64);
+        const std::string ds = (s == Service::Ok) ? std::string() : clip_(detail, 512);
+        if (r.p_svc == s && r.p_reason == rs && r.p_detail == ds) {
+            if (r.present) r.p_token = token;
+            prune_if_default_(name); return false;
+        }
+        r.p_svc = s; r.p_reason = rs; r.p_detail = ds; r.p_token = token;
+        changed_(lk, name);
+        return true;
+    }
+    bool plugin_set_custom_locked_(std::unique_lock<std::mutex>& lk, const std::string& name,
+                                   uint64_t token, const std::string& custom) {
+        Row& r = rows_[name];
+        const std::string t = clip_(custom, 64);
+        if (r.custom == t) {
+            if (r.present) r.p_token = token;
+            prune_if_default_(name); return false;
+        }
+        r.custom = t; r.p_token = token;
+        changed_(lk, name);
+        return true;
     }
 
     void prune_if_default_(const std::string& name) {
@@ -722,7 +800,6 @@ private:
     std::map<std::string, Row> rows_;              // instance name -> state row (P2a)
     std::map<uint64_t, std::string> tokens_;       // xi.health@1 token -> bound name
     RowNotifier   row_notifier_;
-    TokenResolver resolver_;
     std::string last_reason_;   // FE-mirror: reason that drove the last non-ok state
     Notifier notifier_;
 };

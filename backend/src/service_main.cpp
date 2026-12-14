@@ -1289,8 +1289,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "[xinsp2] WARNING: bound to 0.0.0.0 with NO authentication — anyone reachable can drive the backend\n");
     }
+    // The ACTUAL bound port (--port=0 asks the OS for a free one; a test reads
+    // it back from this line instead of guessing a random port that can land in
+    // a Windows excluded/ephemeral range).
     std::fprintf(stderr, "[xinsp2] listening on ws://%s:%d%s\n",
-                 host.c_str(), port,
+                 host.c_str(), srv.local_port(),
                  !auth_required ? "" : " (auth required)");
     std::fflush(stderr);
 

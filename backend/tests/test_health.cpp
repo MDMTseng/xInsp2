@@ -23,6 +23,8 @@
 #include "yyjson.h"
 
 #include <atomic>
+#include <chrono>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -173,11 +175,13 @@ int main() {
       CHECK(H.instance_fault("sink0", h, r, s));
       CHECK(h == CompHealth::Failed);
       CHECK(r == "quarantined"); }
-    // A quarantine → degraded transition on the SAME instance coalesces cleanly
-    // (health + reason both change) and re-enable clears it back to running.
+    // A later crash on a quarantined instance does NOT downgrade the quarantine
+    // (the adapter stays gated — P2a review #12); re-enable clears it to running.
     reset_events();
     H.mark_instance_fault("sink0", CompHealth::Degraded, xi::kReasonPluginFault);
-    CHECK(comp_str(last_event(), "health") == "degraded");
+    CHECK(event_count() == 0);
+    { xi::CompHealth h; std::string r; int64_t s = 0;
+      CHECK(H.instance_fault("sink0", h, r, s)); CHECK(r == "quarantined"); }
     CHECK(H.clear_instance_degraded("sink0"));
     CHECK(H.state() == SysState::Running);
 
@@ -477,23 +481,21 @@ int main() {
         CHECK(row_str("custom") == "");
 
         SECTION("P2a: tokens: unknown/stale -> -1, bound -> applied, bad service -> -2");
-        std::atomic<int> resolves{0};
-        H.set_token_resolver([&](uint64_t t) { resolves++; return t == 42 ? std::string("cam") : std::string(); });
         CHECK(H.token_report(0, 1, "x", "") == -1);
-        CHECK(H.token_report(7, 1, "x", "") == -1);
+        CHECK(H.token_report(7, 1, "x", "") == -1);           // never bound
+        H.bind_token(42, "cam");                               // adapter adopted id 42
         CHECK(H.token_report(42, 9, "x", "") == -2);
         CHECK(H.token_report(42, 1, "link_slow", "") == 0);
         CHECK(row_str("reason_code") == "link_slow");
-        int r0 = resolves.load();
-        CHECK(H.token_report(42, 1, "link_slow", "") == 0);   // bound: no re-resolve
-        CHECK(resolves.load() == r0);
+        CHECK(H.token_report(42, 1, "link_slow", "") == 0);   // coalesced repeat
         CHECK(H.token_set_custom(42, "calibrating") == 0);
         CHECK(row_str("custom") == "calibrating");
-        H.set_token_resolver([](uint64_t) { return std::string(); });   // the instance is gone
-        H.forget_token(42);                                            // adapter dtor
+        H.forget_token(42);                                    // adapter dtor
         CHECK(H.token_report(42, 0, "", "") == -1);
         CHECK(H.token_set_custom(42, "") == -1);
         { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.reason == "link_slow"); }   // no effect
+        H.plugin_report("cam", Service::Ok, "", "");
+        H.plugin_set_custom("cam", "");
 
         SECTION("P2a: fault_streak off/on + raise never masks a stronger core value");
         {
@@ -531,7 +533,146 @@ int main() {
         H.set_core_service("ghost", Service::Ok, "");
         CHECK(H.row_names().empty());
         H.set_row_notifier(nullptr);
-        H.set_token_resolver(nullptr);
+    }
+
+    // ---------------------------------------------------------------------
+    // P2a review fixes (#9 #11 #12 #13 #14 #20 #24)
+    {
+        using xi::Service;
+        H.reset_for_test();
+        H.set_state(SysState::ProjectLoaded);
+
+        SECTION("review #9: generation-tagged tokens across remove/recreate");
+        H.bind_token(100, "cam");
+        CHECK(H.token_report(100, 1, "slow", "") == 0);
+        H.remove_row("cam");                                   // removed while adapter 100 alive
+        CHECK(H.token_report(100, 3, "late", "") == -1);       // cannot resurrect
+        { xi::HealthRegistry::RowView v; CHECK(!H.row("cam", v)); }
+        H.bind_token(101, "cam");                              // recreated: new owner id
+        CHECK(H.token_report(101, 1, "fresh", "") == 0);
+        CHECK(H.token_report(100, 3, "late", "") == -1);       // old generation stays stale
+        { xi::HealthRegistry::RowView v; CHECK(H.row("cam", v)); CHECK(v.reason == "fresh"); }
+        H.remove_row("cam");
+
+        SECTION("review #9: concurrent report vs remove never resurrects a row");
+        {
+            std::atomic<bool> stop{false};
+            std::atomic<long> applied{0};
+            for (int round = 0; round < 200; ++round) {
+                const uint64_t tok = 1000 + round;
+                H.bind_token(tok, "racer");
+                stop = false;
+                std::vector<std::thread> ts;
+                for (int t = 0; t < 4; ++t)
+                    ts.emplace_back([&, tok, t] {
+                        int k = 0;
+                        while (!stop.load()) {
+                            if (H.token_report(tok, (k++ + t) % 4, "r", "d") == 0) applied++;
+                        }
+                    });
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                H.remove_row("racer");
+                // After removal no report may land: the row must stay gone.
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                stop = true;
+                for (auto& th : ts) th.join();
+                xi::HealthRegistry::RowView v;
+                CHECK(!H.row("racer", v));
+                CHECK(H.bound_name(tok).empty());
+            }
+            CHECK(applied.load() > 0);
+        }
+
+        SECTION("review #14: a report before the row exists (initial set_def) is kept");
+        H.bind_token(200, "boot");                             // adopt -> bind, before set_def
+        CHECK(H.token_report(200, 3, "no_link", "startup") == 0);
+        H.set_lifecycle("boot", xi::Lifecycle::Starting);      // inserted
+        H.clear_stale_plugin_fields("boot");                   // resync: live token -> kept
+        H.set_lifecycle("boot", xi::Lifecycle::Ready);
+        { xi::HealthRegistry::RowView v; CHECK(H.row("boot", v));
+          CHECK(v.service == Service::Unavailable); CHECK(!v.origin_core); CHECK(v.reason == "no_link"); }
+        H.forget_token(200);                                   // that adapter died (reload)
+        H.clear_stale_plugin_fields("boot");                   // dead adapter's report goes
+        { xi::HealthRegistry::RowView v; H.row("boot", v); CHECK(v.service == Service::Ok); }
+        H.remove_row("boot");
+
+        SECTION("review #11: start recomputes from existing rows");
+        H.reset_for_test();
+        H.set_state(SysState::ProjectLoaded);
+        H.plugin_report("cam", Service::Unavailable, "link_down", "");
+        CHECK(H.state() == SysState::ProjectLoaded);
+        CHECK(H.set_state(SysState::Running));
+        CHECK(H.state() == SysState::Degraded);
+        H.plugin_report("cam", Service::Ok, "", "");
+        CHECK(H.state() == SysState::Running);
+
+        SECTION("review #12: failed recovery never downgrades an active quarantine");
+        H.mark_instance_fault("q", CompHealth::Failed, xi::kReasonQuarantined);
+        CHECK(H.state() == SysState::Degraded);
+        H.set_core_service("q", Service::Fault, xi::kReasonPrepareFailed);       // failed re-commit
+        H.mark_instance_fault("q", CompHealth::Degraded, xi::kReasonPluginFault); // crash on retry
+        { xi::HealthRegistry::RowView v; H.row("q", v);
+          CHECK(v.reason == "quarantined"); CHECK(v.service == Service::Unavailable); }
+        CHECK(H.state() == SysState::Degraded);
+        CHECK(H.clear_instance_degraded("q"));                 // successful recovery lifts it
+        CHECK(H.state() == SysState::Running);
+        H.remove_row("q");
+
+        SECTION("review #13: a fresh adapter's resync clears quarantine + fault_streak");
+        H.mark_instance_fault("r", CompHealth::Failed, xi::kReasonQuarantined);
+        H.clear_instance_degraded("r");                        // what resync does for a live fresh adapter
+        { xi::HealthRegistry::RowView v; H.row("r", v); CHECK(v.service == Service::Ok); }
+        {
+            xi::FaultStreak fs; fs.n = 1;
+            fs.note(true); H.streak_edge("r", fs);
+            { xi::HealthRegistry::RowView v; H.row("r", v); CHECK(v.reason == "fault_streak"); }
+            H.clear_instance_degraded("r");                    // reload: new counter starts at 0
+            xi::FaultStreak fresh; fresh.n = 1;
+            CHECK(fresh.note(false) == 0);                     // no clearing edge would come
+            xi::HealthRegistry::RowView v; H.row("r", v); CHECK(v.service == Service::Ok);
+        }
+        H.remove_row("r");
+        CHECK(H.state() == SysState::Running);
+
+        SECTION("review #20: racing streak edges converge to the counter's truth");
+        for (int round = 0; round < 50; ++round) {
+            xi::FaultStreak fs; fs.n = 2;
+            std::vector<std::thread> ts;
+            for (int t = 0; t < 6; ++t)
+                ts.emplace_back([&, t] {
+                    for (int k = 0; k < 2000; ++k) {
+                        const bool fault = ((k * 7 + t * 3 + round) % 5) != 0;
+                        if (fs.note(fault) != 0) H.streak_edge("s", fs);
+                    }
+                });
+            for (auto& th : ts) th.join();
+            // Quiescent: whatever the interleaving, the row matches the counter.
+            xi::HealthRegistry::RowView v;
+            const bool has = H.row("s", v);
+            const bool latched_row = has && v.reason == "fault_streak";
+            CHECK(latched_row == fs.latched());
+            H.clear_instance_degraded("s");
+        }
+        H.remove_row("s");
+
+        SECTION("review #24: UTF-8-safe clipping");
+        {
+            std::string zh;
+            for (int k = 0; k < 200; ++k) zh += "\xE7\x9B\xB8";   // 3-byte char, 600 bytes
+            std::string c = xi::HealthRegistry::clip_utf8(zh, 512);
+            CHECK(c.size() == 510);                            // 170 whole chars
+            CHECK(xi::HealthRegistry::clip_utf8("abc", 512) == "abc");
+            CHECK(xi::HealthRegistry::clip_utf8(std::string("a\xC3\xA9"), 2) == "a");
+            H.plugin_report("u", Service::Degraded, zh, zh);
+            xi::HealthRegistry::RowView v; H.row("u", v);
+            CHECK(v.reason.size() <= 64 && v.reason.size() % 3 == 0);
+            CHECK(v.detail.size() == 510);
+            std::string js = "{\"d\":"; xi::health_json_str(js, v.detail); js += "}";
+            yyjson_doc* d = yyjson_read(js.data(), js.size(), 0);
+            CHECK(d != nullptr);                               // valid JSON / UTF-8
+            if (d) yyjson_doc_free(d);
+            H.remove_row("u");
+        }
     }
 
     if (fails) {

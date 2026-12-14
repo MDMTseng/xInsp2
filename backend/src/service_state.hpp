@@ -381,6 +381,9 @@ void health_instances_stopping_(const std::string& plugin = "");
 void health_instances_resync_(const std::string& plugin = "");
 // Project open: rows for instances skipped at load (fault/load_failed).
 void health_open_warnings_();
+// Project replaced (open/create/discard): ok = swapped (drop old rows, resync
+// fresh adapters, mark load failures); !ok = survivors keep their rows.
+void health_project_replaced_(bool ok);
 
 // ---- per-run result --------------------------------------------------------
 void result_cb(int code, const char* msg);

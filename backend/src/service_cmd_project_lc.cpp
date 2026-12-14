@@ -192,10 +192,8 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv);  // resumes at block end
         health_instances_stopping_();
         const bool reopened = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
-        xi::health().remove_all_rows();   // P2a: the old instances are gone
+        health_project_replaced_(reopened);   // P2a rows (keeps survivors on failure)
         if (reopened) {
-            health_instances_resync_();
-            health_open_warnings_();
             config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
@@ -420,7 +418,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         reset_project_boundary_state_();
         health_instances_stopping_();
         const bool created = g_eng.plugin_mgr().create_project(create_guard.token(), *folder, *pname);
-        xi::health().remove_all_rows();   // P2a: the replaced project's instances are gone
+        health_project_replaced_(created);   // P2a: drop the replaced project's rows (only if replaced)
         create_guard.skip_resume();   // fresh empty project — nothing to stream; the launch pause is still released by the guard's destructor
         if (created) {
             g_eng.project_folder = *folder;   // history identity of the new project
@@ -466,7 +464,10 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         config_wc_discard_();
         health_instances_stopping_();   // P2a: the old project's instances pass through stopping
         const bool opened = g_eng.plugin_mgr().open_project(open_guard.token(), *folder, working_copy);
-        xi::health().remove_all_rows();
+        // P2a rows: on success drop the replaced project's rows, resync the fresh
+        // adapters (keeping their startup reports) and mark real load failures;
+        // on failure the surviving project keeps its rows (review #22).
+        health_project_replaced_(opened);
         open_guard.skip_resume();   // skip the continuous-resume at scope end (new project autostarts); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         if (opened) {
             // F5: advisory single-writer stamp. If another LIVE backend already
@@ -527,8 +528,6 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // health lazily (derived from InstState at get_health time).
             // P2a: the new instances pass starting -> ready (their defs were applied
             // by the load); skipped ones get a fault/load_failed row.
-            health_instances_resync_();
-            health_open_warnings_();
             xi::health().set_state(xi::SysState::ProjectLoaded);
             resolve_toolchain_(*folder);
             // Put the project folder on the DLL search path so a script's

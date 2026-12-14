@@ -226,3 +226,82 @@ test('fault_streak off by default: fault replies never touch health', { timeout:
         try { rmSync(projDir, { recursive: true, force: true }); } catch {}
     }
 });
+
+// P2a review #14 + #22: a report made inside the initial set_def (before the
+// instance is in the registry) survives the open's resync; a FAILED open keeps
+// the surviving project's rows (outage + custom) instead of clearing them.
+test('startup report from set_def survives open; failed open keeps rows', { timeout: 180000 }, async () => {
+    const projDir = resolve(tmpdir(), `xi_instance_state_boot_${Date.now()}`);
+    try {
+        await withBackend(async (c) => {
+            await c.nextText();
+            const s = session(c);
+            assert.equal((await s.cmd('create_project', { folder: projDir, name: 'boot' })).ok, true);
+            assert.equal((await s.cmd('create_instance', { name: 'hs', plugin: 'health_probe' })).ok, true);
+            assert.equal((await s.cmd('close_project')).ok, true);
+            const ij = resolve(projDir, 'instances', 'hs', 'instance.json');
+            const doc = JSON.parse(readFileSync(ij, 'utf8'));
+            doc.config = { startup_service: 3, startup_reason: 'no_link' };
+            writeFileSync(ij, JSON.stringify(doc, null, 2));
+            assert.equal((await s.cmd('open_project', { folder: projDir })).ok, true);
+            let r = await s.row('hs');
+            assert.ok(r, 'row present');
+            assert.equal(r.service, 'unavailable', 'startup report kept');
+            assert.equal(r.origin, 'plugin');
+            assert.equal(r.reason_code, 'no_link');
+            assert.equal(r.lifecycle, 'ready');
+            assert.equal(parse((await s.ex('hs', { command: 'set_custom', token: 'homing' })).data).rc, 0);
+
+            const bad = await s.cmd('open_project', { folder: resolve(projDir, 'does_not_exist') });
+            assert.equal(bad.ok, false, 'open of a missing folder fails');
+            r = await s.row('hs');
+            assert.ok(r, 'surviving instance keeps its row');
+            assert.equal(r.service, 'unavailable');
+            assert.equal(r.reason_code, 'no_link');
+            assert.equal(r.custom, 'homing');
+            assert.equal(r.lifecycle, 'ready', 'back from stopping');
+            // and the token still works (the adapter survived)
+            assert.equal(parse((await s.ex('hs', { command: 'report', service: 0 })).data).rc, 0);
+            assert.equal((await s.row('hs')).service, 'ok');
+        });
+    } finally {
+        try { rmSync(projDir, { recursive: true, force: true }); } catch {}
+    }
+});
+
+// P2a review #2/#9: plugin-owned threads reporting non-stop while their
+// instances are removed, the project is closed (DLL unloaded) and reopened.
+// Reports resolve token -> row under one lock and never hold an adapter, so
+// the backend survives and no removed row is resurrected.
+test('concurrent self-report vs remove / unload', { timeout: 180000 }, async () => {
+    const projDir = resolve(tmpdir(), `xi_instance_state_race_${Date.now()}`);
+    try {
+        await withBackend(async (c) => {
+            await c.nextText();
+            const s = session(c);
+            assert.equal((await s.cmd('create_project', { folder: projDir, name: 'race' })).ok, true);
+            for (let round = 0; round < 5; ++round) {
+                for (const n of ['ra', 'rb', 'rc'])
+                    assert.equal((await s.cmd('create_instance', { name: n, plugin: 'health_probe' })).ok, true);
+                for (const n of ['ra', 'rb', 'rc'])
+                    assert.equal((await s.ex(n, { command: 'spam', on: true })).ok, true);
+                await new Promise((r) => setTimeout(r, 50));
+                assert.equal((await s.cmd('remove_instance', { name: 'ra' })).ok, true);
+                assert.equal(await s.row('ra'), undefined, 'removed row stays gone');
+                assert.equal((await s.cmd('save_project', { path: projDir })).ok !== undefined, true);
+                assert.equal((await s.cmd('close_project')).ok, true);   // unloads the DLL
+                assert.equal((await s.cmd('open_project', { folder: projDir })).ok, true);
+                assert.ok(await s.row('rb'), 'reopened row');
+                // (remove leaves an empty instances/ra dir, which the reopen
+                // reports as a load failure — a core row, never a plugin report)
+                const ra = await s.row('ra');
+                assert.ok(!ra || ra.origin === 'core', 'no report resurrected ra');
+                for (const n of ['rb', 'rc'])
+                    assert.equal((await s.cmd('remove_instance', { name: n })).ok, true);
+            }
+            assert.equal((await s.cmd('get_health')).ok, true, 'backend alive');
+        });
+    } finally {
+        try { rmSync(projDir, { recursive: true, force: true }); } catch {}
+    }
+});

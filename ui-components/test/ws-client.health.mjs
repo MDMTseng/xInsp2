@@ -24,8 +24,24 @@ import { XiClient } from "../src/ws-client.mjs";
 import { backendExe, skipLiveBackendTest } from "./backend-exe.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const port = 38000 + Math.floor(Math.random() * 20000);
 const KNOWN_STATES = ["boot", "project_loaded", "running", "degraded", "draining", "fault"];
+
+// Read the backend's "listening on ws://host:PORT" line (stderr is forwarded).
+function boundPort(child, ms = 20000) {
+  return new Promise((res, rej) => {
+    let buf = "", done = false;
+    const t = setTimeout(() => rej(new Error("backend did not report a listening port")), ms);
+    child.stderr.on("data", (d) => {
+      process.stderr.write(d);
+      if (done) return;
+      buf += d.toString();
+      const m = /listening on ws:\/\/[^:\s]+:(\d+)/.exec(buf);
+      if (m) { done = true; clearTimeout(t); res(Number(m[1])); }
+      else if (/failed to bind/.test(buf)) { done = true; clearTimeout(t); rej(new Error(buf.trim())); }
+    });
+    child.once("exit", (code) => { if (!done) { done = true; clearTimeout(t); rej(new Error(`backend exited (${code})`)); } });
+  });
+}
 
 // Resolve to the parsed data on ok, or {unsupported:true} when the backend
 // rejects the command as unknown — mirroring the consumers' feature detection.
@@ -38,9 +54,14 @@ async function getHealth(c) {
 }
 
 test("get_health honours the health contract (or degrades cleanly)", { skip: skipLiveBackendTest, timeout: 30000 }, async () => {
-  const child = spawn(backendExe, [`--port=${port}`], { stdio: ["ignore", "ignore", "inherit"] });
+  // --port=0: the OS picks a free port and the backend logs the real one. A
+  // random 38000-58000 guess used to flake ("failed to bind") whenever it hit a
+  // Windows excluded port range (Hyper-V/WinNAT reservations, e.g. 50000-50059,
+  // 51658-52521) or the ephemeral range 49152+ in use by another socket.
+  const child = spawn(backendExe, ["--port=0"], { stdio: ["ignore", "ignore", "pipe"] });
   let c;
   try {
+    const port = await boundPort(child);
     // `retry` rides out the backend boot window (refused-before-open) so this
     // test no longer hand-rolls a sleep/connect loop.
     c = await new XiClient(`ws://127.0.0.1:${port}/`)

@@ -386,7 +386,13 @@ public:
     // (used by open_project / create_instance to tag handles the
     // plugin's ctor allocates BEFORE the adapter exists). The
     // sweep-on-destroy still sees the right bucket either way.
-    void adopt_owner_id(ImagePoolOwnerId id) { owner_id_ = id; }
+    // Adopting also binds the id as this instance's xi.health@1 token (cold
+    // path, once per adapter; the dtor forgets it).
+    void adopt_owner_id(ImagePoolOwnerId id) {
+        if (owner_id_ != id) ImagePool::forget_health_token(owner_id_);
+        owner_id_ = id;
+        ImagePool::bind_health_token(id, name_.c_str());
+    }
 
     const std::string& name() const override { return name_; }
     const std::string& plugin_name() const override { return plugin_name_; }
@@ -566,6 +572,7 @@ public:
     void set_fault_streak(int n) { fault_streak_.n = n > 0 ? n : 0; }
     int  fault_streak_n() const { return fault_streak_.n; }
     int  note_reply_fault(bool fault) { return fault_streak_.note(fault); }
+    const FaultStreak& fault_streak() const { return fault_streak_; }
 
     // The refuse fail-fast gate: a single relaxed atomic load, cheap enough to
     // sit on the (non-fault) hot path. True ⇒ the instance is quarantined and
