@@ -15,6 +15,7 @@ restate it.
 |---|---|
 | P0a — machine directory, principals, roles and command audit | [WS protocol](../reference/ws-protocol.md#machine-directory-and-authjson) |
 | P0b — config choke point, `def_gen`, content-addressed history, script archive, `rollback` | [WS protocol](../reference/ws-protocol.md#config-history-and-rollback) |
+| P1 — host event journal `xi.event/1` (ring, segments + retention, `subscribe_events` catch-up, backpressure; audit moved onto it) | [WS protocol](../reference/ws-protocol.md#subscribe_events--unsubscribe_events), [files](../reference/ws-protocol.md#event-journal-files-and-eventsjson) |
 | C ABI **v12** (`XI_ABI_VERSION 12`, `backend/include/xi/xi_abi.h`), plugin loading, instances | [`../reference/c-abi.md`](../reference/c-abi.md), [`../reference/instances.md`](../reference/instances.md) |
 | **Pack plane** — the one plugin data plane (`xi.pack@1` door via `get_interface`; sources `emit_pack`); images/tensors as tag-8 self-describing blobs (spec 30, `xi.pack@4`); `$fault` propagation; producer-stamped `$seq` | [`../internals/pack-plane.md`](../internals/pack-plane.md), [`../reference/data-types.md`](../reference/data-types.md), [`../internals/data-layer.md`](../internals/data-layer.md), [`../new_gen/30-self-describing-blob-plane.md`](../new_gen/30-self-describing-blob-plane.md) |
 | Typed I/O + contract codegen over sealed packs | [`../internals/typed-io.md`](../internals/typed-io.md) |
@@ -123,7 +124,7 @@ test surface: [`../testing.md`](../testing.md).
 The gap list from the 2026-12-14 platform-roles review (13-vendor survey,
 one production-line analysis, three independent reviews). Roles and
 principles: [`../architecture-roles.md`](../architecture-roles.md). Status
-codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 2 is shipped (P0a + P0b). Items 1–5 have one combined design:
+codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 2 is shipped (P0a + P0b); item 4 is shipped except pack refs (P1; §4.2c is P3). Items 1–5 have one combined design:
 [`production-ready-core.md`](./production-ready-core.md).
 
 | # | Item | Layer | Status | CT decision / note |
@@ -131,7 +132,7 @@ codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 2 is shipp
 | 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), **workflows**, result tags (per-workflow seq, `prov`), shared instances | core, contract | D | Workflow = named script function with declared typed I/O (`XI_WORKFLOW`; none = `main`). Triggered by subscribing to sources (zero-copy fan-out, per-workflow lane) or called (`call`/`call_async`, per-call cancel). Core owns workflow state, seq, health propagation (runtime use-trace), switch scope; no aggregation, no pairing. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
 | 2 | Auth + core-written audit + config history / rollback | core | T | P0a and P0b shipped. |
 | 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
-| 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | Sequencer + journal in core, consumers are plugins. Retention / backpressure / pack release are answered in the design (§4.2). |
+| 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | P1 shipped: journal, segments + retention, `subscribe_events`, backpressure. Pack refs (§4.2c) and `xi.events@1` are P3. |
 | 5 | `xi.control@1` — plugins issue control commands in-process | core | D | Same command table + seat/role allow-list + audit. Permissions: open all now, tighten later. |
 | 6 | Project asset read/write entry + `xi.model/1`, `xi.template/1`; assets switch with prepare/commit | core, contract | T | `get_dashboard` in core is the symptom of the missing entry. |
 | 7 | Runtime-only deploy: precompiled script, encrypted assets, licence-check hook | core hook, tools | T | Two modes: `export` (no compiler) and `production mode` on the dev box (behaves like export, keeps dev ability). `xinsp-runner.exe` is a candidate base. |

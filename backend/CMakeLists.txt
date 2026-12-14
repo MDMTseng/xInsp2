@@ -1001,6 +1001,11 @@ target_link_libraries(test_config_history PRIVATE xi_core)
 add_test(NAME config_history COMMAND test_config_history)
 set_tests_properties(config_history PROPERTIES TIMEOUT 20)
 
+add_executable(test_event_journal tests/test_event_journal.cpp)
+target_link_libraries(test_event_journal PRIVATE xi_core)
+add_test(NAME event_journal COMMAND test_event_journal)
+set_tests_properties(event_journal PROPERTIES TIMEOUT 60)
+
 # QA team-loop units (FE/BE split hardening). See docs/design/fe-test-rounds/.
 # qa_fault/qa_race pin the respawn cap + sliding-window math; qa_edge pins the
 # crash-report parser (xi_crash_report.hpp) against crafted fixtures.
@@ -1083,6 +1088,7 @@ add_executable(xinsp_backend
     src/service_cmd_plugin.cpp
     src/service_cmd_project.cpp
     src/service_cmd_observability.cpp
+    src/service_events.cpp
     src/service_health.cpp
     src/service_seat.cpp
     src/stb_impl.cpp
@@ -1381,6 +1387,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_config_history.py
                 $<TARGET_FILE:xinsp_backend>)
     set_tests_properties(ws_config_history PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_test(NAME ws_event_journal
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_event_journal.py
+                $<TARGET_FILE:xinsp_backend>)
+    set_tests_properties(ws_event_journal PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME doc_coverage
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_doc_coverage.py)

@@ -283,3 +283,19 @@ void cmd_toolchain_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
 void cmd_set_toolchain_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+
+// ---- host event journal (production-ready-core.md §4; service_events.cpp) ----
+namespace xi::journal { class Journal; }
+void journal_open_(const std::filesystem::path& machine_dir, const std::string& boot_id);
+xi::journal::Journal* journal_();   // null before journal_open_
+// A `lifecycle` event {"event":<event>, ...fields_json members}. Control plane only.
+void journal_lifecycle_(const char* event, const std::string& fields_json = "{}");
+void journal_close_();
+// cmd:run records the run_id it launched so the `control` record carries it.
+void note_command_run_id_(int64_t run_id);               // stops subscribers, records `shutdown`, joins the writer
+void events_on_conn_closed_(xi::ws::ConnId conn);
+void events_unsubscribe_all_();
+std::string journal_stats_json_();   // dispatch_stats "journal" block
+void cmd_subscribe_events_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_unsubscribe_events_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

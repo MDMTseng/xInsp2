@@ -728,7 +728,7 @@ port can adopt them in the same pass.
 
 **P0a done.** [Machine directory and identity](../reference/ws-protocol.md#machine-directory-and-authjson)
 and [command audit](../reference/ws-protocol.md#audit_tail) shipped. P0b owns
-config history and rollback. P1 moves the temporary JSONL writer onto the journal.
+config history and rollback. P1 moved the temporary JSONL writer onto the journal.
 
 **P0b done for instance, param and script history.** [Config choke point, `def_gen`, history and `rollback`](../reference/ws-protocol.md#config-history-and-rollback)
 for instances, `$param:` and `$script`, scoped per project. `def_gen` is one global
@@ -751,6 +751,27 @@ exclusive history lock; effective `set_param` values; `load_project` per
 transition; explicit snapshot-failure outcome; tail reads for `history`.
 Not covered by a regression test: a pending on_fault reinit racing a rollback.
 
+**P1 done** (except pack refs, §4.2c, which is P3). [`xi.event/1` journal and `subscribe_events`](../reference/ws-protocol.md#subscribe_events--unsubscribe_events),
+[segment files, retention and `events.json`](../reference/ws-protocol.md#event-journal-files-and-eventsjson).
+Code: `backend/include/xi/xi_event_journal.hpp` (ring, writer, segments, retention,
+replay cursor) and `backend/src/service_events.cpp` (wiring, delivery threads).
+The P0a JSONL writer is gone: `control` and `config` records are journal events in
+the audit segment family, and `audit_tail` reads that family. Produced kinds:
+`run_result`, `control`, `config`, `lifecycle` (`boot_boundary`, `project_open`,
+`project_close`, `script_swap`, `start`, `stop`, `shutdown`, `journal_gap`,
+`audit_truncated`); `instance_state` / `workflow_state` / `workflow` are reserved
+for P2. Journal-fed WS events: only `run_result` (built once, appended, then
+broadcast with its `seq`); the other existing broadcasts (`run_started`,
+`run_finished`, `health_changed`, `status`, `control_changed`, logs) are unchanged
+and not journaled. Live delivery polls the ring (≤ 5 ms latency) so the producer
+never notifies anyone. Per-frame cost: one allocation + one `fetch_add` + one
+ring-slot write (~80 ns per append measured by `test_event_journal`).
+Also folded in: `close_project` clears the open project's history identity, and
+`config_swap_probe` lists `get_status` in `readonly_commands`.
+Not in P1: retention of the config history store (`history/`, P0b) stays
+unbounded; observers never receive `control`/`config` events (scoping by
+principal remains open, as for #13).
+
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
 quoting, wide exe path, refused `run` reported, audit writer loss reporting /
@@ -761,10 +782,10 @@ seat changes audited):
 - #9 lexical normalization of the machine dir across symlinks: accepted; operators give a real path.
 - #11 audit `args` keep duplicate keys while dispatch is first-key-wins: canonicalize later.
 - #13 `recent_errors` ring readable by observers: per-principal scoping later.
-- #14 audit retention / disk bound: P1 retention.
+- #14 audit retention / disk bound: **closed in P1** (audit segment family, 256 MiB / 365 days, `audit_truncated`).
 - #18 custom `exchange_instance` permission is all-or-nothing: tighten later (permissions open now).
 - #19 plugin `readonly_commands` is both authorization and audit policy: tighten later.
-- #20 audit conflates acceptance and outcome, no `run_id`: P1 run_id correlation.
+- #20 audit conflates acceptance and outcome, no `run_id`: **closed in P1** (`control` record of a launched `run` carries `run_id`; the outcome is the `run_result` journal event with the same `run_id`).
 - #21 raw args persisted without redaction: redaction later.
 - #25 dispatch integration coverage: partially done (refused run, seat changes); the rest later.
 

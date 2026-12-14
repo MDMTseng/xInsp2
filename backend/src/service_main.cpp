@@ -78,6 +78,7 @@ namespace xp = xi::proto;
 #include "service_cmds.hpp"
 #include "service_identity.hpp"
 #include "service_audit.hpp"
+#include <xi/xi_event_journal.hpp>
 #include "service_config.hpp"
 #include <xi/xi_health.hpp>
 
@@ -192,9 +193,11 @@ double now_seconds() { return xi::wall_us() / 1e6; }   // wall: pong ts
 // Commands and replies are synchronous on the poll thread, including conn 0.
 static std::filesystem::path machine_dir;
 static xi::identity::Policy policy;
-static std::optional<xi::audit::Writer> audit_writer;
 static thread_local std::string command_error;
 static thread_local bool command_failed = false;   // set by send_rsp_err; the audit's `ok`
+static thread_local int64_t command_run_id = -1;    // run_id a command launched (correlates run_result)
+
+void note_command_run_id_(int64_t run_id) { command_run_id = run_id; }
 
 void send_rsp_ok(xi::ws::Server& srv, int64_t id, std::string data_json) {
     xp::Rsp r;
@@ -374,7 +377,7 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     } else {
         rec.def_gen = config_history_open.load() ? config_history.gen(rec.project, target) : 0;   // unchanged
     }
-    if (audit_writer) audit_writer->append_line(rec.ts, rec.line());
+    if (auto* j = journal_()) j->append(xi::journal::kConfig, rec.line());
     return rec.ok ? rec.def_gen : 0;
 }
 
@@ -476,18 +479,14 @@ static void cmd_history_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* c
     send_rsp_ok(srv, id, head + out.substr(1));
 }
 
-static void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
-    double n = xp::get_number_field(cmd->args_json, "n").value_or(50);
-    if (!(n >= 0)) return send_rsp_err(srv, id, "expected nonnegative n");
-    send_rsp_ok(srv, id, audit_writer->tail(size_t(std::min(n, double(xi::audit::Writer::history)))));
-}
-
 using HandlerFn = void(*)(xi::ws::Server&, int64_t, const xp::ParsedCmd*);
 static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"ping", cmd_ping_},
     {"version", cmd_version_},
     {"machine_info", cmd_machine_info_},
     {"audit_tail", cmd_audit_tail_},
+    {"subscribe_events", cmd_subscribe_events_},
+    {"unsubscribe_events", cmd_unsubscribe_events_},
     {"history", cmd_history_},
     {"rollback", cmd_rollback_},
     {"crash_reports", cmd_crash_reports_},
@@ -561,6 +560,7 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
     bool seat_changed = false;   // claim_control is observer-eligible but a handover is audited
     command_error.clear();
     command_failed = false;
+    command_run_id = -1;
     xp::dispatch_command_guarded(
         text,
         /*send_err=*/[&](int64_t id, std::string msg) { send_rsp_err(srv, id, std::move(msg)); },
@@ -599,9 +599,10 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
         record.error = std::move(command_error);
         record.boot_id = g_eng.boot_id;
         record.principal = user.principal;
+        record.run_id = command_failed ? -1 : command_run_id;
         record.duration_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
-        audit_writer->append(record);
+        if (auto* j = journal_()) j->append(xi::journal::kControl, record.line());
     }
 }
 
@@ -1012,6 +1013,7 @@ int main(int argc, char** argv) {
         }
         // (E-P1-1: the per-instance-death dedup set was removed with
         // process isolation in 2026-05; no set to clear here.)
+        events_on_conn_closed_(conn);            // stop this connection's event delivery thread
         seat_on_close_(srv, conn, was_control);   // plugins' per-connection state + seat-free notice
     };
     srv.on_text = [&](xi::ws::ConnId, std::string_view s) {
@@ -1036,7 +1038,7 @@ int main(int argc, char** argv) {
                      std::string(u8.begin(), u8.end()).c_str(), machine.source.c_str(),
                      policy.source().c_str());
     }
-    audit_writer.emplace(xi::audit::daily_file(machine_dir / "audit"));
+    journal_open_(machine_dir, g_eng.boot_id);
     try {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;
@@ -1447,8 +1449,8 @@ int main(int argc, char** argv) {
     // the shutdown handler. Runs BEFORE srv.stop() so the pool's workers are
     // joined (no emit) before the server goes away.
     controlled_shutdown_teardown_();
+    journal_close_();   // subscribers use srv: stopped before it; `shutdown` is the last event
     srv.stop();
-    audit_writer.reset();
     std::fprintf(stderr, "[xinsp2] shutdown complete\n");
     return 0;
 }
