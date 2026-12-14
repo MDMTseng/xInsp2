@@ -1,0 +1,109 @@
+// test_machine_override.cpp — P4a machine base override (xi_machine_override.hpp):
+// RFC 7386 merge-patch semantics (null deletes, nested objects merge, arrays and
+// scalars replace, non-object patch replaces), the machine-layer diff, the
+// project-layer unmerge (what instance.json gets), collision detection, key
+// removal, and the on-disk store (atomic write + read-back, rename, orphans).
+#include <xi/xi_machine_override.hpp>
+#include "../src/service_config.hpp"   // canonical() for order-independent compares
+#include <cstdio>
+#include <random>
+
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", \
+    __LINE__, #expr); return 1; } } while (0)
+
+namespace ov = xi::override_;
+static std::string C(const std::string& j) { auto c = xi::config::canonical(j); return c ? *c : "<bad:" + j + ">"; }
+static std::string C(const std::optional<std::string>& j) { return j ? C(*j) : "<nullopt>"; }
+static std::string C(const char* j) { return C(std::string(j)); }
+
+int main() {
+    // ---- RFC 7386 (incl. the RFC's appendix A examples) ----
+    CHECK(C(ov::merge_patch(R"({"a":"b"})", R"({"a":"c"})")) == C(R"({"a":"c"})"));
+    CHECK(C(ov::merge_patch(R"({"a":"b"})", R"({"b":"c"})")) == C(R"({"a":"b","b":"c"})"));
+    CHECK(C(ov::merge_patch(R"({"a":"b"})", R"({"a":null})")) == C(R"({})"));            // null deletes
+    CHECK(C(ov::merge_patch(R"({"a":"b","b":"c"})", R"({"a":null})")) == C(R"({"b":"c"})"));
+    CHECK(C(ov::merge_patch(R"({"a":["b"]})", R"({"a":"c"})")) == C(R"({"a":"c"})"));
+    CHECK(C(ov::merge_patch(R"({"a":"c"})", R"({"a":["b"]})")) == C(R"({"a":["b"]})"));
+    CHECK(C(ov::merge_patch(R"({"a":{"b":"c"}})", R"({"a":{"b":"d","c":null}})")) == C(R"({"a":{"b":"d"}})"));
+    CHECK(C(ov::merge_patch(R"({"a":[{"b":"c"}]})", R"({"a":[1]})")) == C(R"({"a":[1]})"));  // arrays replaced
+    CHECK(C(ov::merge_patch(R"(["a","b"])", R"(["c","d"])")) == C(R"(["c","d"])"));
+    CHECK(C(ov::merge_patch(R"({"a":"b"})", R"(["c"])")) == C(R"(["c"])"));
+    CHECK(C(ov::merge_patch(R"({"e":null})", R"({"a":1})")) == C(R"({"e":null,"a":1})"));
+    CHECK(C(ov::merge_patch(R"([1,2])", R"({"a":"b","c":null})")) == C(R"({"a":"b"})"));
+    CHECK(C(ov::merge_patch(R"({})", R"({"a":{"bb":{"ccc":null}}})")) == C(R"({"a":{"bb":{}}})"));
+    // nested objects merge, siblings kept
+    CHECK(C(ov::merge_patch(R"({"cam":{"exp":10,"gain":2},"thr":5})", R"({"cam":{"exp":20}})")) ==
+          C(R"({"cam":{"exp":20,"gain":2},"thr":5})"));
+    CHECK(!ov::merge_patch("{bad", "{}"));
+
+    // ---- machine-layer diff: only keys present in the request; equal -> dropped ----
+    const std::string P = R"({"thr":5,"cam":{"exp":10,"gain":2},"roi":[0,0,10,10],"name":"x"})";
+    auto d = ov::diff_patch(P, R"({"thr":7,"cam":{"exp":10,"gain":3},"name":"x"})", "{}");
+    CHECK(C(d) == C(R"({"thr":7,"cam":{"gain":3}})"));
+    CHECK(C(ov::merge_patch(P, *d)) == C(R"({"thr":7,"cam":{"exp":10,"gain":3},"roi":[0,0,10,10],"name":"x"})"));
+    // update keeps other overridden keys; setting back to the project value drops it
+    auto d2 = ov::diff_patch(P, R"({"thr":5,"roi":[1,1,9,9]})", *d);
+    CHECK(C(d2) == C(R"({"cam":{"gain":3},"roi":[1,1,9,9]})"));
+    // explicit null deletes the key from the effective def
+    auto d3 = ov::diff_patch(P, R"({"name":null})", "{}");
+    CHECK(C(d3) == C(R"({"name":null})"));
+    CHECK(C(ov::merge_patch(P, *d3)).find("name") == std::string::npos);
+    CHECK(!ov::diff_patch(P, "[1]", "{}"));   // request must be an object
+
+    // ---- unmerge: instance.json gets the project layer, never machine values ----
+    // The plugin reports the effective def with an extra (non-overridden) change on "roi".
+    const std::string eff = R"({"thr":7,"cam":{"exp":10,"gain":3},"roi":[2,2,8,8],"name":"x","extra":1})";
+    CHECK(C(ov::unmerge(eff, R"({"thr":7,"cam":{"gain":3},"extra":1})", P)) ==
+          C(R"({"thr":5,"cam":{"exp":10,"gain":2},"roi":[2,2,8,8],"name":"x"})"));
+    // a key the machine deleted comes back from the project layer
+    CHECK(C(ov::unmerge(R"({"thr":5})", R"({"name":null})", R"({"thr":5,"name":"x"})")) == C(R"({"thr":5,"name":"x"})"));
+
+    // ---- collisions: a program update changed an overridden key ----
+    auto col = ov::collisions(R"({"thr":5,"cam":{"exp":10,"gain":2},"x":1})",
+                              R"({"thr":6,"cam":{"exp":11,"gain":2},"x":2})",
+                              R"({"thr":7,"cam":{"gain":3}})");
+    CHECK(col.size() == 1 && col[0] == "thr");
+    col = ov::collisions(R"({"cam":{"gain":2}})", R"({"cam":{"gain":4}})", R"({"cam":{"gain":3}})");
+    CHECK(col.size() == 1 && col[0] == "cam.gain");
+    CHECK(ov::collisions(P, P, R"({"thr":1})").empty());
+
+    // ---- remove_keys (top-level + dotted, prunes emptied objects) ----
+    CHECK(C(ov::remove_keys(R"({"thr":7,"cam":{"gain":3}})", {"cam.gain"})) == C(R"({"thr":7})"));
+    CHECK(C(ov::remove_keys(R"({"thr":7,"cam":{"gain":3,"exp":1}})", {"thr", "cam.exp"})) == C(R"({"cam":{"gain":3}})"));
+
+    // ---- the store ----
+    namespace fs = std::filesystem;
+    auto root = fs::current_path() / ("override-test-" + std::to_string(std::random_device{}()));
+    {
+        ov::Store s;
+        CHECK(!s.enabled());
+        std::string err;
+        CHECK(!s.put("a", {"p", "{}", "{}"}, err));   // no dir: refused
+        s.set_dir(root / "overrides");
+        CHECK(s.enabled() && s.names().empty());
+        CHECK(s.put("cam1", {"camplug", R"({"exp":20})", R"({"exp":10})"}, err));
+        auto o = s.get("cam1");
+        CHECK(o && o->plugin == "camplug" && C(o->patch) == C(R"({"exp":20})") && C(o->base) == C(R"({"exp":10})"));
+        CHECK(!s.put("../evil", {"p", "{}", "{}"}, err));   // path traversal refused
+        CHECK(!s.put("x", {"p", "[1]", "{}"}, err));         // patch must be an object
+        // project_layer: no project memory -> base; mismatched plugin -> unchanged
+        CHECK(C(s.project_layer("cam1", "camplug", R"({"exp":20,"g":1})")) == C(R"({"exp":10,"g":1})"));
+        CHECK(C(s.project_layer("cam1", "other", R"({"exp":20})")) == C(R"({"exp":20})"));
+        s.set_project("cam1", R"({"exp":12})");
+        CHECK(C(s.project_layer("cam1", "camplug", R"({"exp":20})")) == C(R"({"exp":12})"));
+        // rename moves the file (and rewrites "instance"), refuses to clobber
+        CHECK(s.rename("cam1", "cam2", err) && !s.get("cam1") && s.get("cam2"));
+        CHECK(s.put("cam3", {"camplug", R"({"a":1})", "{}"}, err));
+        CHECK(!s.rename("cam2", "cam3", err) && s.get("cam2") && s.get("cam3"));
+        CHECK(s.rename("nope", "nope2", err));   // nothing to move
+        CHECK(s.names().size() == 2);
+        CHECK(s.remove("cam2", err) && !s.get("cam2"));
+        // a corrupt file is reported, not applied
+        { std::ofstream f(root / "overrides" / "bad.json"); f << "{not json"; }
+        CHECK(!s.get("bad", &err) && !err.empty());
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    std::printf("test_machine_override: all checks passed\n");
+    return 0;
+}

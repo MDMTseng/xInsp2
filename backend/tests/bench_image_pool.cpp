@@ -116,7 +116,7 @@ static int gate_main() {
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--gate") == 0) return gate_main();
+        if (std::strcmp(argv[i], "--gate") == 0) { xi_perf::pin_to_performance_cores(); return gate_main(); }
 
     std::printf("ImagePool create/release throughput (memset full buffer each iter):\n");
     std::fflush(stdout);

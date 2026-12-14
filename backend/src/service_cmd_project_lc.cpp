@@ -24,6 +24,7 @@
 #include <xi/xi_project.hpp>
 #include <xi/xi_owner_lock.hpp>
 
+#include "service_override.hpp"   // P4a: recipe defs merge the machine override
 #include "service_cmds.hpp"
 #include "service_guard.hpp"          // script_grow_retry (save_project) + seh_exception (load set_def)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
@@ -317,9 +318,19 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     // plugin must degrade to a recipe warning, not terminate the backend.
                     try {
                     if (inst) {
-                        if (!inst->set_def(def_str))
-                            instance_warnings.push_back(std::string(iname) + ": set_def returned false");
-                        else applied = true;
+                        // P4a: a recipe writes the PROJECT layer; the plugin gets it
+                        // merged with any machine override (machine value wins).
+                        OverridePlan plan;
+                        std::string perr;
+                        if (!override_plan_set_def_(iname, inst->plugin_name(), "project", def_str, plan, perr) ||
+                            !override_commit_plan_(iname, plan, perr)) {
+                            instance_warnings.push_back(std::string(iname) + ": " + perr);
+                        } else {
+                            const bool ok = inst->set_def(plan.apply);
+                            override_finish_plan_(iname, plan, ok);
+                            if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def returned false");
+                            else applied = true;
+                        }
                     } else {
                         // Not a backend plugin-manager instance — try the script DLL's
                         // own registry (where script-declared instances live).

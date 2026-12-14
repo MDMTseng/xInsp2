@@ -1,0 +1,220 @@
+//
+// service_cmd_override.cpp — P4a machine base override (production-ready-core.md §3.1).
+//
+// The core merges <machine-dir>/overrides/<instance>.json (an RFC 7386 merge patch)
+// over the project def; the plugin only ever sees the effective def. This TU holds
+// the WS surface that writes the MACHINE layer:
+//   - override_plan_set_def_   (set_instance_def {layer} planning, used by
+//                               cmd_set_instance_def_ in service_cmd_project.cpp)
+//   - cmd_clear_override_      clear_override {instance, keys?}
+//   - override_layers_json_    get_instance_def {layers:true}
+//   - override_apply_on_create_ create_instance adopts a waiting override
+// Every write goes through apply_config_change_ with layer "machine". Control plane
+// only: nothing here runs per frame.
+//
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <yyjson.h>
+
+#include "service_cmds.hpp"
+#include "service_guard.hpp"
+#include "service_override.hpp"
+#include <xi/xi_json.hpp>
+#include <xi/xi_machine_override.hpp>
+#include <xi/xi_plugin_manager.hpp>
+#include <xi/xi_ws_server.hpp>
+
+namespace ov = xi::override_;
+
+// set_def through the one plugin fault boundary. `err` gets the failure text.
+bool override_guarded_set_def_(const std::string& name, const std::string& def, std::string& err) {
+    auto inst = xi::InstanceRegistry::instance().find(name);
+    if (!inst) { err = "instance not found: " + name; return false; }
+    auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+    bool ok = false;
+    auto r = guarded_plugin_call(name.c_str(), adapter, inst->plugin_name(), "set_def()",
+                                 /*gate_quarantined=*/false, [&] { ok = inst->set_def(def); });
+    switch (r.kind) {
+    case PluginCallResult::Kind::Ok:
+        if (ok) { set_inst_state(name, InstState::Active); return true; }
+        err = "set_def returned false";
+        break;
+    case PluginCallResult::Kind::Crashed: {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "set_def '%s' crashed: 0x%08X (%s)", name.c_str(), r.seh_code, r.what.c_str());
+        err = msg;
+        break;
+    }
+    case PluginCallResult::Kind::Threw: err = "set_def error: " + r.what; break;
+    case PluginCallResult::Kind::Quarantined: err = "quarantined"; break;
+    }
+    set_inst_state(name, InstState::Faulted, err);
+    return false;
+}
+
+// Write (or, for an empty patch, delete) the override file.
+static bool write_override_(const std::string& name, const ov::Override& o, std::string& err) {
+    auto& store = machine_overrides_();
+    if (ov::is_empty_object(o.patch)) return store.remove(name, err);
+    return store.put(name, o, err);
+}
+
+static void restore_override_(const std::string& name, const std::optional<ov::Override>& old) {
+    std::string err;
+    bool ok = old ? machine_overrides_().put(name, *old, err) : machine_overrides_().remove(name, err);
+    if (!ok)
+        std::fprintf(stderr, "[xinsp2] ERROR: machine override '%s' could not be restored after a failed "
+                             "set_def: %s\n", name.c_str(), err.c_str());
+}
+
+bool override_plan_set_def_(const std::string& name, const std::string& plugin, const std::string& layer,
+                            const std::string& requested, OverridePlan& plan, std::string& err) {
+    auto& store = machine_overrides_();
+    plan = OverridePlan{};
+    plan.apply = requested;
+    std::string rerr;
+    plan.old = store.get(name, &rerr);
+    const bool applies = plan.old && plan.old->plugin == plugin;
+    if (layer == "machine") {
+        if (!store.enabled()) { err = "machine overrides unavailable"; return false; }
+        if (!rerr.empty()) { err = rerr; return false; }
+        if (plan.old && !applies) {
+            err = "a machine override for '" + name + "' exists for plugin '" + plan.old->plugin +
+                  "' (instance uses '" + plugin + "'); clear_override it first";
+            return false;
+        }
+        auto eff_now = snapshot_def_(name);
+        if (!eff_now) { err = "cannot read the current def of '" + name + "'"; return false; }
+        const std::string project = applies ? store.project_layer(name, plugin, *eff_now) : *eff_now;
+        auto patch = ov::diff_patch(project, requested, applies ? plan.old->patch : "{}");
+        if (!patch) { err = "machine layer: def must be a JSON object"; return false; }
+        auto eff = ov::merge_patch(project, *patch);
+        if (!eff) { err = "machine layer: merge failed"; return false; }
+        plan.apply = *eff;
+        plan.write = true;
+        plan.next = ov::Override{plugin, *patch, project};
+        plan.project = project;
+        return true;
+    }
+    if (!applies) return true;   // project layer, no override: unchanged behaviour
+    // Project layer under an override: the plugin still gets the merged def, and the
+    // override's base follows the new project value (a local edit is no collision).
+    const std::string old_project = store.project(name).value_or(plan.old->base);
+    auto project = ov::merge_patch(old_project, requested);
+    auto eff = ov::merge_patch(requested, plan.old->patch);
+    if (!project || !eff) { err = "def is not JSON"; return false; }
+    plan.apply = *eff;
+    plan.write = true;
+    plan.next = *plan.old;
+    plan.next.base = *project;
+    plan.project = *project;
+    return true;
+}
+
+bool override_commit_plan_(const std::string& name, const OverridePlan& plan, std::string& err) {
+    if (!plan.write) return true;
+    return write_override_(name, plan.next, err);
+}
+void override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok) {
+    if (!plan.write) return;
+    if (set_def_ok) machine_overrides_().set_project(name, plan.project);
+    else restore_override_(name, plan.old);
+}
+
+std::string override_layers_json_(const std::string& name, const std::string& plugin, const std::string& effective) {
+    auto& store = machine_overrides_();
+    auto o = store.get(name);
+    const bool applies = o && o->plugin == plugin;
+    const std::string project = applies ? store.project_layer(name, plugin, effective) : effective;
+    std::string out = "{\"project\":" + project + ",\"machine\":" + (applies ? o->patch : std::string("null")) +
+                      ",\"effective\":" + effective;
+    if (o && !applies) {
+        out += ",\"machine_mismatch\":";
+        auto j = xi::Json::object();
+        j.set("plugin", o->plugin);
+        out += j.dump();
+    }
+    return out + "}";
+}
+
+void override_apply_on_create_(const std::string& name, const std::string& plugin) {
+    auto& store = machine_overrides_();
+    auto o = store.get(name);
+    if (!o || o->plugin != plugin) return;
+    auto def = snapshot_def_(name);
+    if (!def) return;
+    store.set_project(name, *def);
+    auto eff = ov::merge_patch(*def, o->patch);
+    std::string err;
+    if (eff && *eff != *def && !override_guarded_set_def_(name, *eff, err))
+        std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
+                     name.c_str(), err.c_str());
+}
+
+// clear_override {instance, keys?}: drop keys (dotted paths) — or the whole patch —
+// from <machine-dir>/overrides/<instance>.json and re-apply the effective def.
+void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+    auto name = xp::get_string_field(parsed->args_json, "instance");
+    if (!name) name = xp::get_string_field(parsed->args_json, "name");
+    if (!name) return send_rsp_err(srv, id, "clear_override: missing instance");
+    std::vector<std::string> keys;
+    bool have_keys = false;
+    if (yyjson_doc* d = yyjson_read(parsed->args_json.data(), parsed->args_json.size(), 0)) {
+        auto k = yyjson_obj_get(yyjson_doc_get_root(d), "keys");
+        if (yyjson_is_arr(k)) {
+            have_keys = true;
+            size_t i, n; yyjson_val* v;
+            yyjson_arr_foreach(k, i, n, v) if (yyjson_is_str(v)) keys.emplace_back(yyjson_get_str(v));
+        }
+        yyjson_doc_free(d);
+    }
+    auto& store = machine_overrides_();
+    std::string rerr;
+    auto old = store.get(*name, &rerr);
+    if (!old) return send_rsp_err(srv, id, rerr.empty() ? "no machine override for '" + *name + "'" : rerr);
+    std::string next_patch = "{}";
+    if (have_keys) {
+        auto p = ov::remove_keys(old->patch, keys);
+        if (!p) return send_rsp_err(srv, id, "clear_override: override patch is not an object");
+        next_patch = *p;
+    }
+    const std::string principal = config_principal_(srv);
+    ConfigExtra extra;
+    extra.layer = "machine";
+    auto inst = xi::InstanceRegistry::instance().find(*name);
+    std::string err;
+    if (!inst || inst->plugin_name() != old->plugin) {
+        // Orphaned / mismatched: the file only — nothing live to re-apply.
+        ov::Override next{old->plugin, next_patch, old->base};
+        if (!write_override_(*name, next, err)) return send_rsp_err(srv, id, "clear_override: " + err);
+        extra.plugin = old->plugin;
+        extra.keep_hash = true;
+        uint64_t gen = apply_config_change_(principal, *name, "clear_override", std::nullopt, std::nullopt, extra);
+        return send_rsp_ok(srv, id, with_def_gen_("{\"patch\":" + next_patch + ",\"applied\":false}", gen));
+    }
+    auto _guard = quiesce_dispatch_for_lifecycle_op_("clear_override", &srv);
+    auto eff_now = snapshot_def_(*name);
+    if (!eff_now) return send_rsp_err(srv, id, "clear_override: cannot read the current def");
+    const std::string project = store.project_layer(*name, old->plugin, *eff_now);
+    auto eff = ov::merge_patch(project, next_patch);
+    if (!eff) return send_rsp_err(srv, id, "clear_override: merge failed");
+    OverridePlan plan;
+    plan.old = old;
+    plan.write = true;
+    plan.next = ov::Override{old->plugin, next_patch, project};
+    plan.project = project;
+    plan.apply = *eff;
+    if (!override_commit_plan_(*name, plan, err)) return send_rsp_err(srv, id, "clear_override: " + err);
+    const bool ok = override_guarded_set_def_(*name, *eff, err);
+    override_finish_plan_(*name, plan, ok);
+    if (!ok) {
+        extra.ok = false;
+        extra.error = err;
+        apply_config_change_(principal, *name, "clear_override", eff_now, *eff, extra);
+        return send_rsp_err(srv, id, "clear_override: " + err);
+    }
+    uint64_t gen = apply_config_change_(principal, *name, "clear_override", eff_now, snapshot_def_(*name), extra);
+    send_rsp_ok(srv, id, with_def_gen_("{\"patch\":" + next_patch + ",\"applied\":true}", gen));
+}

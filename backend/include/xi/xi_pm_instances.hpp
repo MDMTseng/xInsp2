@@ -293,6 +293,18 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
         inst_state_[new_name] = sit->second;
         inst_state_.erase(sit);
     }
+    // P4a: the machine override follows the instance (moved BEFORE the save below
+    // so instance.json is written as the project layer under the new name).
+    override_rename_error_.clear();
+    if (overrides_) {
+        overrides_->rename_project(old_name, new_name);
+        std::string oerr;
+        if (!overrides_->rename(old_name, new_name, oerr)) {
+            override_rename_error_ = oerr;
+            std::fprintf(stderr, "[xinsp2] WARNING: rename '%s' -> '%s': machine override not moved: %s\n",
+                         old_name.c_str(), new_name.c_str(), oerr.c_str());
+        }
+    }
     // Surface a write failure: the runtime + folder are already renamed, so if
     // project.json/instance.json don't persist the new name the next open is
     // inconsistent. Return NotPersisted (NOT Rejected) so the caller still
@@ -649,7 +661,13 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         }
     }
     out += "  \"config\": ";
-    out += ii.instance ? ii.instance->get_def() : "{}";
+    // P4a: instance.json holds the PROJECT layer only — machine-override keys are
+    // restored to their project values, never baked in.
+    {
+        std::string def = ii.instance ? ii.instance->get_def() : "{}";
+        if (overrides_ && ii.instance) def = overrides_->project_layer(ii.name, ii.plugin_name, def);
+        out += def;
+    }
     out += "\n}\n";
     // D-P1-5: surface atomic_write failures so the user knows their
     // edit didn't reach disk.

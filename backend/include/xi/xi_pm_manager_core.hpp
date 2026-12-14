@@ -32,6 +32,7 @@
 #include "xi_pack_abi.hpp"   // polaris2 wave-2: install_pack_abi (xi.pack@1 door + dispatch releaser)
 #include "xi_cap_abi.hpp"    // capability plane pilot (doc 14): install_cap_plane (xi.cap@1 + xi.cap.provider@1)
 #include "xi_instance.hpp"
+#include "xi_machine_override.hpp" // P4a: machine base override store (merge on load, project-layer save)
 #include "xi_config_validate.hpp" // validate_config_against_manifest (opt-in diagnostic, extracted leaf)
 #include "xi_pm_json.hpp"      // pm_json_escape (extracted leaf)
 #include "xi_quiesce_token.hpp" // QuiesceToken — proof-of-quiesce capability for destructive methods
@@ -255,6 +256,15 @@ public:
     // Set from the service's --lib-config / env XINSP2_LIB_CONFIG before boot
     // autoload. A project instance of the same plugin still wins (it displaces
     // the machine provider with its own config).
+    // P4a (production-ready-core.md §3.1): the machine base-override store. When
+    // set, open_project merges <machine-dir>/overrides/<name>.json into each
+    // instance's def before set_def, and every instance.json save writes the
+    // PROJECT layer only (machine-patched keys restored). Null = no overrides.
+    void set_machine_overrides(override_::Store* s) { overrides_ = s; }
+    override_::Store* machine_overrides() const { return overrides_; }
+    // Why the last rename_instance could not move the machine override ("" = moved / none).
+    const std::string& override_rename_error() const { return override_rename_error_; }
+
     void set_lib_config(std::unordered_map<std::string, std::string> cfg) {
         std::lock_guard<std::mutex> lk(mu_);
         lib_config_ = std::move(cfg);
@@ -554,6 +564,13 @@ private:
     // by mu_; migrated inline by create/remove/rename so it never drifts.
     std::unordered_map<std::string, InstStateRec> inst_state_;
     std::vector<OpenWarning> last_open_warnings_;
+    override_::Store* overrides_ = nullptr;   // P4a; not owned
+    std::string override_rename_error_;       // P4a: last rename's override-move failure ("" = ok)
+    // P4a: merge the machine override (if any) into `cfg` for instance `name`;
+    // records the project layer, pushes mismatch/collision warnings. Returns the
+    // effective def to hand to set_def.
+    std::string apply_machine_override_on_load_(const std::string& name, const std::string& plugin,
+                                                const std::string& cfg);
     // Hard whole-project open refusal reason (see open_error()). Empty unless the
     // last open_project refused the file outright (unrecognized future schema).
     std::string last_open_error_;

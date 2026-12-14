@@ -387,7 +387,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](int def) { return i + 1 < argc ? std::atoi(argv[++i]) : def; };
-        if      (a == "--gate")      return gate_main();
+        if      (a == "--gate")      { xi_perf::pin_to_performance_cores(); return gate_main(); }
         else if (a == "--parallel")  cfg.parallel = next(cfg.parallel);
         else if (a == "--frames")    cfg.frames   = next(cfg.frames);
         else if (a == "--inflight")  cfg.inflight = next(cfg.inflight);

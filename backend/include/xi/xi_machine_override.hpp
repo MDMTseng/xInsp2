@@ -1,0 +1,405 @@
+#pragma once
+//
+// xi_machine_override.hpp — per-machine base override of instance defs
+// (production-ready-core.md §3.1, phase P4a).
+//
+//   <machine-dir>/overrides/<instance>.json
+//     {"schema":"xi.machine-override/1", "instance":..., "plugin":...,
+//      "patch":{...},   // RFC 7386 JSON merge patch over the project def
+//      "base":{...}}    // the project-layer def the patch was last written against
+//
+// Effective def = merge_patch(project def, patch). The core computes it on load
+// and on every def change; the plugin only ever sees the effective def. Keyed by
+// instance name MACHINE-WIDE on purpose (a calibration outlives recipes); applied
+// only when `plugin` matches the instance's plugin.
+//
+// Control plane only: nothing here runs per frame. All JSON goes through yyjson.
+//
+#include "xi_atomic_io.hpp"
+#include "yyjson.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace xi::override_ {
+
+namespace detail {
+
+inline std::string write(yyjson_mut_doc* doc, yyjson_mut_val* v) {
+    size_t n = 0;
+    char* s = yyjson_mut_val_write(v, 0, &n);
+    (void)doc;
+    if (!s) return {};
+    std::string out(s, n);
+    std::free(s);
+    return out;
+}
+
+// Parse `json` into `doc` (null when it does not parse).
+inline yyjson_mut_val* parse(yyjson_mut_doc* doc, const std::string& json) {
+    yyjson_doc* in = yyjson_read(json.data(), json.size(), 0);
+    if (!in) return nullptr;
+    yyjson_mut_val* v = yyjson_val_mut_copy(doc, yyjson_doc_get_root(in));
+    yyjson_doc_free(in);
+    return v;
+}
+
+inline yyjson_mut_val* get(yyjson_mut_val* obj, const char* k, size_t n) {
+    return yyjson_mut_is_obj(obj) ? yyjson_mut_obj_getn(obj, k, n) : nullptr;
+}
+
+inline void put(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* k, size_t n, yyjson_mut_val* v) {
+    yyjson_mut_obj_remove_keyn(obj, k, n);
+    yyjson_mut_obj_add(obj, yyjson_mut_strncpy(doc, k, n), v);
+}
+
+// RFC 7386 MergePatch(target, patch). Returns a new value in `doc`.
+inline yyjson_mut_val* merge(yyjson_mut_doc* doc, yyjson_mut_val* target, yyjson_mut_val* patch) {
+    if (!yyjson_mut_is_obj(patch)) return yyjson_mut_val_mut_copy(doc, patch);
+    yyjson_mut_val* out = yyjson_mut_is_obj(target) ? yyjson_mut_val_mut_copy(doc, target)
+                                                    : yyjson_mut_obj(doc);
+    size_t idx, max; yyjson_mut_val *k, *v;
+    yyjson_mut_obj_foreach(patch, idx, max, k, v) {
+        const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+        if (yyjson_mut_is_null(v)) { yyjson_mut_obj_remove_keyn(out, ks, kn); continue; }
+        put(doc, out, ks, kn, merge(doc, get(out, ks, kn), v));
+    }
+    return out;
+}
+
+// Update `old_patch` so merge(project, result) yields `requested` on every key
+// PRESENT in `requested` (absent keys keep their current override). A key whose
+// requested value equals the project value leaves the patch; an explicit null
+// deletes the key from the effective def.
+inline yyjson_mut_val* diff(yyjson_mut_doc* doc, yyjson_mut_val* project, yyjson_mut_val* requested,
+                            yyjson_mut_val* old_patch) {
+    yyjson_mut_val* out = yyjson_mut_is_obj(old_patch) ? yyjson_mut_val_mut_copy(doc, old_patch)
+                                                       : yyjson_mut_obj(doc);
+    size_t idx, max; yyjson_mut_val *k, *r;
+    yyjson_mut_obj_foreach(requested, idx, max, k, r) {
+        const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+        yyjson_mut_val* p = get(project, ks, kn);
+        if (yyjson_mut_is_null(r)) {
+            if (p) put(doc, out, ks, kn, yyjson_mut_null(doc));
+            else yyjson_mut_obj_remove_keyn(out, ks, kn);
+        } else if (p && yyjson_mut_equals(p, r)) {
+            yyjson_mut_obj_remove_keyn(out, ks, kn);
+        } else if (p && yyjson_mut_is_obj(p) && yyjson_mut_is_obj(r)) {
+            yyjson_mut_val* sub = diff(doc, p, r, get(out, ks, kn));
+            if (yyjson_mut_obj_size(sub) == 0) yyjson_mut_obj_remove_keyn(out, ks, kn);
+            else put(doc, out, ks, kn, sub);
+        } else {
+            put(doc, out, ks, kn, yyjson_mut_val_mut_copy(doc, r));
+        }
+    }
+    return out;
+}
+
+// The project layer behind `effective`: every key the patch touches is restored
+// from `project` (or dropped when the project layer does not have it); every
+// other key is the plugin's current value.
+inline yyjson_mut_val* unmerge(yyjson_mut_doc* doc, yyjson_mut_val* effective, yyjson_mut_val* patch,
+                               yyjson_mut_val* project) {
+    if (!yyjson_mut_is_obj(effective) || !yyjson_mut_is_obj(patch))
+        return yyjson_mut_val_mut_copy(doc, effective);
+    yyjson_mut_val* out = yyjson_mut_val_mut_copy(doc, effective);
+    size_t idx, max; yyjson_mut_val *k, *pv;
+    yyjson_mut_obj_foreach(patch, idx, max, k, pv) {
+        const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+        yyjson_mut_val* e = get(out, ks, kn);
+        yyjson_mut_val* p = get(project, ks, kn);
+        if (yyjson_mut_is_obj(pv) && yyjson_mut_is_obj(e) && yyjson_mut_is_obj(p))
+            put(doc, out, ks, kn, unmerge(doc, e, pv, p));
+        else if (p) put(doc, out, ks, kn, yyjson_mut_val_mut_copy(doc, p));
+        else yyjson_mut_obj_remove_keyn(out, ks, kn);
+    }
+    return out;
+}
+
+// Key paths the patch overrides whose project value differs between `base` and
+// `now` (a program update changed an overridden key).
+inline void collisions(yyjson_mut_val* base, yyjson_mut_val* now, yyjson_mut_val* patch,
+                       const std::string& prefix, std::vector<std::string>& out) {
+    size_t idx, max; yyjson_mut_val *k, *pv;
+    yyjson_mut_obj_foreach(patch, idx, max, k, pv) {
+        const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+        std::string path = prefix.empty() ? std::string(ks, kn) : prefix + "." + std::string(ks, kn);
+        yyjson_mut_val* b = get(base, ks, kn);
+        yyjson_mut_val* n = get(now, ks, kn);
+        if (yyjson_mut_is_obj(pv) && yyjson_mut_is_obj(b) && yyjson_mut_is_obj(n)) {
+            collisions(b, n, pv, path, out);
+        } else if ((b == nullptr) != (n == nullptr) || (b && !yyjson_mut_equals(b, n))) {
+            out.push_back(path);
+        }
+    }
+}
+
+template <class F>
+inline std::optional<std::string> with_doc(F&& f) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    if (!doc) return std::nullopt;
+    yyjson_mut_val* v = f(doc);
+    std::optional<std::string> out;
+    if (v) out = write(doc, v);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+} // namespace detail
+
+// ---- pure JSON operations (string in, string out; nullopt = input did not parse)
+
+inline std::optional<std::string> merge_patch(const std::string& target, const std::string& patch) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto t = detail::parse(d, target), p = detail::parse(d, patch);
+        if (!t || !p) return nullptr;
+        return detail::merge(d, t, p);
+    });
+}
+
+inline std::optional<std::string> diff_patch(const std::string& project, const std::string& requested,
+                                             const std::string& old_patch) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto p = detail::parse(d, project), r = detail::parse(d, requested), o = detail::parse(d, old_patch);
+        if (!p || !r || !o || !yyjson_mut_is_obj(r)) return nullptr;
+        return detail::diff(d, p, r, o);
+    });
+}
+
+inline std::optional<std::string> unmerge(const std::string& effective, const std::string& patch,
+                                          const std::string& project) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto e = detail::parse(d, effective), pt = detail::parse(d, patch), p = detail::parse(d, project);
+        if (!e || !pt || !p) return nullptr;
+        return detail::unmerge(d, e, pt, p);
+    });
+}
+
+inline std::vector<std::string> collisions(const std::string& base, const std::string& now,
+                                           const std::string& patch) {
+    std::vector<std::string> out;
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    if (!d) return out;
+    auto b = detail::parse(d, base), n = detail::parse(d, now), p = detail::parse(d, patch);
+    if (b && n && yyjson_mut_is_obj(p)) detail::collisions(b, n, p, "", out);
+    yyjson_mut_doc_free(d);
+    return out;
+}
+
+// Remove `keys` (top-level, or dotted paths into nested objects) from a patch.
+inline std::optional<std::string> remove_keys(const std::string& patch, const std::vector<std::string>& keys) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto p = detail::parse(d, patch);
+        if (!yyjson_mut_is_obj(p)) return nullptr;
+        for (const auto& key : keys) {
+            yyjson_mut_val* cur = p;
+            std::vector<std::pair<yyjson_mut_val*, std::string>> chain;
+            size_t at = 0;
+            while (cur) {
+                auto dot = key.find('.', at);
+                std::string seg = key.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
+                chain.push_back({cur, seg});
+                if (dot == std::string::npos) { yyjson_mut_obj_remove_keyn(cur, seg.data(), seg.size()); break; }
+                cur = detail::get(cur, seg.data(), seg.size());
+                if (!yyjson_mut_is_obj(cur)) break;
+                at = dot + 1;
+            }
+            // Prune objects the removal emptied.
+            for (size_t i = chain.size(); i-- > 1;) {
+                auto* child = detail::get(chain[i - 1].first, chain[i - 1].second.data(), chain[i - 1].second.size());
+                if (yyjson_mut_is_obj(child) && yyjson_mut_obj_size(child) == 0)
+                    yyjson_mut_obj_remove_keyn(chain[i - 1].first, chain[i - 1].second.data(), chain[i - 1].second.size());
+            }
+        }
+        return p;
+    });
+}
+
+inline bool is_empty_object(const std::string& json) {
+    yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
+    bool e = d && yyjson_is_obj(yyjson_doc_get_root(d)) && yyjson_obj_size(yyjson_doc_get_root(d)) == 0;
+    if (d) yyjson_doc_free(d);
+    return e;
+}
+
+// ---- the on-disk store ---------------------------------------------------
+
+struct Override {
+    std::string plugin;
+    std::string patch = "{}";   // RFC 7386 merge patch
+    std::string base = "{}";    // project-layer def last merged against
+};
+
+class Store {
+public:
+    // `dir` = <machine-dir>/overrides (created on first write).
+    void set_dir(std::filesystem::path dir) { std::lock_guard lk(mu_); dir_ = std::move(dir); }
+    bool enabled() const { std::lock_guard lk(mu_); return !dir_.empty(); }
+
+    // Instance names are already validated by the core (no separators / dots-only),
+    // re-checked here so a bad name can never leave the overrides folder.
+    static bool valid_name(const std::string& n) {
+        if (n.empty() || n == "." || n == "..") return false;
+        for (char c : n) if (c == '/' || c == '\\' || c == ':' || c == '\0') return false;
+        return true;
+    }
+
+    std::optional<Override> get(const std::string& name, std::string* err = nullptr) const {
+        std::lock_guard lk(mu_);
+        return read_(name, err);
+    }
+
+    // Atomic write + read-back check. False (with `err`) when it did not land.
+    bool put(const std::string& name, const Override& o, std::string& err) {
+        std::lock_guard lk(mu_);
+        return put_(name, o, err);
+    }
+    bool put_(const std::string& name, const Override& o, std::string& err) {
+        if (dir_.empty()) { err = "machine overrides unavailable"; return false; }
+        if (!valid_name(name)) { err = "invalid instance name"; return false; }
+        std::string text;
+        {
+            yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+            auto root = yyjson_mut_obj(d);
+            yyjson_mut_doc_set_root(d, root);
+            yyjson_mut_obj_add_str(d, root, "schema", "xi.machine-override/1");
+            yyjson_mut_obj_add_strncpy(d, root, "instance", name.data(), name.size());
+            yyjson_mut_obj_add_strncpy(d, root, "plugin", o.plugin.data(), o.plugin.size());
+            auto pv = detail::parse(d, o.patch), bv = detail::parse(d, o.base);
+            if (!yyjson_mut_is_obj(pv) || !bv) { yyjson_mut_doc_free(d); err = "patch/base is not JSON"; return false; }
+            yyjson_mut_obj_add_val(d, root, "patch", pv);
+            yyjson_mut_obj_add_val(d, root, "base", bv);
+            size_t n = 0;
+            char* s = yyjson_mut_write(d, YYJSON_WRITE_PRETTY, &n);
+            yyjson_mut_doc_free(d);
+            if (!s) { err = "serialize failed"; return false; }
+            text.assign(s, n);
+            std::free(s);
+            text += "\n";
+        }
+        const auto path = path_(name);
+        if (!xi::atomic_write(path, text)) { err = "write failed: " + u8_(path); return false; }
+        std::string rerr;
+        auto back = read_(name, &rerr);
+        if (!back || back->plugin != o.plugin) { err = "read-back check failed: " + (rerr.empty() ? u8_(path) : rerr); return false; }
+        return true;
+    }
+
+    bool remove(const std::string& name, std::string& err) {
+        std::lock_guard lk(mu_);
+        if (dir_.empty() || !valid_name(name)) return true;
+        std::error_code ec;
+        std::filesystem::remove(path_(name), ec);
+        if (ec) { err = "remove failed: " + ec.message(); return false; }
+        return true;
+    }
+
+    // Move <old>.json to <new>.json. No file = nothing to do. Refuses to clobber
+    // an existing override of `to` (that one is reported, both are kept).
+    bool rename(const std::string& from, const std::string& to, std::string& err) {
+        std::lock_guard lk(mu_);
+        if (dir_.empty() || !valid_name(from) || !valid_name(to)) return true;
+        std::error_code ec;
+        if (!std::filesystem::exists(path_(from), ec)) return true;
+        if (std::filesystem::exists(path_(to), ec)) {
+            err = "an override for '" + to + "' already exists; '" + from + "' override kept under its old name";
+            return false;
+        }
+        // Rewrite the `instance` field under the new name, then drop the old file.
+        auto o = read_(from, &err);
+        if (!o) return false;
+        if (!put_(to, *o, err)) return false;
+        std::filesystem::remove(path_(from), ec);
+        if (ec) { err = "old override not removed: " + ec.message(); return false; }
+        return true;
+    }
+
+    std::vector<std::string> names() const {
+        std::lock_guard lk(mu_);
+        std::vector<std::string> out;
+        std::error_code ec;
+        if (dir_.empty() || !std::filesystem::is_directory(dir_, ec)) return out;
+        for (auto& e : std::filesystem::directory_iterator(dir_, ec)) {
+            if (e.path().extension() != ".json") continue;
+            auto s = e.path().stem().u8string();
+            out.emplace_back(s.begin(), s.end());
+        }
+        return out;
+    }
+
+    // ---- project-layer memory (the project def behind each overridden instance) ----
+    void clear_project() { std::lock_guard lk(mu_); project_.clear(); }
+    void set_project(const std::string& name, std::string def) { std::lock_guard lk(mu_); project_[name] = std::move(def); }
+    std::optional<std::string> project(const std::string& name) const {
+        std::lock_guard lk(mu_);
+        auto it = project_.find(name);
+        if (it == project_.end()) return std::nullopt;
+        return it->second;
+    }
+    void rename_project(const std::string& from, const std::string& to) {
+        std::lock_guard lk(mu_);
+        auto it = project_.find(from);
+        if (it == project_.end()) return;
+        project_[to] = std::move(it->second);
+        project_.erase(from);
+    }
+
+    // The def to write into instance.json for `name`, whose plugin reports
+    // `effective`: the machine-patched keys restored from the project layer.
+    // `effective` unchanged when there is no applicable override.
+    std::string project_layer(const std::string& name, const std::string& plugin, const std::string& effective) const {
+        auto o = get(name);
+        if (!o || o->plugin != plugin || is_empty_object(o->patch)) return effective;
+        auto proj = project(name);
+        auto out = unmerge(effective, o->patch, proj ? *proj : o->base);
+        return out ? *out : effective;
+    }
+
+private:
+    static std::string u8_(const std::filesystem::path& p) { auto s = p.u8string(); return std::string(s.begin(), s.end()); }
+    std::filesystem::path path_(const std::string& name) const { return dir_ / std::filesystem::u8path(name + ".json"); }
+
+    std::optional<Override> read_(const std::string& name, std::string* err) const {
+        if (dir_.empty() || !valid_name(name)) return std::nullopt;
+        const auto path = path_(name);
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) return std::nullopt;
+        std::ifstream f(path, std::ios::binary);
+        std::stringstream ss; ss << f.rdbuf();
+        const std::string text = ss.str();
+        yyjson_doc* d = yyjson_read(text.data(), text.size(), 0);
+        auto root = d ? yyjson_doc_get_root(d) : nullptr;
+        auto plugin = yyjson_obj_get(root, "plugin");
+        auto patch = yyjson_obj_get(root, "patch");
+        auto base = yyjson_obj_get(root, "base");
+        if (!yyjson_is_str(plugin) || !yyjson_is_obj(patch)) {
+            if (d) yyjson_doc_free(d);
+            if (err) *err = "unreadable override file " + u8_(path);
+            return std::nullopt;
+        }
+        Override o;
+        o.plugin = yyjson_get_str(plugin);
+        auto w = [](yyjson_val* v) {
+            size_t n = 0; char* s = yyjson_val_write(v, 0, &n);
+            std::string r = s ? std::string(s, n) : std::string("{}");
+            std::free(s); return r;
+        };
+        o.patch = w(patch);
+        o.base = base ? w(base) : std::string("{}");
+        yyjson_doc_free(d);
+        return o;
+    }
+
+    mutable std::mutex mu_;
+    std::filesystem::path dir_;
+    std::unordered_map<std::string, std::string> project_;
+};
+
+} // namespace xi::override_
