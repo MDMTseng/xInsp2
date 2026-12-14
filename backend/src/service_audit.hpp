@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -20,6 +21,7 @@ struct Record {
     std::string boot_id, principal;
     uint64_t conn = 0;
     std::string cmd = "<malformed>", args, error;
+    bool ok = true;   // explicit result (set from the reply sent), never inferred from error text
     double duration_ms = 0;
 
     static constexpr size_t limit = 2048;
@@ -31,9 +33,11 @@ struct Record {
         truncated = json.size() > limit;
     }
 
+    // Empty on allocation failure (the caller counts it as a dropped record).
     std::string line() const {
         // Parse only complete, bounded args. Never splice untrusted text into JSONL.
         auto doc = yyjson_mut_doc_new(nullptr);
+        if (!doc) return {};
         auto obj = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, obj);
         yyjson_mut_obj_add_str(doc, obj, "type", "control");
@@ -48,14 +52,16 @@ struct Record {
             yyjson_doc_free(parsed);
         } else yyjson_mut_obj_add_strn(doc, obj, "args", args.data(), args.size());
         yyjson_mut_obj_add_bool(doc, obj, "truncated", truncated);
-        yyjson_mut_obj_add_bool(doc, obj, "ok", error.empty());
-        if (!error.empty()) yyjson_mut_obj_add_strn(doc, obj, "error", error.data(), error.size());
+        yyjson_mut_obj_add_bool(doc, obj, "ok", ok);
+        if (!ok) yyjson_mut_obj_add_strn(doc, obj, "error", error.data(), error.size());
         yyjson_mut_obj_add_real(doc, obj, "duration_ms", duration_ms);
         // A truncated prefix can end in the middle of a UTF-8 character.
         char* data = yyjson_mut_write(doc, YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE, nullptr);
-        std::string out(data);
-        std::free(data);
         yyjson_mut_doc_free(doc);
+        if (!data) return {};
+        std::string out;
+        try { out = data; } catch (...) {}
+        std::free(data);
         return out;
     }
 };
@@ -81,51 +87,108 @@ inline auto daily_file(std::filesystem::path dir) {
 }
 
 // One producer (command thread) owns recent_. Only the bounded pending queue
-// crosses threads. No filesystem operation runs with mu_ held.
+// crosses threads. No filesystem operation runs with the queue mutex held.
+// Loss is never silent: queue overflow and sink failures bump `dropped` (reported
+// by tail()) and warn on stderr (overflow rate-limited; once per disk-error streak).
+// append() never throws. Shutdown is bounded: the destructor waits at most
+// `drain_timeout` for the queue to drain, then reports the loss and abandons the
+// (possibly wedged) worker, which keeps the shared state alive on its own.
 class Writer {
-    std::function<void(const Entry&)> sink_;
+    struct State {
+        std::function<void(const Entry&)> sink;
+        std::deque<Entry> pending;
+        std::mutex mu;
+        std::condition_variable ready, idle;
+        bool closing = false, busy = false, failing = false;
+        uint64_t streak = 0;
+        std::atomic<uint64_t> dropped{0};
+        std::atomic<int64_t> last_overflow_warn{INT64_MIN / 2};
+    };
+    std::shared_ptr<State> st_;
     std::deque<std::string> recent_;
-    std::deque<Entry> pending_;
-    std::mutex mu_;
-    std::condition_variable ready_;
-    bool closing_ = false;
-    std::atomic<uint64_t> dropped_{0};
-    std::thread worker_;
+    std::chrono::milliseconds drain_timeout_;
 
-    void run() {
+    static void run(std::shared_ptr<State> st) {
         for (;;) {
-            std::unique_lock lock(mu_);
-            ready_.wait(lock, [&] { return closing_ || !pending_.empty(); });
-            if (pending_.empty()) return;
-            auto e = std::move(pending_.front());
-            pending_.pop_front();
+            std::unique_lock lock(st->mu);
+            st->busy = false;
+            st->idle.notify_all();
+            st->ready.wait(lock, [&] { return st->closing || !st->pending.empty(); });
+            if (st->pending.empty()) return;
+            auto e = std::move(st->pending.front());
+            st->pending.pop_front();
+            st->busy = true;
             lock.unlock();
-            try { sink_(e); }
-            catch (const std::exception& ex) {
-                if (++dropped_ == 1) std::fprintf(stderr, "[xinsp2] audit write failed: %s\n", ex.what());
+            const char* err = nullptr;
+            std::string what;
+            try { st->sink(e); }
+            catch (const std::exception& ex) { try { what = ex.what(); } catch (...) {} err = "exception"; }
+            catch (...) { err = "unknown exception"; }
+            if (err) {
+                const auto total = ++st->dropped;
+                if (!st->failing) {   // first failure of a streak always warns
+                    std::fprintf(stderr, "[xinsp2] WARNING: audit write failed (%s); records are being lost (dropped=%llu)\n",
+                                 what.empty() ? err : what.c_str(), (unsigned long long)total);
+                }
+                st->failing = true;
+                ++st->streak;
+            } else if (st->failing) {
+                std::fprintf(stderr, "[xinsp2] audit writes recovered after %llu failed record(s)\n",
+                             (unsigned long long)st->streak);
+                st->failing = false;
+                st->streak = 0;
             }
         }
     }
 
-public:
-    static constexpr size_t capacity = 1024, history = 256;
-    explicit Writer(std::function<void(const Entry&)> sink)
-        : sink_(std::move(sink)), worker_([this] { run(); }) {}
-    ~Writer() {
-        { std::lock_guard lock(mu_); closing_ = true; }
-        ready_.notify_one();
-        worker_.join();
+    void drop_(const char* why) noexcept {
+        const auto total = ++st_->dropped;
+        const int64_t now = mono_ms();
+        int64_t last = st_->last_overflow_warn.load();
+        if (now - last >= 10000 && st_->last_overflow_warn.compare_exchange_strong(last, now))
+            std::fprintf(stderr, "[xinsp2] WARNING: audit record dropped (%s); dropped=%llu\n",
+                         why, (unsigned long long)total);
     }
 
-    void append(const Record& record) {
-        recent_.push_back(record.line());
-        if (recent_.size() > history) recent_.pop_front();
-        {
-            std::lock_guard lock(mu_);
-            if (pending_.size() >= capacity) { ++dropped_; return; }
-            pending_.push_back({record.ts, recent_.back()});
-        }
-        ready_.notify_one();
+public:
+    static constexpr size_t capacity = 1024, history = 256;
+    explicit Writer(std::function<void(const Entry&)> sink,
+                    std::chrono::milliseconds drain_timeout = std::chrono::milliseconds(2000))
+        : st_(std::make_shared<State>()), drain_timeout_(drain_timeout) {
+        st_->sink = std::move(sink);
+        std::thread(run, st_).detach();
+    }
+    ~Writer() {
+        std::unique_lock lock(st_->mu);
+        st_->closing = true;
+        st_->ready.notify_one();
+        if (st_->idle.wait_for(lock, drain_timeout_, [&] { return st_->pending.empty() && !st_->busy; }))
+            return;   // drained; the worker exits on its own (closing && empty)
+        const size_t lost = st_->pending.size() + (st_->busy ? 1 : 0);
+        st_->dropped += st_->pending.size();
+        st_->pending.clear();
+        std::fprintf(stderr, "[xinsp2] WARNING: audit writer did not drain within %lld ms; "
+                     "abandoning it, %zu record(s) lost or unconfirmed\n",
+                     (long long)drain_timeout_.count(), lost);
+    }
+
+    uint64_t dropped() const { return st_->dropped.load(); }
+
+    void append(const Record& record) noexcept {
+        try {
+            std::string line = record.line();
+            if (line.empty()) { drop_("serialization failed"); return; }
+            bool full;
+            {
+                std::lock_guard lock(st_->mu);
+                full = st_->pending.size() >= capacity;
+                if (!full) st_->pending.push_back({record.ts, line});
+            }
+            if (full) drop_("queue full");
+            else st_->ready.notify_one();
+            recent_.push_back(std::move(line));
+            if (recent_.size() > history) recent_.pop_front();
+        } catch (...) { drop_("out of memory"); }
     }
 
     std::string tail(size_t n) const {
@@ -134,7 +197,7 @@ public:
             if (out.back() != '[') out += ',';
             out += recent_[i];
         }
-        return out + "],\"dropped\":" + std::to_string(dropped_.load()) + "}";
+        return out + "],\"dropped\":" + std::to_string(dropped()) + "}";
     }
 };
 } // namespace xi::audit

@@ -573,6 +573,10 @@ never executes from an unloaded module.
 → `data: { "run_id": <int>, "ms": 0 }` — the rsp is sent **before** the
 detached inspect runs, so `ms` is always `0` (kept for shape compatibility); the
 real timing is on `run_finished` (`inspect_compute_us`). The rsp is followed by a `run_result` event (and the `run_started`/`run_finished` brackets).
+If the run cannot be launched (in-flight limit `parallelism.max_inflight` reached,
+launches paused, shutdown, or thread creation failed) the reply is `ok:false`
+with `error: "run <id> not launched (...)"`, nothing runs, and the audit record
+says `ok:false`.
 
 > The old `vars` message + binary previews that used to follow a run are
 > **removed**. A `cmd:run` no longer streams
@@ -1020,12 +1024,17 @@ permission set. The `role` in `hello` and `claim_control` still describes the se
 `args: {"n": 50}` → `data: {records: [...], dropped: N}`. Requires the control seat
 and role permission for `audit_tail`. Returns the newest N completed records of
 this boot in chronological order (default 50, maximum 256), before recording
-this request. Includes pending and dropped writes. `dropped` counts queue
-overflow and failed writes since startup.
+this request. Includes pending and dropped writes. `dropped` counts records lost
+since startup: queue overflow, failed writes, serialization/allocation failures
+and records abandoned at shutdown. Loss also warns on stderr (overflow at most
+every 10 s, a failed write once per failure streak, plus a "recovered" line).
 
 The backend records commands outside the observer allow-list and all refusals
 (including failed reads, unknown commands and malformed envelopes). A successful
-`claim_control` is on the allow-list. A record looks like this
+`claim_control` is on the allow-list but is still recorded when it changes the
+seat holder (including `force:true` takeovers); an idempotent claim is not.
+`ok` is the result actually replied (`ok:false` whenever an error reply was
+sent, even with an empty message), never inferred from the error text. A record looks like this
 
 ```json
 {"type":"control","ts":1797292800000,"boot_id":"00112233445566778899aabbccddeeff","principal":"alice","conn":2,"cmd":"shutdown","args":{},"truncated":false,"ok":false,"error":"role 'observer' denies shutdown","duration_ms":0.04}
@@ -1037,7 +1046,9 @@ Successful records omit `error`. Above 2048 input bytes, `args` becomes a text
 prefix with `truncated:true`. Invalid JSON is also stored as text. Command names
 and error messages are capped at 2048 bytes each. The background writer appends
 to `<machine-dir>/audit/audit-YYYYMMDD.jsonl` (UTC), queues up to 1024 records
-and drains on orderly shutdown. Abrupt exit may lose pending writes. Restrict
+and drains on orderly shutdown for at most about 2 s; if the disk is stalled the
+backend logs how many records were lost and exits anyway. Abrupt exit may lose
+pending writes. Restrict
 access to these files because arguments can contain sensitive data.
 
 ### `claim_control`
@@ -1410,7 +1421,7 @@ and holds one of two seats:
 
 | Seat | Who | May |
 |---|---|---|
-| **control** | exactly one connection: the first one while the seat is free, or whoever `claim_control`s it | every command allowed by its role |
+| **control** | exactly one connection: the first one while the seat is free (unless its role can run nothing beyond the observer list, e.g. built-in `observer`; see *Machine directory and auth.json*), or whoever `claim_control`s it | every command allowed by its role |
 | **observer** | every other connection | receives every broadcast (events, logs, push frames) and runs **read-only** commands only |
 
 - **Replies are private.** A command's `rsp` (and its error) goes only to the
@@ -1621,8 +1632,16 @@ without delay.
 
 At startup the backend resolves `--machine-dir=DIR` (also `--machine-dir DIR`),
 then `XINSP2_MACHINE_DIR`, then `<bin>/../machine/`, where `<bin>` contains the
-backend executable. Relative paths use the startup working directory. The first
-audit write creates missing directories. Keep this directory outside the project
+backend executable (resolved with the wide-character, long-path-aware API on
+Windows). Relative paths use the startup working directory. An **explicit**
+directory (flag or env) must already exist: otherwise the backend logs
+`FATAL: machine directory '...' (from ...) does not exist` and exits with code 2
+instead of silently running without `auth.json`. The default directory may be
+missing; the first audit write creates it. At startup the backend logs once
+`machine dir: <path> (<source>)` and `credentials: <source>`, where the source is
+`none (anonymous, role control)`, `shared secret`, `HMAC secret`,
+`auth.json (N principal(s))` or `auth.json INVALID (...)`; a secret that overrides
+an existing file is reported as `(auth.json present but IGNORED)`. Keep this directory outside the project
 and preserve it during upgrades. Restart to pick up changes.
 
 To configure individual access, put `auth.json` there. Replace the placeholder
@@ -1641,14 +1660,19 @@ with the 64 hexadecimal digits of SHA-256 over the raw bearer token bytes
 }
 ```
 
-- Names and hashes must be unique. `host` (headless autostart, connection 0),
+- Names and hashes must be unique. Principal and role names are at most 128 bytes
+  (longer names make the file invalid). `host` (headless autostart, connection 0),
   `anonymous` and the `plugin:` prefix are reserved. The optional `roles` object
   adds exact command lists or `"*"` for full access. Built-ins cannot be replaced.
 - The seat and the role must **both** allow each command. Built-in `control`
   allows everything including forced takeover. Built-in `observer` follows the
   seat's observer list including plugin `readonly_commands`, without forced
-  takeover. Custom lists grant only the named commands. Seat assignment is
-  independent, so a viewer can use `?role=observer` to leave the seat free.
+  takeover. Custom lists grant only the named commands. A connection is auto-granted the
+  free control seat only when its role can run at least one command outside the
+  observer allow-list (`control`, `"*"`, or a custom list naming such a command);
+  a built-in `observer` or a read-only custom role connects as an observer and
+  may still `claim_control` explicitly. Any client can use `?role=observer` to
+  leave the seat free.
 - Send `Authorization: Bearer <token>` at upgrade. Missing and unknown tokens
   get HTTP 401. A malformed or unreadable file logs a startup error and rejects
   every upgrade, including when a shared secret is set. An empty principal list

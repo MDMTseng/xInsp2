@@ -26,6 +26,7 @@
 #include <xi/xi_be_health.hpp>        // xi::BeHealth + parse_be_health (BE health mirror read)
 #include <xi/xi_respawn_policy.hpp>   // xi::RespawnTracker + PluginFaultTracker (unit-tested)
 #include <xi/xi_sha256.hpp>          // xi::sha256::sha256_file (quarantine cache key)
+#include <xi/xi_cli_args.hpp>         // xi::cli::quote_win_arg (--be-arg passthrough)
 
 #include <algorithm>
 #include <atomic>
@@ -510,7 +511,9 @@ static std::string build_cmdline(const FeConfig& c) {
     // can't see it). 0 disables.
     if (c.watchdog_ms > 0)    cl += " --watchdog=" + std::to_string(c.watchdog_ms);
     if (c.working_copy)       cl += " --working-copy";
-    for (auto& a : c.be_args)      cl += " " + a;   // verbatim passthrough
+    // One argv element each: quoted so a value with spaces (e.g. --machine-dir=C:\\My Dir)
+    // reaches the backend as the same single argument.
+    for (auto& a : c.be_args)      cl += " " + xi::cli::quote_win_arg(a);
     return cl;
 }
 

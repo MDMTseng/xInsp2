@@ -192,6 +192,7 @@ static std::filesystem::path machine_dir;
 static xi::identity::Policy policy;
 static std::optional<xi::audit::Writer> audit_writer;
 static thread_local std::string command_error;
+static thread_local bool command_failed = false;   // set by send_rsp_err; the audit's `ok`
 
 void send_rsp_ok(xi::ws::Server& srv, int64_t id, std::string data_json) {
     xp::Rsp r;
@@ -225,6 +226,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err) {
     xp::Rsp r;
     r.id = id;
     r.ok = false;
+    command_failed = true;
     command_error = err.substr(0, xi::audit::Record::limit);
     r.error = err;
     srv.reply_text(r.to_json());
@@ -240,6 +242,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err, std::string 
     xp::Rsp r;
     r.id = id;
     r.ok = false;
+    command_failed = true;
     command_error = err.substr(0, xi::audit::Record::limit);
     r.error = err;
     r.data_json = std::move(data_json);
@@ -375,7 +378,9 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
     xi::audit::Record record;
     record.conn = srv.current_conn();
     bool readonly = false;
+    bool seat_changed = false;   // claim_control is observer-eligible but a handover is audited
     command_error.clear();
+    command_failed = false;
     xp::dispatch_command_guarded(
         text,
         /*send_err=*/[&](int64_t id, std::string msg) { send_rsp_err(srv, id, std::move(msg)); },
@@ -386,6 +391,7 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
         /*on_reject=*/[&] {
             record.capture("<malformed>", text);
             command_error = "malformed command";
+            command_failed = true;
             g_eng.malformed_cmd_rejected.fetch_add(1, std::memory_order_relaxed);
         },
         /*invoke=*/[&](std::string_view name, int64_t id, const xp::ParsedCmd* parsed) -> bool {
@@ -403,10 +409,13 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
                              (force ? "claim_control.force" : parsed->name));
                 return true;
             }
+            const auto seat_before = srv.control_conn();
             it->second(srv, id, parsed);
+            seat_changed = srv.control_conn() != seat_before;
             return true;
         });
-    if (!readonly || !command_error.empty()) {
+    if (!readonly || command_failed || seat_changed) {
+        record.ok = !command_failed;
         record.error = std::move(command_error);
         record.boot_id = g_eng.boot_id;
         record.principal = user.principal;
@@ -536,6 +545,16 @@ int main(int argc, char** argv) {
     }
 
     int port = xi::cli::parse_port(argc, argv);
+
+    // Machine directory: resolved once, before any other startup work. An EXPLICIT
+    // (--machine-dir / XINSP2_MACHINE_DIR) directory that is missing is fatal - a
+    // typo must not silently drop auth.json and fall back to anonymous control.
+    const auto machine = xi::identity::machine_dir(argc, argv);
+    machine_dir = machine.path;
+    if (auto err = xi::identity::check_machine_dir(machine); !err.empty()) {
+        std::fprintf(stderr, "[xinsp2] FATAL: %s\n", err.c_str());
+        return 2;
+    }
 
     // Per-process identity for run_result (boot_id + optional station_id). Once,
     // early, before any inspection can emit. See init_process_identity_.
@@ -825,8 +844,18 @@ int main(int argc, char** argv) {
     std::string host   = xi::cli::parse_host(argc, argv);
     std::string secret = xi::cli::parse_auth_secret(argc, argv);
     srv.set_bind_host(host);
-    machine_dir = xi::identity::machine_dir(argc, argv);
     const bool auth_required = policy.configure(srv, machine_dir, secret);
+    // A connection whose role can run nothing beyond the observer list never
+    // parks on the free Control seat (it can still claim_control if its role allows).
+    srv.may_auto_seat = [](const xi::ws::Identity& who) {
+        return policy.can_mutate(who.role, seat_observer_cmd_);
+    };
+    {
+        auto u8 = machine_dir.u8string();
+        std::fprintf(stderr, "[xinsp2] machine dir: %s (%s)\n[xinsp2] credentials: %s\n",
+                     std::string(u8.begin(), u8.end()).c_str(), machine.source.c_str(),
+                     policy.source().c_str());
+    }
     audit_writer.emplace(xi::audit::daily_file(machine_dir / "audit"));
 
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);

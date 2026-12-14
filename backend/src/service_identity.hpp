@@ -6,6 +6,7 @@
 #include <yyjson.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -13,13 +14,40 @@
 namespace xi::identity {
 namespace fs = std::filesystem;
 
-inline fs::path machine_dir(int argc, char** argv) {
+struct MachineDir {
+    fs::path path;
+    bool explicit_ = false;   // from --machine-dir / XINSP2_MACHINE_DIR (must already exist)
+    std::string source;       // human-readable origin, for the startup log
+};
+
+inline MachineDir machine_dir(int argc, char** argv) {
+    MachineDir out;
     auto path = cli::parse_str_flag(argc, argv, "--machine-dir");
+    out.source = "--machine-dir";
     if (path.empty()) {
-        if (auto env = std::getenv("XINSP2_MACHINE_DIR")) path = env;
+        if (auto env = std::getenv("XINSP2_MACHINE_DIR"); env && *env) {
+            path = env;
+            out.source = "XINSP2_MACHINE_DIR";
+        }
     }
-    return fs::absolute(path.empty() ? fs::path(cli::get_exe_dir()).parent_path() / "machine"
-                                     : fs::path(path)).lexically_normal();
+    out.explicit_ = !path.empty();
+    if (!out.explicit_) out.source = "default <bin>/../machine";
+    out.path = fs::absolute(path.empty() ? cli::get_exe_dir_path().parent_path() / "machine"
+                                         : fs::path(path)).lexically_normal();
+    return out;
+}
+
+// An explicitly configured machine directory that does not exist is a deployment
+// error (a typo would otherwise silently drop auth.json and grant anonymous
+// control). Returns the startup error text, empty when usable. The default
+// directory may be missing; the audit writer creates it on demand.
+inline std::string check_machine_dir(const MachineDir& d) {
+    if (!d.explicit_) return {};
+    std::error_code ec;
+    if (fs::is_directory(d.path, ec)) return {};
+    auto u8 = d.path.u8string();
+    return "machine directory '" + std::string(u8.begin(), u8.end()) + "' (from " + d.source +
+           ") does not exist or is not a directory; create it or fix the path";
 }
 
 // Immutable after startup. Only an absent file enables anonymous access.
@@ -30,6 +58,12 @@ class Policy {
     };
     std::map<std::string, Role> roles_;
     std::map<std::string, ws::Identity> tokens_;
+    std::string source_ = "none";
+
+public:
+    static constexpr size_t max_name = 128;
+
+private:
 
     static std::string required(yyjson_val* v) {
         if (!yyjson_is_str(v) || !yyjson_get_len(v) ||
@@ -64,6 +98,8 @@ class Policy {
             yyjson_val *key, *v;
             yyjson_obj_foreach(roles, i, n, key, v) {
                 auto name = required(key);
+                if (name.size() > max_name)
+                    throw std::runtime_error("role name longer than " + std::to_string(max_name) + " bytes");
                 if (name == "control" || name == "observer")
                     throw std::runtime_error("cannot redefine a built-in role");
                 auto& role = roles_[name];
@@ -85,6 +121,8 @@ class Policy {
             auto name = required(yyjson_obj_get(p, "name"));
             auto role = required(yyjson_obj_get(p, "role"));
             auto hash = required(yyjson_obj_get(p, "token_sha256"));
+            if (name.size() > max_name)
+                throw std::runtime_error("principal name longer than " + std::to_string(max_name) + " bytes");
             if (name == "host" || name == "anonymous" || name.starts_with("plugin:") ||
                 !names.insert(name).second) throw std::runtime_error("reserved or duplicate principal");
             if (role != "control" && role != "observer" && !roles_.count(role))
@@ -102,17 +140,24 @@ public:
     // a deny-all resolver even if some valid entries preceded the error.
     bool configure(ws::Server& server, const fs::path& dir, const std::string& secret) {
         auto path = dir / "auth.json";
+        bool file = false;
         try {
-            bool file = fs::symlink_status(path).type() != fs::file_type::not_found;
+            file = fs::symlink_status(path).type() != fs::file_type::not_found;
             if (file) parse(path);
+            const std::string ignored = file ? " (auth.json present but IGNORED)" : "";
             if (secret.starts_with("hmac:")) {
+                source_ = "HMAC secret (--auth / XINSP2_AUTH)" + ignored;
                 server.set_auth_secret(secret);
                 return true;
             }
             if (!secret.empty()) {
+                source_ = "shared secret (--auth / XINSP2_AUTH)" + ignored;
                 tokens_.clear();
                 tokens_[sha256::sha256_bytes(secret.data(), secret.size())] = {"default", "control"};
-            } else if (!file) return false;
+            } else if (!file) {
+                source_ = "none (anonymous, role control)";
+                return false;
+            } else source_ = "auth.json (" + std::to_string(tokens_.size()) + " principal(s))";
             server.resolve_bearer = [this](std::string_view token) {
                 auto digest = sha256::sha256_bytes(token.data(), token.size());
                 ws::Identity match;
@@ -122,9 +167,27 @@ public:
             };
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[xinsp2] auth.json: %s; refusing all WS connections\n", e.what());
+            source_ = std::string("auth.json INVALID (") + e.what() + "); all WS connections refused";
             server.resolve_bearer = [](std::string_view) { return ws::Identity{}; };
         }
         return true;
+    }
+
+    // Which credential source won configure(); logged once at startup.
+    const std::string& source() const { return source_; }
+
+    // May a connection with this role be auto-granted the free Control seat at
+    // accept? Only if the role can run at least one command the observer seat
+    // cannot (`observer_cmd` = the seat's read-only allow-list). Startup data only.
+    bool can_mutate(const std::string& role, const std::function<bool(std::string_view)>& observer_cmd) const {
+        if (role == "control") return true;
+        if (role == "observer") return false;
+        auto it = roles_.find(role);
+        if (it == roles_.end()) return false;
+        if (it->second.all) return true;
+        for (const auto& c : it->second.commands)
+            if (c != "claim_control.force" && !observer_cmd(c)) return true;
+        return false;
     }
 
     bool allows(const std::string& role, const std::string& cmd, bool readonly, bool force) const {
