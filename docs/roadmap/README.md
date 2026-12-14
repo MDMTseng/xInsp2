@@ -127,7 +127,7 @@ is built. Items 1–5 have one combined design:
 
 | # | Item | Layer | Status | CT decision / note |
 |---|---|---|---|---|
-| 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), flow slots, result tags (per-slot seq, `prov`), shared scope | core, contract | D | Core manages slots (boundary, members, shared scope; slot state, switch scope, health propagation). Computation and cross-slot aggregation stay in script/plugin. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
+| 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), **workflows**, result tags (per-workflow seq, `prov`), shared instances | core, contract | D | Workflow = named script function with declared typed I/O (`XI_WORKFLOW`; none = `main`). Triggered by subscribing to sources (zero-copy fan-out, per-workflow lane) or called (`call`/`call_async`, per-call cancel). Core owns workflow state, seq, health propagation (runtime use-trace), switch scope; no aggregation, no pairing. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
 | 2 | Auth + core-written audit + config history / rollback | core | T | Audit at the single `set_def`/commit entry, not via plugin subscription. |
 | 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
 | 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | Sequencer + journal in core, consumers are plugins. Retention / backpressure / pack release are answered in the design (§4.2). |
@@ -209,8 +209,8 @@ sealed pack; FR-7 mostly via the instance docs).
 **Designed, waiting for go**
 
 - [`production-ready-core.md`](./production-ready-core.md) — items 1–5 of the
-  production-readiness supplement: instance state table + flow slots on
-  dispatch groups, auth + audit + config history, machine override, host event
+  production-readiness supplement: instance state table + workflows (subscribe
+  fan-out on the dispatch-lane machinery, `call`), auth + audit + config history, machine override, host event
   stream, `xi.control@1`. Phased P0–P4.
 
 **Not scheduled (design settled, need-driven)**

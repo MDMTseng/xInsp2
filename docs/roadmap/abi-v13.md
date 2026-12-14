@@ -86,8 +86,12 @@ the natural time for plugins to adopt them:
 - `xi.control@1` — in-process control commands through the WS command table
   and role gate (`submit` / `call`).
 - `xi.events@1` — in-process subscription to the host event journal.
-- Contracts: `xi.health/1` row fields, `xi.run-outcome/1` `prov`,
-  `xi.frame/1` optional `acq`, new `xi.event/1`.
+- Contracts: `xi.health/1` row fields, `xi.run-outcome/1` `workflow` + `prov`
+  + system code `XI_SYS_BAD_IO`, `xi.frame/1` optional `acq`, reserved pack key
+  `$tag`, new `xi.event/1`.
+- Script side (not the plugin ABI): an optional workflow-table export from
+  `XI_WORKFLOW` plus host thunks for `xi::workflow(...).call` / `call_async`.
+  Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
 
 ## Manifest warnings — pending
 

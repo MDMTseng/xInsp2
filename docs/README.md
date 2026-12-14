@@ -62,7 +62,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 |---|---|
 | [`roadmap/README.md`](./roadmap/README.md) | Shipped-status summary + the roadmap (links, doesn't restate). |
 | [`roadmap/abi-v13.md`](./roadmap/abi-v13.md) | ABI v13 scope, release prerequisites and plugin migration checklist. |
-| [`roadmap/production-ready-core.md`](./roadmap/production-ready-core.md) | Production-ready core design: state table + flow slots, auth/audit/history, machine override, event stream, `xi.control@1`. |
+| [`roadmap/production-ready-core.md`](./roadmap/production-ready-core.md) | Production-ready core design: state table + workflows, auth/audit/history, machine override, event stream, `xi.control@1`. |
 | `roadmap/run-result.md` · `interactive-tool-registry.md` · `production-hmi.md` · `config-bundles-and-orchestration.md` · `linux-port.md` | Forward-looking sketches; graduate to `internals/` on ship. |
 | [`roadmap/known-issues.md`](./roadmap/known-issues.md) | The open bug list (latent correctness, design DO-LATERs, won't-fix rationale). |
 

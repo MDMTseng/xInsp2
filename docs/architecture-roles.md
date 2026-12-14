@@ -43,10 +43,15 @@ competes on **iteration and verification**:
 4. **Plugins are trusted; speed first.** There are no hostile-plugin defenses.
    Every change that adds hot-path cost is flagged explicitly. Plugin
    permissions are open for now and will be tightened later.
-5. **The core manages flow slots.** It knows each slot's boundary, member
-   instances and the shared scope, and it owns slot state, switch scope and
-   health propagation. Computation inside a slot and aggregation across slots
-   stay in script or plugin.
+5. **The core manages workflows.** A workflow is a named script function
+   with declared, typed I/O (`XI_WORKFLOW`). It is triggered by subscribing to
+   sources (one emit fans out zero-copy to every subscriber, each with its own
+   bounded lane) or called from another workflow (`call` / `call_async`). The
+   core owns workflow state, per-workflow sequence, health propagation (from
+   each workflow's runtime `use()` trace) and switch scope. Computation is
+   script and plugin code. Aggregation is a workflow calling others, never a
+   core reduce. Frame pairing and missing-image fill are a gathering plugin's
+   job.
 6. **Grow the core only for what a plugin cannot do.** The core-owned items
    below (state machine, audit, provenance, machine-override merge, auth) are
    core because a plugin cannot do them correctly. A plugin that subscribes
@@ -57,7 +62,7 @@ competes on **iteration and verification**:
 
 | Role | Owns | Does **not** own |
 |---|---|---|
-| **Core (BE, `xinsp-backend.exe`)** | Plugin lifecycle: compile, load, hot reload, ABI check, caps, packages, crash isolation. Data-flow guarantees: trigger bus, lanes, pack/blob zero-copy, ordering gate, `CallScope`, fault/NA propagation. Script and state: hot-compiled script, project, defs, working copy, crash resume. Control plane: WS protocol, seats, role allow-list, `prepare`/`commit_group`. *Target:* instance state table, flow slots, auth + audit + config history, machine-override merge, event journal, `xi.control@1` ([design](./roadmap/production-ready-core.md)). | Domain concepts (camera, recipe, PLC). Verdict reduction. PLC protocols and line safety. Metrics history, SPC and archival (plugins subscribe). JPEG/decoding (the `imgcodec` lib plugin). |
+| **Core (BE, `xinsp-backend.exe`)** | Plugin lifecycle: compile, load, hot reload, ABI check, caps, packages, crash isolation. Data-flow guarantees: trigger bus, lanes, pack/blob zero-copy, ordering gate, `CallScope`, fault/NA propagation. Script and state: hot-compiled script, project, defs, working copy, crash resume. Control plane: WS protocol, seats, role allow-list, `prepare`/`commit_group`. *Target:* instance state table, workflows (subscribe fan-out + call), auth + audit + config history, machine-override merge, event journal, `xi.control@1` ([design](./roadmap/production-ready-core.md)). | Domain concepts (camera, recipe, PLC). Verdict reduction. PLC protocols and line safety. Metrics history, SPC and archival (plugins subscribe). JPEG/decoding (the `imgcodec` lib plugin). |
 | **FE (`xinsp-fe.exe`)** | Thin supervisor: spawns the BE, respawns it at a limited rate, keeps crash history, `fe_status`. The production root is FE + BE (`--autostart-fps`). *Target:* the single supervisor. Today the extension's managed mode and `hmi/serve.mjs` also supervise the BE; these converge to FE only. | The PLC, safe state, project content. |
 | **Comms sidecar** | A gateway plugin's own child process. It holds the PLC link, watches the BE handle and drives the line safe on BE death. Owned by the plugin author ([pattern](./internals/comms-sidecar.md)). | Anything framework-generic. |
 | **Runner (`xinsp-runner.exe`)** | Single-lane headless CI tool (`backend/src/runner_main.cpp`), also the certify child. No dispatch pool. *Candidate base for the runtime `export` mode* (roadmap item 7). | Production supervision today (that is FE + BE). |
@@ -67,7 +72,7 @@ competes on **iteration and verification**:
 | **SDK** | `xi::Plugin`, `PackIn`/`PackOut`, helpers (`xi_pose.hpp`, …), templates, `host_mock`. Script SDK: `use` / `kv` / `result` / `step`. *Target:* plets with version negotiation; SDK headers split from core headers (both live in `backend/include/xi/` today, so "SDK may grow, core may not" cannot be enforced, item 10). | Core state. |
 | **Packages** | Distribution and compatibility: `package.json` declares the ABI range, contracts, plugins, plets and assets. Checked at load ([`reference/packages.md`](./reference/packages.md)). | Package management. No manager in the platform; if one ever exists it is a separate tool. |
 | **Project** | Deployment unit: `project.json`, instances, script, assets. | Machine-specific values. Those live in the machine directory as overrides, which survive program updates ([design](./roadmap/production-ready-core.md#31-machine-base-override-core-merge)). |
-| **Inspect script** | Wiring and the verdict. Calls plugins, decides OK/NG, aggregates across slots when needed. | Heavy computation (plugins do it). |
+| **Inspect script** | Wiring and the verdict. Holds the workflows (one DLL, several `XI_WORKFLOW` entry points; no macro = the single `main`). Calls plugins, decides OK/NG, aggregates by calling other workflows. | Heavy computation (plugins do it). |
 | **Clients** | VS Code extension (engineer's dev client). HMI (operator client, observer by default). `ui-components` (the JS client SDK both bundles come from). External systems talk WS directly or go through a gateway plugin. | Truth. Clients render core state. They never hold it. |
 | **Tools (outside the platform)** | `lint`, `batch` (`tools/xi_batch.py`), `run_qa`, `gate`; the protocol conformance tests (`contract/`, `protocol/`); `xinsp2_py`. | Runtime behavior. |
 

@@ -11,8 +11,8 @@
 
 These apply to every section below.
 
-- **General concepts only.** The core knows *instance*, *image source*, *slot*
-  and *def*. It does not know "camera", "recipe", "PLC" or "exposure". A per-machine
+- **General concepts only.** The core knows *instance*, *image source*,
+  *workflow* and *def*. It does not know "camera", "recipe", "PLC" or "exposure". A per-machine
   override applies to any instance def. A service outage applies to any plugin.
 - **The script owns the verdict.** The core adds tags to results. It never
   reduces node outcomes into a verdict. "Not found" is a valid result. A
@@ -40,7 +40,7 @@ These apply to every section below.
 
 ---
 
-## 1. State model: instance state table, flow slots, result tags, shared scope
+## 1. State model: instance state table, workflows, result tags, shared instances
 
 ### 1.1 Instance state table
 
@@ -71,7 +71,7 @@ that remote clients read:
 | `reason_code` | short machine token (`link_down`, `session_failed`, `plugin_fault`, `load_failed`, …) | whoever set the current `service` |
 | `origin` | `plugin` / `core` | which writer holds the current `service` |
 | `since_ms` | wall ms when `service` was entered | core |
-| `scope` | slot name or `shared` (see §1.2) | core, from config |
+| `used_by` | workflows whose runtime trace contains it (see §1.2); more than one = shared | core, from the trace |
 
 Lifecycle maps onto the existing state. `Created` before the first `set_def`
 becomes `starting`. An outstanding `prepare_instance` (heavy staging) is
@@ -135,111 +135,197 @@ take a snapshot, or catch up by `seq`.
 new `boot_id` on reconnect, `fe_status: down` from the FE, and the comms
 sidecar's death telegram to the PLC. The core does not try to fill this gap.
 
-### 1.2 Flow slots on dispatch groups
+### 1.2 Workflows
 
-**CT:** the core manages slots. It knows each slot's boundary, member
-instances and shared scope. It owns slot state, switch scope and health
-propagation. Computation inside a slot and aggregation across slots stay in
-script or plugin.
+**CT (2026-12-14/15):** the unit of flow is a **workflow**, a named function in
+the script with declared I/O. The core manages workflows: their state,
+per-workflow sequence, health propagation and switch scope. Computation inside a
+workflow is script and plugin code. Aggregation across workflows is not a core
+concept: it is one workflow calling others. (This replaces the earlier "flow
+slot" wording.)
 
-**Can a dispatch group be the slot? Yes. A slot is a dispatch group, 1:1,** with
-three gaps to close. What already fits:
+#### Definition: a script function with declared I/O
 
-- A group is already a trigger boundary. Each `TriggerEvent` is stamped with its
-  emitting source's group (`xi_trigger_bus.hpp:52`). The group owns its lane,
-  queue, workers and `result_order` (`xi_project_model.hpp:107–125`,
-  [`../internals/dispatch.md`](../internals/dispatch.md) §3).
-- Every instance already has an `instance.json` `"group"` field
-  (`InstanceInfo::group`, `xi_project_model.hpp:45`).
-- `commit_group` already takes `"group"` as a target selector
-  (`service_cmd_dispatch.cpp:472–515`).
+```cpp
+XI_WORKFLOW(top_insp,
+            XI_IN(image, img),            // required input
+            XI_IN(json,  cfg, "{}"),      // optional, with default
+            XI_OUT(json, report)) {
+    // body: use() plugins, decide, xi::result(...)
+}
+```
 
-The gaps, and what this design adds for each:
+- **I/O travels as pack keys.** Inputs are read from the incoming sealed pack
+  and outputs are written to a reply pack. The core knows only the generic
+  pack-plane entry types (`image`/blob, `json`, `str`, `i64`, `f64`, `bytes`,
+  `pack`). It has no domain types.
+- **Checked once, at the boundary.** A missing required input, a wrong type or
+  an unset declared output is an **explicit error**. A call returns the error.
+  A triggered run emits a `run_result` with the new system code
+  `XI_SYS_BAD_IO` (≤ −990000 band) and `reason_code` naming the key. Nothing is
+  silently truncated or defaulted.
+- **Parameters travel per call.** `cfg` and any per-request extras are inputs of
+  that call. There is no global state between calls; cross-frame state stays
+  explicit in `xi::kv`.
+- **One script DLL, several entry points.** All workflows live in the one
+  script DLL (multi-file via `#include`d headers, as today). The macro registers
+  each workflow in a table that the script DLL exports (an optional script
+  export, like `XI_INSPECT_ENTRY`). An existing `inspect.cpp` with no
+  `XI_WORKFLOW` is the single workflow `main` (backward compatible).
 
-1. **Membership of non-source instances.** Today `group` only routes the
-   triggers of *sources*. A processing instance's `group` has no meaning,
-   because the script can `use()` any instance. **Added:** when the project
-   declares `parallelism.groups`, an instance's `group` makes it a *member* of
-   that slot. An instance with no `group` is in the **shared scope**. Projects
-   without `groups` get one implicit slot, `default`, that holds every
-   instance, which is today's behaviour.
-2. **Which slots use a shared instance.** The core has to know this to
-   propagate health. Tracking `use()` calls at runtime would put a set insert
-   on the hot path, so the core does not do it. **Added:** by default a shared
-   instance affects every slot. An optional `"used_by": ["slotA","slotB"]` in
-   `instance.json` narrows that. The cost is zero.
-3. **The drain is global.** `commit_group` quiesces every lane
-   (`quiesce_dispatch_for_lifecycle_op_`). **Added:** a per-slot barrier. Close
-   one lane's intake, drain its running workers (lanes already count them for
-   `dispatch_stats`), commit, reopen. The other slots keep running. Detached
-   one-shot runs (`g_eng.inflight`, `cmd:run`) carry the event's group, so the
-   barrier must drain those too. Until it does, a slot-scoped commit falls back
-   to the global barrier. That fallback is correct, only coarser.
+#### Two ways in
 
-**Slot state** is derived. It is never set by a command.
+**(a) Triggered: workflows subscribe to sources.** Project config makes a
+workflow subscribe to one or more source instances, with an optional tag
+filter:
+
+```json
+"workflows": {
+  "top_insp": {
+    "subscribe": [{ "source": "cam0", "tags": ["top"], "map": { "img": "frame" } }],
+    "max_parallel": 2, "queue_depth": 8, "overflow": "drop_oldest",
+    "thread_priority": "high", "result_order": "arrival"
+  }
+}
+```
+
+- **Fan-out without copy.** One emit from `cam0` becomes one event *per
+  subscribing workflow*. Each event holds one refcount on the same sealed pack,
+  so no copy is made.
+- **Each subscriber has its own lane:** a bounded queue, an overflow policy
+  (`drop_oldest` / `drop_newest` / `block`) and `max_parallel`. This is today's
+  dispatch-group machinery (`xi_project_model.hpp:107–125`,
+  [`../internals/dispatch.md`](../internals/dispatch.md) §3), keyed by workflow
+  instead of by source group. A slow workflow drops or blocks only on its own
+  lane. Note that `block` on one subscriber back-pressures the shared source,
+  and so the other subscribers too. It stays opt-in with the same caveats as
+  today.
+- **Tag filter.** A source plugin may stamp `$tag` (a reserved pack key) on each
+  frame, for example the light channel of a two-light camera. A subscription with
+  `tags` receives only matching frames. **Hot-path cost:** one `$tag` key probe
+  per emit, only when some subscription of that source has a filter.
+- **One physical camera = one instance subscribed by many workflows.** The
+  earlier open question of one source instance per slot is resolved this way.
+- **Legacy.** A project with no `workflows` block subscribes `main` to every
+  source. `parallelism.groups` and the source `group` field keep working as
+  `main`'s lanes, so today's routing is unchanged.
+
+**(b) Called from another workflow.**
+
+```cpp
+xi::ScriptPack out = xi::workflow("top_insp").call(in);        // sync, caller's thread
+auto fut           = xi::workflow("top_insp").call_async(in);  // xi::Future
+fut.cancel();                                                  // cancels THIS call only
+```
+
+- `call` runs the callee on the caller's thread and returns its output pack, or
+  an error (bad I/O, unknown workflow).
+- `call_async` rides the existing `xi::async` pool with the `RunContext`
+  propagated, and returns a `Future`. Cancellation uses the existing per-task
+  `CancelToken`/`Future::cancel()` and affects only that call. There is no
+  cancel-all.
+- A called workflow emits **no** `run_result` of its own. Its output goes back
+  to the caller, and the caller's triggered run carries the verdict.
+- A call cycle (a workflow calling itself, directly or not) is refused at call
+  time with an explicit error.
+
+#### Discovery
+
+- In the script, `xi::workflows()` lists the workflows.
+- Externally, the WS command `list_workflows` returns, per workflow: name, I/O
+  signature, subscriptions and state.
+- Adding or removing a workflow (a script reload that changes the table) is an
+  event on the stream (§4, kind `workflow`).
+
+#### State, health propagation and switch scope
+
+**State** is `ready` / `running` / `error`, derived and never set by a command:
 
 | State | When |
 |---|---|
-| `ready` | every member is `ready` and the lane is not dispatching |
-| `running` | the lane is dispatching and every member and used shared instance has `service: ok` |
-| `switching` | a slot-scoped barrier is open on this lane |
-| `degraded` | running, but a member or used shared instance is not `ok`/`ready` |
+| `ready` | the workflow is loaded and its lane (if triggered) is not dispatching |
+| `running` | its lane is dispatching |
+| `error` | the script failed to load it, or its last run failed with a system code (crash, bad I/O) until a clean run |
 
-The top-level `xi.health/1` state aggregates over slots. It is `degraded` if
-any slot is `degraded`. The existing derived rule (script failed or an instance
-faulted) still holds. Slot rows appear in `get_health` as `kind: "slot"`. Their
-changes go on the event stream as `slot_state`.
+Separately, each workflow has a propagated `health`: `degraded` if an instance
+it uses is not `service: ok` / `lifecycle: ready`. It also has a transient
+`switching` flag while a workflow-scoped barrier holds its lane. Workflow rows
+appear in `get_health` as `kind: "workflow"`, and their changes go on the
+event stream as `workflow_state`. The top-level `xi.health/1` state is
+`degraded` if any workflow is degraded, plus the existing derived rule.
 
-**Switch scope.** A product changeover is just "switch every slot at once".
-More often only some slots attach, detach or replace instances. `commit_group`
-takes `"slot"` (an alias of `"group"`) and scopes the barrier to that slot's
-lane. Two rules come from the shared scope:
+**Which instances a workflow uses is recorded at runtime, not declared.** The
+trace is the same idea as the retired pipeline-graph runtime capture.
 
-- A slot-scoped commit may only touch that slot's own members.
-- Committing a shared instance widens the barrier to every slot that uses it
-  (`used_by`, or all slots). The reply lists the slots that were held.
+- Each instance gets a dense index at load. Each workflow keeps an atomic
+  bitset. On a `use()` resolution, the core does a relaxed load and, only when
+  the bit is new, a `fetch_or`.
+- **Hot-path cost:** in steady state that is one relaxed load and a branch per
+  `use()` call.
+- A called workflow's uses are also attributed to its callers, because their
+  runs depend on them.
+- A script reload resets the trace.
+- **Caveat:** the set is unknown until the first run, and grows as rare branches
+  execute. A workflow with an empty or incomplete trace is treated
+  conservatively: health propagation shows `unknown` for it, and a barrier that
+  touches any instance includes it.
 
-**Shared scope.** Slots run independently but may share plugins (a camera, a
-PLC gateway). A shared instance's config is held by the shared scope only. If
-one physical device needs different settings per slot, the plugin keys them by
-slot id itself. The script reads the current slot via `xi::current_slot()`,
-taken from the event's existing `group`, which adds no cost. Aggregation across
-slots is not a core concept. A script or plugin does it when needed.
+An instance used by more than one workflow is **shared**. Its health propagates
+to every workflow that has used it. A shared instance's config belongs to the
+instance, not to a workflow. If one device needs per-workflow settings, the
+plugin keys them by the caller's workflow. The script passes it, or the plugin
+reads `xi::current_workflow()`, which is taken from the event at no cost.
 
-### 1.3 Result tags: per-slot sequence and provenance
+**Switch scope.** A product changeover is just "switch everything". More often
+one workflow's instances change. `commit_group` gains a `"workflow"` selector:
+
+- The barrier closes and drains only the lanes of the workflows whose trace
+  contains a target instance. Workflows without a trace yet count as touching
+  every instance (see the caveat).
+- Detached one-shot runs (`g_eng.inflight`, `cmd:run`) are drained if they carry
+  an affected workflow. Until that is built, a workflow-scoped commit falls
+  back to today's global barrier, which is correct, only coarser.
+- The reply lists the workflows that were held.
+
+#### Not core
+
+Pairing frames and filling missing images (for example VisionMaster's 300 ms
+two-image pairing, or substituting a black frame so a report still goes out)
+belong in a helper or gathering plugin. That plugin subscribes to the sources,
+pairs, and emits one combined pack. The core does not pair.
+
+### 1.3 Result tags: per-workflow sequence and provenance
 
 **Today.** `run_result` (`xi.run-outcome/1`, `service_result.cpp:234–280`)
 carries `run_id`, `trigger_id` (when present), `boot_id`, `station_id`,
 `inspection_id`, `script_generation`, `class` and `reason_code`
 ([`run-result.md`](./run-result.md) §Fields).
 
-**Added**, all optional and omitted when unknown:
+**Added.** Each **triggered** workflow run emits its own `run_result`, so one
+frame fanned out to three workflows gives three results. The added fields are
+optional and omitted when unknown:
 
 | Field | Meaning | Per-run cost |
 |---|---|---|
-| `slot` | the slot (dispatch group) that ran it | already on the event |
-| `slot_seq` | per-slot counter, gapless per boot, assigned where `run_id` is assigned. Drops get one too (they already emit `XI_SYS_DROPPED`), so a gap seen by a consumer means **lost delivery**, not a dropped frame. | one relaxed `fetch_add` on a per-lane counter |
-| `slot_gen` | the slot's config generation at run start (see below) | one relaxed atomic load |
+| `workflow` | the workflow that ran | already on the event |
+| `wf_seq` | per-workflow counter, gapless per boot, assigned where `run_id` is assigned. Drops get one too (they already emit `XI_SYS_DROPPED`), so a gap seen by a consumer means **lost delivery**, not a dropped frame. | one relaxed `fetch_add` on a per-lane counter |
+| `wf_gen` | the workflow's config generation at run start | one relaxed atomic load |
 
-**Provenance stays by reference.** CT's `$prov` is "this slot's version plus
-the versions of the shared instances it used". Writing that set on every result
-would cost a string build per frame. Instead:
+**Provenance stays by reference.** Writing every used instance's version on
+every result would cost a string build per frame. Instead:
 
 - Every successful def change bumps that instance's `def_gen` (§2.3).
-- A slot's `slot_gen` bumps whenever a member's `def_gen` changes, a shared
-  instance it uses changes, membership changes, or the script generation
-  changes.
-- The config history (§2.3) maps each `slot_gen` to the full tuple:
-  `{script_generation, members: {name: def_hash}, shared: {name: def_hash}}`.
+- A workflow's `wf_gen` bumps when an instance in its trace changes `def_gen`,
+  when the trace gains an instance, or when the script generation changes.
+- The config history (§2.3) maps each `wf_gen` to the full tuple
+  `{script_generation, used: {name: def_hash}}`.
 
-So a result carries `slot` + `slot_gen`, and `get_config_gen {slot, gen}` (or
-the history files) expands them. The run_result field is named `prov`, an
-object `{slot, slot_seq, slot_gen}`. It is *not* the pack-plane `$prov` hop
-chain (`xi_pack_contract.hpp`), which records which producers a pack passed
-through. The two names live in different namespaces (a WS event field vs a pack
-key). See [Open questions](#open-questions).
+On the wire this is one object, **`prov: {workflow, wf_seq, wf_gen}`**,
+expanded by `get_config_gen {workflow, gen}` or from the history files.
+**Decided:** the field is named `prov`, not `$prov`. The pack-plane `$prov` key
+(`xi_pack_contract.hpp`) already means the hop chain a pack passed through.
 
-The `slot_gen` read is taken at run start. A `commit_group` runs under a drain
+The `wf_gen` read is taken at run start. A `commit_group` runs under a drain
 barrier, so no run spans it. A plain `set_instance_def` (CallScope-gated, no
 barrier) can land mid-run. The result then reports the generation that was
 current at run start, as `script_generation` already does (snapshotted at run
@@ -247,15 +333,45 @@ start, `service_inspect.cpp:109`).
 
 ### 1.4 Result semantics while the BE is alive
 
-- **Slot `switching`:** that lane takes no new runs, and triggers queue under
-  the lane's existing `queue_depth`/`overflow` policy. An overflow emits the
-  existing `XI_SYS_DROPPED` with its `slot_seq`. Runs after the commit carry
-  the new `slot_gen`.
-- **Source `unavailable`:** no triggers, so no results. The slot shows
+- **Workflow switching:** its lane takes no new runs, and triggers queue under
+  that lane's `queue_depth`/`overflow`. An overflow emits the existing
+  `XI_SYS_DROPPED` with its `wf_seq`. Runs after the commit carry the new
+  `wf_gen`. Other workflows on the same source keep running.
+- **Source `unavailable`:** no triggers, so no results. Its subscribers show
   `degraded` with the source's `reason_code`. The core never synthesizes
   results for frames that did not arrive.
 - **Dependency outage during a run:** the script sees fault packs and decides.
   The core does not turn health into NG.
+
+### 1.5 Anti-patterns this avoids
+
+- **A source bound to one flow.** Here sources and workflows are N-to-M through
+  subscriptions.
+- **Copying on fan-out.** Here each subscriber gets a refcount on the same
+  sealed pack.
+- **A global cancel-all.** Here `Future::cancel()` affects one call.
+- **Weakly typed, cast-based I/O.** Here I/O is declared, typed and checked once
+  at the boundary.
+- **Silent truncation or downgrade of I/O.** Here a missing or mistyped key is
+  an explicit error.
+
+### 1.6 Prior art
+
+Three research notes from 2026-12-15 shaped this model:
+
+- *vm-global-script.md* analyses a VisionMaster global script. It had to build
+  sub-flow calls with return values, per-call config injection (the VM's global
+  strings were small and kept stale state), camera ring buffers and two-image
+  pairing by hand.
+- *vm-sdk-api.md* surveys the VisionMaster SDK. Its procedure I/O is declared
+  but loosely typed, and its orchestration lives in a global script.
+- *flow-api-survey.md* compares Cognex VisionPro/Designer, HALCON HDevEngine,
+  MERLIC, Aurora Vision, Matrox DA, Keyence, NI VBAI, ROS 2, Node-RED,
+  GStreamer, NiFi and Temporal. It recommends five patterns: named signed
+  workflows; definition separate from call, with a per-call handle and future;
+  one registry that lists workflows; one source fanned out to subscribers that
+  each have their own bounded queue; and a lane plus a light lifecycle per
+  workflow. The anti-patterns in §1.5 come from the same survey.
 
 ---
 
@@ -280,7 +396,7 @@ is connected.
 - **Roles are named command allow-lists.** The core ships `observer` (today's
   `kObserverCmds` plus plugin `readonly_commands`) and `control` (all commands).
   `auth.json` may define more, such as an operator who may run `commit_group`
-  on slots but not `compile_and_load`. Taking the seat by force requires
+  on workflows but not `compile_and_load`. Taking the seat by force requires
   `claim_control.force` in the role. **CT** (open now, tighten later): the
   defaults leave everything open to `control`.
 - **Non-WS principals.** `host` is the headless autostart (`conn 0`). Each
@@ -328,14 +444,14 @@ survives crashes ([`../reference/ws-protocol.md`](../reference/ws-protocol.md)
   the *effective* def (after the §3 merge), stored once per hash. An append-only
   index `history/index.jsonl` records
   `{def_gen, instance, hash, layer, principal, ts, boot_id}`.
-- **Slot generations:** `history/slots.jsonl` records
-  `{slot, slot_gen, script_generation, members, shared}` as hashes. This is
+- **Workflow generations:** `history/workflows.jsonl` records
+  `{workflow, wf_gen, script_generation, used}` as hashes. This is
   what §1.3 provenance expands to.
 - **Script generations:** at the swap point where `script_generation` bumps
   (`service_cmd_script.cpp:375`), the core records the script source hash and
   DLL hash. The source tree is archived once per hash so that the run can be
   replayed offline (§3.3).
-- **Rollback:** `rollback {instance | slot, to_gen}` reads the snapshot and
+- **Rollback:** `rollback {instance | workflow, to_gen}` reads the snapshot and
   applies it through the normal `prepare` → `commit_group` path. It is audited
   as `op: rollback`. Rollback does not bypass the barrier.
 - **Persistence boundary:** history records the *live* config, whether or not
@@ -398,7 +514,7 @@ Re-applying camera settings on the real machine is only a helper. Lighting,
 the part and ambient light cannot be reproduced.
 
 - The saving plugin (`record_save`, or a product save plugin) stores the frame
-  pack (including `acq`), the run's `prov` (`slot`, `slot_gen`) and
+  pack (including `acq`), the run's `prov` (`workflow`, `wf_gen`) and
   `script_generation`. It resolves the def snapshot from the history (§2.3)
   with `get_config_gen`. Defs are stored once, by content hash, so a thousand
   images under one config reference a single snapshot.
@@ -435,7 +551,8 @@ byte cap is dropped alone (`xi_ws_server.hpp:28–45`,
   |---|---|
   | `run_result` | the existing run_result body, plus §1.3 tags |
   | `instance_state` | §1.1 row changes |
-  | `slot_state` | §1.2 slot changes |
+  | `workflow_state` | §1.2 workflow state changes |
+  | `workflow` | §1.2 workflow added / removed (script reload) |
   | `control` | §2.2 command audit: who, when, which command and target, result |
   | `config` | §2.2 def change: who, when, which instance, old → new, `def_gen`, result |
   | `lifecycle` | project open/close, script generation swap, start/stop, `journal_gap` |
@@ -465,7 +582,7 @@ byte cap is dropped alone (`xi_ws_server.hpp:28–45`,
 **(a) Log retention.** Segments rotate by size (default 64 MiB). Two
 retention classes:
 
-- `run_result` / `instance_state` / `slot_state` / `lifecycle`: keep up to
+- `run_result` / `instance_state` / `workflow_state` / `workflow` / `lifecycle`: keep up to
   **1 GiB total or 30 days, whichever comes first**. The oldest segment is
   deleted first.
 - `control` / `config` (the audit): a separate segment family, kept **at
@@ -571,15 +688,20 @@ handling follows §4.2b.
 
 | Item | Per-run cost | Condition |
 |---|---|---|
-| `slot_seq` | one relaxed `fetch_add` | always (when slots exist) |
-| `slot_gen` read | one relaxed atomic load | always |
+| `wf_seq` | one relaxed `fetch_add` | per triggered workflow run |
+| `wf_gen` read | one relaxed atomic load | per triggered workflow run |
+| fan-out | one retain + one enqueue per extra subscriber | per emit |
+| `$tag` filter | one key probe | per emit, only if a subscription filters |
+| use-trace | one relaxed load + branch (`fetch_or` only on first use) | per `use()` |
+| I/O check | key lookups for declared inputs/outputs | per workflow run / call |
 | journal append | one `fetch_add` + one ring slot write (replaces the direct WS send) | always |
 | `fault_streak` inference | one `$fault` key probe + counter per `process()` | only with the opt-in `health.fault_streak` |
 | pack ref in event | one retain/release | only when the script attaches |
 | health self-report, audit, history, override merge, control | 0 | control plane only |
 
-Re-measure `perf_hotpath` before and after phase P1. The journal append is the
-only always-on addition of any size.
+Re-measure `perf_hotpath` before and after P1 and P2. The journal append and
+the use-trace check are the always-on additions; fan-out cost scales with the
+number of subscribers, which the project chooses.
 
 ## ABI and contract impact
 
@@ -588,12 +710,15 @@ only always-on addition of any size.
 | `xi.health@1` (plugin self-report) | new host-published iface | no |
 | `xi.control@1` | new host-published iface | no |
 | `xi.events@1` | new host-published iface | no |
-| `xi.health/1` rows: `lifecycle`, `service`, `custom`, `origin`, `scope`, `kind: slot` | additive contract fields (legacy `health` derived) | no; `/2` later drops `health` |
-| `xi.run-outcome/1`: `prov {slot, slot_seq, slot_gen}` | additive | no |
+| `xi.health/1` rows: `lifecycle`, `service`, `custom`, `origin`, `used_by`, `kind: workflow` | additive contract fields (legacy `health` derived) | no; `/2` later drops `health` |
+| `xi.run-outcome/1`: `workflow`, `prov {workflow, wf_seq, wf_gen}`; new system code `XI_SYS_BAD_IO` | additive | no |
 | `xi.frame/1`: optional `acq` | additive contract entry | no |
 | `xi.event/1` envelope | new contract | n/a |
-| `instance.json`: `used_by`, `health.fault_streak`, `control_role` | additive manifest keys | no |
-| WS: `subscribe_events`, `rollback`, `get_config_gen`, `clear_override`; args `layer`, `layers`, `slot` | additive commands/args | no |
+| `instance.json`: `health.fault_streak`, `control_role` | additive manifest keys | no |
+| WS: `subscribe_events`, `rollback`, `get_config_gen`, `clear_override`, `list_workflows`; args `layer`, `layers`, `workflow` | additive commands/args | no |
+| Script DLL: optional workflow-table export (`XI_WORKFLOW`) + host thunks for `call`/`call_async`/`workflows()` | additive script exports (`reference/c-abi.md` §6.3); absence = single `main` | no (plugins unaffected) |
+| Pack contract: reserved `$tag` key | additive | no |
+| `project.json`: `workflows` block (subscribe, tags, map, lane fields) | additive | no |
 
 All of these resolve to NULL or are ignored on an older host, so none of them
 gates [ABI v13](./abi-v13.md). They are listed there so the external plugin
@@ -604,7 +729,7 @@ port can adopt them in the same pass.
 ```
 P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.control@1 + xi.events@1
                                │                     │
-                               ├─► P2 state table + slots (needs P1 to publish)
+                               ├─► P2 state table + workflows (needs P1 to publish)
                                │                     │
                                └─► P4a machine override ──► P4b save bundle + repro
                                          (needs P0)           (needs P2 prov, P3 events)
@@ -612,9 +737,9 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 
 | Phase | Contents | Depends on |
 |---|---|---|
-| **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `slots.jsonl` + script archive; `rollback` | — |
+| **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `workflows.jsonl` + script archive; `rollback` | — |
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
-| **P2** | instance state rows + `xi.health@1` + core fill-ins; slots on dispatch groups (membership, shared scope, `used_by`, slot state); per-slot barrier; `slot_seq` + `slot_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
+| **P2** | instance state rows + `xi.health@1` + core fill-ins; workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |
@@ -626,12 +751,9 @@ when P2 ships.
 
 ## Open questions
 
-1. **Shared sources that feed several slots.** A shared source instance routes
-   its triggers by its own `group`. Choose between one source instance per slot
-   (no core change; recommended) and a per-emit routing key in the pack (for
-   example a reserved `$slot`), which the trigger sink would read.
-2. **Built-in roles beyond `observer`/`control`.** Should an `operator`
-   preset ship? CT has said "open now, tighten later", so P0 ships only the two.
-3. **Naming.** The run_result field `prov` vs CT's `$prov`. The pack-plane
-   `$prov` key already means the hop chain. Recommendation: `prov` on the wire,
-   to keep the two apart.
+1. **Built-in roles beyond `observer`/`control`.** Should an `operator` preset
+   ship? CT has said "open now, tighten later", so P0 ships only the two.
+
+Resolved since the first draft: a shared camera feeding several flows is one
+source instance subscribed by many workflows (§1.2). The result provenance
+field is named `prov`, not `$prov` (§1.3).
