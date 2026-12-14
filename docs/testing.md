@@ -244,7 +244,7 @@ Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 | `ws_multi_client.test.mjs` | multi-client seats on a real backend: first connection controls / later ones observe (`?role=observer`), private replies, observer refusal, `claim_control` (plain / force / `control_changed` to everyone), observer leave vs controller leave, and expose's per-connection subscriptions (targeted frames, `readonly_commands` gating, `$conn` anti-spoof, cleanup on disconnect) |
 | `ws_buffer_replay.test.mjs` | replay as plugin composition: a buffer plugin captures packs fed via `xi::use("buffer").process(pack)` and re-emits them on an exchange command (host no longer owns record/replay) |
 | `ws_ordered_sink.test.mjs` | ordered output sink: a `"sink": true` plugin receives `use(<sink>).push(pack)` in frame-arrival order under parallel dispatch, host-stamped `$seq` strictly increasing |
-| `ws_instance_state.test.mjs` | P2a instance state rows + `xi.health@1` via the `toolbox/health_probe` verification plugin: plugin self-report from a plugin thread → `get_health` row + one `instance_state` journal event with `seq` (repeats coalesced), `custom` token, caught crash → core `plugin_fault` a plugin `ok` cannot clear, remove → `removed:true`, `on_fault=reinit` → `stopping`/`starting`/`ready`, opt-in `fault_streak` on/off and its `instance.json` round-trip, a report from inside the initial `set_def` surviving open, a failed `open_project` keeping the surviving project's rows, and plugin threads reporting non-stop while their instances are removed and the project is closed (DLL unloaded) and reopened |
+| `ws_instance_state.test.mjs` | P2a instance state rows + `xi.health@1` via the `toolbox/health_probe` verification plugin: plugin self-report from a plugin thread → `get_health` row + one `instance_state` journal event with `seq` (repeats coalesced), `custom` token, caught crash → core `plugin_fault` a plugin `ok` cannot clear, remove → `removed:true`, `on_fault=reinit` → `stopping`/`starting`/`ready`, opt-in `fault_streak` on/off and its `instance.json` round-trip, a report from inside the initial `set_def` surviving open, a failed `open_project` keeping the surviving project's rows, plugin threads reporting non-stop while their instances are removed and the project is closed (DLL unloaded) and reopened, and a flapping flood (3 plugin threads flipping `ok`⇄`unavailable` every pass for 10 s via `spam` `flip:true`): `get_health` stays < 200 ms, the journal stays bounded with `coalesced` counts, final states exact |
 | `ws_trigger.test.mjs` | compile + start continuous mode → multiple runs fire |
 | `ws_trigger_metadata.test.mjs` | source-emitted event metadata rides the sealed pack end to end |
 | `ws_run_inject.test.mjs` | `cmd:run` injects a one-shot sealed pack (frame + meta) |
@@ -710,7 +710,13 @@ from `helpers/tmp.mjs`).
    `add_test(NAME <name> COMMAND test_<name>)` registers it for ctest.
 2. **Node integration** → drop a new `*.test.mjs` under
    `vscode-extension/test/`. Use the existing
-   `helpers/client.mjs` for spawning a backend.
+   `helpers/client.mjs` for spawning a backend: `withBackend(fn)` or
+   `spawnBackend(args, {stdout, cwd})`, which start it on `--port=0` and read
+   the real port back from its `listening on ws://host:PORT` stderr line.
+   Never guess a random port — a 30000–50000 pick can land in a Windows
+   excluded port range (Hyper-V/WinNAT reservations) or an in-use ephemeral
+   port and flake with `failed to bind`. (The standalone `run*.mjs` launchers
+   still pick random ports.)
 3. **E2E** → add a `cjs` under `vscode-extension/test/e2e/`, dispatch
    from `e2e/index.cjs`, write a `runFoo.mjs` launcher. Use
    `journey_helpers.cjs` for screenshot + `editAndSave` patterns.

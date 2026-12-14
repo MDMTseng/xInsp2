@@ -700,6 +700,14 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             try {
             auto ij = entry.path() / "instance.json";
             if (!std::filesystem::exists(ij)) {
+                // A removed instance (remove_instance keep-folder tombstone
+                // instance.json.removed) or an empty leftover folder is not a
+                // broken instance: skip it silently (no open warning, so no
+                // load_failed health row).
+                std::error_code tec;
+                if (std::filesystem::exists(entry.path() / "instance.json.removed", tec) ||
+                    std::filesystem::is_empty(entry.path(), tec))
+                    continue;
                 last_open_warnings_.push_back({inst_name, "", "missing instance.json"});
                 std::fprintf(stderr, "[xinsp2] skip instance '%s': missing instance.json\n",
                              inst_name.c_str());

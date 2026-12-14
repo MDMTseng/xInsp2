@@ -16,7 +16,6 @@
 //     that state — it is read at query time so it cannot drift.
 //
 #include <condition_variable>
-#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -52,55 +51,48 @@ static void write_health_mirror_() {
     xi::write_health_mirror_file(g_health_mirror_path, xi::health().mirror_json());
 }
 
-// ---- async health fan-out (review #23) ------------------------------------
+// ---- health fan-out (review #23) ------------------------------------------
 // A health transition can fire on a dispatch worker (a caught fault, a
-// fault_streak edge). The WS broadcast and the mirror's atomic write (with its
-// FlushFileBuffers) must not run there: the notifier only queues the event and
-// marks the mirror dirty; one background thread sends the queued events in order
-// and rewrites the mirror ONCE per wake-up (coalesced — the mirror is the latest
-// top-level state, read at write time). The fatal `fault` state is the
-// exception: the process is about to hard-exit, so that path flushes inline.
+// fault_streak edge). The mirror's atomic write (with its FlushFileBuffers)
+// must not run there: the notifier only marks the mirror dirty and one
+// background thread rewrites it ONCE per wake-up (coalesced — the mirror is the
+// latest top-level state, read at write time). The WS broadcast stays INLINE on
+// the notifying thread: Server::send_text is a non-blocking, thread-safe
+// enqueue, and only inline keeps a command's health_changed ahead of that
+// command's own rsp (a deferred send reordered them — compile_and_load's script
+// health_changed then landed after its rsp and broke strict-order clients).
+// The fatal `fault` state writes the mirror inline: the process hard-exits next.
 // Leaked like the registry (never joined): it must outlive static destruction.
 namespace {
 struct HealthFanout {
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::string> q;
     bool mirror_dirty = false;
     bool started = false;
-    static constexpr size_t kMaxQueued = 4096;   // a stuck WS plane must not grow memory
 
     void post(const std::string& ev) {
+        if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire)) s->send_text(ev);
         {
             std::lock_guard<std::mutex> lk(mu);
-            if (q.size() >= kMaxQueued) q.pop_front();   // oldest event; mirror stays exact
-            q.push_back(ev);
             mirror_dirty = true;
             if (!started) { started = true; std::thread([this] { run(); }).detach(); }
         }
         cv.notify_one();
     }
-    // Drain everything now on the caller's thread (fatal path).
+    // Write the mirror now on the caller's thread (fatal path).
     void flush_inline() {
-        std::deque<std::string> batch; bool dirty;
-        { std::lock_guard<std::mutex> lk(mu); batch.swap(q); dirty = mirror_dirty; mirror_dirty = false; }
-        deliver(batch, dirty);
-    }
-    void deliver(std::deque<std::string>& batch, bool dirty) {
-        if (!batch.empty())
-            if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire))
-                for (auto& ev : batch) s->send_text(ev);
+        bool dirty;
+        { std::lock_guard<std::mutex> lk(mu); dirty = mirror_dirty; mirror_dirty = false; }
         if (dirty) write_health_mirror_();
     }
     void run() {
         for (;;) {
-            std::deque<std::string> batch; bool dirty;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return !q.empty() || mirror_dirty; });
-                batch.swap(q); dirty = mirror_dirty; mirror_dirty = false;
+                cv.wait(lk, [&] { return mirror_dirty; });
+                mirror_dirty = false;
             }
-            deliver(batch, dirty);
+            write_health_mirror_();
         }
     }
 };

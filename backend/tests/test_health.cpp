@@ -102,6 +102,9 @@ int main() {
         g_events.push_back(ev);
     });
     H.reset_for_test();
+    // The sections below assert one record/event per change; the coalescing
+    // window has its own section at the end.
+    H.set_publish_window_ms(0);
 
     // ---------------------------------------------------------------------
     SECTION("boot → project_loaded → running");
@@ -673,6 +676,96 @@ int main() {
             if (d) yyjson_doc_free(d);
             H.remove_row("u");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // P2a-fix2: per-row publication coalescing (flood resilience).
+    {
+        using xi::Service;
+        std::vector<std::string> rows;
+        std::mutex rmu;
+        auto nrows = [&] { std::lock_guard<std::mutex> lk(rmu); return rows.size(); };
+        auto last_row = [&] { std::lock_guard<std::mutex> lk(rmu); return rows.empty() ? std::string() : rows.back(); };
+        H.reset_for_test();
+        H.set_publish_window_ms(50);
+        H.set_row_notifier([&](const std::string& r) { std::lock_guard<std::mutex> lk(rmu); rows.push_back(r); });
+        H.set_state(SysState::ProjectLoaded);
+        H.set_state(SysState::Running);
+
+        SECTION("coalescing: a burst publishes the first change, then the final state once");
+        H.set_lifecycle("cam", xi::Lifecycle::Ready);
+        reset_events();
+        const size_t r0 = nrows();
+        H.bind_token(300, "cam");
+        for (int k = 0; k < 1001; ++k) H.token_report(300, (k & 1) ? 0 : 3, "link_bounce", "");
+        // last report was k=1000 -> unavailable; the row is exact immediately
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.service == Service::Unavailable); }
+        CHECK(H.state() == SysState::Degraded);
+        CHECK(nrows() - r0 <= 2);                      // not one record per flip
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(nrows() - r0 <= 3);
+        {
+            std::string r = last_row();
+            CHECK(r.find("\"service\":\"unavailable\"") != std::string::npos);   // final state published
+            CHECK(r.find("\"coalesced\":") != std::string::npos);
+            CHECK(r.find("\"coalesced\":0") == std::string::npos);                 // the folded flips are counted
+        }
+        CHECK(event_count() <= 3);
+        CHECK(comp_str(last_event(), "health") == "failed");
+        CHECK(data_str(last_event(), "state") == "degraded");
+
+        SECTION("coalescing: a core change publishes immediately and carries the pending state");
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        H.token_report(300, 0, "", "");                // window open: published now
+        const size_t r1 = nrows();
+        H.token_report(300, 2, "jam", "");             // inside window: pending
+        CHECK(nrows() == r1);
+        H.set_lifecycle("cam", xi::Lifecycle::Stopping);   // core: immediate
+        CHECK(nrows() == r1 + 1);
+        CHECK(last_row().find("\"reason_code\":\"jam\"") != std::string::npos);
+        CHECK(last_row().find("\"coalesced\":1") != std::string::npos);
+        H.remove_row("cam");
+
+        SECTION("stress: 3 threads flipping for 2 s; readers stay fast; final state exact");
+        {
+            for (int t = 0; t < 3; ++t) {
+                const std::string n = "flip" + std::to_string(t);
+                H.set_lifecycle(n, xi::Lifecycle::Ready);
+                H.bind_token(400 + t, n);
+            }
+            std::atomic<bool> stop{false};
+            std::vector<std::thread> ts;
+            for (int t = 0; t < 3; ++t)
+                ts.emplace_back([&, t] {
+                    int k = 0;
+                    while (!stop.load(std::memory_order_relaxed)) H.token_report(400 + t, (k++ & 1) ? 3 : 0, "link_bounce", "");
+                    H.token_report(400 + t, t == 1 ? 1 : 0, "final", "");
+                });
+            const size_t rs = nrows();
+            int64_t worst_us = 0;
+            const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (std::chrono::steady_clock::now() < t_end) {
+                const auto a = std::chrono::steady_clock::now();
+                SysState st; int64_t since; H.state_snapshot(st, since);
+                for (auto& n : H.row_names()) { xi::HealthRegistry::RowView v; H.row(n, v); }
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - a).count();
+                worst_us = std::max<int64_t>(worst_us, us);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            stop = true;
+            for (auto& th : ts) th.join();
+            std::fprintf(stderr, "  stress: worst reader %lld us, %zu records in 2 s\n", (long long)worst_us, nrows() - rs);
+            CHECK(worst_us < 200000);
+            CHECK(nrows() - rs < 3 * 2000 / 50 + 30);  // <= ~1 record per row per 50 ms
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            for (int t = 0; t < 3; ++t) {
+                xi::HealthRegistry::RowView v; CHECK(H.row("flip" + std::to_string(t), v));
+                CHECK(v.service == (t == 1 ? Service::Degraded : Service::Ok));
+            }
+            CHECK(H.state() == SysState::Degraded);
+        }
+        H.set_row_notifier(nullptr);
+        H.set_publish_window_ms(0);
     }
 
     if (fails) {

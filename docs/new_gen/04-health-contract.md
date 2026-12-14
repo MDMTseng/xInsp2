@@ -283,20 +283,40 @@ is now, so edges from concurrent workers published out of order cannot leave a
 stale `fault_streak`. Hot reload, `rebuild_plugins` and `recompile_project_plugin`
 all keep the configured N.
 
-**Publication.** Every row change appends one `instance_state` event to the host
+**Publication coalescing (flood resilience).** A plugin-originated change
+(`xi.health@1` `report` / `set_custom`) updates the row at once — `get_health`
+always reads the latest state, and the top `running`/`degraded` flip is
+re-derived immediately — but its *publication* (the `instance_state` journal
+record and any `health_changed`) is rate-limited per row: at most one per row
+per 50 ms. A change inside the window only marks the row pending and bumps its
+`coalesced` counter (a compare + store under the registry lock; no queue —
+pending is one flag per row); a registry flusher thread publishes the row's
+FINAL state when the window ends, with `coalesced` = the number of changes
+folded into that record (`0` = none). `health_changed` fires only if the
+legacy view differs from what was last projected, so a link that bounced and
+came back inside one window yields a journal record (`coalesced > 0`) but no
+WS event. Core changes (lifecycle, crash/quarantine, prepare/load failures,
+fault_streak) publish immediately and carry any pending plugin change with
+them. Before this, a plugin flipping state on every loop pass from 3 threads
+produced one journal record + one WS broadcast per flip; the outbound queue
+filled faster than it drained and `get_health` replies sat behind it for
+over 60 s.
+
+**Publication.** Every published row change (see coalescing above) appends one `instance_state` event to the host
 event journal (`subscribe_events`, written under the registry lock so journal
 order is change order). `health_changed` stays the WS projection: it fires when
 the derived `health`/`reason_code` or the top state moves, not for
 lifecycle-only/`custom` changes and not for `prepare_failed`/`load_failed`.
 Top-level `running ⇄ degraded` now also counts plugin-reported outages and
 `fault_streak`; prepare/load failures still do not drive it.
-The WS `health_changed` broadcast and the FE mirror file write run on one
-background thread, never on the thread that caused the change (often a
-dispatch worker): the change queues the event and marks the mirror dirty, and
-the thread sends queued events in order and rewrites the mirror once per
-wake-up. The fatal `fault` state is published inline because the process exits
-next.
-
+The WS `health_changed` broadcast is sent inline on the thread that caused the
+change (`send_text` is a non-blocking, thread-safe enqueue), so a command's
+`health_changed` always precedes that command's `rsp` on the wire (e.g. the
+script component's event from `compile_and_load`). The FE mirror file write
+(with its flush) runs on one background thread, never on the changing thread
+(often a dispatch worker): the change marks the mirror dirty and the thread
+rewrites it once per wake-up. The fatal `fault` state writes the mirror inline
+because the process exits next.
 ## Non-goals (plugin territory, on purpose)
 
 - **Metrics history / retention / dashboards** — `get_health` is a point-query

@@ -1,6 +1,6 @@
 // M2 integration test — drive xinsp-backend.exe over real WebSocket.
 //
-// Spawns the service on a random port, sends ping / version / shutdown,
+// Spawns the service on --port=0 (spawnBackend), sends ping / version / shutdown,
 // verifies rsp shapes, asserts the process exits cleanly.
 
 import { test } from 'node:test';
@@ -10,16 +10,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { spawnBackend } from './helpers/client.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(
     __dirname,
     '../../backend/build/Release/xinsp-backend.exe'
 );
-
-function randomPort() {
-    return 30000 + Math.floor(Math.random() * 20000);
-}
 
 // Wrapper that buffers incoming JSON messages so tests never miss the
 // `hello` event between the ws 'open' and the test code attaching its
@@ -58,10 +55,7 @@ class BufferedClient {
 }
 
 async function withBackend(fn) {
-    const port = randomPort();
-    const child = spawn(backendExe, [`--port=${port}`], {
-        stdio: ['ignore', 'inherit', 'inherit'],
-    });
+    const { child, port } = await spawnBackend([]);
 
     let client;
     for (let i = 0; i < 30; ++i) {

@@ -15,10 +15,10 @@ import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { tmpProject } from './helpers/tmp.mjs';
+import { spawnBackend } from './helpers/client.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const backendExe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
-const randomPort = () => 30000 + Math.floor(Math.random() * 20000);
 
 // A client that records every text frame (events included) and every binary frame.
 class Client {
@@ -55,8 +55,7 @@ class Client {
 }
 
 async function withBackend(fn) {
-    const port = randomPort();
-    const child = spawn(backendExe, [`--port=${port}`], { stdio: ['ignore', 'ignore', 'inherit'] });
+    const { child, port } = await spawnBackend([], { stdout: 'ignore' });
     const clients = [];
     // Connect `n` clients one after another (ordering decides who gets the seat).
     const connect = async (query = '') => {
