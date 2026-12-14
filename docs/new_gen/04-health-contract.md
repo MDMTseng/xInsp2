@@ -290,13 +290,14 @@ the derived `health`/`reason_code` or the top state moves, not for
 lifecycle-only/`custom` changes and not for `prepare_failed`/`load_failed`.
 Top-level `running ⇄ degraded` now also counts plugin-reported outages and
 `fault_streak`; prepare/load failures still do not drive it.
-The WS `health_changed` broadcast and the FE mirror file write run on one
-background thread, never on the thread that caused the change (often a
-dispatch worker): the change queues the event and marks the mirror dirty, and
-the thread sends queued events in order and rewrites the mirror once per
-wake-up. The fatal `fault` state is published inline because the process exits
-next.
-
+The WS `health_changed` broadcast is sent inline on the thread that caused the
+change (`send_text` is a non-blocking, thread-safe enqueue), so a command's
+`health_changed` always precedes that command's `rsp` on the wire (e.g. the
+script component's event from `compile_and_load`). The FE mirror file write
+(with its flush) runs on one background thread, never on the changing thread
+(often a dispatch worker): the change marks the mirror dirty and the thread
+rewrites it once per wake-up. The fatal `fault` state writes the mirror inline
+because the process exits next.
 ## Non-goals (plugin territory, on purpose)
 
 - **Metrics history / retention / dashboards** — `get_health` is a point-query
