@@ -275,21 +275,15 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     if (script_generation > 0) data += ",\"script_generation\":" + std::to_string((long long)script_generation);
     data += "}";
     // P1: the run_result is a journal event (xi.event/1). The legacy WS broadcast is
-    // fed from that one event (same body, plus its journal `seq`), so the JSON is
-    // built once. Per frame this adds one allocation, one fetch_add and one ring-slot
-    // write (production-ready-core.md "Hot-path budget").
+    // built from the same body (copied into the frame as before), then the body is
+    // MOVED into the journal ring: per frame one fetch_add + one ring-slot write, no
+    // allocation (production-ready-core.md "Hot-path budget").
     std::string wire = "{\"type\":\"event\",\"name\":\"run_result\",\"data\":";
+    wire += data;
     if (auto* j = journal_()) {
-        if (auto ev = j->append(xi::journal::kRunResult, std::move(data))) {
-            wire += ev->data;
-            wire += ",\"seq\":";
-            wire += std::to_string(ev->seq);
-            wire += '}';
-            srv.send_text(wire);
-            return;
-        }
+        wire += ",\"seq\":";
+        wire += std::to_string(j->append(xi::journal::kRunResult, std::move(data)));
     }
-    wire += data.empty() ? std::string("{}") : data;
     wire += '}';
     srv.send_text(wire);
 }

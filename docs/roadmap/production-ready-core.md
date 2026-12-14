@@ -764,8 +764,11 @@ for P2. Journal-fed WS events: only `run_result` (built once, appended, then
 broadcast with its `seq`); the other existing broadcasts (`run_started`,
 `run_finished`, `health_changed`, `status`, `control_changed`, logs) are unchanged
 and not journaled. Live delivery polls the ring (≤ 5 ms latency) so the producer
-never notifies anyone. Per-frame cost: one allocation + one `fetch_add` + one
-ring-slot write (~80 ns per append measured by `test_event_journal`).
+never notifies anyone. Per-frame cost: one `fetch_add` + one ring-slot write;
+the body built for the WS send is moved into the slot, no allocation (~30 ns per
+append in `test_event_journal`). `bench_hotpath` now includes the append; on the
+reference box its closed-loop mean moved ~+0.3 µs, but the gated p50 lost its
+bimodal 2 µs mode (now mostly 5–6 µs against limit 3) — open, see P1 report.
 Also folded in: `close_project` clears the open project's history identity, and
 `config_swap_probe` lists `get_status` in `readonly_commands`.
 Not in P1: retention of the config history store (`history/`, P0b) stays

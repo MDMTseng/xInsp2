@@ -78,7 +78,6 @@ struct Event {
     Family      family = Family::Main;
     std::string data;                // one JSON object
 };
-using EventPtr = std::shared_ptr<const Event>;
 
 // ---- configuration (<machine-dir>/events.json overrides) ------------------------
 struct Retention {
@@ -415,29 +414,13 @@ public:
     const std::string& boot_id() const { return cfg_.boot_id; }
 
     // Producer (any thread). `kind` must be one of the k* literals; `data` one JSON
-    // object. Returns the event (nullptr on allocation failure, counted).
-    EventPtr append(const char* kind, std::string data) noexcept {
-        std::shared_ptr<Event> ev;
-        try { ev = std::make_shared<Event>(); } catch (...) {
-            append_failures_.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
-        }
-        ev->kind = kind;
-        ev->family = family_of(kind);
-        ev->data = std::move(data);
-        return publish_(std::move(ev));
+    // object (moved into the ring slot: no allocation). Returns the event's seq.
+    uint64_t append(const char* kind, std::string data) noexcept {
+        return publish_(kind, family_of(kind), std::move(data));
     }
     // Same, into an explicit family (the audit_truncated lifecycle record).
-    EventPtr append_to(Family fam, const char* kind, std::string data) noexcept {
-        std::shared_ptr<Event> ev;
-        try { ev = std::make_shared<Event>(); } catch (...) {
-            append_failures_.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
-        }
-        ev->kind = kind;
-        ev->family = fam;
-        ev->data = std::move(data);
-        return publish_(std::move(ev));
+    uint64_t append_to(Family fam, const char* kind, std::string data) noexcept {
+        return publish_(kind, fam, std::move(data));
     }
 
     // Next seq to be assigned (so head = next_seq() - 1).
@@ -446,12 +429,15 @@ public:
 
     enum class Slot_ { Present, NotYet, Gone };
     // Ring lookup of one seq.
-    Slot_ get(uint64_t seq, EventPtr& out) const {
+    // `out` receives a copy (readers only; never the producer).
+    Slot_ get(uint64_t seq, Event& out) const {
         if (seq == 0 || seq >= next_seq()) return Slot_::NotYet;
         Slot& s = ring_[seq & mask_];
         lock_(s);
         const uint64_t at = s.seq;
-        if (at == seq) out = s.ev;
+        if (at == seq) {
+            try { out = s.ev; } catch (...) { unlock_(s); return Slot_::Gone; }
+        }
         unlock_(s);
         if (at == seq) return Slot_::Present;
         return at > seq ? Slot_::Gone : (seq + cfg_.ring_size < next_seq() ? Slot_::Gone : Slot_::NotYet);
@@ -493,28 +479,30 @@ private:
     struct Slot {
         std::atomic_flag lock = ATOMIC_FLAG_INIT;
         uint64_t seq = 0;
-        EventPtr ev;
+        Event ev;
     };
     static void lock_(Slot& s) {
         while (s.lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
     }
     static void unlock_(Slot& s) { s.lock.clear(std::memory_order_release); }
 
-    EventPtr publish_(std::shared_ptr<Event> ev) noexcept {
+    uint64_t publish_(const char* kind, Family fam, std::string&& data) noexcept {
         const uint64_t seq = next_.fetch_add(1, std::memory_order_acq_rel);
-        ev->seq = seq;
-        ev->ts_ms = wall_ms();
-        EventPtr out = ev;
-        EventPtr old;
+        const int64_t ts = wall_ms();
+        std::string old;
         Slot& s = ring_[seq & mask_];
         lock_(s);
         if (s.seq < seq) {   // a lapped (slow) producer never overwrites a newer event
-            old = std::move(s.ev);
-            s.ev = std::move(ev);
+            s.ev.seq = seq;
+            s.ev.ts_ms = ts;
+            s.ev.kind = kind;
+            s.ev.family = fam;
+            old.swap(s.ev.data);
+            s.ev.data.swap(data);
             s.seq = seq;
         }
         unlock_(s);
-        return out;   // `old` is released here, outside the slot flag
+        return seq;   // the evicted body is freed here, outside the slot flag
     }
 
     // ---- writer thread ---------------------------------------------------------
@@ -569,7 +557,7 @@ private:
             gap_from = 0;
         };
         while (read_ < hi) {
-            EventPtr ev;
+            Event ev;
             const auto st = get(read_, ev);
             if (st == Slot_::NotYet) break;   // claimed, not yet published: next tick
             if (st == Slot_::Gone) {
@@ -578,8 +566,8 @@ private:
                 continue;
             }
             close_gap(read_ - 1);
-            write_(*ev);
-            wrote[(int)ev->family] = true;
+            write_(ev);
+            wrote[(int)ev.family] = true;
             persisted_.store(read_, std::memory_order_release);
             ++read_;
         }
@@ -670,8 +658,8 @@ private:
                 .set("reason", old ? "age" : "size")
                 .set("before_seq", (int64_t)before_seq)
                 .set("before_boot_id", before_boot);
-            auto ev = append_to(Family::Audit, kLifecycle, j.dump());
-            pending_deletes_.push_back({s.path, ev ? ev->seq : 0});
+            const uint64_t at = append_to(Family::Audit, kLifecycle, j.dump());
+            pending_deletes_.push_back({s.path, at});
             pending_set_.insert(s.path);
         }
     }
@@ -787,7 +775,7 @@ public:
                     continue;
                 }
                 reader_.reset();
-                EventPtr ev;
+                Event ev;
                 if (j_.get(next_, ev) == Journal::Slot_::Gone) {
                     // Neither on disk nor in the ring (the writer's journal_gap covers it).
                     if (r && r->seq > next_) next_ = r->seq;
@@ -795,7 +783,7 @@ public:
                 }
                 continue;
             }
-            EventPtr ev;
+            Event ev;
             const auto st = j_.get(next_, ev);
             if (st == Journal::Slot_::NotYet) break;
             if (st == Journal::Slot_::Gone) {
@@ -803,7 +791,7 @@ public:
                 continue;
             }
             ++next_;
-            take(ev->kind, envelope(j_.boot_id(), *ev));
+            take(ev.kind, envelope(j_.boot_id(), ev));
         }
         return n;
     }

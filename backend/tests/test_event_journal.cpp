@@ -170,9 +170,9 @@ int main() {
             j.append(kRunResult, "{\"i\":100}");
             CHECK(j.flush());
             // seq 1 of the new boot names the previous boot and its last seq.
-            EventPtr first;
+            Event first;
             CHECK(j.get(1, first) == Journal::Slot_::Present);
-            CHECK(first->data == "{\"event\":\"boot_boundary\",\"prev_boot_id\":\"aaa\",\"prev_last_seq\":7}");
+            CHECK(first.data == "{\"event\":\"boot_boundary\",\"prev_boot_id\":\"aaa\",\"prev_last_seq\":7}");
 
             Cursor cur(j, "aaa", 3, {});
             auto recs = drain_cursor(cur);
