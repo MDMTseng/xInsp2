@@ -38,7 +38,7 @@ namespace {
 // crash-report store is absent on purpose — a new command is control-only until it is
 // deliberately added here.
 const std::unordered_set<std::string_view> kObserverCmds = {
-    "ping", "version", "claim_control",
+    "ping", "version", "machine_info", "claim_control",
     "status", "metrics", "dispatch_stats", "image_pool_stats", "recent_errors",
     "crash_reports", "open_project_warnings", "get_health", "toolchain_health",
     "list_params", "list_instances", "list_plugins",
@@ -78,25 +78,27 @@ bool plugin_marks_readonly_(const std::string& instance, const std::string& comm
 // directly, no WS client) is the host itself and always may. On refusal `why` carries
 // the client-facing message.
 bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn,
-                  const xp::ParsedCmd& cmd, std::string& why) {
+                  const xp::ParsedCmd& cmd, bool& readonly, std::string& why) {
+    readonly = kObserverCmds.count(cmd.name) != 0;
     if (conn == 0) return true;
     // Host-internal exchange commands ("$conn_closed", ...) are the core's to send: a
     // client (either seat) must never be able to forge one — e.g. to drop another
     // connection's subscriptions.
-    if (cmd.name == "exchange_instance" && exchange_command_(cmd.args_json).rfind("$conn", 0) == 0) {
-        why = "exchange command names starting with '$conn' are reserved for the host";
-        return false;
-    }
-    if (srv.seat_of(conn) == xi::ws::Seat::Control) return true;
-    if (kObserverCmds.count(cmd.name)) return true;
     if (cmd.name == "exchange_instance") {
+        auto command = exchange_command_(cmd.args_json);
+        if (command.rfind("$conn", 0) == 0) {
+            why = "exchange command names starting with '$conn' are reserved for the host";
+            return false;
+        }
         auto inst = xp::get_string_field(cmd.args_json, "name");
-        if (inst && plugin_marks_readonly_(*inst, exchange_command_(cmd.args_json))) return true;
-        why = "observer seat: exchange_instance '" + exchange_command_(cmd.args_json)
+        readonly = inst && plugin_marks_readonly_(*inst, command);
+        if (readonly || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
+        why = "observer seat: exchange_instance '" + command
             + "' is not marked readonly by the plugin (plugin.json readonly_commands); "
               "requires the control seat (claim_control)";
         return false;
     }
+    if (readonly || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
     why = "observer seat: command '" + cmd.name + "' requires the control seat "
           + (srv.control_conn() == 0 ? "(the seat is free — send claim_control)"
                                     : "(held by another connection — send claim_control, force:true to take it)");

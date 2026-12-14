@@ -75,6 +75,8 @@
 namespace xp = xi::proto;
 
 #include "service_cmds.hpp"
+#include "service_identity.hpp"
+#include "service_audit.hpp"
 #include <xi/xi_health.hpp>
 
 // The Engine struct + all shared globals/structs/constants/helpers moved to the
@@ -185,6 +187,12 @@ using xi::seh_exception;
 
 double now_seconds() { return xi::wall_us() / 1e6; }   // wall: pong ts
 
+// Commands and replies are synchronous on the poll thread, including conn 0.
+static std::filesystem::path machine_dir;
+static xi::identity::Policy policy;
+static std::optional<xi::audit::Writer> audit_writer;
+static thread_local std::string command_error;
+
 void send_rsp_ok(xi::ws::Server& srv, int64_t id, std::string data_json) {
     xp::Rsp r;
     r.id = id;
@@ -217,6 +225,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err) {
     xp::Rsp r;
     r.id = id;
     r.ok = false;
+    command_error = err.substr(0, xi::audit::Record::limit);
     r.error = err;
     srv.reply_text(r.to_json());
     push_recent_error("rsp", std::move(err), id);
@@ -231,6 +240,7 @@ void send_rsp_err(xi::ws::Server& srv, int64_t id, std::string err, std::string 
     xp::Rsp r;
     r.id = id;
     r.ok = false;
+    command_error = err.substr(0, xi::audit::Record::limit);
     r.error = err;
     r.data_json = std::move(data_json);
     srv.reply_text(r.to_json());
@@ -277,10 +287,26 @@ void emit_error_log(xi::ws::Server& srv, const std::string& msg,
 // ---- plugin-mgmt handlers extracted to service_cmd_plugin.cpp --------------
 
 // Dispatch table: command name -> handler.  Replaces the if/else-if chain.
+static void cmd_machine_info_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) {
+    auto user = srv.current_identity();
+    auto path = machine_dir.u8string();
+    send_rsp_ok(srv, id, xi::Json::object()
+        .set("machine_dir", std::string(path.begin(), path.end()))
+        .set("principal", user.principal).set("role", user.role).dump());
+}
+
+static void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
+    double n = xp::get_number_field(cmd->args_json, "n").value_or(50);
+    if (!(n >= 0)) return send_rsp_err(srv, id, "expected nonnegative n");
+    send_rsp_ok(srv, id, audit_writer->tail(size_t(std::min(n, double(xi::audit::Writer::history)))));
+}
+
 using HandlerFn = void(*)(xi::ws::Server&, int64_t, const xp::ParsedCmd*);
 static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"ping", cmd_ping_},
     {"version", cmd_version_},
+    {"machine_info", cmd_machine_info_},
+    {"audit_tail", cmd_audit_tail_},
     {"crash_reports", cmd_crash_reports_},
     {"clear_crash_reports", cmd_clear_crash_reports_},
     {"set_watchdog_ms", cmd_set_watchdog_ms_},
@@ -344,6 +370,12 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
 // observer is refused anything that is not read-only (service_seat.cpp). Replies
 // (send_rsp_*) go to that connection only; events/logs still broadcast.
 static void handle_command(xi::ws::Server& srv, std::string_view text) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto user = srv.current_identity();
+    xi::audit::Record record;
+    record.conn = srv.current_conn();
+    bool readonly = false;
+    command_error.clear();
     xp::dispatch_command_guarded(
         text,
         /*send_err=*/[&](int64_t id, std::string msg) { send_rsp_err(srv, id, std::move(msg)); },
@@ -351,19 +383,38 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
             xp::LogMsg lm; lm.level = "error"; lm.msg = std::move(msg);
             srv.reply_text(lm.to_json());
         },
-        /*on_reject=*/[] { g_eng.malformed_cmd_rejected.fetch_add(1, std::memory_order_relaxed); },
+        /*on_reject=*/[&] {
+            record.capture("<malformed>", text);
+            command_error = "malformed command";
+            g_eng.malformed_cmd_rejected.fetch_add(1, std::memory_order_relaxed);
+        },
         /*invoke=*/[&](std::string_view name, int64_t id, const xp::ParsedCmd* parsed) -> bool {
+            record.capture(name, parsed->args_json);
             auto it = g_cmd_table.find(name);
             if (it == g_cmd_table.end()) return false;
-            if (std::string why; !seat_allows_(srv, srv.current_conn(), *parsed, why)) {
+            const bool force = name == "claim_control" && xp::get_bool_field(parsed->args_json, "force");
+            std::string why;
+            if (!seat_allows_(srv, record.conn, *parsed, readonly, why)) {
                 send_rsp_err(srv, id, std::move(why));
+                return true;
+            }
+            if (!policy.allows(user.role, parsed->name, readonly, force)) {
+                send_rsp_err(srv, id, "role '" + user.role + "' denies " +
+                             (force ? "claim_control.force" : parsed->name));
                 return true;
             }
             it->second(srv, id, parsed);
             return true;
         });
+    if (!readonly || !command_error.empty()) {
+        record.error = std::move(command_error);
+        record.boot_id = g_eng.boot_id;
+        record.principal = user.principal;
+        record.duration_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        audit_writer->append(record);
+    }
 }
-
 
 // Generate the per-process boot_id (random 128-bit → 32-char lowercase hex) and
 // read the optional station_id from XINSP_STATION_ID. Runs ONCE at startup (not
@@ -465,6 +516,7 @@ int main(int argc, char** argv) {
                 "Usage: xinsp-backend [options]\n"
                 "  --port=N             WebSocket port (default 7823)\n"
                 "  --host=ADDR          bind address (default 127.0.0.1; use 0.0.0.0 for remote)\n"
+                "  --machine-dir=DIR    machine state (XINSP2_MACHINE_DIR or <bin>/../machine)\n"
                 "  --auth=SECRET        require Bearer SECRET in handshake\n"
                 "  --plugins-dir=DIR    extra plugin folder (repeatable)\n"
                 "  --watchdog=MS        per-inspect budget: a wedged frame gets a grace\n"
@@ -773,7 +825,9 @@ int main(int argc, char** argv) {
     std::string host   = xi::cli::parse_host(argc, argv);
     std::string secret = xi::cli::parse_auth_secret(argc, argv);
     srv.set_bind_host(host);
-    if (!secret.empty()) srv.set_auth_secret(secret);
+    machine_dir = xi::identity::machine_dir(argc, argv);
+    const bool auth_required = policy.configure(srv, machine_dir, secret);
+    audit_writer.emplace(xi::audit::daily_file(machine_dir / "audit"));
 
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);
     if (g_eng.watchdog_ms.load() > 0) {
@@ -1002,13 +1056,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[xinsp2] failed to bind %s:%d\n", host.c_str(), port);
         return 1;
     }
-    if (host == "0.0.0.0" && secret.empty()) {
+    if (host == "0.0.0.0" && !auth_required) {
         std::fprintf(stderr,
-            "[xinsp2] WARNING: bound to 0.0.0.0 with NO --auth secret — anyone reachable can drive the backend\n");
+            "[xinsp2] WARNING: bound to 0.0.0.0 with NO authentication — anyone reachable can drive the backend\n");
     }
     std::fprintf(stderr, "[xinsp2] listening on ws://%s:%d%s\n",
                  host.c_str(), port,
-                 secret.empty() ? "" : " (auth required)");
+                 !auth_required ? "" : " (auth required)");
     std::fflush(stderr);
 
     // Headless autostart (--project). Drives the same WS command handlers a
@@ -1176,6 +1230,7 @@ int main(int argc, char** argv) {
     // joined (no emit) before the server goes away.
     controlled_shutdown_teardown_();
     srv.stop();
+    audit_writer.reset();
     std::fprintf(stderr, "[xinsp2] shutdown complete\n");
     return 0;
 }
