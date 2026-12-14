@@ -230,7 +230,17 @@ returns to the prior value when it ends. Project open, hot reload
 (`recompile_project_plugin`), `rebuild_plugins` and `discard_working_copy` move
 the affected instances `stopping` → `starting` → `ready`; an instance that did
 not come back keeps a row with `fault`/`load_failed`, and instances skipped at
-open get one too. An `on_fault=reinit` rebuild passes `stopping` → `starting` →
+open get one too. Only a real load failure counts: a warning naming an
+instance folder of the opened project that has no live adapter. Manifest or
+machine-override warnings on a loaded instance, plugin labels, group names,
+orphaned overrides and `project.json` phantoms do not create rows. A
+successful reload/reopen hands each instance a **fresh adapter**, so its core
+slot is reset (an old quarantine or `fault_streak` does not carry over) unless
+the reloaded def was rejected (`prepare_failed`). A **failed** open (missing
+folder, seeding failure) leaves the surviving project's rows as they were
+(outage, custom token) and returns them from `stopping`; only rows whose
+instance really vanished are removed. `start` re-derives the top state from the
+existing rows, so an outage reported while merely loaded lands as `degraded`. An `on_fault=reinit` rebuild passes `stopping` → `starting` →
 `ready` (clearing the plugin slot: a fresh plugin object). Remove, rename and
 project close end the row with a final `removed: true` record.
 
@@ -239,14 +249,27 @@ project close end the row with a final `removed: true` record.
 valid until the instance is destroyed; `report(self, service, reason, detail)`
 writes the plugin slot, `set_custom(self, token)` the custom token. Identical
 repeats are a compare under the registry mutex and emit nothing. A stale token
-returns `-1`.
+returns `-1`. The adapter binds its owner id to its name when it adopts the id,
+which happens **before** the initial `set_def`, so a report from inside
+`set_def` (or from a reconnect thread right after load) is kept; a reload's
+resync drops only plugin fields written by a token that is no longer bound (a
+dead plugin object). Owner ids are never reused, so the token doubles as a
+generation tag: resolving the token and changing the row happen under one
+registry lock, `remove` drops every token bound to the row, and a late report
+from a removed or unloaded instance returns `-1` instead of re-creating the
+row. A reporting thread never looks up or holds an adapter, so it cannot keep
+one alive past its DLL unload. `reason` is clipped to 64 bytes and `detail` to
+512 bytes on a UTF-8 character boundary.
 
 **Core fill-ins** write the core slot: caught crash (`degraded`/`plugin_fault`),
 quarantine (`unavailable`/`quarantined`), prepare/commit failure
 (`fault`/`prepare_failed`), load failure (`fault`/`load_failed`), and the opt-in
 inferred outage. **Worst wins** (`ok < degraded < fault < unavailable`, tie →
 core): a plugin cannot clear a core crash or quarantine by reporting `ok`; those
-clear through commit, reinit or reload, as before.
+clear through commit, reinit or reload, as before. An active quarantine is
+never downgraded by another core write: a crash or a failed re-commit
+(`prepare_failed`) on a quarantined instance leaves it `unavailable`/`quarantined`
+(the adapter is still gated) until a successful commit, reinit or reload.
 
 **`fault_streak` (opt-in).** `instance.json` `"health": {"fault_streak": N}`
 makes N consecutive `xi.fault/1` replies from the instance's pack door (the
@@ -254,7 +277,11 @@ script's `xi::use(name).process(...)`) set core `degraded`/`fault_streak`; the
 next non-fault reply clears it. It never overrides a stronger core value. Off
 (the default) costs one branch on a cached int per `process()`; on, one `$fault`
 key probe plus one relaxed counter op. No time-based inference: the watchdog
-stays the only timer.
+stays the only timer. Only the latch/clear edges reach the registry, and the
+edge handler re-reads the counter under the registry lock and publishes what it
+is now, so edges from concurrent workers published out of order cannot leave a
+stale `fault_streak`. Hot reload, `rebuild_plugins` and `recompile_project_plugin`
+all keep the configured N.
 
 **Publication.** Every row change appends one `instance_state` event to the host
 event journal (`subscribe_events`, written under the registry lock so journal
@@ -263,6 +290,12 @@ the derived `health`/`reason_code` or the top state moves, not for
 lifecycle-only/`custom` changes and not for `prepare_failed`/`load_failed`.
 Top-level `running ⇄ degraded` now also counts plugin-reported outages and
 `fault_streak`; prepare/load failures still do not drive it.
+The WS `health_changed` broadcast and the FE mirror file write run on one
+background thread, never on the thread that caused the change (often a
+dispatch worker): the change queues the event and marks the mirror dirty, and
+the thread sends queued events in order and rewrites the mirror once per
+wake-up. The fatal `fault` state is published inline because the process exits
+next.
 
 ## Non-goals (plugin territory, on purpose)
 

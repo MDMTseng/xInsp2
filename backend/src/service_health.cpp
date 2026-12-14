@@ -15,7 +15,11 @@
 //     lanes; sources → TriggerBus emit ages). Nothing here is a second copy of
 //     that state — it is read at query time so it cannot drift.
 //
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <set>
 #include <fstream>
 #include <string>
@@ -39,26 +43,75 @@
 static std::string g_health_mirror_path;
 
 // Write the mirror so a mid-write poll never reads a torn file. Delegates to
-// xi::write_health_mirror_file, which (a) serializes all writers under a
-// function-static mutex — the notifier fires with HealthRegistry::mu_ RELEASED, so
-// two workers faulting different instances can reach here concurrently — and
-// (b) writes via xi::atomic_write (tmp + FlushFileBuffers + rename), which leaves
-// the canonical file intact on any failure (no in-place truncation). Lifecycle-rate
-// (only on health_changed), so the I/O is cheap and off the per-frame path.
-// Best-effort — a failed mirror must never affect the BE.
+// xi::write_health_mirror_file, which serializes writers under a function-static
+// mutex and writes via xi::atomic_write (tmp + FlushFileBuffers + rename), leaving
+// the canonical file intact on any failure. Best-effort — a failed mirror must
+// never affect the BE.
 static void write_health_mirror_() {
     if (g_health_mirror_path.empty()) return;
     xi::write_health_mirror_file(g_health_mirror_path, xi::health().mirror_json());
 }
 
-// Route HealthRegistry state changes to WS clients AND mirror the top-level state
-// to the FE's status file. The event JSON is already built by the registry; we
-// just push it (best-effort, like the `status` push) and re-write the mirror.
-// Installed once from main(). `health_file` empty disables the mirror.
+// ---- async health fan-out (review #23) ------------------------------------
+// A health transition can fire on a dispatch worker (a caught fault, a
+// fault_streak edge). The WS broadcast and the mirror's atomic write (with its
+// FlushFileBuffers) must not run there: the notifier only queues the event and
+// marks the mirror dirty; one background thread sends the queued events in order
+// and rewrites the mirror ONCE per wake-up (coalesced — the mirror is the latest
+// top-level state, read at write time). The fatal `fault` state is the
+// exception: the process is about to hard-exit, so that path flushes inline.
+// Leaked like the registry (never joined): it must outlive static destruction.
+namespace {
+struct HealthFanout {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> q;
+    bool mirror_dirty = false;
+    bool started = false;
+    static constexpr size_t kMaxQueued = 4096;   // a stuck WS plane must not grow memory
+
+    void post(const std::string& ev) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (q.size() >= kMaxQueued) q.pop_front();   // oldest event; mirror stays exact
+            q.push_back(ev);
+            mirror_dirty = true;
+            if (!started) { started = true; std::thread([this] { run(); }).detach(); }
+        }
+        cv.notify_one();
+    }
+    // Drain everything now on the caller's thread (fatal path).
+    void flush_inline() {
+        std::deque<std::string> batch; bool dirty;
+        { std::lock_guard<std::mutex> lk(mu); batch.swap(q); dirty = mirror_dirty; mirror_dirty = false; }
+        deliver(batch, dirty);
+    }
+    void deliver(std::deque<std::string>& batch, bool dirty) {
+        if (!batch.empty())
+            if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire))
+                for (auto& ev : batch) s->send_text(ev);
+        if (dirty) write_health_mirror_();
+    }
+    void run() {
+        for (;;) {
+            std::deque<std::string> batch; bool dirty;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !q.empty() || mirror_dirty; });
+                batch.swap(q); dirty = mirror_dirty; mirror_dirty = false;
+            }
+            deliver(batch, dirty);
+        }
+    }
+};
+HealthFanout& fanout_() { static HealthFanout* f = new HealthFanout(); return *f; }
+} // namespace
+
 // ---- xi.health@1 (P2a plugin self-report) ---------------------------------
-// The token is the calling instance's owner id; the registry binds it to the
-// instance name lazily through this resolver (a scan of the live instances —
-// control plane, once per token) and forgets it when the adapter is destroyed.
+// The token is the calling instance's owner id. The adapter binds it to its
+// name when it adopts the id and forgets it in its dtor (ImagePool slot
+// bridge); the registry resolves + mutates under one lock. No adapter is ever
+// looked up or retained from a (possibly plugin-owned) reporting thread.
 namespace {
 uint64_t health_self_() { return (uint64_t)xi::ImagePool::current_owner(); }
 int32_t health_report_(uint64_t self, int32_t service, const char* reason, const char* detail) {
@@ -69,30 +122,26 @@ int32_t health_set_custom_(uint64_t self, const char* token) {
 }
 const xi_health_v1 g_health_v1 = { &health_self_, &health_report_, &health_set_custom_ };
 void health_forget_(xi::ImagePoolOwnerId owner) { xi::health().forget_token((uint64_t)owner); }
-std::string health_resolve_(uint64_t token) {
-    for (auto& p : xi::InstanceRegistry::instance().list()) {
-        auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(p.get());
-        if (a && (uint64_t)a->owner_id() == token) return a->name();
-    }
-    return {};
+void health_bind_(xi::ImagePoolOwnerId owner, const char* name) {
+    xi::health().bind_token((uint64_t)owner, name ? name : "");
 }
 } // namespace
 
 void install_health_notifier_(const std::string& health_file) {
     // Rows: every change is one `instance_state` journal record (called under
     // the registry lock, so journal order is change order; append never calls
-    // back into health).
+    // back into health and never blocks).
     xi::health().set_row_notifier([](const std::string& row) {
         if (auto* j = journal_()) j->append(xi::journal::kInstanceState, row);
     });
-    xi::health().set_token_resolver(&health_resolve_);
     xi::ImagePool::publish_health_forget(&health_forget_);
+    xi::ImagePool::publish_health_bind(&health_bind_);
     xi::ImagePool::publish_health_iface(&g_health_v1);
     g_health_mirror_path = health_file;
     xi::health().set_notifier([](const std::string& event_json) {
-        if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire))
-            s->send_text(event_json);
-        write_health_mirror_();
+        fanout_().post(event_json);
+        // Fatal: the process hard-exits next — publish synchronously.
+        if (xi::health().state() == xi::SysState::Fault) fanout_().flush_inline();
     });
     // Publish the initial state (boot) immediately so the FE has a value to read
     // before the first transition, mirroring the FE's own initial status write.
@@ -107,22 +156,38 @@ static std::vector<std::pair<std::string, std::string>> instance_plugins_() {
     return out;
 }
 
+static bool live_adapter_(const std::string& n) {
+    return (bool)xi::InstanceRegistry::instance().find(n);
+}
+
 void health_instances_stopping_(const std::string& plugin) {
     for (auto& [n, p] : instance_plugins_())
         if (plugin.empty() || p == plugin) xi::health().set_lifecycle(n, xi::Lifecycle::Stopping);
 }
 
+// After a SUCCESSFUL (re)load: every live instance (of `plugin`, or all) is a
+// fresh adapter. Its core slot is reset (a quarantine / fault_streak / crash of
+// the old object does not apply to the new one — review #13) unless the PM base
+// state says its def was rejected; plugin fields written by a dead adapter go,
+// a report the fresh one already made (during set_def / after insertion) stays
+// (review #14).
 void health_instances_resync_(const std::string& plugin) {
     auto& H = xi::health();
     std::set<std::string> live;
     for (auto& [n, p] : instance_plugins_()) {
         if (!plugin.empty() && p != plugin) continue;
-        if (!xi::InstanceRegistry::instance().find(n)) continue;   // no live adapter
+        if (!live_adapter_(n)) continue;   // no live adapter
         live.insert(n);
+        InstState base = InstState::Created; std::string err;
+        g_eng.plugin_mgr().get_instance_state(n, base, err, nullptr);
         H.set_lifecycle(n, xi::Lifecycle::Starting);
-        H.clear_plugin_fields(n);              // a fresh plugin object reports anew
-        H.clear_core_if(n, xi::kReasonLoadFailed);
-        H.set_lifecycle(n, xi::Lifecycle::Ready);
+        H.clear_stale_plugin_fields(n);
+        H.clear_instance_degraded(n);
+        if (base == InstState::Faulted) {
+            H.set_core_service(n, xi::Service::Fault, xi::kReasonPrepareFailed);
+        } else {
+            H.set_lifecycle(n, xi::Lifecycle::Ready);
+        }
     }
     // Rows left stopping whose instance did not come back.
     for (auto& n : H.row_names()) {
@@ -133,11 +198,59 @@ void health_instances_resync_(const std::string& plugin) {
     }
 }
 
-void health_open_warnings_() {
+// Names the last open could not load (review #10): only a warning naming an
+// instance folder of the opened project with no live adapter is a load
+// failure. Manifest/override warnings on a live instance, plugin labels, group
+// names, orphaned overrides and project.json phantoms are not.
+static std::set<std::string> open_load_failures_() {
+    std::set<std::string> out;
+    std::filesystem::path idir;
+    {
+        auto& proj = g_eng.plugin_mgr().project();
+        if (proj.folder_path.empty()) return out;
+        idir = std::filesystem::path(proj.folder_path) / "instances";
+    }
     for (auto& w : g_eng.plugin_mgr().open_warnings()) {
-        if (w.instance.empty()) continue;
-        xi::health().set_lifecycle(w.instance, xi::Lifecycle::Starting);
-        xi::health().set_core_service(w.instance, xi::Service::Fault, xi::kReasonLoadFailed);
+        if (w.instance.empty() || out.count(w.instance) || live_adapter_(w.instance)) continue;
+        std::error_code ec;
+        if (std::filesystem::is_directory(idir / w.instance, ec)) out.insert(w.instance);
+    }
+    return out;
+}
+
+void health_open_warnings_() {
+    for (auto& n : open_load_failures_()) {
+        xi::health().set_lifecycle(n, xi::Lifecycle::Starting);
+        xi::health().set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed);
+    }
+}
+
+// The project was replaced (open / create / discard-working-copy). `ok`: the PM
+// swapped projects — rows of instances that no longer exist go (removed:true),
+// surviving names are resynced as fresh adapters, real load failures are
+// marked. `!ok`: the PM may have refused BEFORE tearing anything down
+// (missing folder, seeding failure) — the surviving instances keep their rows,
+// outage history and custom state and just return from `stopping`; only rows
+// whose instance really vanished are removed (review #22).
+void health_project_replaced_(bool ok) {
+    auto& H = xi::health();
+    std::set<std::string> live;
+    for (auto& [n, p] : instance_plugins_()) if (live_adapter_(n)) live.insert(n);
+    if (ok) {
+        const auto failed = open_load_failures_();
+        for (auto& n : H.row_names())
+            if (!live.count(n) && !failed.count(n)) H.remove_row(n);
+        health_instances_resync_();
+        health_open_warnings_();
+        return;
+    }
+    for (auto& n : H.row_names()) {
+        xi::Lifecycle lc;
+        if (!H.lifecycle_of(n, lc) || lc != xi::Lifecycle::Stopping) continue;
+        if (!live.count(n)) { H.remove_row(n); continue; }
+        InstState base = InstState::Created; std::string err;
+        g_eng.plugin_mgr().get_instance_state(n, base, err, nullptr);
+        H.set_lifecycle(n, base == InstState::Faulted ? xi::Lifecycle::Starting : xi::Lifecycle::Ready);
     }
 }
 

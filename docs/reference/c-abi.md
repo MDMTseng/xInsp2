@@ -664,6 +664,10 @@ typedef struct xi_health_v1 {
   plugin's own threads (a reconnect loop) may call `report` with it later. An
   `on_fault=reinit` rebuild keeps the token; remove, rename, hot reload,
   rebuild and project close destroy the instance and the token goes stale.
+  Tokens are never reused, so a late report from a removed or unloaded instance
+  returns `-1` and never reaches a re-created instance of the same name. A
+  report made inside the initial `set_def` (before the instance is listed) is
+  kept.
 - **Return codes**: `0` applied or coalesced, `-1` stale/unknown token (no
   effect; also returned for a report made inside the factory call itself, before
   the instance is live), `-2` bad argument (service out of range).
@@ -671,7 +675,8 @@ typedef struct xi_health_v1 {
   [`xi.fault/1`](../contracts/fault.md) pack and does not touch health. Identical
   repeats cost a compare and emit nothing, so reporting `XI_HEALTH_OK` every
   frame is fine. `reason_code` is a short machine token (≤ 64 bytes kept),
-  `detail` free text (≤ 512 bytes kept); both are dropped for `XI_HEALTH_OK`.
+  `detail` free text (≤ 512 bytes kept, cut on a UTF-8 character boundary); both
+  are dropped for `XI_HEALTH_OK`.
 - **Worst wins.** The host keeps the plugin's value and its own fill-in (crash,
   quarantine, prepare/load failure, `fault_streak`) in separate slots and serves
   the worse one (`ok < degraded < fault < unavailable`; a tie goes to the host).

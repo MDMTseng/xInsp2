@@ -991,6 +991,20 @@ public:
     static void forget_health_token(ImagePoolOwnerId owner) {
         if (auto fn = health_forget_slot().load(std::memory_order_acquire)) fn(owner);
     }
+    // The bind half (review #2/#9/#14): an adapter binds its owner id to its
+    // instance name when it adopts the id — before the initial set_def — so the
+    // registry maps token -> name under its own lock with no resolver scan.
+    using HealthBindFn = void (*)(ImagePoolOwnerId owner, const char* name);
+    static std::atomic<HealthBindFn>& health_bind_slot() {
+        static std::atomic<HealthBindFn> slot{nullptr};
+        return slot;
+    }
+    static void publish_health_bind(HealthBindFn fn) {
+        health_bind_slot().store(fn, std::memory_order_release);
+    }
+    static void bind_health_token(ImagePoolOwnerId owner, const char* name) {
+        if (auto fn = health_bind_slot().load(std::memory_order_acquire)) fn(owner, name);
+    }
     // [ABI v12 — the xi.emit@1 emit_record forwarder was DELETED at THE CUT.]
     // xi.emit@1 now carries only emit_binary (the WS binary push); the Record
     // source-emit verb is replaced by xi.pack@1 emit_pack.

@@ -683,6 +683,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
         std::string def_json;
         int         max_concurrency = 0;
         OnFault     on_fault = OnFault::Reuse;   // item 14: preserved across recompile
+        int         fault_streak = 0;            // P2a: preserved across recompile
     };
     std::vector<Pending> pending;
     for (auto& [iname, ii] : project_.instances) {
@@ -692,6 +693,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
         p.folder = ii.folder_path;
         p.max_concurrency = ii.max_concurrency;
         p.on_fault = ii.on_fault;
+        p.fault_streak = ii.fault_streak;   // P2a
         if (ii.instance) p.def_json = ii.instance->get_def();
         pending.push_back(std::move(p));
     }
@@ -715,6 +717,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
         for (auto& p : pending) {
             auto inst = make_adapter_guarded_(pi_old, plugin_name, p.name, p.max_concurrency, p.on_fault);
             if (!inst) continue;
+            inst->set_fault_streak(p.fault_streak);   // P2a (review #21)
             if (!p.def_json.empty() && !inst->set_def(p.def_json))
                 std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                              "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
@@ -767,6 +770,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
             for (auto& p : pending) {
                 auto inst = make_adapter_guarded_(pi_it->second, plugin_name, p.name, p.max_concurrency, p.on_fault);
                 if (!inst) continue;
+                inst->set_fault_streak(p.fault_streak);   // P2a (review #21)
                 if (!p.def_json.empty() && !inst->set_def(p.def_json))
                     std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                                  "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
@@ -871,6 +875,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
     for (auto& p : pending) {
         auto inst = make_adapter_guarded_(pi, plugin_name, p.name, p.max_concurrency, p.on_fault);
         if (!inst) continue;
+        inst->set_fault_streak(p.fault_streak);   // P2a (review #21)
         if (!p.def_json.empty() && !inst->set_def(p.def_json))
             std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                          "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());

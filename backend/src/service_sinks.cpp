@@ -313,10 +313,9 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     if (adapter->fault_streak_n()) {
         const int edge = adapter->note_reply_fault(
             xi::pack_contract::is_fault(xi::pack_v1_iface(), *out));
-        if (edge > 0)
-            xi::health().raise_core_service(name, xi::Service::Degraded, xi::kReasonFaultStreak);
-        else if (edge < 0)
-            xi::health().clear_core_if(name, xi::kReasonFaultStreak);
+        // Edge only (rare); the registry re-reads the streak under its lock so
+        // racing workers' edges cannot leave a stale latch (review #20).
+        if (edge != 0) xi::health().streak_edge(name, adapter->fault_streak());
     }
     return 0;
 }
