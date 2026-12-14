@@ -11,7 +11,7 @@
 //               XI_IN(image, img),            // required input
 //               XI_IN(json,  cfg, "{}"),      // optional, with a default (JSON text)
 //               XI_OUT(json, report)) {
-//       auto im = wf.in.get_image("img");     // the I/O-checked input pack
+//       auto img = wf.in.tag_of("img");       // the I/O-checked input pack (read the blob via xi_image_blob_io.hpp)
 //       wf.out.add_str("report", "{\"ok\":true}");
 //       xi::result(1, "ok");
 //   }

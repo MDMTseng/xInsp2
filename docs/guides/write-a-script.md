@@ -179,7 +179,7 @@ XI_WORKFLOW(top_insp,
             XI_IN(image, img),            // required input
             XI_IN(json,  cfg, "{}"),      // optional, default given as JSON text
             XI_OUT(json, report)) {
-    auto im = wf.in.get_image("img");     // the checked input pack (wf.t = the Trigger)
+    auto im = wf.in.tag_of("img");        // the checked input pack (wf.t = the Trigger); read blobs via xi_image_blob_io.hpp
     const char* cfg = wf.in.tag_of("cfg") < 0 ? wf.default_of("cfg") : nullptr;
     (void)im; (void)cfg;
     wf.out.add_str("report", "{\"ok\":true}");   // declared outputs go to wf.out
