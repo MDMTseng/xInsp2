@@ -179,6 +179,7 @@ struct ConfigExtra {
     bool keep_hash = false;  // no def snapshot: reuse the target's current hash
     std::string warning;     // live, with a caveat (e.g. a restore the plugin rejected)
     std::optional<std::string> plugin;   // plugin name; default: looked up from the live instance
+    std::string layer = "project";       // P4a: "machine" for override writes (set/clear)
 };
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,
@@ -266,6 +267,10 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
 void cmd_list_instances_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_get_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+// P4a machine base overrides (service_main.cpp owns the store).
+namespace xi::override_ { class Store; }
+xi::override_::Store& machine_overrides_();
 void cmd_create_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

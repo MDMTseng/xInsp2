@@ -1006,9 +1006,26 @@ here — there is a single host ImagePool.
 `{"value": ...}`.
 
 ### `set_instance_def`
-`args: { "name": "cam0", "def": { ... } }` → `data: { "def_gen": N }`, the
-instance's new [config generation](#config-history-and-rollback). A failed
-`set_def` writes an `ok:false` config record and does not bump `def_gen`.
+`args: { "name": "cam0", "def": { ... }, "layer"?: "project" | "machine" }` →
+`data: { "def_gen": N }`, the instance's new
+[config generation](#config-history-and-rollback). A failed `set_def` writes an
+`ok:false` config record and does not bump `def_gen`.
+
+`layer` (default `"project"`) picks which layer the request writes; see
+[Machine base overrides](#machine-base-overrides). The plugin always receives
+the **effective** def (project layer merged with the machine patch):
+
+- `"project"`: with a machine override in place, the plugin gets
+  `merge(def, patch)` — the machine value wins — and the override's `base`
+  follows the new project value.
+- `"machine"` (plugin instances only): rewrites the override patch. Every key
+  **present** in `def` whose value differs from the project layer goes into the
+  patch (nested objects key by key, arrays and scalars whole); a key equal to the
+  project value leaves the patch; an explicit `null` removes the key from the
+  effective def. Keys absent from `def` keep their current override. Refused when
+  an override for this name exists for a different plugin (`clear_override` it
+  first). The override file is written (atomic, read back) before `set_def` and
+  restored if `set_def` fails.
 
 ### `get_instance_def`
 Symmetric read of `set_instance_def` — returns an instance's full def JSON.
@@ -1019,6 +1036,24 @@ instance). The def includes any assets the plugin round-trips through
 over `list_instances` snapshots a whole project (the basis for portable config
 bundles). Resolves backend (plugin-manager) instances first, then script-loaded
 instances.
+
+`args: { "name": "cam0", "layers": true }` → `data: { "project": {...},
+"machine": {...} | null, "effective": {...} }`: the project layer (what
+`instance.json` gets on save), the machine merge patch (`null` when none
+applies) and the def the plugin runs. An override file for a different plugin
+adds `"machine_mismatch": {"plugin": "<name>"}`. Script instances return
+`machine: null`.
+
+### `clear_override`
+`args: { "instance": "cam0", "keys"?: ["thr", "cam.gain"] }` →
+`data: { "def_gen": N, "patch": {...}, "applied": true | false }`. Removes the
+named keys (dotted paths reach into nested objects; emptied objects are pruned)
+or, without `keys`, the whole patch from `<machine-dir>/overrides/<instance>.json`;
+an empty patch deletes the file. For a live instance of the override's plugin the
+new effective def is applied (inside the dispatch drain, like
+`set_instance_def`); for an orphaned or plugin-mismatched override only the file
+changes (`applied:false`). Error when there is no override. Recorded as a config
+change with `op:"clear_override"`, `layer:"machine"`. Mutating: control seat + role.
 
 ### `exchange_instance`
 Generic passthrough to an instance's `exchange()` method — used by plugin
@@ -1811,7 +1846,9 @@ the only code that bumps `def_gen`:
 ```
 
 `old`/`new` are the canonical effective defs (`null` when there is none, e.g.
-create/remove). Above 2048 bytes a def becomes a text prefix with
+create/remove). `layer` is `"project"` or `"machine"` (a
+[machine override](#machine-base-overrides) write: `set_instance_def
+{layer:"machine"}`, `clear_override`). Above 2048 bytes a def becomes a text prefix with
 `truncated:true`. Failed attempts are recorded `ok:false` with `error` and the
 unchanged `def_gen`. `rename_instance` adds `from`. A def snapshot that cannot be
 read (plugin `get_def` crashed) yields an `ok:false` record with
@@ -1827,7 +1864,8 @@ name of the instance (`""` for script instances and `$` targets).
 
 | Command | `op` | Target |
 |---|---|---|
-| `set_instance_def` | `set_instance_def` | instance |
+| `set_instance_def` | `set_instance_def` | instance (`layer` as requested) |
+| `clear_override` | `clear_override` | instance, `layer:"machine"` |
 | `exchange_instance` (command not in `readonly_commands`) | `exchange_instance` | instance (only when its def changed) |
 | `prepare_instance` (tier-1 fallback only) / `commit_group` | `prepare_instance` / `commit_group` | instance (only when its live def changed) |
 | `rollback` | `rollback` | instance (exactly one record) |
@@ -1861,7 +1899,7 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 |---|---|
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
-| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer:"project", principal, ts, boot_id, persisted[, from]}`; `hash:null` = no def (removed) |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"` or `"machine"` (older lines without it read as `"project"`); `hash:null` = no def (removed) |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
 | `workflows.jsonl` | `{workflow:"main", wf_gen, script_generation, used:[], project}` per script swap (`used` arrives with workflows, P2) |
@@ -1880,6 +1918,40 @@ heads a save wrote: `save_instance_config` (without a working copy), `save_proje
 saves, targets saved into the scratch since the last commit, and the removals it
 mirrors). Unsaved heads of other targets and other projects are untouched.
 Rotation and retention are not implemented yet.
+
+### Machine base overrides
+
+A per-machine merge patch over any plugin instance's def, kept outside the
+project so a program update does not overwrite it (calibration, per-station
+tuning). Layout:
+
+| Path | Content |
+|---|---|
+| `<machine-dir>/overrides/<instance>.json` | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}}` |
+
+- **Keyed by instance name, machine-wide, on purpose**: one calibration spans
+  recipes and projects. It applies only when `plugin` matches the instance's
+  plugin; otherwise `open_project_warnings` reports `machine override not
+  applied` and the def is untouched.
+- **Effective def = merge(project def, patch)**, computed on `open_project` /
+  `discard_working_copy`, `set_instance_def`, `load_project` recipe defs,
+  `create_instance` (a waiting override of the same plugin is adopted) and
+  `clear_override`. The plugin only sees the effective def; history and the
+  `config` records store the effective def.
+- **Saving writes the project layer only.** `save_instance_config`,
+  `commit_working_copy`, `rename_instance` and every other `instance.json`
+  write restore the patched keys to their project values (or drop keys the
+  project does not have); machine values never land in the project.
+- **Collision.** On open, a patched key whose project value differs from `base`
+  (a program update changed it) is reported in `open_project_warnings` as
+  `machine override collision: ... '<key>' ...`; the machine value wins. `base`
+  is rewritten only by a `set_instance_def` (either layer) or `clear_override`,
+  so the warning repeats on every open until an operator re-confirms.
+- **Orphans.** An override whose instance is not in the open project is kept and
+  reported (`orphaned machine override`). `remove_instance` leaves it in place.
+- **Rename.** `rename_instance` moves `<old>.json` to `<new>.json` (refused, with a
+  `warning` on the config record, if `<new>.json` already exists).
+- Writes are atomic (temp + rename) and read back. Nothing here runs per frame.
 
 ### `history`
 `args: { "instance": "cam0", "project"?: "<folder>", "limit"?: 50 }` →

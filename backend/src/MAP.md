@@ -17,6 +17,7 @@ First sentence of each file's top comment (its responsibility).
 | `runner_main.cpp` | xinsp-runner.exe Headless production runner. |
 | `service_cmd_dispatch.cpp` | dispatch-control command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_observability.cpp` | observability command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
+| `service_cmd_override.cpp` | P4a machine base override (production-ready-core.md §3.1). |
 | `service_cmd_plugin.cpp` | plugin-mgmt command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_project.cpp` | project-CRUD command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_project_lc.cpp` | PROJECT + working-copy lifecycle command handlers: open/close/create/save/load_project and commit/discard_working_copy, plus the small session handlers cmd:ping / cmd:version / cmd:shutdown (generic… |
@@ -37,6 +38,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_config.hpp` | Config history: def generations, content-addressed def store, script archive and rollback lookup. |
 | `service_guard.hpp` | the fault-boundary templates shared by every backend TU that enters plugin or script-DLL code: guarded_plugin_call (the ONE plugin-entry SEH/exception boundary with the item-14 quarantine/on-fault… |
 | `service_identity.hpp` | Machine directory resolution, WS principals and role policy. |
+| `service_override.hpp` | P4a machine base override helpers shared by service_cmd_project.cpp and service_cmd_override.cpp (production-ready-core.md §3.1). |
 | `service_state.hpp` | PRIVATE shared ENGINE STATE for the split service_*.cpp TUs. |
 | `xi_result_class.hpp` | the ONE home for the run-result reserved band. |
 
@@ -87,6 +89,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_json_escape.hpp` | the ONE JSON string-escape primitive. |
 | `xi_kv.hpp` | cross-frame script state, post-Record shape (U2 decision, docs/new_gen/16-script-state-shape.md). |
 | `xi_log_sink.hpp` | indirection so a plugin/script host_api->log() can reach the backend's operator-visible log channel (WS log + recent-errors ring) without xi_core depending on the backend. |
+| `xi_machine_override.hpp` | per-machine base override of instance defs (production-ready-core.md §3.1, phase P4a). |
 | `xi_metrics.hpp` | minimal observability export (OQ-7a, core_fix_plan §21 / §27.5). |
 | `xi_mp.hpp` | the canonical msgpack codec for the xInsp3 (v3) pack plane. |
 | `xi_mp_build.hpp` | sequential, count-free builders and read-views over the canonical msgpack codec (xi_mp.hpp). |
@@ -144,6 +147,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `audit_tail` | `cmd_audit_tail_` | `backend/src/service_events.cpp` |
 | `claim_control` | `cmd_claim_control_` | `backend/src/service_seat.cpp` |
 | `clear_crash_reports` | `cmd_clear_crash_reports_` | `backend/src/service_cmd_observability.cpp` |
+| `clear_override` | `cmd_clear_override_` | `backend/src/service_cmd_override.cpp` |
 | `close_project` | `cmd_close_project_` | `backend/src/service_cmd_project_lc.cpp` |
 | `commit_group` | `cmd_commit_group_` | `backend/src/service_cmd_dispatch.cpp` |
 | `commit_working_copy` | `cmd_commit_working_copy_` | `backend/src/service_cmd_project_lc.cpp` |

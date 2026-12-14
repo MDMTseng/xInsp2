@@ -25,6 +25,7 @@
 #include <xi/xi_project.hpp>
 
 #include "service_cmds.hpp"
+#include "service_override.hpp"       // P4a machine base override
 #include "service_guard.hpp"          // guarded_plugin_call + script_grow_retry + seh_exception (fault boundaries)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -237,11 +238,17 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         } else {
             def_str = "{}";
         }
+        // P4a: layer "project" (default) or "machine" (writes the machine override).
+        const std::string layer = xp::get_string_field(parsed->args_json, "layer").value_or("project");
+        if (layer != "project" && layer != "machine") {
+            send_rsp_err(srv, id, "set_instance_def: layer must be \"project\" or \"machine\"");
+            return;
+        }
         // Config choke point: one record per attempt; def_gen bumps on success only.
         const std::string principal = config_principal_(srv);
         auto old_def = snapshot_def_(*iname);
         auto record = [&](bool ok, const std::string& err) {
-            ConfigExtra extra; extra.ok = ok; extra.error = err;
+            ConfigExtra extra; extra.ok = ok; extra.error = err; extra.layer = layer;
             return apply_config_change_(principal, *iname, "set_instance_def", old_def,
                                         ok ? snapshot_def_(*iname) : std::optional<std::string>(def_str), extra);
         };
@@ -258,11 +265,23 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             // set_instance_def) — gating it would make quarantine
             // unrecoverable via its own remedy.
             auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+            // P4a: the plugin gets the EFFECTIVE def (project layer + machine patch);
+            // a machine-layer request rewrites the patch. The override file is
+            // written before set_def and restored if set_def fails.
+            OverridePlan plan;
+            std::string perr;
+            if (!override_plan_set_def_(*iname, inst->plugin_name(), layer, def_str, plan, perr) ||
+                !override_commit_plan_(*iname, plan, perr)) {
+                record(false, perr);
+                send_rsp_err(srv, id, perr);
+                return;
+            }
             bool ok = false;
             auto r = guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(),
                                          "set_def()", /*gate_quarantined=*/false, [&] {
-                ok = inst->set_def(def_str);
+                ok = inst->set_def(plan.apply);
             });
+            override_finish_plan_(*iname, plan, r.kind == PluginCallResult::Kind::Ok && ok);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 if (ok) {
@@ -293,6 +312,10 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                 break;
             }
             }
+        } else if (layer == "machine") {
+            // Deferred: script-declared instances have no instance.json / project
+            // layer in the core; the machine override covers plugin instances.
+            send_rsp_err(srv, id, "layer \"machine\" is supported for plugin instances only");
         } else {
             // Script instance. The choke-point record is written after script_mu is
             // released (snapshot_def_ takes it).
@@ -337,6 +360,7 @@ void cmd_get_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // for portable product/instrument config bundles).
         auto iname = xp::get_string_field(parsed->args_json, "name");
         if (!iname) { send_rsp_err(srv, id, "missing name"); return; }
+        const bool layers = xp::get_bool_field(parsed->args_json, "layers");   // P4a
         // Backend's InstanceRegistry first (plugin-manager instances).
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         if (inst) {
@@ -352,7 +376,8 @@ void cmd_get_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             });
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                send_rsp_ok(srv, id, def.empty() ? "{}" : def);
+                if (def.empty()) def = "{}";
+                send_rsp_ok(srv, id, layers ? override_layers_json_(*iname, inst->plugin_name(), def) : def);
                 break;
             case PluginCallResult::Kind::Quarantined:   // unreachable (ungated)
                 break;
@@ -378,7 +403,10 @@ void cmd_get_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                         [&](char* b, int len) {
                             return g_eng.script().get_instance_def(iname->c_str(), b, len);
                         });
-                    if (n >= 0) send_rsp_ok(srv, id, std::string(buf.data(), (size_t)n));
+                    if (n >= 0 && layers) {
+                        std::string d(buf.data(), (size_t)n);
+                        send_rsp_ok(srv, id, "{\"project\":" + d + ",\"machine\":null,\"effective\":" + d + "}");
+                    } else if (n >= 0) send_rsp_ok(srv, id, std::string(buf.data(), (size_t)n));
                     else        send_rsp_err(srv, id, "instance not found: " + *iname);
                 } catch (const seh_exception& e) {
                     char msg[256];
@@ -423,6 +451,7 @@ void cmd_create_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // create_instance records the Created state internally (atomic with the
             // instance add) — no separate set_inst_state needed. create_instance
             // also writes it to disk, so a non-working-copy create is persisted.
+            override_apply_on_create_(*iname, *plugin);   // P4a: adopt a waiting machine override
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "create_instance",
                                                 std::nullopt, snapshot_def_(*iname), extra);
@@ -492,6 +521,9 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             ConfigExtra extra;
             extra.from = *old_name;
             extra.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();
+            // P4a: the machine override moved with it; a failed move is a caveat.
+            if (!g_eng.plugin_mgr().override_rename_error().empty())
+                extra.warning = "machine override not moved: " + g_eng.plugin_mgr().override_rename_error();
             uint64_t gen = apply_config_change_(config_principal_(srv), *new_name, "rename_instance",
                                                 std::nullopt, snapshot_def_(*new_name), extra);
             if (rr == RR::NotPersisted)

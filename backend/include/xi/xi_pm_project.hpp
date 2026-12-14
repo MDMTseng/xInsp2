@@ -356,6 +356,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     // Reset surfaced warnings here (before the project.json parse) so group
     // parse warnings, compile failures, and bad instances all accumulate.
     last_open_warnings_.clear();
+    if (overrides_) overrides_->clear_project();   // P4a: project layers of the new project
     // Reset any prior hard-refusal reason (unrecognized schema) so it never
     // leaks into this open's result.
     last_open_error_.clear();
@@ -866,7 +867,12 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         validate_config_against_manifest(
                             inst_name, *plugin, cfg_val,
                             pi.manifest_json, last_open_warnings_);
-                        ii.instance->set_def(cfg_val);
+                        ii.instance->set_def(apply_machine_override_on_load_(inst_name, *plugin, cfg_val));
+                    } else if (overrides_ && overrides_->get(inst_name)) {
+                        // No project config: the project layer is the plugin's default def.
+                        std::string dflt = ii.instance->get_def();
+                        auto eff = apply_machine_override_on_load_(inst_name, *plugin, dflt.empty() ? "{}" : dflt);
+                        if (eff != dflt) ii.instance->set_def(eff);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -948,7 +954,50 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             "backing instances/%s/instance.json — INERT, not created.\n",
             nm.c_str(), pl.c_str(), nm.c_str());
     }
+    // P4a: an override whose instance is not in this project is KEPT (overrides
+    // are machine-wide: it may belong to another recipe) and reported.
+    if (overrides_) {
+        for (const auto& nm : overrides_->names()) {
+            if (project_.instances.count(nm)) continue;
+            auto o = overrides_->get(nm);
+            last_open_warnings_.push_back({nm, o ? o->plugin : std::string(),
+                "orphaned machine override: <machine-dir>/overrides/" + nm +
+                ".json names no instance of this project (kept, not applied)"});
+        }
+    }
     return true;
+}
+
+inline std::string PluginManager::apply_machine_override_on_load_(const std::string& name,
+                                                                  const std::string& plugin,
+                                                                  const std::string& cfg) {
+    if (!overrides_) return cfg;
+    std::string err;
+    auto o = overrides_->get(name, &err);
+    if (!o) {
+        if (!err.empty()) last_open_warnings_.push_back({name, plugin, "machine override not applied: " + err});
+        return cfg;
+    }
+    if (o->plugin != plugin) {
+        last_open_warnings_.push_back({name, plugin,
+            "machine override not applied: it is for plugin '" + o->plugin +
+            "' but the instance uses '" + plugin + "'"});
+        std::fprintf(stderr, "[xinsp2] machine override for '%s' NOT applied (plugin '%s' != '%s')\n",
+                     name.c_str(), o->plugin.c_str(), plugin.c_str());
+        return cfg;
+    }
+    overrides_->set_project(name, cfg);
+    for (const auto& k : override_::collisions(o->base, cfg, o->patch)) {
+        last_open_warnings_.push_back({name, plugin,
+            "machine override collision: the project changed overridden key '" + k +
+            "' since the override was written; the machine value wins"});
+    }
+    auto eff = override_::merge_patch(cfg, o->patch);
+    if (!eff) {
+        last_open_warnings_.push_back({name, plugin, "machine override not applied: project def is not JSON"});
+        return cfg;
+    }
+    return *eff;
 }
 
 } // namespace xi

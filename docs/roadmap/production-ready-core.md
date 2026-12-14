@@ -464,6 +464,14 @@ survives crashes ([`../reference/ws-protocol.md`](../reference/ws-protocol.md)
 
 ### 3.1 Machine base override (core merge)
 
+> **Status: shipped (P4a).** Reference:
+> [`../reference/ws-protocol.md#machine-base-overrides`](../reference/ws-protocol.md#machine-base-overrides).
+> As built: the patch request is per-key (keys absent from a machine-layer
+> `set_instance_def` keep their override); `base` is rewritten only by
+> override/def writes, not on open, so a collision warning repeats until
+> re-confirmed; machine layer covers plugin instances (script-declared
+> instances: deferred); `rollback` restores the stored effective def as-is.
+
 **CT:** the core merges a per-machine override of **any** instance def, and
 a program update does not overwrite the machine values.
 
@@ -807,7 +815,7 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
 | **P2** | instance state rows + `xi.health@1` + core fill-ins; workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
-| **P4a** | machine override merge, `layer`/`layers`, collision warnings | P0 |
+| **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |
 
 P4a can run in parallel with P1–P3. Each phase updates its home docs in the

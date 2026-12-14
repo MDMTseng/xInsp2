@@ -308,6 +308,7 @@ inline std::string project_id(const std::string& folder) {
 struct Entry {
     uint64_t def_gen = 0;
     std::string project, instance, plugin, op, hash, principal, boot_id, from;
+    std::string layer = "project";   // P4a: "project" | "machine" (which layer the change wrote)
     int64_t ts = 0;
     bool persisted = false;
 };
@@ -376,8 +377,10 @@ public:
     // memory and returned with `error` set (no index entry is written).
     Commit commit(const std::string& project, const std::string& target, const std::string& plugin,
                   const std::string& op, const std::string& principal, const std::optional<std::string>& def,
-                  bool persisted, const std::string& from = {}, bool keep_hash = false) {
+                  bool persisted, const std::string& from = {}, bool keep_hash = false,
+                  const std::string& layer = "project") {
         Entry e;
+        e.layer = layer.empty() ? "project" : layer;
         e.project = project;
         e.instance = target;
         e.plugin = plugin;
@@ -630,7 +633,7 @@ private:
         yyjson_mut_obj_add_strcpy(doc, obj, "plugin", e.plugin.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "op", e.op.c_str());
         add_hash_(doc, obj, "hash", e.hash);
-        yyjson_mut_obj_add_str(doc, obj, "layer", "project");
+        yyjson_mut_obj_add_strcpy(doc, obj, "layer", e.layer.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "principal", e.principal.c_str());
         yyjson_mut_obj_add_sint(doc, obj, "ts", e.ts);
         yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", e.boot_id.c_str());
@@ -658,6 +661,8 @@ private:
         e.principal = str("principal");
         e.boot_id = str("boot_id");
         e.from = str("from");
+        e.layer = str("layer");
+        if (e.layer.empty()) e.layer = "project";
         e.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
         e.persisted = yyjson_get_bool(yyjson_obj_get(root, "persisted"));
         yyjson_doc_free(d);
@@ -684,6 +689,7 @@ struct Record {
     static constexpr size_t limit = 2048;
     int64_t ts = wall_ms();
     std::string boot_id, principal, project, target, plugin, op, from, error, history_error, warning;
+    std::string layer = "project";   // P4a
     std::optional<std::string> old_def, new_def;
     uint64_t def_gen = 0;
     bool ok = true;
@@ -702,6 +708,7 @@ struct Record {
         if (!plugin.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "plugin", plugin.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "op", op.c_str());
         if (!from.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "from", from.c_str());
+        yyjson_mut_obj_add_strcpy(doc, obj, "layer", layer.c_str());
         bool truncated = false;
         auto add = [&](const char* key, const std::optional<std::string>& v) {
             if (!v) { yyjson_mut_obj_add_null(doc, obj, key); return; }

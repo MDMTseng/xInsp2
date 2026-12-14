@@ -328,6 +328,10 @@ std::string with_def_gen_(std::string json_obj, uint64_t gen) {
     return json_obj.insert(1, field);
 }
 
+// P4a: the machine base-override store (production-ready-core.md §3.1).
+static xi::override_::Store g_machine_overrides;
+xi::override_::Store& machine_overrides_() { return g_machine_overrides; }
+
 static std::optional<std::string> canonical_or_raw_(std::optional<std::string> def) {
     if (!def) return def;
     if (auto c = xi::config::canonical(*def)) return c;
@@ -356,6 +360,7 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     rec.plugin = extra.plugin ? *extra.plugin : config_plugin_of_(target);
     rec.op = op;
     rec.from = extra.from;
+    rec.layer = extra.layer;
     rec.old_def = canonical_or_raw_(std::move(old_def));
     rec.new_def = canonical_or_raw_(std::move(new_def));
     rec.ok = extra.ok;
@@ -363,7 +368,7 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     rec.warning = extra.warning;
     if (rec.ok && config_history_open.load()) {
         auto c = config_history.commit(rec.project, target, rec.plugin, op, principal, rec.new_def,
-                                       extra.persisted, extra.from, extra.keep_hash);
+                                       extra.persisted, extra.from, extra.keep_hash, extra.layer);
         rec.def_gen = c.gen;
         if (!c.error.empty()) {
             rec.history_error = c.error;
@@ -503,6 +508,7 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"set_param", cmd_set_param_},
     {"list_instances", cmd_list_instances_},
     {"set_instance_def", cmd_set_instance_def_},
+    {"clear_override", cmd_clear_override_},
     {"get_instance_def", cmd_get_instance_def_},
     {"exchange_instance", cmd_exchange_instance_},
     {"get_state", cmd_get_state_},
@@ -1039,6 +1045,9 @@ int main(int argc, char** argv) {
                      policy.source().c_str());
     }
     journal_open_(machine_dir, g_eng.boot_id);
+    // P4a: machine base overrides live in <machine-dir>/overrides (created on first write).
+    g_machine_overrides.set_dir(machine_dir / "overrides");
+    g_eng.plugin_mgr().set_machine_overrides(&g_machine_overrides);
     try {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;

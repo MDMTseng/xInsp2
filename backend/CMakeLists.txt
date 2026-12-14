@@ -999,6 +999,10 @@ set_tests_properties(identity_audit PROPERTIES TIMEOUT 20)
 add_executable(test_config_history tests/test_config_history.cpp)
 target_link_libraries(test_config_history PRIVATE xi_core)
 add_test(NAME config_history COMMAND test_config_history)
+# P4a machine base override: merge-patch semantics + project-layer unmerge + store.
+add_executable(test_machine_override tests/test_machine_override.cpp)
+target_link_libraries(test_machine_override PRIVATE xi_core)
+add_test(NAME machine_override COMMAND test_machine_override)
 set_tests_properties(config_history PROPERTIES TIMEOUT 20)
 
 add_executable(test_event_journal tests/test_event_journal.cpp)
@@ -1087,6 +1091,7 @@ add_executable(xinsp_backend
     src/service_cmd_dispatch.cpp
     src/service_cmd_plugin.cpp
     src/service_cmd_project.cpp
+    src/service_cmd_override.cpp
     src/service_cmd_observability.cpp
     src/service_events.cpp
     src/service_health.cpp
@@ -1387,6 +1392,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_config_history.py
                 $<TARGET_FILE:xinsp_backend>)
     set_tests_properties(ws_config_history PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_test(NAME ws_machine_override
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_machine_override.py
+                $<TARGET_FILE:xinsp_backend>)
+    set_tests_properties(ws_machine_override PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME ws_event_journal
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_event_journal.py
                 $<TARGET_FILE:xinsp_backend>)
