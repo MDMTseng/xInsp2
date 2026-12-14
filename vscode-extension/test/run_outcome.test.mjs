@@ -16,7 +16,7 @@ import { dirname, resolve } from 'node:path';
 import {
     parseRunOutcome, parseRunFinished, outcomeClass, outcomeClassForCode,
     VerdictTally, RUN_RESULT_SCHEMA,
-    XI_SYS_CRASHED, XI_SYS_NO_VERDICT, XI_SYS_DROPPED,
+    XI_SYS_CRASHED, XI_SYS_NO_VERDICT, XI_SYS_DROPPED, XI_SYS_BAD_IO, CLASS_BAD_IO,
     CLASS_OK, CLASS_NG, CLASS_NA, CLASS_CRASHED, CLASS_NO_VERDICT, CLASS_DROPPED,
 } from '../src/runOutcome.ts';
 
@@ -58,6 +58,7 @@ test('outcomeClassForCode mirrors the backend bands', () => {
     assert.equal(outcomeClassForCode(XI_SYS_DROPPED), CLASS_DROPPED);
     assert.equal(outcomeClassForCode(XI_SYS_CRASHED), CLASS_CRASHED);
     assert.equal(outcomeClassForCode(XI_SYS_NO_VERDICT), CLASS_NO_VERDICT);
+    assert.equal(outcomeClassForCode(XI_SYS_BAD_IO), CLASS_BAD_IO);   // P2b-1
     // Below the reserved band but not a known code → clamp to NA, never NG.
     assert.equal(outcomeClassForCode(-999999), CLASS_NA);
 });

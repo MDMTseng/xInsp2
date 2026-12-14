@@ -40,7 +40,7 @@ namespace {
 const std::unordered_set<std::string_view> kObserverCmds = {
     "ping", "version", "machine_info", "claim_control",
     "status", "metrics", "dispatch_stats", "image_pool_stats", "recent_errors",
-    "crash_reports", "open_project_warnings", "get_health", "toolchain_health",
+    "crash_reports", "open_project_warnings", "get_health", "list_workflows", "toolchain_health",
     "list_params", "list_instances", "list_plugins",
     "get_instance_def", "get_state", "get_plugin_ui", "get_dashboard",
     "subscribe_events", "unsubscribe_events",   // event journal (audit kinds withheld from observers)

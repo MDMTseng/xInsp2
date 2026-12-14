@@ -221,7 +221,10 @@ Each instance has one row in the registry (`xi_health.hpp`, `HealthRegistry::Row
 | `custom` | free token (`calibrating`, `homing`) | the plugin; the core attaches no meaning |
 | `since_ms` | wall ms when `service`/`origin`/`reason_code` last changed | core |
 
-`used_by` (workflows) is P2b and not present yet.
+`used_by` (P2b-1) lists the workflows whose runtime use-trace contains the
+instance (served by `get_health`; empty until a workflow has run and `use()`d it).
+Workflows also get their own `kind: "workflow"` rows whose health is propagated
+from the instances they use (see [`list_workflows`](../reference/ws-protocol.md#list_workflows)).
 
 **Lifecycle.** `create_instance` → `starting`; a successful `set_def` / commit
 (`InstState::Active`) → `ready`; a failed one (`Faulted`) → `starting` plus core

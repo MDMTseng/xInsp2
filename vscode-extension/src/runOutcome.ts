@@ -19,6 +19,8 @@ export const RUN_RESULT_SCHEMA = 'xi.run-outcome/1';
 export const XI_SYS_DROPPED = -999001;
 export const XI_SYS_CRASHED = -999002;
 export const XI_SYS_NO_VERDICT = -999005;
+// A workflow's declared I/O was violated (P2b-1); reason_code names the key.
+export const XI_SYS_BAD_IO = -999006;
 
 // Derived outcome `class` strings (the wire `class` key; kept out of a TS enum
 // so an unknown class from a newer backend passes through as its literal).
@@ -28,11 +30,13 @@ export const CLASS_NA = 'na';
 export const CLASS_NO_VERDICT = 'no_verdict';
 export const CLASS_CRASHED = 'crashed';
 export const CLASS_DROPPED = 'dropped';
+export const CLASS_BAD_IO = 'bad_io';
 
 const SYS_CODE_CLASS: Record<number, string> = {
     [XI_SYS_DROPPED]: CLASS_DROPPED,
     [XI_SYS_CRASHED]: CLASS_CRASHED,
     [XI_SYS_NO_VERDICT]: CLASS_NO_VERDICT,
+    [XI_SYS_BAD_IO]: CLASS_BAD_IO,
 };
 
 // Best-effort class derivation from a numeric result code — mirrors the backend

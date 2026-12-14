@@ -19,6 +19,7 @@ enum : int {
     XI_SYS_DROPPED    = -999001,  // overflow: event dropped before it could run
     XI_SYS_CRASHED    = -999002,  // caught inspect error (throw/crash) — the run did not verdict
     XI_SYS_NO_VERDICT = -999005,  // ran to completion but script set no RESULT (was v1.1 opt-in)
+    XI_SYS_BAD_IO     = -999006,  // a workflow's declared I/O was violated (missing/mistyped key) — P2b-1
 };
 static constexpr int kResultSystemBand = -990000;
 
@@ -36,6 +37,7 @@ inline const char* outcome_class_for_code(int code) {
     if (code == XI_SYS_DROPPED)     return "dropped";
     if (code == XI_SYS_CRASHED)     return "crashed";
     if (code == XI_SYS_NO_VERDICT)  return "no_verdict";
+    if (code == XI_SYS_BAD_IO)      return "bad_io";
     if (code > 0)                 return "ok";
     if (code == 0)                return "na";
     if (code > kResultSystemBand) return "ng";   // valid ng band: <0 and > -990000

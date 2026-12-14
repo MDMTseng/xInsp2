@@ -617,6 +617,12 @@ if(NOT MSVC)
 endif()
 add_test(NAME health COMMAND test_health)
 
+# P2b-1 workflows (production-ready-core.md §1.2/§1.3): table parse, I/O check,
+# gapless wf_seq, use-trace bitset (header-only xi_workflow_table.hpp + pack plane).
+add_executable(test_workflows tests/test_workflows.cpp)
+target_link_libraries(test_workflows PRIVATE xi_core)
+add_test(NAME workflows COMMAND test_workflows)
+
 add_executable(test_protocol tests/test_protocol.cpp)
 target_link_libraries(test_protocol PRIVATE xi_core)
 add_test(NAME protocol COMMAND test_protocol)
@@ -1095,6 +1101,7 @@ add_executable(xinsp_backend
     src/service_cmd_observability.cpp
     src/service_events.cpp
     src/service_health.cpp
+    src/service_workflows.cpp
     src/service_seat.cpp
     src/stb_impl.cpp
     src/xi_image_io.cpp

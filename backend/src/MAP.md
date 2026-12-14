@@ -31,6 +31,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_seat.cpp` | multi-client WS seat POLICY (the transport, xi::ws::Server, only tracks WHICH connection holds the Control seat; this TU decides what each seat may do). |
 | `service_sinks.cpp` | the script host_api callback surface: ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks, watchdog-slot arm/disarm, and… |
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
+| `service_workflows.cpp` | script workflows, P2b-1 (production-ready-core.md §1.2, §1.3): the declared table of the active script, list_workflows, the `workflow` and `workflow_state` journal kinds, use-trace health propagation… |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
 | `xi_image_io.cpp` | Out-of-line installer of the backend's internal image-decode function. |
 | `service_audit.hpp` | Command audit (`control`) records. |
@@ -135,6 +136,8 @@ First sentence of each file's top comment (its responsibility).
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |
 | `xi_trigger_bus.hpp` | the host-side dispatch funnel for emit_pack. |
 | `xi_use.hpp` | script-side proxy to access backend-managed instances. |
+| `xi_workflow.hpp` |  |
+| `xi_workflow_table.hpp` | HOST side of script workflows (production-ready-core.md §1.2 / §1.3, P2b-1): the parsed workflow table, the once-per-run I/O check, the per-workflow runtime record (wf_seq, wf_gen, use-trace, error… |
 | `xi_working_copy.hpp` | filesystem mechanics for transactional working-copy edits (the <project>/.xinsp_work scratch model). |
 | `xi_ws_server.hpp` | minimal multi-client WebSocket server. |
 
@@ -169,6 +172,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `list_instances` | `cmd_list_instances_` | `backend/src/service_cmd_project.cpp` |
 | `list_params` | `cmd_list_params_` | `backend/src/service_cmd_project.cpp` |
 | `list_plugins` | `cmd_list_plugins_` | `backend/src/service_cmd_plugin.cpp` |
+| `list_workflows` | `cmd_list_workflows_` | `backend/src/service_workflows.cpp` |
 | `load_project` | `cmd_load_project_` | `backend/src/service_cmd_project_lc.cpp` |
 | `machine_info` | `cmd_machine_info_` | `backend/src/service_main.cpp` |
 | `metrics` | `cmd_metrics_` | `backend/src/service_cmd_observability.cpp` |

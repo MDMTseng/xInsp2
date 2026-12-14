@@ -19,6 +19,8 @@
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members/nested types (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_use.hpp>
+#include <xi/xi_workflow_table.hpp>   // P2b-1 workflows: decl + I/O check + WorkflowRt
+#include <xi/xi_pack_abi.hpp>         // pack_v1_iface (I/O check, reply release)
 #include <xi/xi_seh.hpp>              // this TU owns its own SEH boundary (hand-rolled, not the guarded_* templates); formerly transitive via service_cmds.hpp
 
 using xi::EmitGate;
@@ -62,9 +64,12 @@ struct ScriptSnap {
     xi::script::LoadedScript::InspectFn   inspect    = nullptr;
     xi::script::LoadedScript::InspectTvFn inspect_tv = nullptr;
     xi::script::LoadedScript::ResetFn     reset      = nullptr;
+    // P2b-1: `main` declared with XI_WORKFLOW (null = legacy entry). One shared_ptr
+    // copy per run only for such scripts; a legacy script copies a null.
+    std::shared_ptr<const xi::wf::Decl>   wf_main;
     // Same truth as LoadedScript::ok(): module_lifetime is set iff load_script
     // succeeded (alongside handle), and one entry export must be present.
-    bool ok() const { return module_lifetime && (inspect || inspect_tv); }
+    bool ok() const { return module_lifetime && (inspect || inspect_tv || (wf_main && wf_main->fn)); }
 };
 
 struct RunOutcome {
@@ -76,6 +81,9 @@ struct RunOutcome {
     std::optional<std::string> rr_origin;
     std::string rr_trigger_hex;      // this run's 128-bit trigger id as hex (additive; empty if none)
     int64_t     rr_script_gen = 0;   // active-script generation snapshotted at run start (0 = unknown)
+    xi::wf::WorkflowRt* wf = nullptr; // P2b-1: the workflow this run executes (always `main` here)
+    uint64_t    wf_gen = 0;          // its wf_gen at run start (§1.3)
+    std::string bad_io;              // P2b-1: non-empty = XI_SYS_BAD_IO, the reason_code
 };
 
 // ---- COMPUTE half: script invocation + SEH boundary + crash breadcrumb + watchdog --
@@ -101,6 +109,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         out.s.inspect         = g_eng.script().inspect;
         out.s.inspect_tv      = g_eng.script().inspect_tv;
         out.s.reset           = g_eng.script().reset;
+        out.s.wf_main         = wf_main_decl_locked_();
         // Snapshot the active-script generation under the SAME lock as the
         // script handle, so the reported generation is exactly the one that
         // owns the DLL this run will call. A swap to N+1 that happens mid-run
@@ -108,6 +117,10 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         // emit). 0 stays 0 when no script has ever loaded.
         out.rr_script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
     }
+    // P2b-1: every triggered frame runs `main` (routing is P2b-2). wf_gen is read
+    // at run start (one relaxed load).
+    out.wf     = wf_main_rt_();
+    out.wf_gen = out.wf->gen.load(std::memory_order_relaxed);
     ScriptSnap& s = out.s;
 
     if (!s.ok()) {
@@ -141,6 +154,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     // CurrentTriggerScope), driving the off-thread read/push detection. The scope
     // spans the inspect call below and unwinds when this function returns.
     RunContextScope run_ctx((long long)run_id, frame_path, g_current_trigger != nullptr);
+    run_ctx.ctx.wf = out.wf;   // P2b-1 use-trace target (propagates with the context)
 
     emit_run_event_(srv, run_id, "run_started");
 
@@ -208,7 +222,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         // the SDK Trigger addref's/retains its own before this call returns.
         // g_current_trigger == nullptr (plain cmd:run / timer tick) ⇒ an inactive
         // view, mirroring current_trigger().is_active() == false on the old path.
-        if (s.inspect_tv) {
+        if (s.inspect_tv || s.wf_main) {
             xi_trigger_view view{};
             std::string leader;
             // A4 explicit per-run context on the view — so a captured Trigger copy
@@ -233,7 +247,23 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                 view.pack        = g_current_trigger->pack;
             }
             view.host = script_host_api_();
-            s.inspect_tv(&view, frame_hint);
+            if (s.wf_main) {
+                // P2b-1: XI_WORKFLOW(main). Declared inputs are checked ONCE against
+                // the input pack (the trigger's) before the body runs, declared
+                // outputs once against the reply after; a violation is
+                // XI_SYS_BAD_IO with reason_code naming the key — never defaulted.
+                const xi_pack_v1* fi = xi::pack_v1_iface();
+                out.bad_io = xi::wf::check_inputs(fi, view.pack, *s.wf_main);
+                if (out.bad_io.empty()) {
+                    xi_pack_handle reply = XI_PACK_NULL;
+                    s.wf_main->fn(&view, frame_hint, &reply);
+                    out.bad_io = xi::wf::check_outputs(fi, reply, *s.wf_main);
+                    // No consumer of a triggered run's reply yet (call() is P2b-3).
+                    if (reply != XI_PACK_NULL && fi && fi->release) fi->release(reply);
+                }
+            } else {
+                s.inspect_tv(&view, frame_hint);
+            }
         } else {
             s.inspect(frame_hint);
         }
@@ -313,7 +343,19 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
     // The turn was claimed BEFORE compute; its dtor (in the driver) is the backstop
     // if anything throws. No-op for emit_seq < 0 (completion mode).
     bool my_turn = turn.wait_turn();
-    if (out.inspect_ok) {
+    if (out.inspect_ok && !out.bad_io.empty()) {
+        // P2b-1: a workflow I/O violation — an explicit system outcome, never a
+        // silent default. Same shape as the crash path: one run_result + run_error.
+        if (my_turn) {
+            emit_run_result(srv, XI_SYS_BAD_IO, "bad workflow I/O: " + out.bad_io, run_id, dt_ms,
+                            out.rr_source, out.rr_group, out.rr_trigger_hex, "bad_io",
+                            out.bad_io.c_str(), out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen);
+            std::string what = "\"what\":";
+            xp::json_escape_into(what, "bad_io: " + out.bad_io);
+            emit_run_event_(srv, run_id, "run_error", what);
+        }
+        wf_after_run_(out.wf, true);
+    } else if (out.inspect_ok) {
         // P1 (redteam doc 21): a successful frame's staged sink pushes (PLC
         // actuation / expose) AND its run_result verdict are ONE coupled output —
         // delivered together or not at all. Both are gated by emit_success_outputs
@@ -339,7 +381,8 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
             emit_run_result(srv, rr_code, rr_msg,
                             run_id, dt_ms, out.rr_source, out.rr_group,
                             out.rr_trigger_hex, nullptr, nullptr,
-                            out.rr_script_gen, out.rr_origin);   // class derived from code (ok/ng/na/no_verdict)
+                            out.rr_script_gen, out.rr_origin,
+                            out.wf, out.wf_gen);   // class derived from code (ok/ng/na/no_verdict)
             // run_finished carries the run's INSPECT COMPUTE time. `ms` is the legacy
             // integer-ms field (kept, unchanged wire value) — it is inspect compute
             // ONLY (excludes queue wait, emit-gate wait, staged sink flush, JPEG
@@ -351,6 +394,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
                             "\"ms\":" + std::to_string((long long)dt_ms) +
                             ",\"inspect_compute_us\":" + std::to_string((long long)out.dt_us));
         }
+        wf_after_run_(out.wf, false);   // P2b-1: edge-only (clears a prior error, trace growth)
         // No per-run TLS to clear here anymore: the A4 RunContext is scoped to
         // run_inspection_compute_ (RunContextScope) and was already torn down when
         // that function returned — so the next run starts clean by construction,
@@ -364,8 +408,9 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
         emit_run_result(srv, XI_SYS_CRASHED, "inspect error", run_id, dt_ms,
                         out.rr_source, out.rr_group,
                         out.rr_trigger_hex, "crashed", "inspect_error",
-                        out.rr_script_gen, out.rr_origin);
+                        out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen);
         emit_run_event_(srv, run_id, "run_error", out.run_error_what);
+        wf_after_run_(out.wf, true);    // P2b-1: workflow state -> error until a clean run
     }
     turn.complete();   // advance the gate now (dtor would otherwise do it at fn exit)
 }

@@ -813,6 +813,33 @@ Not in P1: retention of the config history store (`history/`, P0b) stays
 unbounded; observers never receive `control`/`config` events (scoping by
 principal remains open, as for #13).
 
+**P2b-1 done** (workflow definition, discovery, state, result tags). Script side:
+`XI_WORKFLOW(name, XI_IN(type,key[,default]), …, XI_OUT(type,key), …)` in
+`backend/include/xi/xi_workflow.hpp`, exporting the optional
+`xi_script_workflows` table (`xi_workflow_abi.h`, [c-abi §6.3](../reference/c-abi.md#63-optional-script-dll-exports-polaris2));
+`xi::workflows()` lists it. Host side: `backend/include/xi/xi_workflow_table.hpp`
+(parse, I/O check, immortal per-name `WorkflowRt` with `wf_seq` / `wf_gen` /
+use-trace bitset) and `backend/src/service_workflows.cpp` (`list_workflows`,
+`workflow` + `workflow_state` journal kinds, `used_by` + `kind: "workflow"` rows
+in `get_health`). A script without the table is `main` (its
+`XI_INSPECT_ENTRY`); `XI_WORKFLOW(main)` replaces the entry and gets the I/O check
+(`XI_SYS_BAD_IO` = −999006, `reason_code` naming the key); both = load error. Every
+triggered frame still runs `main`. `run_result` (drops included) carries
+`workflow` + `prov {workflow, wf_seq, wf_gen, script_generation}`; `wf_seq` is
+assigned at emission so it is gapless per boot. `workflows.jsonl` gets one line per
+declared workflow per swap. Hot-path cost: `wf_gen` load + `wf_seq` `fetch_add`
+per run, one TLS read + relaxed load + branch per `use()`, two relaxed flag loads
+at run end; `bench_hotpath` carries the delta (gated p50 2 µs, 6/6 runs, same as
+before). **Deviations / deferred:** `wf_gen` bumps only on script swap (trace
+growth and a used instance's `def_gen` change do not bump it yet, because that
+needs a history write off the control plane; `used` in `workflows.jsonl` stays
+`[]`); `state: running` means "the engine is started" (P2b-1 has only `main`'s
+lanes); the top-level `xi.health/1` state is not driven by workflow health (an
+unhealthy used instance already drives it); `used_by` changes surface in
+`get_health` and `workflow_state`, not as `instance_state` records; a detached
+`spawn_worker`'s `use()` calls are not traced; the headless runner drives only the
+legacy `xi_inspect_entry(int)` and now refuses other scripts explicitly.
+
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
 quoting, wide exe path, refused `run` reported, audit writer loss reporting /
@@ -848,7 +875,7 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 | **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `workflows.jsonl` + script archive; `rollback` | — |
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
 | **P2a** — **shipped** | instance state rows + `xi.health@1` + core fill-ins + `fault_streak` + `instance_state` journal kind | P0, P1 |
-| **P2b** | workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
+| **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); pending: P2b-2 subscriptions + fan-out + per-workflow lanes, P2b-3 `call`/`call_async` + workflow-scoped barrier. Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |

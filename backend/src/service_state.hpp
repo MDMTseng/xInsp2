@@ -87,6 +87,7 @@ namespace xi { namespace ws { class Server; using ConnId = uint64_t; enum class 
 // xi_script_loader.hpp: `struct xi::script::LoadedScript`).
 namespace xi { class PluginManager; }
 namespace xi { namespace script { struct LoadedScript; } }
+namespace xi { namespace wf { struct WorkflowRt; struct Decl; } }   // P2b-1 (xi_workflow_table.hpp)
 
 // ---- Engine: the host's process-wide mutable state -------------------------
 static constexpr int WD_SLOTS = 64;   // max concurrent in-flight inspects tracked (Engine::wd_deadlines size)
@@ -266,6 +267,9 @@ struct RunContext {
     RunResult*       result_slot = nullptr;   // the RUN's verdict slot; nullptr ⇒ detached snapshot (no routing)
     std::thread::id  owner_tid;               // the dispatch thread that owns g_staged
     bool             had_trigger = false;     // a triggered frame (g_current_trigger != null)
+    // P2b-1: the workflow this run executes (use-trace target). Immortal record
+    // (xi::wf::Registry), so a raw pointer; null on a detached spawn_worker snapshot.
+    xi::wf::WorkflowRt* wf = nullptr;
 };
 extern thread_local const RunContext* g_run_ctx;   // null ⇒ no live run on this thread
 
@@ -395,7 +399,9 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                      const char* cls = nullptr,
                      const char* reason_code = nullptr,
                      int64_t script_generation = 0,
-                     const std::optional<std::string>& origin = std::nullopt);
+                     const std::optional<std::string>& origin = std::nullopt,
+                     xi::wf::WorkflowRt* wf = nullptr,   // P2b-1: adds `workflow` + `prov`
+                     uint64_t wf_gen = 0);
 
 // Release every host resource a finished trigger event owns (image + doc refs).
 void release_trigger_event_(xi::TriggerEvent& ev);

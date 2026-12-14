@@ -426,6 +426,13 @@ int main(int argc, char** argv) {
         xi::health().set_script(xi::CompHealth::Failed, xi::kReasonCompileError, script_name);
         return 1;
     }
+    if (!script.inspect) {
+        // The runner drives the legacy xi_inspect_entry(int) only; an
+        // XI_INSPECT_ENTRY / XI_WORKFLOW(main) script needs the backend.
+        std::fprintf(stderr, "[runner] script has no legacy xi_inspect_entry(int) export\n");
+        xi::health().set_script(xi::CompHealth::Failed, xi::kReasonCompileError, script_name);
+        return 1;
+    }
     if (script.set_use_callbacks) {
         // THE CUT: process_fn slot is nullptr (the Record process bridge is gone);
         // the pack door is wired via set_use_pack_callback below. grab_fn is

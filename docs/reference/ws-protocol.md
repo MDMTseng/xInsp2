@@ -236,6 +236,19 @@ It fires once per run (before `run_finished`) **and** once per
 `ms` and sometimes no `run_id`) — so a consumer sees one Result per trigger with no gaps. See
 [`roadmap/run-result.md`](../roadmap/run-result.md).
 
+**Workflow tags (P2b-1).** Every `run_result` (drops included) names the
+[workflow](#list_workflows) that ran and its provenance by reference:
+`"workflow":"main","prov":{"workflow":"main","wf_seq":N,"wf_gen":G,"script_generation":S}`.
+`wf_seq` counts that workflow's results, gapless per boot (it survives script
+swaps): it is assigned where the result is emitted, so a gap a consumer sees means
+**lost delivery**, not a dropped frame (a drop gets its own `wf_seq`). `wf_gen`
+is the workflow's generation at run start (from `history/workflows.jsonl`; omitted
+when 0 = no config history). In P2b-1 every triggered frame runs `main`. A
+workflow whose declared I/O is violated (missing required input, wrong entry
+type, unset declared output) emits `code: -999006` `XI_SYS_BAD_IO`,
+`class: "bad_io"`, `reason_code` `missing_input:<key>` / `bad_type:<key>` /
+`missing_output:<key>`, followed by `run_error`.
+
 `data.$origin` copies the trigger pack's [origin](../contracts/origin.md)
 (`live`, `replay`, `inject` or `trial`), including on crashes and queue drops.
 An explicit `live` stays explicit. An unmarked pack or a run without a
@@ -544,12 +557,18 @@ plane.
 → `data: { "dll": "C:/.../inspect_v3.dll",
            "diagnostics": [...],
            "resumed_continuous": true (optional),
-           "script_generation": N, "def_gen": N, "wf_gen": N }`
+           "script_generation": N, "def_gen": N, "wf_gen": N,
+           "workflows": { "main": N, "top_insp": N } }`
 
 A successful swap is a [config change](#config-history-and-rollback) of target
 `$script`: the source tree hash and DLL hash go to `history/scripts.jsonl`, the
-tree is archived once per hash and the `main` workflow generation (`wf_gen`) is
-appended to `history/workflows.jsonl`.
+tree is archived once per hash and one generation per declared workflow is
+appended to `history/workflows.jsonl` (`wf_gen` is `main`'s, `workflows` maps
+every workflow to its new generation; empty when the history is unavailable).
+The swap also journals one [`workflow`](#subscribe_events--unsubscribe_events)
+event per workflow added, removed or changed (I/O signature). A script whose
+workflow table is malformed, or that declares `XI_WORKFLOW(main)` **and** an
+`XI_INSPECT_ENTRY`, fails to load (the previous script stays).
 
 Invokes the C++ compiler (see M5), loads the resulting .dll, runs any global
 constructors (which populate the registries). On compile failure the rsp
@@ -794,11 +813,13 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `state` | top-level machine: `boot` → `project_loaded` → `running` ⇄ `degraded` / `draining` / `fault`. `degraded` = running but a runtime fault is live |
 | `since_ms` | wall-clock ms when the current `state` was entered (age = `now − since_ms`) |
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
-| `components[].kind` | `script` \| `instance` \| `group` \| `source` |
+| `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
 | `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `load_failed` \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
 | instance extras | `crash_count` — process()-crash count (also on `get_state`); the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
+| instance `used_by` | the workflows whose runtime use-trace contains this instance (P2b-1; more than one = shared). Empty until a workflow has run and `use()`d it |
+| workflow rows (P2b-1) | one per declared workflow: `state` (`ready` \| `running` \| `error`), `service_health` (`ok` \| `degraded` \| `unknown`), `wf_gen`, `used`; `health` is the projection (`error` → `failed`, `degraded` → `degraded`), `reason_code` names the worst used instance (`<instance>:<reason>`). See [`list_workflows`](#list_workflows) |
 | group extras | `queue_now` / `running` / `dropped` — as on `dispatch_stats` |
 | source extras | `last_emit_age_ms` — the existing emit-age signal; sources are always `ok` (core does **not** invent a staleness threshold — alerting is the consumer's call, same as `dispatch_stats`) |
 
@@ -818,6 +839,35 @@ unless declared). A quarantined instance is re-enabled through the existing
 config-commit surface — `set_instance_def` / `commit_group`. See the plugin
 authoring guide (`docs/guides/write-a-plugin.md`) and
 `docs/new_gen/04-health-contract.md`.
+
+### `list_workflows`
+`args: {}` → the active script's workflows (production-ready-core.md §1.2, P2b-1).
+Read-only (observers may call it).
+
+```json
+{ "script_generation": 3, "workflows": [
+  { "name": "main", "legacy": true, "inputs": [], "outputs": [], "subscriptions": [],
+    "state": "ready", "health": "degraded", "reason_code": "hp:link_down",
+    "wf_gen": 41, "wf_seq": 1207, "used": ["hp"] },
+  { "name": "top_insp", "legacy": false,
+    "inputs":  [ {"key":"img","type":"image","required":true},
+                 {"key":"cfg","type":"json","required":false,"default":"{}"} ],
+    "outputs": [ {"key":"report","type":"json"} ], "subscriptions": [],
+    "state": "ready", "health": "unknown", "reason_code": "", "wf_gen": 42, "wf_seq": 0, "used": [] } ] }
+```
+
+| Field | Meaning |
+|---|---|
+| `legacy` | `main` driven by `XI_INSPECT_ENTRY` / `xi_inspect_entry` (a script with no workflow table, or a table without `main`) |
+| `inputs` / `outputs` | the declared I/O; types are the generic pack types `image` / `json` / `str` / `i64` / `f64` / `bool` / `bytes` / `blob` |
+| `subscriptions` | always `[]` in P2b-1 (every triggered frame runs `main`; routing is P2b-2) |
+| `state` | `error` (its last run ended with a system code: crash, `XI_SYS_BAD_IO`; until a clean run) \| `running` (its lanes are dispatching: `start` is active) \| `ready` |
+| `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`; `reason_code` = `<instance>:<reason>`), `ok` |
+| `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result` |
+| `used` | its runtime use-trace (instances `use()`d by its runs; reset on script swap and project open/close) |
+
+Changes are journaled as `workflow_state` events; script swaps as `workflow`
+events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
 
 ### `list_instances`
 `args: {}` → triggers an `instances` message.
@@ -1142,7 +1192,8 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
 | `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
 | `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
-| `workflow_state`, `workflow` | reserved (accepted in `kinds`, not produced yet; P2b) |
+| `workflow` | a script swap added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
+| `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled) |
 
 Delivery order: without `from` the subscription is live only (from `head_seq + 1`).
 With `from` it replays from that point: older boots from their segment files (each
@@ -1925,7 +1976,7 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 | `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"` or `"machine"` (older lines without it read as `"project"`); `hash:null` = no def (removed) |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
-| `workflows.jsonl` | `{workflow:"main", wf_gen, script_generation, used:[], project}` per script swap (`used` arrives with workflows, P2) |
+| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (P2b-1: one line each, generations from one counter; `used` stays `[]` — a swap resets every trace, and trace growth / used-instance def changes do not bump `wf_gen` yet) |
 
 On open the backend truncates an unterminated (torn) last line of each `.jsonl`
 file, so the next append starts a clean line.

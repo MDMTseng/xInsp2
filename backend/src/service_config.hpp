@@ -317,7 +317,8 @@ class History {
 public:
     struct Script {
         std::string source_hash, dll_hash;
-        uint64_t wf_gen = 0;
+        uint64_t wf_gen = 0;                        // `main`'s generation (0 = no main)
+        std::map<std::string, uint64_t> wf_gens;    // every workflow's generation (P2b-1)
         bool archived = false;
     };
     // The outcome of one commit: `gen` is always the consumed generation (the
@@ -515,8 +516,12 @@ public:
     // Script swap: archive the snapshot taken before the compile (once per hash),
     // hash the DLL, append scripts.jsonl and the `main` workflows.jsonl entry.
     // The file copy runs outside the history mutex.
+    // `workflows`: the names the new script declares (P2b-1); one workflows.jsonl
+    // line per workflow, each with its own generation from the shared counter.
+    // `used` stays empty: a swap resets every use-trace.
     Script record_script(const std::string& project, int64_t script_generation, const SourceSnapshot& src,
-                         const fs::path& dll, const std::string& principal) {
+                         const fs::path& dll, const std::string& principal,
+                         const std::vector<std::string>& workflows = {"main"}) {
         Script s;
         std::error_code ec;
         s.source_hash = src.hash;
@@ -546,7 +551,9 @@ public:
         if (!dll.empty() && fs::is_regular_file(dll, ec)) s.dll_hash = sha256::sha256_file(detail::u8(dll));
 
         std::lock_guard lock(mu_);
-        s.wf_gen = wf_gen_ + 1;
+        uint64_t next = wf_gen_;
+        for (auto& w : workflows) s.wf_gens[w] = ++next;
+        if (auto it = s.wf_gens.find("main"); it != s.wf_gens.end()) s.wf_gen = it->second;
         auto doc = yyjson_mut_doc_new(nullptr);
         auto obj = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, obj);
@@ -564,22 +571,25 @@ public:
         std::string script_line = detail::write(doc);
         yyjson_mut_doc_free(doc);
 
-        doc = yyjson_mut_doc_new(nullptr);
-        obj = yyjson_mut_obj(doc);
-        yyjson_mut_doc_set_root(doc, obj);
-        yyjson_mut_obj_add_str(doc, obj, "workflow", "main");
-        yyjson_mut_obj_add_uint(doc, obj, "wf_gen", s.wf_gen);
-        yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
-        yyjson_mut_obj_add_val(doc, obj, "used", yyjson_mut_arr(doc));
-        yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
-        yyjson_mut_obj_add_sint(doc, obj, "ts", ts);
-        yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
-        std::string wf_line = detail::write(doc);
-        yyjson_mut_doc_free(doc);
+        std::vector<std::string> wf_lines;
+        for (auto& w : workflows) {
+            doc = yyjson_mut_doc_new(nullptr);
+            obj = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, obj);
+            yyjson_mut_obj_add_strcpy(doc, obj, "workflow", w.c_str());
+            yyjson_mut_obj_add_uint(doc, obj, "wf_gen", s.wf_gens[w]);
+            yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
+            yyjson_mut_obj_add_val(doc, obj, "used", yyjson_mut_arr(doc));
+            yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
+            yyjson_mut_obj_add_sint(doc, obj, "ts", ts);
+            yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
+            wf_lines.push_back(detail::write(doc));
+            yyjson_mut_doc_free(doc);
+        }
 
         detail::append_line(dir_ / "scripts.jsonl", script_line);
-        detail::append_line(dir_ / "workflows.jsonl", wf_line);
-        wf_gen_ = s.wf_gen;
+        for (auto& l : wf_lines) detail::append_line(dir_ / "workflows.jsonl", l);
+        wf_gen_ = next;
         return s;
     }
 

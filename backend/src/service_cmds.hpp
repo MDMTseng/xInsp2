@@ -215,7 +215,9 @@ std::optional<std::string> config_def_at_(const std::string& target, uint64_t ge
 // the choke point as target "$script". `src` is the source tree read BEFORE the
 // compile. Returns the new def_gen.
 uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
-                               const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen);
+                               const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen,
+                               const std::vector<std::string>& workflows = {"main"},
+                               std::map<std::string, uint64_t>* wf_gens = nullptr);
 // Splice "def_gen":N first into a JSON object reply.
 std::string with_def_gen_(std::string json_obj, uint64_t gen);
 
@@ -288,6 +290,34 @@ void cmd_toolchain_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
 void cmd_set_toolchain_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+
+// ---- script workflows (production-ready-core.md §1.2/§1.3, P2b-1; service_workflows.cpp) ----
+// The immortal runtime record of `main` (every triggered frame runs it in P2b-1).
+xi::wf::WorkflowRt* wf_main_rt_();
+// Under g_eng.script_mu, right after a script swap: refresh the run-side decl of
+// `main` (null for a legacy entry) and the declared table.
+void workflows_swap_locked_(const xi::script::LoadedScript& s);
+// The names the active script declares (always includes `main`).
+std::vector<std::string> workflows_names_();
+// After the swap's history record (outside run_mu/script_mu): set generations,
+// reset the use-traces, journal `workflow` added/removed/changed, reconcile state.
+void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t script_generation);
+// Run snapshot of `main`'s table decl (under g_eng.script_mu); null = legacy entry.
+std::shared_ptr<const xi::wf::Decl> wf_main_decl_locked_();
+// Per-run tail: only acts on an edge (error flag change, trace growth).
+void wf_after_run_(xi::wf::WorkflowRt* wf, bool sys_fail);
+// Recompute every workflow's {state, health, used} and journal `workflow_state`
+// for the ones that changed. _async: from threads that must not block (hot path,
+// health row notifier under the registry lock).
+void wf_reconcile_();
+void wf_reconcile_async_();
+// Project closed: instances are gone, reset the traces.
+void wf_project_closed_();
+// get_health support: the workflows whose trace contains `instance` (JSON array),
+// and the kind:"workflow" component rows.
+std::string wf_used_by_json_(const std::string& instance);
+void wf_append_health_components_(std::string& out, bool& first);
 
 // ---- host event journal (production-ready-core.md §4; service_events.cpp) ----
 namespace xi::journal { class Journal; }
