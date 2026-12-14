@@ -116,6 +116,35 @@ test surface: [`../testing.md`](../testing.md).
 - **VS Code is the IDE; no in-house editor. Headless backend** drives from any WS
   client.
 
+## Production-readiness supplement (2026-12-14)
+
+The gap list from the 2026-12-14 platform-roles review (13-vendor survey,
+one production-line analysis, three independent reviews). Roles and
+principles: [`../architecture-roles.md`](../architecture-roles.md). Status
+codes: **D** = discussed / accepted, **T** = tentatively agreed. Nothing below
+is built. Items 1–5 have one combined design:
+[`production-ready-core.md`](./production-ready-core.md).
+
+| # | Item | Layer | Status | CT decision / note |
+|---|---|---|---|---|
+| 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), flow slots, result tags (per-slot seq, `prov`), shared scope | core, contract | D | Core manages slots (boundary, members, shared scope; slot state, switch scope, health propagation). Computation and cross-slot aggregation stay in script/plugin. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
+| 2 | Auth + core-written audit + config history / rollback | core | T | Audit at the single `set_def`/commit entry, not via plugin subscription. |
+| 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
+| 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | Sequencer + journal in core, consumers are plugins. Retention / backpressure / pack release are answered in the design (§4.2). |
+| 5 | `xi.control@1` — plugins issue control commands in-process | core | D | Same command table + seat/role allow-list + audit. Permissions: open all now, tighten later. |
+| 6 | Project asset read/write entry + `xi.model/1`, `xi.template/1`; assets switch with prepare/commit | core, contract | T | `get_dashboard` in core is the symptom of the missing entry. |
+| 7 | Runtime-only deploy: precompiled script, encrypted assets, licence-check hook | core hook, tools | T | Two modes: `export` (no compiler) and `production mode` on the dev box (behaves like export, keeps dev ability). `xinsp-runner.exe` is a candidate base. |
+| 8 | Plets into the SDK + version negotiation; third-party UI renderers loaded at runtime | SDK, clients | D | Plets ship in a **package** and load at runtime; core/clients know only "plets a package brought". |
+| 9 | Shared native DLL rules (ORT, OpenCV, camera SDKs) + lint | SDK, tools | T | Same-name/different-version DLLs silently share → ABI mismatch. |
+| 10 | Schema completion, reject unknown keys; split SDK headers from core headers | SDK, tools | T | `plugin.schema.json` lacks `reentrant`, `sink`, `build`, `pluginlets`. |
+| 11 | External plugin migration (contracts, `xi.pose/1`, overlay off the result image, manifests) | plugin | T | Do it with the [v13](./abi-v13.md) port, so plugins port once. |
+| 12 | First official plugins: ONNX inference, two-light frame pairing, camera reconnect, `record_save` retention/quota, gateway template | plugin | D | The official toolbox is a **separate repo**; platform-repo plugins verify platform mechanisms (useful is fine, completeness is not a goal). Existing `toolbox/` need not move. |
+
+**Order.** Stage 1 is items 1–5, designed together (design written; code waits
+for CT's go). Stage 2 is items 6 and 7. In parallel, items 8–10 go to Codex
+(no core change), and items 11 and 12 go to the external plugins repo with the
+v13 port.
+
 ## Known issues / open bug list
 
 [`known-issues.md`](known-issues.md) — what's still open at `cad2572` (re-verified
@@ -176,6 +205,13 @@ sealed pack; FR-7 mostly via the instance docs).
   step paths, both from one per-run trace over `expose`. Panel UI spec, runnable
   template and the work-package contract: [`step-map-ui/`](./step-map-ui/spec.md),
   [`contract.md`](./step-map-ui/contract.md).
+
+**Designed, waiting for go**
+
+- [`production-ready-core.md`](./production-ready-core.md) — items 1–5 of the
+  production-readiness supplement: instance state table + flow slots on
+  dispatch groups, auth + audit + config history, machine override, host event
+  stream, `xi.control@1`. Phased P0–P4.
 
 **Not scheduled (design settled, need-driven)**
 
