@@ -969,6 +969,28 @@ public:
             return fn(owner);
         return 0;
     }
+    // xi.health@1 (P2a plugin self-report) — published by the service
+    // (install_health_iface_); NULL on a host that did not install it (runner,
+    // unit tests). The token sweeper drops a destroyed adapter's token binding,
+    // so a stale token answers -1 (slot bridge, same shape as the cap sweeper).
+    static std::atomic<const void*>& health_iface_slot() {
+        static std::atomic<const void*> slot{nullptr};
+        return slot;
+    }
+    static void publish_health_iface(const void* iface) {
+        health_iface_slot().store(iface, std::memory_order_release);
+    }
+    using HealthForgetFn = void (*)(ImagePoolOwnerId owner);
+    static std::atomic<HealthForgetFn>& health_forget_slot() {
+        static std::atomic<HealthForgetFn> slot{nullptr};
+        return slot;
+    }
+    static void publish_health_forget(HealthForgetFn fn) {
+        health_forget_slot().store(fn, std::memory_order_release);
+    }
+    static void forget_health_token(ImagePoolOwnerId owner) {
+        if (auto fn = health_forget_slot().load(std::memory_order_acquire)) fn(owner);
+    }
     // [ABI v12 — the xi.emit@1 emit_record forwarder was DELETED at THE CUT.]
     // xi.emit@1 now carries only emit_binary (the WS binary push); the Record
     // source-emit verb is replaced by xi.pack@1 emit_pack.
@@ -1116,6 +1138,8 @@ public:
             return cap_iface_slot().load(std::memory_order_acquire);
         if (std::strcmp(id, "xi.cap.provider") == 0 && version == 1)
             return cap_provider_iface_slot().load(std::memory_order_acquire);
+        if (std::strcmp(id, "xi.health") == 0 && version == 1)
+            return health_iface_slot().load(std::memory_order_acquire);
         return nullptr;
     }
 

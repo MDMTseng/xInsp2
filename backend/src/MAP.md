@@ -215,6 +215,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `data_output` (toolbox/data_output/plugin.json) | `has_ui` | — | — |
 | `expose` (toolbox/expose/plugin.json) | `has_ui`, `sink` | `$conn_closed`, `controls`, `gate`, `gate_stats`, `get`, `list_channels`, `publish_diag`, `subscribe`, `subscribed`, `unsubscribe` | — |
 | `folder_source` (toolbox/folder_source/plugin.json) | `has_ui` | `configure`, `list`, `next`, `rescan`, `rewind`, `seek`, `start`, `status`, `stop` | — |
+| `health_probe` (toolbox/health_probe/plugin.json) | — | — | — |
 | `imgcodec` (toolbox/imgcodec/plugin.json) | `lib`, `autoload`, `reentrant` | `clear_cache`, `stats` | `xi.image.decode`, `xi.jpeg.encode` |
 | `json_source` (toolbox/json_source/plugin.json) | `has_ui` | — | — |
 | `lut_client` (toolbox/lut_owner/example/plugins/lut_client/plugin.json) | — | — | — |

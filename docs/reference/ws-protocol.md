@@ -256,7 +256,10 @@ connection looks hung.
 every runtime component-health change (a caught plugin fault, a compile
 outcome). `data.state` is the new top-level state; `data.since_ms` is when that
 state was entered; `data.component` (present only when a component changed)
-carries `{kind, name, health, reason_code}`. It is a low-latency **accelerator** —
+carries `{kind, name, health, reason_code}`. Instance changes push it only when the
+derived `health`/`reason_code` moves (not for lifecycle-only or `custom` changes,
+and not for `prepare_failed`/`load_failed`); every instance row change is also an
+`instance_state` journal event. It is a low-latency **accelerator** —
 `cmd:get_health` is the delivery guarantee (re-pull on connect). Additive:
 existing clients ignore the unknown event. Full model:
 [`new_gen/04-health-contract.md`](../new_gen/04-health-contract.md).
@@ -779,7 +782,8 @@ is the low-latency accelerator between pulls. Full model + rationale:
   "boot_id": "9f3c…", "station_id": "line3-cell2",
   "components": [
     { "kind": "script",   "name": "inspect.cpp", "health": "ok",       "reason_code": "",             "since_ms": 1751429990000 },
-    { "kind": "instance", "name": "cam0",        "health": "degraded", "reason_code": "plugin_fault", "since_ms": 1751430000123, "crash_count": 3 },
+    { "kind": "instance", "name": "cam0",        "health": "degraded", "reason_code": "plugin_fault", "since_ms": 1751430000123, "crash_count": 3,
+      "lifecycle": "ready", "service": "degraded", "origin": "core", "custom": "", "detail": "" },
     { "kind": "group",    "name": "default",     "health": "ok",       "reason_code": "",             "since_ms": 0, "queue_now": 0, "running": 1, "dropped": 0 },
     { "kind": "source",   "name": "cam0",        "health": "ok",       "reason_code": "",             "since_ms": 0, "last_emit_age_ms": 41 }
   ] }
@@ -792,9 +796,9 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
 | `components[].kind` | `script` \| `instance` \| `group` \| `source` |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
-| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| `""` when `ok` |
+| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `load_failed` \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
-| instance extras | `crash_count` — process()-crash count (also on `get_state`) |
+| instance extras | `crash_count` — process()-crash count (also on `get_state`); the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
 | group extras | `queue_now` / `running` / `dropped` — as on `dispatch_stats` |
 | source extras | `last_emit_age_ms` — the existing emit-age signal; sources are always `ok` (core does **not** invent a staleness threshold — alerting is the consumer's call, same as `dispatch_stats`) |
 
@@ -1137,7 +1141,8 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `control` | the command audit record (`audit_tail`) |
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
 | `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
-| `instance_state`, `workflow_state`, `workflow` | reserved (accepted in `kinds`, not produced yet) |
+| `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health[, removed:true]}` (fields as on [`get_health`](#get_health)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
+| `workflow_state`, `workflow` | reserved (accepted in `kinds`, not produced yet; P2b) |
 
 Delivery order: without `from` the subscription is live only (from `head_seq + 1`).
 With `from` it replays from that point: older boots from their segment files (each

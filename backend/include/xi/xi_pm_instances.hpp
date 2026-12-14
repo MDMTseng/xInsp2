@@ -121,6 +121,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
         // instance.json override yet); arm the in-place reinit for on_fault=reinit.
         ii.on_fault = pi.default_on_fault;
         adapter->set_on_fault(ii.on_fault);
+        adapter->set_fault_streak(ii.fault_streak);
         adapter->arm_reinit(pi.c_factory, &host);
         ii.instance = std::move(adapter);
     }
@@ -221,6 +222,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     const int         old_max_conc      = it->second.max_concurrency;
     const std::string old_group         = it->second.group;
     const OnFault     old_on_fault      = it->second.on_fault;   // item 14
+    const int         old_fault_streak  = it->second.fault_streak;   // P2a
     std::string saved_def;
     if (it->second.instance) saved_def = it->second.instance->get_def();
 
@@ -274,10 +276,12 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     ii.max_concurrency = old_max_conc;
     ii.group           = old_group;
     ii.on_fault        = old_on_fault;   // item 14: rename preserves the policy
+    ii.fault_streak    = old_fault_streak;   // P2a
     auto adapter = std::make_shared<CAbiInstanceAdapter>(
         new_name, plugin_name, pi.handle, raw, pi.reentrant, ii.max_concurrency, pi.is_sink);
     adapter->adopt_owner_id(owner.release());   // ctor images now belong to the live adapter
     adapter->set_on_fault(ii.on_fault);
+    adapter->set_fault_streak(ii.fault_streak);   // P2a
     adapter->arm_reinit(pi.c_factory, &host);
     ii.instance = std::move(adapter);
     if (!saved_def.empty()) ii.instance->set_def(saved_def);
@@ -660,6 +664,9 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
             out += "\",\n";
         }
     }
+    // P2a: round-trip the opt-in health block.
+    if (ii.fault_streak > 0)
+        out += "  \"health\": {\"fault_streak\": " + std::to_string(ii.fault_streak) + "},\n";
     out += "  \"config\": ";
     // P4a: instance.json holds the PROJECT layer only — machine-override keys are
     // restored to their project values, never baked in.

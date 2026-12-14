@@ -47,6 +47,9 @@ struct InstanceInfo {
     // "on_fault" override if present, else the plugin.json default, else Reuse.
     // Carried into the CAbiInstanceAdapter at (re)construction, like max_concurrency.
     OnFault              on_fault = OnFault::Reuse;
+    // P2a opt-in inferred outage: instance.json "health":{"fault_streak":N}.
+    // N consecutive fault-pack replies -> core degraded/fault_streak. 0 = off.
+    int                  fault_streak = 0;
     std::shared_ptr<InstanceBase> instance;
 };
 

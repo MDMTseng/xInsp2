@@ -82,11 +82,11 @@ version bump or blocks v13. They are listed here because the external port is
 the natural time for plugins to adopt them:
 
 - `xi.health@1` — plugin self-report of service state (`self` / `report` /
-  `set_custom`).
+  `set_custom`). **Shipped on v12 (P2a)**: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report) §6.4.
 - `xi.control@1` — in-process control commands through the WS command table
   and role gate (`submit` / `call`).
 - `xi.events@1` — in-process subscription to the host event journal.
-- Contracts: `xi.health/1` row fields, `xi.run-outcome/1` `workflow` + `prov`
+- Contracts: `xi.health/1` row fields (instance rows shipped in P2a; `used_by` and `kind: workflow` are P2b), `xi.run-outcome/1` `workflow` + `prov`
   + system code `XI_SYS_BAD_IO`, `xi.frame/1` optional `acq`, reserved pack key
   `$tag`, new `xi.event/1`.
 - Script side (not the plugin ABI): an optional workflow-table export from

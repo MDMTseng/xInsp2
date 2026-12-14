@@ -249,7 +249,12 @@ inline void apply_pending_reinit_(CAbiInstanceAdapter* a) {
     // flag so two concurrent faulters can't both rebuild (double-rebuild + spurious
     // quarantine). Only the exchange winner reinit()s + accounts.
     if (!a->consume_reinit_pending()) return;
-    if (a->reinit()) {
+    health().set_lifecycle(a->name(), Lifecycle::Stopping);   // P2a lifecycle
+    const bool rebuilt = a->reinit();
+    health().set_lifecycle(a->name(), Lifecycle::Starting);
+    if (rebuilt) health().clear_plugin_fields(a->name());
+    health().set_lifecycle(a->name(), Lifecycle::Ready);
+    if (rebuilt) {
         a->reset_reinit_fails();
         health().clear_instance_degraded(a->name());
     } else if (a->note_reinit_fail() >= kReinitEscalateAfter) {

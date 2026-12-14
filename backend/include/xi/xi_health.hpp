@@ -6,10 +6,11 @@
 // dispatch_stats' last_emit_age, watchdog trips) under one small, versioned
 // surface. Design: docs/new_gen/04-health-contract.md.
 //
-// This registry stores exactly THREE things — the top-level state, the script
-// component's health, and a per-instance runtime-fault overlay (the quarantine
-// seed) — because those are the only pieces of health truth no other core owner
-// already holds. Instance base state (PluginManager's InstState), dispatch groups
+// This registry stores the top-level state, the script component's health, and
+// one state row per instance (P2a: core lifecycle, the plugin's xi.health@1
+// self-report, the core fill-in slot that used to be the runtime-fault overlay,
+// and the plugin's custom token) — the pieces of health truth no other core
+// owner already holds. Instance base state (PluginManager's InstState), dispatch groups
 // (the lanes), and source liveness (TriggerBus emit ages) are read from their
 // existing owners when get_health is answered, so they cannot drift. Duplicating
 // them here is the exact hand-synced-representation failure the v3 architecture
@@ -28,11 +29,13 @@
 #ifndef XI_HEALTH_HPP
 #define XI_HEALTH_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "xi_clock.hpp"        // xi::wall_ms
 #include "xi_json_escape.hpp"  // the ONE JSON string-escape primitive (std-only leaf)
@@ -50,6 +53,48 @@ enum class SysState { Boot, ProjectLoaded, Running, Degraded, Draining, Fault };
 // Per-component health.
 enum class CompHealth { Ok, Degraded, Failed };
 
+// Per-instance row fields (P2a). `service` values are also the xi.health@1
+// wire ints (XI_HEALTH_OK.. in xi_abi.h). Severity for the worst-wins merge:
+// ok < degraded < fault < unavailable (unavailable = not serving at all).
+enum class Service : int32_t { Ok = 0, Degraded = 1, Fault = 2, Unavailable = 3 };
+enum class Lifecycle { Starting, Warming, Ready, Stopping };
+
+inline int service_rank(Service s) {
+    switch (s) {
+        case Service::Ok:          return 0;
+        case Service::Degraded:    return 1;
+        case Service::Fault:       return 2;
+        case Service::Unavailable: return 3;
+    }
+    return 0;
+}
+inline const char* service_name(Service s) {
+    switch (s) {
+        case Service::Ok:          return "ok";
+        case Service::Degraded:    return "degraded";
+        case Service::Fault:       return "fault";
+        case Service::Unavailable: return "unavailable";
+    }
+    return "ok";
+}
+inline const char* lifecycle_name(Lifecycle l) {
+    switch (l) {
+        case Lifecycle::Starting: return "starting";
+        case Lifecycle::Warming:  return "warming";
+        case Lifecycle::Ready:    return "ready";
+        case Lifecycle::Stopping: return "stopping";
+    }
+    return "starting";
+}
+// The legacy `health` enum, derived: fault/unavailable -> failed.
+inline CompHealth legacy_health(Service s) {
+    switch (s) {
+        case Service::Ok:       return CompHealth::Ok;
+        case Service::Degraded: return CompHealth::Degraded;
+        default:                return CompHealth::Failed;
+    }
+}
+
 // Component kinds (wire strings).
 inline constexpr const char* kKindScript   = "script";
 inline constexpr const char* kKindInstance = "instance";
@@ -61,7 +106,9 @@ inline constexpr const char* kReasonPluginFault   = "plugin_fault";    // caught
 inline constexpr const char* kReasonPrepareFailed = "prepare_failed";  // prepare/commit/set_def failed → failed
 inline constexpr const char* kReasonCompileError  = "compile_error";   // compile_and_load failed → failed (script)
 inline constexpr const char* kReasonWatchdogTrip  = "watchdog_trip";   // fatal → fault
-inline constexpr const char* kReasonQuarantined   = "quarantined";     // on_fault=refuse pulled it from service → failed (item 14)
+inline constexpr const char* kReasonQuarantined   = "quarantined";     // on_fault=refuse pulled it from service → unavailable (item 14)
+inline constexpr const char* kReasonLoadFailed    = "load_failed";     // instance could not be (re)created → fault
+inline constexpr const char* kReasonFaultStreak   = "fault_streak";    // opt-in N consecutive fault packs → degraded
 
 inline const char* sys_state_name(SysState s) {
     switch (s) {
@@ -91,15 +138,34 @@ inline void health_json_str(std::string& out, const std::string& s) {
     json_escape_into(out, s);
 }
 
+// P2a opt-in inferred outage counter (instance.json "health":{"fault_streak":N}).
+// Owned per instance by the adapter. n == 0 = off: the caller branches on `n`
+// and never calls note(). note() returns +1 when this fault reply reaches N (the
+// latch edge), -1 when a non-fault reply ends a latched streak, else 0. One
+// relaxed RMW per reply while on.
+struct FaultStreak {
+    int n = 0;
+    std::atomic<int> count{0};
+    int note(bool fault) {
+        if (fault) return count.fetch_add(1, std::memory_order_relaxed) + 1 == n ? 1 : 0;
+        if (count.load(std::memory_order_relaxed) == 0) return 0;
+        return count.exchange(0, std::memory_order_relaxed) >= n ? -1 : 0;
+    }
+};
+
 class HealthRegistry {
 public:
     // Called with a ready-to-send `health_changed` event JSON on any change.
     // Installed once at boot (service_main), before any lifecycle activity.
     using Notifier = std::function<void(const std::string& event_json)>;
 
+    // Intentionally leaked (never destroyed): the adapter dtor forgets its
+    // xi.health@1 token here, and a never-closed project's adapters die in
+    // static destruction (~PluginManager), possibly after a function-static
+    // registry would already be gone.
     static HealthRegistry& instance() {
-        static HealthRegistry h;
-        return h;
+        static HealthRegistry* h = new HealthRegistry();
+        return *h;
     }
 
     void set_notifier(Notifier fn) {
@@ -165,59 +231,267 @@ public:
         return true;
     }
 
-    // --- per-instance runtime-fault overlay ----------------------------------
+    // --- per-instance rows (P2a, production-ready-core §1.1) -------------------
+    //
+    // One row per instance: core-owned `lifecycle`, a two-slot `service` (the
+    // plugin's self-report via xi.health@1 and the core's fill-in; the worse one
+    // is the effective value, ties go to core), the plugin's free `custom` token,
+    // and the derived legacy `health`. The core slot is the old runtime-fault
+    // overlay (plugin_fault / quarantined) plus prepare_failed / load_failed /
+    // fault_streak. A plugin report never touches the core slot, so a plugin
+    // cannot clear a core-set crash/quarantine by reporting ok.
+    //
+    // Every row change appends one `instance_state` journal record through the
+    // row notifier (called UNDER mu_ so journal order == change order; the
+    // notifier must not call back into the registry). health_changed stays the
+    // WS projection and fires only when the derived legacy health/reason or the
+    // top state changes. Control plane only: nothing here runs per frame.
 
-    // Mark an instance's per-instance runtime-fault overlay (a caught
-    // process()/exchange() crash, or an on_fault=refuse quarantine). This is the
-    // ONLY per-instance health the registry stores — the quarantine seed
-    // (adoption-map item 14). `health` is `Degraded` (kept in service — reuse /
-    // reinit) or `Failed` (pulled from service — refuse/quarantine). Re-derives
-    // running/degraded (any overlay entry, degraded OR failed, is a runtime
-    // unhealthy input that keeps the top state `degraded`).
-    void mark_instance_fault(const std::string& name, CompHealth health,
-                             const std::string& reason) {
-        std::unique_lock<std::mutex> lk(mu_);
-        auto it = degraded_.find(name);
-        if (it != degraded_.end() && it->second.health == health &&
-            it->second.reason == reason)
-            return;  // coalesce
-        int64_t now = xi::wall_ms();
-        degraded_[name] = DegradedInst{ health, reason, now };
-        recompute_locked_();
-        Comp c{ kKindInstance, name, health, reason, now };
-        emit_(lk, &c);
+    // Called with one row JSON (the `instance_state` record body) per change.
+    using RowNotifier = std::function<void(const std::string& row_json)>;
+    void set_row_notifier(RowNotifier fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        row_notifier_ = std::move(fn);
     }
 
-    // Clear an instance's runtime-fault overlay (re-activated / removed / project
-    // closed). No-op (no event) if it wasn't degraded. Re-derives running/degraded
-    // and emits a state-level event if the overlay actually changed.
+    // Mark the core slot from the legacy CompHealth levels (kept for the existing
+    // call sites): Degraded -> degraded; Failed + quarantined -> unavailable;
+    // Failed otherwise -> fault.
+    void mark_instance_fault(const std::string& name, CompHealth health,
+                             const std::string& reason) {
+        Service s = health == CompHealth::Ok ? Service::Ok
+                  : health == CompHealth::Degraded ? Service::Degraded
+                  : reason == kReasonQuarantined ? Service::Unavailable
+                  : Service::Fault;
+        set_core_service(name, s, reason);
+    }
+
+    // Set the core slot. Coalesces an identical value.
+    void set_core_service(const std::string& name, Service s, const std::string& reason) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Row& r = rows_[name];
+        if (r.c_svc == s && r.c_reason == reason) { prune_if_default_(name); return; }
+        r.c_svc = s;
+        r.c_reason = (s == Service::Ok) ? std::string() : reason;
+        changed_(lk, name);
+    }
+
+    // Set the core slot only when it is ok or holds a milder value (an inferred
+    // fault_streak never masks a crash/quarantine/prepare failure).
+    void raise_core_service(const std::string& name, Service s, const std::string& reason) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Row& r = rows_[name];
+        if (r.c_svc != Service::Ok && service_rank(r.c_svc) >= service_rank(s)) {
+            prune_if_default_(name); return;
+        }
+        r.c_svc = s; r.c_reason = reason;
+        changed_(lk, name);
+    }
+
+    // Clear the core slot (re-activated / reinit ok / commit). No-op (no event)
+    // when the core slot was already ok. Returns true if it changed.
     bool clear_instance_degraded(const std::string& name) {
         std::unique_lock<std::mutex> lk(mu_);
-        if (degraded_.erase(name) == 0) return false;
-        recompute_locked_();
-        emit_(lk, nullptr);
+        auto it = rows_.find(name);
+        if (it == rows_.end() || it->second.c_svc == Service::Ok) return false;
+        it->second.c_svc = Service::Ok;
+        it->second.c_reason.clear();
+        changed_(lk, name);
         return true;
     }
 
-    // Drop the whole overlay (project close). Emits once if anything was cleared.
-    void clear_all_instance_degraded() {
+    // Clear the core slot only if it currently holds `reason` (fault_streak).
+    bool clear_core_if(const std::string& name, const std::string& reason) {
         std::unique_lock<std::mutex> lk(mu_);
-        if (degraded_.empty()) return;
-        degraded_.clear();
-        recompute_locked_();
-        emit_(lk, nullptr);
+        auto it = rows_.find(name);
+        if (it == rows_.end() || it->second.c_svc == Service::Ok || it->second.c_reason != reason)
+            return false;
+        it->second.c_svc = Service::Ok;
+        it->second.c_reason.clear();
+        changed_(lk, name);
+        return true;
     }
 
-    // Look up an instance's runtime-fault overlay (health + reason) for the
-    // get_health merge. Returns false when the instance carries no overlay.
+    // Drop every core slot (legacy: project open). One row event per change.
+    void clear_all_instance_degraded() {
+        std::vector<std::string> names;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [n, r] : rows_) if (r.c_svc != Service::Ok) names.push_back(n);
+        }
+        for (auto& n : names) clear_instance_degraded(n);
+    }
+
+    // The core slot as the legacy overlay (true when it is not ok).
     bool instance_fault(const std::string& name, CompHealth& health,
                         std::string& reason, int64_t& since_ms) const {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it = degraded_.find(name);
-        if (it == degraded_.end()) return false;
-        health = it->second.health; reason = it->second.reason;
-        since_ms = it->second.since_ms;
+        auto it = rows_.find(name);
+        if (it == rows_.end() || it->second.c_svc == Service::Ok) return false;
+        health = legacy_health(it->second.c_svc);
+        reason = it->second.c_reason;
+        since_ms = it->second.c_since;
         return true;
+    }
+
+    // Core-only lifecycle. Coalesced.
+    void set_lifecycle(const std::string& name, Lifecycle lc) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Row& r = rows_[name];
+        if (r.present && r.lc == lc) return;
+        r.lc = lc;
+        changed_(lk, name);
+    }
+
+    bool lifecycle_of(const std::string& name, Lifecycle& lc) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = rows_.find(name);
+        if (it == rows_.end() || !it->second.present) return false;
+        lc = it->second.lc;
+        return true;
+    }
+
+    // Plugin self-report into the plugin slot. Returns true if anything changed
+    // (an identical repeat is a compare and nothing else).
+    bool plugin_report(const std::string& name, Service s, const std::string& reason,
+                       const std::string& detail) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Row& r = rows_[name];
+        const std::string rs = (s == Service::Ok) ? std::string() : clip_(reason, 64);
+        const std::string ds = (s == Service::Ok) ? std::string() : clip_(detail, 512);
+        if (r.p_svc == s && r.p_reason == rs && r.p_detail == ds) { prune_if_default_(name); return false; }
+        r.p_svc = s; r.p_reason = rs; r.p_detail = ds;
+        changed_(lk, name);
+        return true;
+    }
+
+    bool plugin_set_custom(const std::string& name, const std::string& token) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Row& r = rows_[name];
+        const std::string t = clip_(token, 64);
+        if (r.custom == t) { prune_if_default_(name); return false; }
+        r.custom = t;
+        changed_(lk, name);
+        return true;
+    }
+
+    // Reset the plugin-owned fields (a fresh plugin object: reinit). Emits once.
+    void clear_plugin_fields(const std::string& name) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = rows_.find(name);
+        if (it == rows_.end()) return;
+        Row& r = it->second;
+        if (r.p_svc == Service::Ok && r.custom.empty()) return;
+        r.p_svc = Service::Ok; r.p_reason.clear(); r.p_detail.clear(); r.custom.clear();
+        changed_(lk, name);
+    }
+
+    // The instance is gone (remove / rename-away / project close). Emits one
+    // final record with "removed":true. Tokens bound to it go stale.
+    void remove_row(const std::string& name) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = rows_.find(name);
+        if (it == rows_.end()) return;
+        for (auto t = tokens_.begin(); t != tokens_.end();)
+            t = (t->second == name) ? tokens_.erase(t) : std::next(t);
+        Row gone = it->second;
+        rows_.erase(it);
+        if (gone.present && row_notifier_) row_notifier_(row_json_(name, gone, true));
+        const bool legacy_bad = gone.eff != Service::Ok;
+        const SysState before = state_;
+        recompute_locked_();
+        if (legacy_bad || before != state_) emit_(lk, nullptr);
+    }
+
+    void remove_all_rows() {
+        std::vector<std::string> names = row_names();
+        for (auto& n : names) remove_row(n);
+    }
+
+    std::vector<std::string> row_names() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::string> out;
+        for (auto& [n, r] : rows_) if (r.present) out.push_back(n);
+        return out;
+    }
+
+    // A row as get_health serves it. Returns false when there is no row.
+    struct RowView {
+        Lifecycle lc = Lifecycle::Starting;
+        Service service = Service::Ok;
+        bool origin_core = true;
+        std::string reason, detail, custom;
+        int64_t since_ms = 0;
+        CompHealth health = CompHealth::Ok;
+    };
+    bool row(const std::string& name, RowView& v) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = rows_.find(name);
+        if (it == rows_.end() || !it->second.present) return false;
+        const Row& r = it->second;
+        v.lc = r.lc; v.service = r.eff; v.origin_core = r.eff_core;
+        v.reason = r.eff_reason; v.detail = r.eff_core ? std::string() : r.p_detail;
+        v.custom = r.custom; v.since_ms = r.eff_since; v.health = legacy_health(r.eff);
+        return true;
+    }
+
+    // The extra row fields appended to an instance component (`,"k":v` form).
+    static std::string row_extra(const RowView& v) {
+        std::string o = ",\"lifecycle\":";
+        health_json_str(o, lifecycle_name(v.lc));
+        o += ",\"service\":";  health_json_str(o, service_name(v.service));
+        o += ",\"origin\":";   health_json_str(o, v.origin_core ? "core" : "plugin");
+        o += ",\"custom\":";   health_json_str(o, v.custom);
+        o += ",\"detail\":";   health_json_str(o, v.detail);
+        return o;
+    }
+
+    // --- xi.health@1 tokens ---------------------------------------------------
+    // A token is the instance's owner id (ImagePool owner context). Bound lazily
+    // to the instance name through the resolver the service installs (scan of the
+    // live instances); forgotten when the adapter is destroyed, after which the
+    // resolver no longer finds it and the token is stale (-1).
+    using TokenResolver = std::function<std::string(uint64_t token)>;
+    void set_token_resolver(TokenResolver fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        resolver_ = std::move(fn);
+    }
+    void forget_token(uint64_t token) {
+        std::lock_guard<std::mutex> lk(mu_);
+        tokens_.erase(token);
+    }
+    // Returns the bound instance name, or "" for a stale/unknown token.
+    std::string resolve_token(uint64_t token) {
+        if (token == 0) return {};
+        TokenResolver res;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = tokens_.find(token);
+            if (it != tokens_.end()) return it->second;
+            res = resolver_;
+        }
+        std::string name = res ? res(token) : std::string();
+        if (name.empty()) return {};
+        std::lock_guard<std::mutex> lk(mu_);
+        tokens_[token] = name;
+        return name;
+    }
+    // The xi.health@1 verbs. 0 = applied or coalesced, -1 = stale/unknown token,
+    // -2 = bad argument.
+    int32_t token_report(uint64_t token, int32_t service, const char* reason,
+                         const char* detail) {
+        if (service < 0 || service > 3) return -2;
+        std::string name = resolve_token(token);
+        if (name.empty()) return -1;
+        plugin_report(name, static_cast<Service>(service), reason ? reason : "",
+                      detail ? detail : "");
+        return 0;
+    }
+    int32_t token_set_custom(uint64_t token, const char* custom) {
+        std::string name = resolve_token(token);
+        if (name.empty()) return -1;
+        plugin_set_custom(name, custom ? custom : "");
+        return 0;
     }
 
     // --- snapshot helpers ----------------------------------------------------
@@ -290,14 +564,101 @@ public:
         script_health_ = CompHealth::Ok;
         script_reason_.clear();
         script_name_.clear();
-        degraded_.clear();
+        rows_.clear();
+        tokens_.clear();
         last_reason_.clear();
     }
 
 private:
     HealthRegistry() : state_since_ms_(xi::wall_ms()) {}
 
-    struct DegradedInst { CompHealth health; std::string reason; int64_t since_ms; };
+    struct Row {
+        bool        present = false;          // false = created by a coalesced no-op lookup
+        Lifecycle   lc = Lifecycle::Starting;
+        Service     p_svc = Service::Ok;      // plugin slot
+        std::string p_reason, p_detail;
+        Service     c_svc = Service::Ok;      // core slot
+        std::string c_reason;
+        int64_t     c_since = 0;
+        std::string custom;
+        Service     eff = Service::Ok;        // effective (worst wins, tie -> core)
+        bool        eff_core = true;
+        std::string eff_reason;
+        int64_t     eff_since = 0;
+    };
+
+    static std::string clip_(const std::string& s, size_t n) {
+        return s.size() <= n ? s : s.substr(0, n);
+    }
+
+    void prune_if_default_(const std::string& name) {
+        auto it = rows_.find(name);
+        if (it != rows_.end() && !it->second.present) rows_.erase(it);
+    }
+
+    // Does this row hold the top state in `degraded`? Prepare/load failures happen
+    // outside running and never drove the flip (unchanged from the overlay era).
+    static bool runtime_unhealthy_(const Row& r) {
+        if (r.eff == Service::Ok) return false;
+        if (r.eff_core && (r.eff_reason == kReasonPrepareFailed || r.eff_reason == kReasonLoadFailed))
+            return false;
+        return true;
+    }
+
+    std::string row_json_(const std::string& name, const Row& r, bool removed) const {
+        std::string o = "{\"name\":";
+        health_json_str(o, name);
+        o += ",\"lifecycle\":"; health_json_str(o, lifecycle_name(r.lc));
+        o += ",\"service\":";   health_json_str(o, service_name(r.eff));
+        o += ",\"origin\":";    health_json_str(o, r.eff_core ? "core" : "plugin");
+        o += ",\"reason_code\":"; health_json_str(o, r.eff_reason);
+        o += ",\"detail\":";    health_json_str(o, r.eff_core ? std::string() : r.p_detail);
+        o += ",\"custom\":";    health_json_str(o, r.custom);
+        o += ",\"since_ms\":" + std::to_string(r.eff_since);
+        o += ",\"health\":";    health_json_str(o, comp_health_name(legacy_health(r.eff)));
+        if (removed) o += ",\"removed\":true";
+        o += "}";
+        return o;
+    }
+
+    // A row field changed (caller already mutated it under mu_). Re-derive the
+    // effective service, journal the row, and project onto health_changed when
+    // the legacy view or the top state moved.
+    void changed_(std::unique_lock<std::mutex>& lk, const std::string& name) {
+        Row& r = rows_[name];
+        const bool was_present = r.present;
+        r.present = true;
+        const int64_t now = xi::wall_ms();
+        Service eff; bool core; std::string reason;
+        if (r.c_svc != Service::Ok && service_rank(r.c_svc) >= service_rank(r.p_svc)) {
+            eff = r.c_svc; core = true; reason = r.c_reason;
+        } else if (r.p_svc != Service::Ok) {
+            eff = r.p_svc; core = false; reason = r.p_reason;
+        } else {
+            eff = Service::Ok; core = true;
+        }
+        const CompHealth old_h = legacy_health(r.eff);
+        const std::string old_reason = r.eff_reason;
+        if (!was_present || eff != r.eff || core != r.eff_core || reason != r.eff_reason)
+            r.eff_since = now;
+        if (r.c_svc != Service::Ok && r.c_since == 0) r.c_since = now;
+        if (r.c_svc == Service::Ok) r.c_since = 0;
+        r.eff = eff; r.eff_core = core; r.eff_reason = reason;
+        if (row_notifier_) row_notifier_(row_json_(name, r, false));
+        const SysState before = state_;
+        recompute_locked_();
+        // Prepare/load failures stay off the push (unchanged contract: they
+        // surface in get_health and in the instance_state journal record).
+        auto load_time = [](const std::string& rc) {
+            return rc == kReasonPrepareFailed || rc == kReasonLoadFailed;
+        };
+        const bool legacy_changed = (legacy_health(eff) != old_h || reason != old_reason)
+                                    && !load_time(reason) && !load_time(old_reason);
+        if (legacy_changed || before != state_) {
+            Comp c{ kKindInstance, name, legacy_health(eff), reason, r.eff_since };
+            emit_(lk, &c);
+        }
+    }
     struct Comp {
         const char* kind; std::string name; CompHealth health;
         std::string reason; int64_t since_ms;
@@ -309,8 +670,8 @@ private:
     // do not drive this flip — see the design doc.) Called under mu_.
     void recompute_locked_() {
         if (state_ != SysState::Running && state_ != SysState::Degraded) return;
-        bool unhealthy = (script_present_ && script_health_ != CompHealth::Ok)
-                         || !degraded_.empty();
+        bool unhealthy = (script_present_ && script_health_ != CompHealth::Ok);
+        for (auto& [n, r] : rows_) if (!unhealthy && runtime_unhealthy_(r)) unhealthy = true;
         SysState want = unhealthy ? SysState::Degraded : SysState::Running;
         if (want != state_) {
             state_ = want;
@@ -358,7 +719,10 @@ private:
     std::string script_name_;
     int64_t     script_since_ = 0;
 
-    std::map<std::string, DegradedInst> degraded_;   // instance name -> runtime fault
+    std::map<std::string, Row> rows_;              // instance name -> state row (P2a)
+    std::map<uint64_t, std::string> tokens_;       // xi.health@1 token -> bound name
+    RowNotifier   row_notifier_;
+    TokenResolver resolver_;
     std::string last_reason_;   // FE-mirror: reason that drove the last non-ok state
     Notifier notifier_;
 };

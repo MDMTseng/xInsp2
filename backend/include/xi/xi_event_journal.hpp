@@ -53,8 +53,9 @@ inline constexpr const char* kRunResult     = "run_result";
 inline constexpr const char* kControl       = "control";
 inline constexpr const char* kConfig        = "config";
 inline constexpr const char* kLifecycle     = "lifecycle";
-// Reserved for P2 (accepted by subscribe filters, not produced yet).
+// Produced by the health registry's row notifier (P2a, service_health.cpp).
 inline constexpr const char* kInstanceState = "instance_state";
+// Reserved for P2b (accepted by subscribe filters, not produced yet).
 inline constexpr const char* kWorkflowState = "workflow_state";
 inline constexpr const char* kWorkflow      = "workflow";
 

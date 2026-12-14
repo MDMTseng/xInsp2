@@ -831,6 +831,15 @@ const char* inst_state_str(InstState s) {
 void set_inst_state(const std::string& name, InstState s,
                            const std::string& err) {
     g_eng.plugin_mgr().set_instance_state(name, s, err);
+    // P2a row: Created -> starting, Faulted -> starting + core fault/prepare_failed,
+    // Active -> ready (and the core slot clears below).
+    if (s == InstState::Faulted) {
+        xi::health().set_lifecycle(name, xi::Lifecycle::Starting);
+        xi::health().set_core_service(name, xi::Service::Fault, xi::kReasonPrepareFailed);
+    } else {
+        xi::health().set_lifecycle(name, s == InstState::Active ? xi::Lifecycle::Ready
+                                                                 : xi::Lifecycle::Starting);
+    }
     // Health contract: re-activating an instance clears any runtime-fault overlay
     // (an operator re-committing a crash-quarantined instance recovers it). The
     // base active/faulted health is DERIVED from InstState at get_health time, so

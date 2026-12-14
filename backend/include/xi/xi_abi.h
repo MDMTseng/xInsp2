@@ -724,6 +724,36 @@ typedef struct xi_cap_v1 {
     int32_t (*available)(const char* name);
 } xi_cap_v1;
 
+/* xi.health@1 — plugin service self-report (production-ready-core §1.1).
+ * Resolved via host_api.get_interface("xi.health", 1); NULL on an older host.
+ * Additive host interface, no ABI bump.
+ *   self()      token for the CALLING instance. Call it inside a plugin entry
+ *               point (create/set_def/exchange/process/...): the host reads the
+ *               caller from its owner context. 0 outside one. The token stays
+ *               valid until the instance is destroyed (remove, rename, hot
+ *               reload, rebuild, project close), so a plugin's own thread may
+ *               call report/set_custom with it afterwards. A report made inside
+ *               the factory itself returns -1 (the instance is not live yet).
+ *   report()    service = XI_HEALTH_*; reason_code = short machine token
+ *               ("link_down"); detail = free text. Identical repeats are
+ *               coalesced (a compare, no event). Meant for SERVICE outages, not
+ *               per-frame faults (those stay xi.fault/1 packs). The host merges
+ *               it with its own fill-in; the worse one wins, so a plugin cannot
+ *               clear a host-set crash/quarantine by reporting OK.
+ *   set_custom  free sync token ("calibrating"); "" clears. No host meaning.
+ * Returns 0 applied/coalesced, -1 stale/unknown token, -2 bad argument.
+ * Field order frozen forever; a change ships as xi_health_v2. */
+#define XI_HEALTH_OK          0
+#define XI_HEALTH_DEGRADED    1
+#define XI_HEALTH_FAULT       2
+#define XI_HEALTH_UNAVAILABLE 3
+typedef struct xi_health_v1 {
+    uint64_t (*self)(void);
+    int32_t  (*report)(uint64_t self, int32_t service,
+                       const char* reason_code, const char* detail);
+    int32_t  (*set_custom)(uint64_t self, const char* token);
+} xi_health_v1;
+
 /* ------------------------------------------------------------------ */
 /* Host API — function table provided by the backend to every plugin  */
 /* ------------------------------------------------------------------ */
@@ -883,6 +913,8 @@ typedef struct xi_host_api {
     /*       capability plane is installed).                              */
     /*   get_interface("xi.cap.provider", 1) -> const xi_cap_provider_v1* */
     /*       (the provider-side registration door; NULL likewise).        */
+    /*   get_interface("xi.health", 1)  -> const xi_health_v1* (plugin    */
+    /*       service self-report; NULL when the host did not install it). */
     /* Null on a pre-v10 host — always null-check before calling; a       */
     /* caller then falls back to the legacy field (e.g. compress_image). */
     const void* (*get_interface)(const char* id, uint32_t version);

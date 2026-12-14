@@ -190,7 +190,12 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
             return;
         }
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv);  // resumes at block end
-        if (g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token())) {
+        health_instances_stopping_();
+        const bool reopened = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
+        xi::health().remove_all_rows();   // P2a: the old instances are gone
+        if (reopened) {
+            health_instances_resync_();
+            health_open_warnings_();
             config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
@@ -413,7 +418,9 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         // carried state (the documented cross-project leak class). Same reset,
         // same point in the sequence as open_project (before the PM swap).
         reset_project_boundary_state_();
+        health_instances_stopping_();
         const bool created = g_eng.plugin_mgr().create_project(create_guard.token(), *folder, *pname);
+        xi::health().remove_all_rows();   // P2a: the replaced project's instances are gone
         create_guard.skip_resume();   // fresh empty project — nothing to stream; the launch pause is still released by the guard's destructor
         if (created) {
             g_eng.project_folder = *folder;   // history identity of the new project
@@ -457,7 +464,9 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // new one. A fresh project starts from its own file-scope defaults.
         reset_project_boundary_state_();
         config_wc_discard_();
+        health_instances_stopping_();   // P2a: the old project's instances pass through stopping
         const bool opened = g_eng.plugin_mgr().open_project(open_guard.token(), *folder, working_copy);
+        xi::health().remove_all_rows();
         open_guard.skip_resume();   // skip the continuous-resume at scope end (new project autostarts); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         if (opened) {
             // F5: advisory single-writer stamp. If another LIVE backend already
@@ -516,7 +525,10 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // prior project's runtime-fault overlay belongs to the project we just
             // replaced, so drop it. The new project's instances register their
             // health lazily (derived from InstState at get_health time).
-            xi::health().clear_all_instance_degraded();
+            // P2a: the new instances pass starting -> ready (their defs were applied
+            // by the load); skipped ones get a fault/load_failed row.
+            health_instances_resync_();
+            health_open_warnings_();
             xi::health().set_state(xi::SysState::ProjectLoaded);
             resolve_toolchain_(*folder);
             // Put the project folder on the DLL search path so a script's
@@ -564,13 +576,14 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // belong to the project being closed (see reset_project_boundary_state_
         // for the cross-project-leak rationale).
         reset_project_boundary_state_();
+        health_instances_stopping_();
         g_eng.plugin_mgr().close_project(close_guard.token());
         close_guard.skip_resume();   // skip the continuous-resume at scope end (no project to stream); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         clear_inst_state();   // instances are gone — drop host-tracked state
         // Health contract: no project → `boot`. The instances (and their runtime-
         // fault overlay) are gone; the script survives a close (its DLL is not
         // unloaded here), so its health component is left intact.
-        xi::health().clear_all_instance_degraded();
+        xi::health().remove_all_rows();   // P2a: one removed:true record per instance
         xi::health().set_state(xi::SysState::Boot);
         // (script replay shadows + kv already cleared by
         // reset_project_boundary_state_ above — one primitive, no second copy.)
