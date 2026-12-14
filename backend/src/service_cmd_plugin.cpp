@@ -178,7 +178,9 @@ void cmd_recompile_project_plugin_(xi::ws::Server& srv, int64_t id, const xp::Pa
         // on those instances from a dispatcher worker would dereference
         // freed code. Drain first.
         auto guard = quiesce_dispatch_for_lifecycle_op_("recompile_project_plugin", &srv);
+        health_instances_stopping_(*pname);   // P2a lifecycle
         auto rr = g_eng.plugin_mgr().recompile_project_plugin(guard.token(), *pname);
+        health_instances_resync_(*pname);
         // Build diagnostics JSON — same shape as compile_and_load.
         std::string diag_json = "[";
         for (size_t i = 0; i < rr.diagnostics.size(); ++i) {
@@ -270,6 +272,14 @@ void cmd_rebuild_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             cmake_exe ? *cmake_exe : std::string("cmake"),
             config    ? *config    : std::string("Release"),
             only);
+        // P2a lifecycle: each touched plugin's instances pass stopping -> starting
+        // -> ready (or fault/load_failed when the reload lost them). Recorded after
+        // the fact: the rebuild loop runs inside the PM.
+        for (auto& it : rep.items) {
+            if (it.status == "unchanged") continue;
+            health_instances_stopping_(it.name);
+            health_instances_resync_(it.name);
+        }
         std::string data = "{\"plugins\":[";
         bool any_fail = false;
         for (size_t i = 0; i < rep.items.size(); ++i) {

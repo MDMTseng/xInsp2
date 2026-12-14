@@ -16,15 +16,20 @@
 //     that state — it is read at query time so it cannot drift.
 //
 #include <filesystem>
+#include <set>
 #include <fstream>
 #include <string>
 #include <vector>
 
 #include "service_state.hpp"
+#include "service_cmds.hpp"
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_health.hpp>
 #include <xi/xi_health_mirror.hpp>
+#include <xi/xi_event_journal.hpp>
+#include <xi/xi_instance.hpp>
+#include <xi/xi_cabi_adapter.hpp>
 
 // FE mirror: the top-level health, written to a tiny file the FE supervisor polls
 // (it can't read get_health — that would hold a WS connection slot; since multi-client
@@ -50,7 +55,39 @@ static void write_health_mirror_() {
 // to the FE's status file. The event JSON is already built by the registry; we
 // just push it (best-effort, like the `status` push) and re-write the mirror.
 // Installed once from main(). `health_file` empty disables the mirror.
+// ---- xi.health@1 (P2a plugin self-report) ---------------------------------
+// The token is the calling instance's owner id; the registry binds it to the
+// instance name lazily through this resolver (a scan of the live instances —
+// control plane, once per token) and forgets it when the adapter is destroyed.
+namespace {
+uint64_t health_self_() { return (uint64_t)xi::ImagePool::current_owner(); }
+int32_t health_report_(uint64_t self, int32_t service, const char* reason, const char* detail) {
+    return xi::health().token_report(self, service, reason, detail);
+}
+int32_t health_set_custom_(uint64_t self, const char* token) {
+    return xi::health().token_set_custom(self, token);
+}
+const xi_health_v1 g_health_v1 = { &health_self_, &health_report_, &health_set_custom_ };
+void health_forget_(xi::ImagePoolOwnerId owner) { xi::health().forget_token((uint64_t)owner); }
+std::string health_resolve_(uint64_t token) {
+    for (auto& p : xi::InstanceRegistry::instance().list()) {
+        auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(p.get());
+        if (a && (uint64_t)a->owner_id() == token) return a->name();
+    }
+    return {};
+}
+} // namespace
+
 void install_health_notifier_(const std::string& health_file) {
+    // Rows: every change is one `instance_state` journal record (called under
+    // the registry lock, so journal order is change order; append never calls
+    // back into health).
+    xi::health().set_row_notifier([](const std::string& row) {
+        if (auto* j = journal_()) j->append(xi::journal::kInstanceState, row);
+    });
+    xi::health().set_token_resolver(&health_resolve_);
+    xi::ImagePool::publish_health_forget(&health_forget_);
+    xi::ImagePool::publish_health_iface(&g_health_v1);
     g_health_mirror_path = health_file;
     xi::health().set_notifier([](const std::string& event_json) {
         if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire))
@@ -60,6 +97,48 @@ void install_health_notifier_(const std::string& health_file) {
     // Publish the initial state (boot) immediately so the FE has a value to read
     // before the first transition, mirroring the FE's own initial status write.
     write_health_mirror_();
+}
+
+// ---- core lifecycle fill-ins (P2a) ---------------------------------------
+static std::vector<std::pair<std::string, std::string>> instance_plugins_() {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto& snap : g_eng.plugin_mgr().snapshot_instances())
+        out.emplace_back(snap.name, snap.plugin_name);
+    return out;
+}
+
+void health_instances_stopping_(const std::string& plugin) {
+    for (auto& [n, p] : instance_plugins_())
+        if (plugin.empty() || p == plugin) xi::health().set_lifecycle(n, xi::Lifecycle::Stopping);
+}
+
+void health_instances_resync_(const std::string& plugin) {
+    auto& H = xi::health();
+    std::set<std::string> live;
+    for (auto& [n, p] : instance_plugins_()) {
+        if (!plugin.empty() && p != plugin) continue;
+        if (!xi::InstanceRegistry::instance().find(n)) continue;   // no live adapter
+        live.insert(n);
+        H.set_lifecycle(n, xi::Lifecycle::Starting);
+        H.clear_plugin_fields(n);              // a fresh plugin object reports anew
+        H.clear_core_if(n, xi::kReasonLoadFailed);
+        H.set_lifecycle(n, xi::Lifecycle::Ready);
+    }
+    // Rows left stopping whose instance did not come back.
+    for (auto& n : H.row_names()) {
+        xi::Lifecycle lc;
+        if (live.count(n) || !H.lifecycle_of(n, lc) || lc != xi::Lifecycle::Stopping) continue;
+        H.set_lifecycle(n, xi::Lifecycle::Starting);
+        H.set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed);
+    }
+}
+
+void health_open_warnings_() {
+    for (auto& w : g_eng.plugin_mgr().open_warnings()) {
+        if (w.instance.empty()) continue;
+        xi::health().set_lifecycle(w.instance, xi::Lifecycle::Starting);
+        xi::health().set_core_service(w.instance, xi::Service::Fault, xi::kReasonLoadFailed);
+    }
 }
 
 void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -100,35 +179,39 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
         // create/remove/rename_instance → erase-vs-read UAF). We only need the name;
         // the follow-up get_instance_state / instance_fault calls re-take mu_, so a
         // copied snapshot (lock released) is required — a locked visitor would deadlock.
+        std::set<std::string> listed;
+        auto append_row = [&](const std::string& iname, bool live, InstState base, long long crashes) {
+            xi::HealthRegistry::RowView v;
+            const bool has_row = H.row(iname, v);
+            if (!has_row && live) {
+                // No row yet: derive from the base state alone.
+                v.lc = (base == InstState::Active) ? xi::Lifecycle::Ready : xi::Lifecycle::Starting;
+            }
+            if (live && base == InstState::Faulted && v.service == xi::Service::Ok) {
+                // Faulted base the registry has not seen (e.g. a direct PM write).
+                v.service = xi::Service::Fault; v.origin_core = true;
+                v.reason = xi::kReasonPrepareFailed; v.health = xi::CompHealth::Failed;
+            }
+            std::string extra = ",\"crash_count\":" + std::to_string(crashes)
+                              + xi::HealthRegistry::row_extra(v);
+            sep();
+            xi::HealthRegistry::append_component(out, xi::kKindInstance, iname, v.health,
+                                                 v.reason, v.since_ms, extra);
+            listed.insert(iname);
+        };
         for (auto& snap : g_eng.plugin_mgr().snapshot_instances()) {
             const std::string& iname = snap.name;
             InstState base = InstState::Created;
             std::string err; long long crashes = 0;
-            if (!g_eng.plugin_mgr().get_instance_state(iname, base, err, &crashes)) {
-                // No tracked transition yet → Created (born state). Still report it.
-                base = InstState::Created;
-            }
-            xi::CompHealth h = xi::CompHealth::Ok;
-            std::string reason; int64_t comp_since = 0;
-            xi::CompHealth ovr_h; std::string ovr_reason; int64_t ovr_since = 0;
-            if (base == InstState::Faulted) {
-                h = xi::CompHealth::Failed;
-                reason = xi::kReasonPrepareFailed;
-            } else if (H.instance_fault(iname, ovr_h, ovr_reason, ovr_since)) {
-                // A runtime-fault overlay (InstState stays Active) — the item-14
-                // quarantine surface. `degraded`/plugin_fault = a caught crash the
-                // policy kept in service (reuse/reinit); `failed`/quarantined =
-                // on_fault=refuse pulled it from service. Overlay wins over the
-                // ok base.
-                h = ovr_h;
-                reason = ovr_reason;
-                comp_since = ovr_since;
-            }
-            std::string extra = ",\"crash_count\":" + std::to_string((long long)crashes);
-            sep();
-            xi::HealthRegistry::append_component(out, xi::kKindInstance, iname, h,
-                                                 reason, comp_since, extra);
+            if (!g_eng.plugin_mgr().get_instance_state(iname, base, err, &crashes))
+                base = InstState::Created;   // no tracked transition yet: born state
+            append_row(iname, true, base, crashes);
         }
+        // Rows with no live instance: load failures (skipped at open, lost in a
+        // reload) and machine providers that reported. Listed so the failure is
+        // visible; they go away with the project.
+        for (auto& n : H.row_names())
+            if (!listed.count(n)) append_row(n, false, InstState::Created, 0);
 
         // --- dispatch groups: a lane exists ⇒ ok. Derived from g_eng.lanes; carry
         //     the same queue/running/dropped a dispatch_stats reader would want.

@@ -730,6 +730,13 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     k && yyjson_is_num(k) && yyjson_get_num(k) > 0) {
                     ii.max_concurrency = (int)yyjson_get_num(k);
                 }
+                // P2a: opt-in "health":{"fault_streak":N} (N >= 1; absent/0 = off).
+                if (yyjson_val* h = iroot ? yyjson_obj_get(iroot, "health") : nullptr;
+                    h && yyjson_is_obj(h)) {
+                    yyjson_val* n = yyjson_obj_get(h, "fault_streak");
+                    if (n && yyjson_is_num(n) && yyjson_get_num(n) >= 1)
+                        ii.fault_streak = (int)yyjson_get_num(n);
+                }
                 yyjson_doc_free(idoc);
             }
             // Auto-load the plugin if not yet loaded
@@ -849,6 +856,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         // exchange calls keep tagging into the same bucket.
                         adapter->adopt_owner_id(owner.release());
                         adapter->set_on_fault(ii.on_fault);             // item 14
+                        adapter->set_fault_streak(ii.fault_streak);     // P2a
                         adapter->arm_reinit(pi.c_factory, &host);        // enable in-place reinit
                         ii.instance = std::move(adapter);
                         created = true;

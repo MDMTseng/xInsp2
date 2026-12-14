@@ -452,6 +452,7 @@ void cmd_create_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // instance add) — no separate set_inst_state needed. create_instance
             // also writes it to disk, so a non-working-copy create is persisted.
             override_apply_on_create_(*iname, *plugin);   // P4a: adopt a waiting machine override
+            xi::health().set_lifecycle(*iname, xi::Lifecycle::Starting);   // P2a: until its first set_def
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "create_instance",
                                                 std::nullopt, snapshot_def_(*iname), extra);
@@ -478,12 +479,14 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         auto _rm_guard = quiesce_dispatch_for_lifecycle_op_("remove_instance", &srv);
         auto old_def = xi::InstanceRegistry::instance().find(*iname) ? snapshot_def_(*iname) : std::nullopt;
         const std::string old_plugin = config_plugin_of_(*iname);
+        if (xi::InstanceRegistry::instance().find(*iname))
+            xi::health().set_lifecycle(*iname, xi::Lifecycle::Stopping);
         if (g_eng.plugin_mgr().remove_instance(_rm_guard.token(), *iname, delete_folder)) {
             // remove_instance drops the lifecycle state internally (atomic with the
             // unregister) — no separate drop_inst_state needed. Health contract:
             // drop any runtime-fault overlay for the removed instance so it no
             // longer holds the top-level state `degraded`.
-            xi::health().clear_instance_degraded(*iname);
+            xi::health().remove_row(*iname);   // P2a: final record, removed:true
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             extra.plugin = old_plugin;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
@@ -517,7 +520,17 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // Health contract: the runtime-fault overlay is keyed by name; clear the
             // old key (a renamed crash-quarantined instance recovers — operator
             // re-runs; the overlay repopulates under the new name on the next fault).
-            xi::health().clear_instance_degraded(*old_name);
+            // P2a: the old row ends (its adapter was destroyed, its tokens are
+            // stale); the new name starts a fresh row from the migrated base state.
+            xi::health().remove_row(*old_name);
+            {
+                InstState base = InstState::Created; std::string e;
+                g_eng.plugin_mgr().get_instance_state(*new_name, base, e);
+                xi::health().set_lifecycle(*new_name, xi::Lifecycle::Starting);
+                if (base == InstState::Active) xi::health().set_lifecycle(*new_name, xi::Lifecycle::Ready);
+                else if (base == InstState::Faulted)
+                    xi::health().set_core_service(*new_name, xi::Service::Fault, xi::kReasonPrepareFailed);
+            }
             ConfigExtra extra;
             extra.from = *old_name;
             extra.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();

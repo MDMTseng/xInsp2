@@ -199,6 +199,21 @@ set_target_properties(config_swap_probe PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/config_swap_probe
 )
 
+# health_probe — verification plugin for xi.health@1 (P2a plugin self-report);
+# driven by vscode-extension/test/ws_instance_state.test.mjs
+add_library(health_probe SHARED health_probe/health_probe.cpp)
+target_include_directories(health_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+# /EHsc on purpose (overrides the project /EHa): the probe's "crash" command must
+# reach the HOST's fault boundary. Under /EHa the SDK export trampolines'
+# catch(...) would swallow the access violation inside the plugin.
+if(MSVC)
+    target_compile_options(health_probe PRIVATE /EHsc)
+endif()
+set_target_properties(health_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/health_probe
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/health_probe
+)
+
 # synced_stereo — emits left+right frames under one trigger ID
 add_library(synced_stereo SHARED synced_stereo/synced_stereo.cpp)
 target_include_directories(synced_stereo PRIVATE ${XI_INCLUDE} ${XI_VENDOR})

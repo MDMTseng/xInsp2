@@ -117,17 +117,16 @@ instance-state map hit before it was moved into the PluginManager). Instead:
 | Kind | Health source | Stored in the health registry? |
 |---|---|---|
 | `script` | compile/load outcome (`compile_and_load` / `unload_script`) | **yes** — one well-defined component, one choke point |
-| `instance` | `InstState` (PluginManager, owns it) **overlaid** with the runtime-fault set | overlay **only** (the runtime-crash quarantine seed — new truth nobody else holds); base `active/faulted` is read from the PluginManager at query time |
+| `instance` | the instance state row (P2a, below): core `lifecycle`, the plugin's `xi.health@1` report and the core fill-in, merged worst-wins | **yes** — the row (lifecycle, plugin slot, core slot, custom); the base `InstState` stays in the PluginManager and is folded in at query time as a backstop |
 | `group` | the dispatch lanes (`g_eng.lanes`) — a lane exists ⇒ `ok` | **no** — derived at query time |
 | `source` | `TriggerBus::source_emit_ages_us()` — the existing emit-age tracking | **no** — derived at query time; **no second staleness tracker is built** |
 
-So the registry stores exactly three things: the top-level state, the script's
-health, and the runtime-fault overlay per instance. Everything else is read from
+So the registry stores the top-level state, the script's health, and one row
+per instance (the old runtime-fault overlay became the row's core slot). Everything else is read from
 its existing owner when `get_health` is answered, so it cannot drift.
 
-Instance health merges as: PluginManager `faulted` → `failed` /
-`prepare_failed`; else a runtime-fault overlay entry → `degraded` /
-`plugin_fault`; else `ok`. Sources report their `last_emit_age_ms` and are
+Instance `health` is derived from the row's effective `service` (below):
+`ok` → `ok`, `degraded` → `degraded`, `fault`/`unavailable` → `failed`. Sources report their `last_emit_age_ms` and are
 always `ok` — **core does not invent a staleness threshold** (the expected rate
 is source-specific; alerting is the consumer's call, unchanged from
 `dispatch_stats`).
@@ -137,8 +136,11 @@ is source-specific; alerting is the consumer's call, unchanged from
 | `reason_code` | Kind | Meaning |
 |---|---|---|
 | `plugin_fault` | instance | a caught `process()` / `exchange()` crash (SEH or C++ throw); the instance stays in service, `degraded` |
-| `quarantined` | instance | `on_fault=refuse` (or a reinit that escalated) pulled the instance from service → `failed` (item 14) |
-| `prepare_failed` | instance | `prepare` / `commit` / `set_def` failed → `failed` |
+| `quarantined` | instance | `on_fault=refuse` (or a reinit that escalated) pulled the instance from service → `unavailable` / `failed` (item 14) |
+| `prepare_failed` | instance | `prepare` / `commit` / `set_def` failed → `fault` / `failed` |
+| `load_failed` | instance | the instance could not be created (skipped at project open, lost in a hot reload / rebuild) → `fault` / `failed` |
+| `fault_streak` | instance | opt-in: N consecutive fault-pack replies → `degraded` |
+| *(plugin token)* | instance | a plugin's own `xi.health@1` reason (`link_down`, `session_failed`, …), `origin: plugin` |
 | `compile_error` | script | the last `compile_and_load` failed to build or load → `failed` |
 | `watchdog_trip` | *(state)* | the fatal transition to `fault` |
 
@@ -203,6 +205,64 @@ event is a **low-latency accelerator**; `get_health` is the delivery guarantee
 `failed` states are not pushed as `health_changed` (they surface in the next
 `get_health` and already have `status` + `get_state`); the event stream is
 reserved for state-machine transitions and runtime faults, keeping it low-noise.
+
+## Instance state rows (P2a)
+
+Shipped from [production-ready-core §1.1](../roadmap/production-ready-core.md#11-instance-state-table).
+Each instance has one row in the registry (`xi_health.hpp`, `HealthRegistry::Row`):
+
+| Field | Values | Writer |
+|---|---|---|
+| `lifecycle` | `starting` / `warming` / `ready` / `stopping` | core only |
+| `service` | `ok` / `degraded` / `fault` / `unavailable` | the worse of the plugin slot and the core slot |
+| `origin` | `plugin` / `core` | which slot holds `service` (ties and `ok` say `core`) |
+| `reason_code` | short machine token | whoever holds `service` |
+| `detail` | free text | the plugin, only while `origin` is `plugin` |
+| `custom` | free token (`calibrating`, `homing`) | the plugin; the core attaches no meaning |
+| `since_ms` | wall ms when `service`/`origin`/`reason_code` last changed | core |
+
+`used_by` (workflows) is P2b and not present yet.
+
+**Lifecycle.** `create_instance` → `starting`; a successful `set_def` / commit
+(`InstState::Active`) → `ready`; a failed one (`Faulted`) → `starting` plus core
+`fault`/`prepare_failed`. A `prepare_instance` call in flight is `warming` and
+returns to the prior value when it ends. Project open, hot reload
+(`recompile_project_plugin`), `rebuild_plugins` and `discard_working_copy` move
+the affected instances `stopping` → `starting` → `ready`; an instance that did
+not come back keeps a row with `fault`/`load_failed`, and instances skipped at
+open get one too. An `on_fault=reinit` rebuild passes `stopping` → `starting` →
+`ready` (clearing the plugin slot: a fresh plugin object). Remove, rename and
+project close end the row with a final `removed: true` record.
+
+**Plugin self-report** ([`xi.health@1`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report)):
+`self()` inside an entry point gives a token (the instance's owner id) that stays
+valid until the instance is destroyed; `report(self, service, reason, detail)`
+writes the plugin slot, `set_custom(self, token)` the custom token. Identical
+repeats are a compare under the registry mutex and emit nothing. A stale token
+returns `-1`.
+
+**Core fill-ins** write the core slot: caught crash (`degraded`/`plugin_fault`),
+quarantine (`unavailable`/`quarantined`), prepare/commit failure
+(`fault`/`prepare_failed`), load failure (`fault`/`load_failed`), and the opt-in
+inferred outage. **Worst wins** (`ok < degraded < fault < unavailable`, tie →
+core): a plugin cannot clear a core crash or quarantine by reporting `ok`; those
+clear through commit, reinit or reload, as before.
+
+**`fault_streak` (opt-in).** `instance.json` `"health": {"fault_streak": N}`
+makes N consecutive `xi.fault/1` replies from the instance's pack door (the
+script's `xi::use(name).process(...)`) set core `degraded`/`fault_streak`; the
+next non-fault reply clears it. It never overrides a stronger core value. Off
+(the default) costs one branch on a cached int per `process()`; on, one `$fault`
+key probe plus one relaxed counter op. No time-based inference: the watchdog
+stays the only timer.
+
+**Publication.** Every row change appends one `instance_state` event to the host
+event journal (`subscribe_events`, written under the registry lock so journal
+order is change order). `health_changed` stays the WS projection: it fires when
+the derived `health`/`reason_code` or the top state moves, not for
+lifecycle-only/`custom` changes and not for `prepare_failed`/`load_failed`.
+Top-level `running ⇄ degraded` now also counts plugin-reported outages and
+`fault_streak`; prepare/load failures still do not drive it.
 
 ## Non-goals (plugin territory, on purpose)
 

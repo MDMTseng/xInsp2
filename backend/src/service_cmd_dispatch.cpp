@@ -499,10 +499,17 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             // service_cmds.hpp.
             auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
             bool ok = false;
+            // P2a: an outstanding prepare is `warming`; it returns to the prior
+            // lifecycle when the call ends (failures go through set_inst_state).
+            xi::Lifecycle prior = xi::Lifecycle::Starting;
+            if (!xi::health().lifecycle_of(*iname, prior)) prior = xi::Lifecycle::Starting;
+            xi::health().set_lifecycle(*iname, xi::Lifecycle::Warming);
             auto r = guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(),
                                          "prepare()", /*gate_quarantined=*/false, [&] {
                 ok = inst->prepare(def_str, folder ? *folder : std::string());
             });
+            if (r.kind == PluginCallResult::Kind::Quarantined || (r.kind == PluginCallResult::Kind::Ok && ok))
+                xi::health().set_lifecycle(*iname, prior);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 if (ok) return true;

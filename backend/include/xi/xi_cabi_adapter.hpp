@@ -16,6 +16,7 @@
 #include "xi_abi.h"
 #include "xi_cap_guard.hpp"       // capability plane: data-plane mark (doc 14 pilot)
 #include "xi_fault_policy.hpp"    // OnFault (per-instance post-fault policy, item 14)
+#include "xi_health.hpp"        // FaultStreak (P2a)
 #include "xi_image_pool.hpp"
 #include "xi_instance.hpp"
 
@@ -344,6 +345,9 @@ public:
         // destroy_fn_ (a well-behaved plugin's own unregister has already
         // emptied its bucket). Safe during static destruction: the cap
         // registry singleton is intentionally leaked (xi_cap_abi.hpp).
+        // xi.health@1: this instance's token goes stale (after destroy_fn_, so a
+        // plugin thread joined there cannot re-bind it).
+        ImagePool::forget_health_token(owner_id_);
         int cswept = ImagePool::sweep_caps_for(owner_id_);
         if (cswept > 0) {
             std::fprintf(stderr,
@@ -553,6 +557,15 @@ public:
         }
         on_fault_ = p;
     }
+
+    // P2a opt-in inferred outage (instance.json "health":{"fault_streak":N}).
+    // Hot path: callers branch on fault_streak_n() (a plain cached int); only
+    // when it is non-zero do they probe the reply and bump the counter. Returns
+    // +1 when this reply crossed into the streak (latch), -1 when a non-fault
+    // reply ended a latched streak, 0 otherwise.
+    void set_fault_streak(int n) { fault_streak_.n = n > 0 ? n : 0; }
+    int  fault_streak_n() const { return fault_streak_.n; }
+    int  note_reply_fault(bool fault) { return fault_streak_.note(fault); }
 
     // The refuse fail-fast gate: a single relaxed atomic load, cheap enough to
     // sit on the (non-fault) hot path. True ⇒ the instance is quarantined and
@@ -771,6 +784,7 @@ private:
     // ---- item 14: post-fault policy state -----------------------------------
     OnFault                on_fault_ = OnFault::Reuse;   // effective policy (from PM)
     std::atomic<bool>      quarantined_{false};          // refuse gate (hot path)
+    FaultStreak            fault_streak_;                // P2a opt-in (n == 0 = off; read per process())
     std::atomic<bool>      reinit_pending_{false};       // deferred-rebuild request
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM

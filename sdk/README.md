@@ -163,6 +163,26 @@ The path is `<project>/instances/<instance_name>/`. Properties:
 
 Returns empty string if the plugin is running detached from a project.
 
+### Reporting service state (`xi.health@1`)
+
+A plugin that talks to a device reports outages (link down, session lost)
+into its instance's health row with the `xi::HealthSelf` helper from
+`xi_abi.hpp`. Bind it in any entry point; the token then works from your own
+threads until the instance is destroyed:
+
+```cpp
+xi::HealthSelf hs_;                                   // member
+bool set_def(const std::string&) override { hs_.bind(host()); return true; }
+// reconnect thread:
+hs_.report(XI_HEALTH_UNAVAILABLE, "link_down", "GigE timeout");
+hs_.report(XI_HEALTH_OK);                             // repeats are free
+```
+
+On a host without the interface (the `xi_run_plugin` mock, older backends)
+`bind` returns false and every call is a no-op returning -1. Contract:
+[`docs/reference/c-abi.md`](../docs/reference/c-abi.md#64-xihealth1--plugin-service-self-report) §6.4;
+working example: `toolbox/health_probe`.
+
 ---
 
 ## `xi::Json` cheatsheet

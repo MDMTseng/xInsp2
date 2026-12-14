@@ -221,6 +221,7 @@ inline std::vector<PluginManager::PendingInstance> PluginManager::detach_plugin_
         PendingInstance p; p.name = iname; p.folder = ii.folder_path;
         p.max_concurrency = ii.max_concurrency;
         p.on_fault = ii.on_fault;   // item 14: preserve policy across the reload
+        p.fault_streak = ii.fault_streak;   // P2a
         if (ii.instance) p.def_json = ii.instance->get_def();
         pending.push_back(std::move(p));
     }
@@ -330,6 +331,7 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
     for (auto& p : pending) {
         auto inst = make_adapter_guarded_(pi, plugin_name, p.name, p.max_concurrency, p.on_fault);
         if (!inst) continue;
+        inst->set_fault_streak(p.fault_streak);   // P2a
         if (!p.def_json.empty() && !inst->set_def(p.def_json))
             std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                          "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());

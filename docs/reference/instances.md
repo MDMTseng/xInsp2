@@ -80,6 +80,7 @@ Recognised top-level keys (anything else ignored, no error):
 | `max_concurrency` | number | no | Per-instance concurrency cap under a parallel dispatch pool. Honoured only for a **reentrant** plugin (`plugin.json reentrant: true`); `0`/absent = unlimited; a non-reentrant plugin is always 1. |
 | `group` | string | no | Dispatch group this source instance's triggers route to (a `project.json` `parallelism.groups[].name`). `""`/absent = `default_group`. Round-tripped by save. |
 | `on_fault` | string | no | Per-instance override of the plugin's `on_fault` default (`reuse` / `reinit` / `refuse`). See [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "After a caught crash". |
+| `health` | object | no | `{"fault_streak": N}` (N ≥ 1): opt-in inferred outage — N consecutive `xi.fault/1` replies from the pack door set core `degraded`/`fault_streak` on the instance state row; a good reply clears it. Absent/0 = off. See [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md#instance-state-rows-p2a). |
 | `isolation` | string | no | **Deprecated, ignored** (any value) with a one-time warning — all instances run in-process (process isolation + SHM removed 2026-05; see [`../internals/fe-be.md`](../internals/fe-be.md)). |
 
 `config` need **not** match `get_def()`'s shape — `set_def` ignores unrecognised

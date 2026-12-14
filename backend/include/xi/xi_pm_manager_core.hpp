@@ -443,6 +443,7 @@ private:
         std::string name, folder, def_json;
         int         max_concurrency = 0;
         OnFault     on_fault = OnFault::Reuse;   // item 14: preserved across reload
+        int         fault_streak = 0;            // P2a: preserved across reload
     };
 
     // Owner-guarded factory call shared by every (re)instantiation path on the

@@ -487,6 +487,40 @@ action an operator takes to push a corrected config. See
 [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md) and the
 `get_health` reason codes in [`../reference/ws-protocol.md`](../reference/ws-protocol.md).
 
+### Reporting your own service state — `xi.health@1` (optional)
+
+A camera that lost its link, a PLC session that dropped, a device that went
+away: these are **service outages**, not bad frames. Report them through
+`xi.health@1` and they show up in your instance's row of `get_health` (`service`,
+`origin: plugin`, your `reason_code`) and as an `instance_state` event on the
+host event stream, so an HMI or a line controller sees them without polling your
+`get_status`.
+
+```cpp
+class Camera : public xi::Plugin {
+    xi::HealthSelf hs_;   // the token, usable from any thread once bound
+public:
+    using xi::Plugin::Plugin;
+    bool set_def(const std::string& j) override { hs_.bind(host()); /* ... */ return true; }
+    void on_link_lost()  { hs_.report(XI_HEALTH_UNAVAILABLE, "link_down", "GigE timeout"); }  // reconnect thread
+    void on_link_back()  { hs_.report(XI_HEALTH_OK); }
+};
+```
+
+- Bind inside an entry point (`set_def`, `exchange`, `process`; not the factory
+  call itself). The token stays valid until the instance is destroyed (a reinit
+  keeps it; remove/rename/reload/rebuild do not).
+- Repeats are free: reporting `XI_HEALTH_OK` every frame is a compare.
+- One bad frame is still an `xi.fault/1` pack, not a health report.
+- You cannot clear the host's own verdict (a caught crash, a quarantine) by
+  reporting OK; the host keeps the worse of the two.
+- `hs_.set_custom("homing")` publishes a free sync token the host passes through.
+- Without your code, an instance can opt in to an inferred outage:
+  `instance.json` `"health": {"fault_streak": N}` marks it `degraded` after N
+  consecutive fault-pack replies.
+
+Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report).
+
 ### Image ops
 
 xInsp2 doesn't ship its own operator library — the plugin-dev force-include

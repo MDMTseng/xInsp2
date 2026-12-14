@@ -86,7 +86,13 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     // only, never per frame; this runs before process(), outside any CallScope). A
     // restore the plugin rejected/threw on is recorded with a warning, since the
     // instance now runs factory defaults.
-    if (adapter->reinit()) {
+    // P2a lifecycle: a reinit passes stopping -> starting -> ready (fault path only).
+    xi::health().set_lifecycle(name, xi::Lifecycle::Stopping);
+    const bool rebuilt = adapter->reinit();
+    xi::health().set_lifecycle(name, xi::Lifecycle::Starting);
+    if (rebuilt) xi::health().clear_plugin_fields(name);   // a fresh plugin object
+    xi::health().set_lifecycle(name, xi::Lifecycle::Ready);
+    if (rebuilt) {
         adapter->reset_reinit_fails();
         xi::health().clear_instance_degraded(name);   // recovered → ok / running
         std::string warning;
@@ -302,6 +308,15 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     if (!r.ok()) {
         *out = XI_PACK_NULL;                       // a torn result is never handed out
         return -2;
+    }
+    // P2a opt-in inferred outage: off (default) = this one branch on a cached int.
+    if (adapter->fault_streak_n()) {
+        const int edge = adapter->note_reply_fault(
+            xi::pack_contract::is_fault(xi::pack_v1_iface(), *out));
+        if (edge > 0)
+            xi::health().raise_core_service(name, xi::Service::Degraded, xi::kReasonFaultStreak);
+        else if (edge < 0)
+            xi::health().clear_core_if(name, xi::kReasonFaultStreak);
     }
     return 0;
 }

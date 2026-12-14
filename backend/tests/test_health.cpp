@@ -396,6 +396,144 @@ int main() {
         fs::remove_all(dir, ec);
     }
 
+    // ---------------------------------------------------------------------
+    // P2a instance state rows (production-ready-core §1.1).
+    {
+        using xi::Service; using xi::Lifecycle;
+        std::vector<std::string> rows;
+        std::mutex rmu;
+        H.reset_for_test();
+        H.set_row_notifier([&](const std::string& r) { std::lock_guard<std::mutex> lk(rmu); rows.push_back(r); });
+        auto nrows = [&] { std::lock_guard<std::mutex> lk(rmu); return rows.size(); };
+        auto last_row = [&] { std::lock_guard<std::mutex> lk(rmu); return rows.empty() ? std::string() : rows.back(); };
+        auto row_str = [&](const char* k) {
+            std::string r = last_row();
+            yyjson_doc* d = yyjson_read(r.data(), r.size(), 0);
+            if (!d) return std::string("<unparseable>");
+            yyjson_val* v = yyjson_obj_get(yyjson_doc_get_root(d), k);
+            std::string o = v && yyjson_is_str(v) ? yyjson_get_str(v) : (v && yyjson_is_true(v) ? "true" : "<missing>");
+            yyjson_doc_free(d);
+            return o;
+        };
+        H.set_state(SysState::ProjectLoaded);
+        H.set_state(SysState::Running);
+
+        SECTION("P2a: lifecycle rows journal every change, no health_changed for lifecycle-only");
+        reset_events();
+        H.set_lifecycle("cam", Lifecycle::Starting);
+        CHECK(nrows() == 1);
+        CHECK(row_str("lifecycle") == "starting");
+        CHECK(row_str("service") == "ok");
+        CHECK(event_count() == 0);
+        H.set_lifecycle("cam", Lifecycle::Ready);
+        CHECK(nrows() == 2);
+        H.set_lifecycle("cam", Lifecycle::Ready);      // coalesced
+        CHECK(nrows() == 2);
+
+        SECTION("P2a: plugin report -> origin plugin, legacy health derived, coalescing");
+        reset_events();
+        CHECK(H.plugin_report("cam", Service::Unavailable, "link_down", "unplugged"));
+        CHECK(row_str("service") == "unavailable");
+        CHECK(row_str("origin") == "plugin");
+        CHECK(row_str("reason_code") == "link_down");
+        CHECK(row_str("detail") == "unplugged");
+        CHECK(row_str("health") == "failed");
+        CHECK(H.state() == SysState::Degraded);
+        CHECK(event_count() == 1);
+        CHECK(comp_str(last_event(), "health") == "failed");
+        size_t before = nrows();
+        CHECK(!H.plugin_report("cam", Service::Unavailable, "link_down", "unplugged"));   // repeat
+        CHECK(nrows() == before);
+        CHECK(event_count() == 1);
+
+        SECTION("P2a: worst wins; tie goes to core; plugin cannot clear a core overlay");
+        H.plugin_report("cam", Service::Degraded, "link_slow", "");
+        H.mark_instance_fault("cam", CompHealth::Failed, xi::kReasonQuarantined);   // core: unavailable
+        { xi::HealthRegistry::RowView v; CHECK(H.row("cam", v));
+          CHECK(v.service == Service::Unavailable); CHECK(v.origin_core); CHECK(v.reason == "quarantined"); }
+        H.plugin_report("cam", Service::Ok, "", "");          // plugin says ok
+        { xi::HealthRegistry::RowView v; H.row("cam", v);
+          CHECK(v.service == Service::Unavailable); CHECK(v.origin_core); }
+        H.plugin_report("cam", Service::Unavailable, "link_down", "");   // tie -> core
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.origin_core); CHECK(v.reason == "quarantined"); }
+        H.clear_instance_degraded("cam");                    // core remedy (commit/reinit)
+        { xi::HealthRegistry::RowView v; H.row("cam", v);
+          CHECK(v.service == Service::Unavailable); CHECK(!v.origin_core); CHECK(v.reason == "link_down"); }
+        H.mark_instance_fault("cam", CompHealth::Degraded, xi::kReasonPluginFault);   // core milder than plugin
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(!v.origin_core); CHECK(v.service == Service::Unavailable); }
+        H.plugin_report("cam", Service::Ok, "", "");
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.origin_core); CHECK(v.reason == "plugin_fault");
+          CHECK(v.service == Service::Degraded); }
+        H.clear_instance_degraded("cam");
+        CHECK(H.state() == SysState::Running);
+
+        SECTION("P2a: custom token");
+        before = nrows();
+        CHECK(H.plugin_set_custom("cam", "homing"));
+        CHECK(row_str("custom") == "homing");
+        CHECK(!H.plugin_set_custom("cam", "homing"));
+        CHECK(nrows() == before + 1);
+        H.plugin_set_custom("cam", "");
+        CHECK(row_str("custom") == "");
+
+        SECTION("P2a: tokens: unknown/stale -> -1, bound -> applied, bad service -> -2");
+        std::atomic<int> resolves{0};
+        H.set_token_resolver([&](uint64_t t) { resolves++; return t == 42 ? std::string("cam") : std::string(); });
+        CHECK(H.token_report(0, 1, "x", "") == -1);
+        CHECK(H.token_report(7, 1, "x", "") == -1);
+        CHECK(H.token_report(42, 9, "x", "") == -2);
+        CHECK(H.token_report(42, 1, "link_slow", "") == 0);
+        CHECK(row_str("reason_code") == "link_slow");
+        int r0 = resolves.load();
+        CHECK(H.token_report(42, 1, "link_slow", "") == 0);   // bound: no re-resolve
+        CHECK(resolves.load() == r0);
+        CHECK(H.token_set_custom(42, "calibrating") == 0);
+        CHECK(row_str("custom") == "calibrating");
+        H.set_token_resolver([](uint64_t) { return std::string(); });   // the instance is gone
+        H.forget_token(42);                                            // adapter dtor
+        CHECK(H.token_report(42, 0, "", "") == -1);
+        CHECK(H.token_set_custom(42, "") == -1);
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.reason == "link_slow"); }   // no effect
+
+        SECTION("P2a: fault_streak off/on + raise never masks a stronger core value");
+        {
+            xi::FaultStreak off;                // n == 0: callers never call note()
+            CHECK(off.n == 0);
+            xi::FaultStreak fs; fs.n = 3;
+            CHECK(fs.note(true) == 0); CHECK(fs.note(true) == 0);
+            CHECK(fs.note(true) == 1);           // latch edge at N
+            CHECK(fs.note(true) == 0);           // stays latched, no repeat edge
+            CHECK(fs.note(false) == -1);         // clear edge
+            CHECK(fs.note(false) == 0);
+            CHECK(fs.note(true) == 0); CHECK(fs.note(false) == 0);   // short streak: no edges
+        }
+        H.plugin_report("cam", Service::Ok, "", "");
+        H.raise_core_service("cam", Service::Degraded, xi::kReasonFaultStreak);
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.reason == "fault_streak"); }
+        CHECK(H.state() == SysState::Degraded);
+        CHECK(H.clear_core_if("cam", xi::kReasonFaultStreak));
+        CHECK(H.state() == SysState::Running);
+        H.mark_instance_fault("cam", CompHealth::Failed, xi::kReasonQuarantined);
+        H.raise_core_service("cam", Service::Degraded, xi::kReasonFaultStreak);
+        { xi::HealthRegistry::RowView v; H.row("cam", v); CHECK(v.reason == "quarantined"); }
+        CHECK(!H.clear_core_if("cam", xi::kReasonFaultStreak));
+        H.clear_instance_degraded("cam");
+
+        SECTION("P2a: prepare_failed does not drive running -> degraded; remove_row emits removed");
+        H.set_core_service("cam", Service::Fault, xi::kReasonPrepareFailed);
+        CHECK(H.state() == SysState::Running);
+        CHECK(row_str("service") == "fault");
+        H.remove_row("cam");
+        CHECK(row_str("removed") == "true");
+        { xi::HealthRegistry::RowView v; CHECK(!H.row("cam", v)); }
+        CHECK(H.row_names().empty());
+        // A coalesced no-op on an unknown name leaves no row behind.
+        H.set_core_service("ghost", Service::Ok, "");
+        CHECK(H.row_names().empty());
+        H.set_row_notifier(nullptr);
+        H.set_token_resolver(nullptr);
+    }
+
     if (fails) {
         std::fprintf(stderr, "\n[test_health] %d CHECK(s) FAILED\n", fails);
         return 1;

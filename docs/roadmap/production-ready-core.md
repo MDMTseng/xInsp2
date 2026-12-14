@@ -1,6 +1,6 @@
 # Production-ready core — state, audit, overrides, event stream, plugin control
 
-> **Status:** P0a and P0b shipped (2026-12-15; P0b without workflow provenance, which moved to P2). The remaining phases are planned. This covers items
+> **Status:** P0a, P0b, P1, P4a and P2a (instance state rows + `xi.health@1`) shipped (2026-12-15; P0b without workflow provenance, which moved to P2b). The remaining phases are planned. This covers items
 > 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
@@ -130,6 +130,20 @@ overlay by reporting `ok`. Those clear only through the existing remedies
 emitted on the event stream (§4) as `instance_state`. `health_changed` stays as
 a WS event, one projection of the same change. A client that connects late can
 take a snapshot, or catch up by `seq`.
+
+**Shipped (P2a).** Rows, `xi.health@1`, the core fill-ins, `fault_streak`, the
+`instance_state` journal kind and the extended `get_health` rows are live; the
+shipped contract is [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md#instance-state-rows-p2a)
+and [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report) §6.4.
+Decisions taken in code: severity order `ok < degraded < fault < unavailable`
+(ties and `ok` → origin `core`); quarantine maps to `unavailable`, load failure to
+`fault`/`load_failed`; a `Faulted` instance's lifecycle is `starting`; project
+open marks loaded instances `ready` (their defs were applied by the load);
+`health_changed` is pushed only when the derived `health`/`reason_code` moves
+(not for lifecycle/`custom`, not for `prepare_failed`/`load_failed`); a report
+from inside the factory call returns `-1` (the instance is not live yet);
+rebuild lifecycle transitions are recorded after the PM's rebuild loop returns.
+`used_by` is P2b.
 
 **BE death cannot be self-reported.** It shows up as a break in the stream: a
 new `boot_id` on reconnect, `fe_status: down` from the FE, and the comms
@@ -813,7 +827,8 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 |---|---|---|
 | **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `workflows.jsonl` + script archive; `rollback` | — |
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
-| **P2** | instance state rows + `xi.health@1` + core fill-ins; workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
+| **P2a** — **shipped** | instance state rows + `xi.health@1` + core fill-ins + `fault_streak` + `instance_state` journal kind | P0, P1 |
+| **P2b** | workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |

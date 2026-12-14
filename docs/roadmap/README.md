@@ -27,7 +27,7 @@ restate it.
 | UI egress (`xi.ui.egress` / `xi.ui.sink` caps) | [`../internals/ui-egress.md`](../internals/ui-egress.md), [`../new_gen/31-ui-egress-and-plugin-ui.md`](../new_gen/31-ui-egress-and-plugin-ui.md) |
 | **Pluginlets** — native + UI reuse units (`controls`, `live-view`), `xi_use_pluginlet`, runtime auto-mount | [`../new_gen/37-pluginlet-model.md`](../new_gen/37-pluginlet-model.md), `toolbox/pluginlets/` |
 | `xi-*` web-component library, auto-webui from control descriptors, teach tools | [`../guides/plugin-ui.md`](../guides/plugin-ui.md), [`webui-and-ui-export.md`](webui-and-ui-export.md) |
-| **Health contract** (`xi.health/1`: `get_health` + `health_changed`, mirrored to the FE) | [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md), [`../internals/fe-be.md`](../internals/fe-be.md) |
+| **Health contract** (`xi.health/1`: `get_health` + `health_changed`, mirrored to the FE; P2a instance state rows + `xi.health@1` plugin self-report) | [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md), [`../internals/fe-be.md`](../internals/fe-be.md) |
 | FE/BE supervisor + crash history; PLC line-safe as a comms plugin's sidecar | [`../internals/fe-be.md`](../internals/fe-be.md), [`../internals/comms-sidecar.md`](../internals/comms-sidecar.md) |
 | WS API — **48** commands (incl. `get_instance_def`, `cmd:run` frame/meta injection, `commit_group`) | [`../reference/ws-protocol.md`](../reference/ws-protocol.md), generated table in [`../../backend/src/MAP.md`](../../backend/src/MAP.md) |
 | Per-run result (`xi::result` + `run_result` event) | [`run-result.md`](run-result.md), [`../guides/write-a-script.md`](../guides/write-a-script.md) |
@@ -125,12 +125,12 @@ test surface: [`../testing.md`](../testing.md).
 The gap list from the 2026-12-14 platform-roles review (13-vendor survey,
 one production-line analysis, three independent reviews). Roles and
 principles: [`../architecture-roles.md`](../architecture-roles.md). Status
-codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 2 is shipped (P0a + P0b); item 4 is shipped except pack refs (P1; §4.2c is P3). Items 1–5 have one combined design:
+codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 1's instance state table is shipped (P2a); workflows are P2b. Item 2 is shipped (P0a + P0b); item 4 is shipped except pack refs (P1; §4.2c is P3). Items 1–5 have one combined design:
 [`production-ready-core.md`](./production-ready-core.md).
 
 | # | Item | Layer | Status | CT decision / note |
 |---|---|---|---|---|
-| 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), **workflows**, result tags (per-workflow seq, `prov`), shared instances | core, contract | D | Workflow = named script function with declared typed I/O (`XI_WORKFLOW`; none = `main`). Triggered by subscribing to sources (zero-copy fan-out, per-workflow lane) or called (`call`/`call_async`, per-call cancel). Core owns workflow state, seq, health propagation (runtime use-trace), switch scope; no aggregation, no pairing. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
+| 1 | State model: instance state table (`xi.health@1` self-report + core fill-in), **workflows**, result tags (per-workflow seq, `prov`), shared instances | core, contract | D | P2a shipped: instance state rows, `xi.health@1`, core fill-ins, opt-in `fault_streak`, `instance_state` journal kind ([`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md#instance-state-rows-p2a)); workflows/`used_by` = P2b. Workflow = named script function with declared typed I/O (`XI_WORKFLOW`; none = `main`). Triggered by subscribing to sources (zero-copy fan-out, per-workflow lane) or called (`call`/`call_async`, per-call cancel). Core owns workflow state, seq, health propagation (runtime use-trace), switch scope; no aggregation, no pairing. BE death = comms sidecar. Primitives only, no per-trigger guarantee. |
 | 2 | Auth + core-written audit + config history / rollback | core | T | P0a and P0b shipped. |
 | 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | P4a (machine override) shipped; actual settings (§3.2) and save bundle (P4b) open. Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
 | 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | P1 shipped: journal, segments + retention, `subscribe_events`, backpressure. Pack refs (§4.2c) and `xi.events@1` are P3. |

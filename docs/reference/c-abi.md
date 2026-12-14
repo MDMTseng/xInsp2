@@ -215,7 +215,7 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
 | Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 field remains for binary compatibility. |
-| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1; see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
+| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
 `xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
@@ -635,6 +635,63 @@ typedef xi_pack_handle (*xi_cap_handler_fn)(void* self, xi_pack_handle input);
 - Exemplar: `toolbox/imgcodec` — the first lib plugin (`"lib": true`,
   `reentrant: true`, `on_fault: refuse`), registering `xi.jpeg.encode` +
   `xi.image.decode` in its constructor and unregistering in its destructor.
+
+### 6.4 `xi.health@1` — plugin service self-report
+
+A plugin reports its own **service** state (link down, session lost, device
+gone) into the instance's row of the [`xi.health/1`](../new_gen/04-health-contract.md#instance-state-rows-p2a)
+registry. Additive host interface (no ABI bump); NULL on an older host or a host
+that did not install it (the headless runner).
+
+```c
+/* get_interface("xi.health", 1) */
+#define XI_HEALTH_OK          0
+#define XI_HEALTH_DEGRADED    1
+#define XI_HEALTH_FAULT       2
+#define XI_HEALTH_UNAVAILABLE 3
+typedef struct xi_health_v1 {
+    uint64_t (*self)(void);                           /* token for the calling instance */
+    int32_t  (*report)(uint64_t self, int32_t service,
+                       const char* reason_code, const char* detail);
+    int32_t  (*set_custom)(uint64_t self, const char* token);   /* "" clears */
+} xi_health_v1;
+```
+
+- **`self()`** reads the caller from the thread's owner context, the same
+  attribution `xi.cap.provider@1` uses, so it must be called inside a plugin
+  entry point (`create`, `set_def`, `exchange`, `process`, …); outside one it
+  returns 0. The token stays valid until the instance is destroyed, so the
+  plugin's own threads (a reconnect loop) may call `report` with it later. An
+  `on_fault=reinit` rebuild keeps the token; remove, rename, hot reload,
+  rebuild and project close destroy the instance and the token goes stale.
+- **Return codes**: `0` applied or coalesced, `-1` stale/unknown token (no
+  effect; also returned for a report made inside the factory call itself, before
+  the instance is live), `-2` bad argument (service out of range).
+- **`report`** is for service outages. A fault in one frame still travels as an
+  [`xi.fault/1`](../contracts/fault.md) pack and does not touch health. Identical
+  repeats cost a compare and emit nothing, so reporting `XI_HEALTH_OK` every
+  frame is fine. `reason_code` is a short machine token (≤ 64 bytes kept),
+  `detail` free text (≤ 512 bytes kept); both are dropped for `XI_HEALTH_OK`.
+- **Worst wins.** The host keeps the plugin's value and its own fill-in (crash,
+  quarantine, prepare/load failure, `fault_streak`) in separate slots and serves
+  the worse one (`ok < degraded < fault < unavailable`; a tie goes to the host).
+  A plugin cannot clear a host-set crash or quarantine by reporting OK; those
+  clear through the existing remedies (commit, reinit, reload).
+- **`set_custom`** sets a free sync token (`calibrating`, `homing`) the host
+  passes through without meaning.
+
+C++ helper (`xi_abi.hpp`):
+
+```cpp
+xi::HealthSelf hs_;                       // plugin member
+bool set_def(const std::string&) override { hs_.bind(host()); return true; }
+// ... later, from any thread:
+hs_.report(XI_HEALTH_UNAVAILABLE, "link_down", "camera unplugged");
+hs_.report(XI_HEALTH_OK);                 // recovered
+hs_.set_custom("homing");
+```
+
+`toolbox/health_probe` is the verification plugin the WS tests drive.
 
 ### 6.3 Optional script-DLL exports (polaris2)
 

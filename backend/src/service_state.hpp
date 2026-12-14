@@ -373,6 +373,14 @@ void status_cb(const char* text);
 // pure engine-state TU that defines it — service_health.cpp — need not pull the
 // command / guarded-call surface.
 void install_health_notifier_(const std::string& health_file);
+// P2a instance-state rows: core lifecycle fill-ins (service_health.cpp). All
+// control plane. `plugin` empty = every project instance.
+void health_instances_stopping_(const std::string& plugin = "");
+// After open / reload / rebuild / recompile: live instances (of `plugin`, or all)
+// pass starting -> ready; a row whose instance did not come back is fault/load_failed.
+void health_instances_resync_(const std::string& plugin = "");
+// Project open: rows for instances skipped at load (fault/load_failed).
+void health_open_warnings_();
 
 // ---- per-run result --------------------------------------------------------
 void result_cb(int code, const char* msg);

@@ -37,6 +37,7 @@
 #include "xi_json_escape.hpp"    // the ONE JSON string-escape primitive (std-only leaf)
 #include "xi_pack_contract.hpp"  // reserved $-keys + fault/provenance helpers (U1, doc 15)
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -922,6 +923,42 @@ private:
     mutable const xi_pack_v4*   pack4_iface_           = nullptr;   // xi.pack@4 (blob plane, spec 30)
     mutable bool                 pack5_resolved_  = false;
     mutable const xi_pack_v5*   pack5_iface_           = nullptr;   // xi.pack@5 (@4 + get_blob_handle)
+};
+
+// xi.health@1 helper (plugin service self-report). Bind it inside any plugin
+// entry point (ctor work after create, set_def, exchange, process); the token
+// then stays valid from any thread until the instance is destroyed. A host
+// without xi.health@1 leaves it unbound and every call is a no-op returning -1.
+//
+//   xi::HealthSelf hs;                       // member
+//   hs.bind(host);                           // e.g. in set_def / exchange
+//   hs.report(XI_HEALTH_DEGRADED, "link_down", "camera unplugged");  // any thread
+//   hs.report(XI_HEALTH_OK);                 // recovered (repeats are free)
+//   hs.set_custom("homing");                 // free sync token; "" clears
+class HealthSelf {
+public:
+    bool bind(const xi_host_api* host) {
+        if (!iface_ && host && host->get_interface)
+            iface_ = static_cast<const xi_health_v1*>(host->get_interface("xi.health", 1));
+        if (iface_ && iface_->self) {
+            uint64_t t = iface_->self();
+            if (t) token_.store(t, std::memory_order_release);
+        }
+        return bound();
+    }
+    bool bound() const { return iface_ && token_.load(std::memory_order_acquire) != 0; }
+    int32_t report(int32_t service, const char* reason_code = "", const char* detail = "") const {
+        if (!bound()) return -1;
+        return iface_->report(token_.load(std::memory_order_acquire), service,
+                              reason_code ? reason_code : "", detail ? detail : "");
+    }
+    int32_t set_custom(const char* token) const {
+        if (!bound()) return -1;
+        return iface_->set_custom(token_.load(std::memory_order_acquire), token ? token : "");
+    }
+private:
+    const xi_health_v1*   iface_ = nullptr;
+    std::atomic<uint64_t> token_{0};
 };
 
 
