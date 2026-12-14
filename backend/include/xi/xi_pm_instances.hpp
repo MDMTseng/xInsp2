@@ -183,6 +183,8 @@ inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof
         auto ij = std::filesystem::path(folder) / "instance.json";
         if (std::filesystem::exists(ij, ec))
             std::filesystem::rename(ij, std::filesystem::path(folder) / "instance.json.removed", ec);
+        // Nothing worth keeping (never saved): drop the empty folder.
+        if (std::filesystem::is_empty(folder, ec)) std::filesystem::remove(folder, ec);
     }
     save_project_locked();
     // V3: if that was the last project instance of an autoload lib plugin, the

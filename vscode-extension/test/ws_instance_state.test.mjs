@@ -292,10 +292,12 @@ test('concurrent self-report vs remove / unload', { timeout: 180000 }, async () 
                 assert.equal((await s.cmd('close_project')).ok, true);   // unloads the DLL
                 assert.equal((await s.cmd('open_project', { folder: projDir })).ok, true);
                 assert.ok(await s.row('rb'), 'reopened row');
-                // (remove leaves an empty instances/ra dir, which the reopen
-                // reports as a load failure — a core row, never a plugin report)
-                const ra = await s.row('ra');
-                assert.ok(!ra || ra.origin === 'core', 'no report resurrected ra');
+                // remove_instance leaves only a tombstone (or nothing) in
+                // instances/ra: the reopen must not report it as load_failed
+                // and no report may resurrect it.
+                assert.equal(await s.row('ra'), undefined, 'removed instance has no row after reopen');
+                const w = await s.cmd('open_project_warnings');
+                assert.ok(!JSON.stringify(w.data ?? '').includes('"ra"'), 'no open warning for removed ra');
                 for (const n of ['rb', 'rc'])
                     assert.equal((await s.cmd('remove_instance', { name: n })).ok, true);
             }
