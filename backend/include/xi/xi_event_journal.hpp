@@ -4,19 +4,23 @@
 // docs/roadmap/production-ready-core.md §4. One journal per backend process:
 //
 //   producer  append(kind, data): one fetch_add for `seq` (gapless per boot) plus one
-//             ring-slot write under a per-slot spin flag. Never blocks, never waits
-//             on a consumer, never notifies (consumers poll). A slot that has been
-//             overwritten before the writer persisted it becomes a `journal_gap`.
+//             ring-slot write under a per-slot try-flag. Never blocks, never spins,
+//             never waits on a consumer, never notifies (consumers poll). A slot held
+//             by a reader (only possible a full ring lap behind) drops the new event
+//             instead (append_failures). A slot overwritten, or an event dropped, before
+//             the writer persisted it becomes a `journal_gap`.
 //   writer    one background thread drains the ring into segment files under
 //             <machine-dir>/events/ (two families: `main` and `audit`), rotates by
-//             size and applies retention (§4.2a). Writes are checked; a failed write
-//             truncates the segment back to its last good length (torn-tail repair).
+//             size and age, and applies retention (§4.2a) at startup, at rotation and
+//             on a timer. Bytes count only after a successful flush; a failed
+//             write/flush truncates the segment back to its last flushed length.
 //   readers   Cursor replays disk, then the ring, then live, across boots. A torn
 //             last record (crash mid-write) is skipped on read.
 //
 // Envelope (one JSON line on disk, the `data` of a WS `journal` event):
 //   {"seq":N,"boot_id":"<hex>","ts_ms":T,"kind":"<kind>","data":{...}}
-// Segment file name: <family>-<boot_start_ms>-<boot_id>-<first_seq>.jsonl
+// Segment file name: <family>-<boot_ord>-<boot_id>-<first_seq>.jsonl, boot_ord from
+// <dir>/boot_counter (monotonic per machine dir, not the wall clock).
 //
 // Header-only, std-only (cross-platform). Not on any hot path except append().
 
@@ -99,6 +103,7 @@ struct Config {
     uint64_t    sub_max_bytes  = 64ull << 20;
     int         sub_stall_ms   = 2000;
     int         writer_interval_ms = 10;
+    int         retention_interval_ms = 60000;   // age retention timer (writer thread)
 };
 
 // Apply <machine-dir>/events.json. Missing file = defaults (true). Unknown keys are
@@ -202,15 +207,15 @@ inline std::string_view data_of(std::string_view line) {
 struct Segment {
     fs::path    path;
     Family      family = Family::Main;
-    int64_t     start_ms = 0;     // boot start (orders boots)
+    int64_t     boot_ord = 0;     // boot ordinal (orders boots; see next_boot_ordinal)
     std::string boot_id;
     uint64_t    first_seq = 0;
     uint64_t    bytes = 0;
 };
 
-inline std::string segment_name(Family f, int64_t start_ms, const std::string& boot, uint64_t first) {
+inline std::string segment_name(Family f, int64_t boot_ord, const std::string& boot, uint64_t first) {
     char buf[64];
-    std::snprintf(buf, sizeof buf, "%s-%013lld-", family_name(f), (long long)start_ms);
+    std::snprintf(buf, sizeof buf, "%s-%013lld-", family_name(f), (long long)boot_ord);
     std::string s = buf;
     s += boot;
     std::snprintf(buf, sizeof buf, "-%012llu.jsonl", (unsigned long long)first);
@@ -231,7 +236,7 @@ inline bool parse_segment_name(const fs::path& p, Segment& s) {
     else if (fam == "audit") s.family = Family::Audit;
     else return false;
     try {
-        s.start_ms = std::stoll(name.substr(d1 + 1, d2 - d1 - 1));
+        s.boot_ord = std::stoll(name.substr(d1 + 1, d2 - d1 - 1));
         s.first_seq = std::stoull(name.substr(d3 + 1));
     } catch (...) { return false; }
     s.boot_id = name.substr(d2 + 1, d3 - d2 - 1);
@@ -255,7 +260,7 @@ inline std::vector<Segment> list_segments(const fs::path& dir, std::optional<Fam
         out.push_back(std::move(s));
     }
     std::sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) {
-        if (a.start_ms != b.start_ms) return a.start_ms < b.start_ms;
+        if (a.boot_ord != b.boot_ord) return a.boot_ord < b.boot_ord;
         if (a.boot_id != b.boot_id) return a.boot_id < b.boot_id;
         if (a.first_seq != b.first_seq) return a.first_seq < b.first_seq;
         return a.family < b.family;
@@ -271,11 +276,43 @@ inline std::vector<std::string> list_boots(const fs::path& dir) {
     return out;
 }
 
-// Sequential line reader over a list of segment files. A last line without its
-// newline (torn by a crash) and any line that does not parse are skipped.
+// This boot's ordinal: one more than both the persisted counter (<dir>/boot_counter)
+// and every ordinal already on disk, persisted (tmp + rename) before use. Boot order
+// therefore never depends on the wall clock (RTC corrections, rollbacks). Segments of
+// older versions carry their boot start ms in this field; the counter continues above.
+inline int64_t next_boot_ordinal(const fs::path& dir) {
+    int64_t mx = 0;
+    {
+        std::ifstream in(dir / "boot_counter");
+        long long v = 0;
+        if (in >> v && v > 0) mx = v;
+    }
+    for (auto& s : list_segments(dir)) mx = std::max(mx, s.boot_ord);
+    const int64_t n = mx + 1;
+    const fs::path tmp = dir / "boot_counter.tmp";
+    bool ok;
+    {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o << n << '\n';
+        o.flush();
+        ok = o.good();
+    }
+    std::error_code ec;
+    if (ok) fs::rename(tmp, dir / "boot_counter", ec);
+    if (!ok || ec)
+        std::fprintf(stderr, "[xinsp2] WARNING: event journal: cannot persist boot_counter (boot order "
+                             "falls back to the segment names)\n");
+    return n;
+}
+
+// Sequential line reader over a list of segment files. A line that does not parse is
+// skipped, as is a last line without its newline in a file that is followed by
+// another (torn by a crash). At the end of the LAST file the reader stays put after the
+// last complete line: that file may still grow, and add_files() may append segments
+// created after the reader was built (rotation during replay).
 class SegmentReader {
     std::vector<fs::path> files_;
-    size_t idx_ = 0;
+    size_t idx_ = 0;   // next file to open
     std::ifstream in_;
     std::optional<Record> peek_;
     bool open_next_() {
@@ -293,32 +330,50 @@ public:
         if (peek_) return &*peek_;
         std::string line;
         for (;;) {
-            if (!in_.is_open()) return nullptr;
-            if (!std::getline(in_, line)) {
-                in_.close();
-                if (!open_next_()) return nullptr;
+            if (!in_.is_open() && !open_next_()) return nullptr;
+            const auto pos = in_.tellg();
+            if (std::getline(in_, line) && !in_.eof()) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                Record r;
+                if (parse_record(line, r)) { peek_ = std::move(r); return &*peek_; }
                 continue;
             }
-            if (in_.eof()) continue;   // no trailing newline: torn (or still being written)
-            Record r;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (parse_record(line, r)) { peek_ = std::move(r); return &*peek_; }
+            if (idx_ < files_.size()) { in_.close(); continue; }   // torn tail of a finished file
+            in_.clear();   // last file: rewind to the last complete line, retry later
+            if (pos != std::streampos(-1)) in_.seekg(pos);
+            return nullptr;
         }
     }
     void pop() { peek_.reset(); }
+    // Append files not seen yet (in the given order).
+    void add_files(const std::vector<fs::path>& more) {
+        for (auto& p : more)
+            if (std::find(files_.begin(), files_.end(), p) == files_.end()) files_.push_back(p);
+        if (!in_.is_open()) open_next_();
+    }
 };
 
 // Readers over one boot's segments of both families, merged by seq.
 class BootReader {
     SegmentReader fam_[2];
+    static void list_(const fs::path& dir, const std::string& boot, std::vector<fs::path> (&f)[2]) {
+        for (auto& s : list_segments(dir))
+            if (s.boot_id == boot) f[(int)s.family].push_back(s.path);
+    }
 public:
     BootReader() = default;
     BootReader(const fs::path& dir, const std::string& boot) {
         std::vector<fs::path> f[2];
-        for (auto& s : list_segments(dir))
-            if (s.boot_id == boot) f[(int)s.family].push_back(s.path);
+        list_(dir, boot, f);
         fam_[0] = SegmentReader(std::move(f[0]));
         fam_[1] = SegmentReader(std::move(f[1]));
+    }
+    // Pick up segments created since (the writer rotated while this reader ran).
+    void refresh(const fs::path& dir, const std::string& boot) {
+        std::vector<fs::path> f[2];
+        list_(dir, boot, f);
+        fam_[0].add_files(f[0]);
+        fam_[1].add_files(f[1]);
     }
     const Record* peek(int* which = nullptr) {
         const Record* a = fam_[0].peek();
@@ -350,6 +405,36 @@ inline std::vector<Record> tail(const fs::path& dir, Family fam, size_t n) {
     return {out.begin(), out.end()};
 }
 
+// The last valid record of one segment file, read from its tail (a 64 KiB window,
+// widened only while no complete valid line is found). False = none.
+inline bool last_record(const fs::path& p, Record& out) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const int64_t size = (int64_t)in.tellg();
+    if (size <= 0) return false;
+    for (int64_t chunk = 64 << 10;; chunk *= 4) {
+        const int64_t from = std::max<int64_t>(0, size - chunk);
+        std::string buf((size_t)(size - from), '\0');
+        in.clear();
+        in.seekg(from);
+        in.read(buf.data(), (std::streamsize)buf.size());
+        buf.resize((size_t)in.gcount());
+        size_t end = buf.rfind('\n');   // only newline-terminated lines are complete
+        while (end != std::string::npos) {
+            const size_t nl = end == 0 ? std::string::npos : buf.rfind('\n', end - 1);
+            if (nl == std::string::npos && from > 0) break;   // partial first line: widen
+            const size_t b = nl == std::string::npos ? 0 : nl + 1;
+            std::string_view line(buf.data() + b, end - b);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (parse_record(line, out)) return true;
+            if (nl == std::string::npos) break;
+            end = nl;
+        }
+        if (from == 0) return false;
+    }
+}
+
 // ---- the journal ---------------------------------------------------------------
 class Journal {
 public:
@@ -365,29 +450,31 @@ public:
         cfg_.ring_size = n;
         mask_ = n - 1;
         ring_ = std::make_unique<Slot[]>(n);
-        start_ms_ = wall_ms();
-        // Previous boot on disk -> this boot's seq 1 is the boot_boundary.
+        // Previous boot on disk -> this boot's seq 1 is the boot_boundary. Only the
+        // tail of each family's newest segment of that boot is read.
         std::string prev_boot;
         uint64_t prev_last = 0;
         if (!cfg_.dir.empty()) {
-            auto boots = list_boots(cfg_.dir);
-            boots.erase(std::remove(boots.begin(), boots.end(), cfg_.boot_id), boots.end());
-            if (!boots.empty()) {
-                prev_boot = boots.back();
-                BootReader r(cfg_.dir, prev_boot);
-                while (auto* rec = r.peek()) { prev_last = rec->seq; r.pop(); }
-            }
+            std::error_code ec;
+            fs::create_directories(cfg_.dir, ec);
+            const auto segs = list_segments(cfg_.dir);
+            for (auto& s : segs)
+                if (s.boot_id != cfg_.boot_id) prev_boot = s.boot_id;   // sorted: the last one wins
+            if (!prev_boot.empty())
+                for (int f = 0; f < 2; ++f)
+                    for (size_t i = segs.size(); i-- > 0;) {
+                        if (segs[i].boot_id != prev_boot || (int)segs[i].family != f) continue;
+                        Record r;
+                        if (last_record(segs[i].path, r)) { prev_last = std::max(prev_last, r.seq); break; }
+                    }
+            boot_ord_ = next_boot_ordinal(cfg_.dir);
         }
         auto j = Json::object();
         j.set("event", "boot_boundary");
         if (prev_boot.empty()) j.set_null("prev_boot_id"); else j.set("prev_boot_id", prev_boot);
         j.set("prev_last_seq", (int64_t)prev_last);
         append(kLifecycle, j.dump());
-        if (!cfg_.dir.empty()) {
-            std::error_code ec;
-            fs::create_directories(cfg_.dir, ec);
-            writer_ = std::thread([this] { writer_loop_(); });
-        }
+        if (!cfg_.dir.empty()) writer_ = std::thread([this] { writer_loop_(); });
     }
 
     ~Journal() { close(); }   // owners leak a wedged journal instead of destroying it (see close)
@@ -399,7 +486,7 @@ public:
         {
             std::unique_lock lk(mu_);
             if (!closing_) { closing_ = true; cv_.notify_all(); }
-            if (!writer_.joinable()) return true;
+            if (!writer_.joinable()) return writer_done_ || cfg_.dir.empty();
             if (!done_cv_.wait_for(lk, timeout, [&] { return writer_done_; })) {
                 writer_.detach();
                 std::fprintf(stderr, "[xinsp2] WARNING: event journal writer did not finish within %lld ms; "
@@ -427,21 +514,27 @@ public:
     // Next seq to be assigned (so head = next_seq() - 1).
     uint64_t next_seq() const { return next_.load(std::memory_order_acquire); }
     uint64_t persisted_seq() const { return persisted_.load(std::memory_order_acquire); }
+    // Every seq <= this has been handled by the writer: on disk (flushed) or lost.
+    uint64_t written_through() const { return written_.load(std::memory_order_acquire); }
 
     enum class Slot_ { Present, NotYet, Gone };
-    // Ring lookup of one seq.
-    // `out` receives a copy (readers only; never the producer).
+    // Ring lookup of one seq. `out` receives a copy (readers only; never the
+    // producer). Gone only when the slot really holds a newer event, or the event's
+    // producer (or a later lap's) found the slot busy and dropped it; a reserved but
+    // unpublished seq is NotYet however far the ring has moved on.
     Slot_ get(uint64_t seq, Event& out) const {
         if (seq == 0 || seq >= next_seq()) return Slot_::NotYet;
         Slot& s = ring_[seq & mask_];
-        lock_(s);
+        lock_(s);   // a reader may wait briefly on a producer's swap; never the reverse
         const uint64_t at = s.seq;
+        bool ok = true;
         if (at == seq) {
-            try { out = s.ev; } catch (...) { unlock_(s); return Slot_::Gone; }
+            try { out = s.ev; } catch (...) { ok = false; }
         }
         unlock_(s);
-        if (at == seq) return Slot_::Present;
-        return at > seq ? Slot_::Gone : (seq + cfg_.ring_size < next_seq() ? Slot_::Gone : Slot_::NotYet);
+        if (at == seq) return ok ? Slot_::Present : Slot_::Gone;
+        if (at > seq || s.lost.load(std::memory_order_acquire) >= seq) return Slot_::Gone;
+        return Slot_::NotYet;
     }
     // Oldest seq that may still be in the ring.
     uint64_t ring_low() const {
@@ -473,27 +566,43 @@ public:
     }
     void note_subscriber_drop() { subscriber_drops_.fetch_add(1, std::memory_order_relaxed); }
 
-    // Test hook: pause/resume the writer (simulates a writer that falls behind).
+    // Test hooks: pause/resume the writer (simulates a writer that falls behind);
+    // hold/release the ring slot of `seq` as a reader preempted mid-copy would;
+    // make the next flush of a family fail (simulates a full disk).
     void pause_writer(bool p) { paused_.store(p); if (!p) cv_.notify_all(); }
+    void test_hold_slot(uint64_t seq) const { lock_(ring_[seq & mask_]); }
+    void test_release_slot(uint64_t seq) const { unlock_(ring_[seq & mask_]); }
+    void test_fail_flushes(Family f, int n) { fail_flushes_[(int)f].store(n); }
 
 private:
     struct Slot {
         std::atomic_flag lock = ATOMIC_FLAG_INIT;
+        std::atomic<uint64_t> lost{0};   // a seq dropped because the slot was busy
         uint64_t seq = 0;
         Event ev;
     };
-    static void lock_(Slot& s) {
+    static void lock_(Slot& s) {   // readers only
         while (s.lock.test_and_set(std::memory_order_acquire)) std::this_thread::yield();
     }
     static void unlock_(Slot& s) { s.lock.clear(std::memory_order_release); }
 
+    // The producer never waits: if the slot is held (a reader a full ring lap behind
+    // is copying it, or a lapped producer is writing it) the event is dropped and
+    // marked `lost` in the slot; the writer then records it as a journal_gap.
     uint64_t publish_(const char* kind, Family fam, std::string&& data) noexcept {
         const uint64_t seq = next_.fetch_add(1, std::memory_order_acq_rel);
         const int64_t ts = wall_ms();
         std::string old;
         Slot& s = ring_[seq & mask_];
-        lock_(s);
-        if (s.seq < seq) {   // a lapped (slow) producer never overwrites a newer event
+        if (s.lock.test_and_set(std::memory_order_acquire)) {
+            s.lost.store(seq, std::memory_order_release);
+            append_failures_.fetch_add(1, std::memory_order_relaxed);
+            return seq;
+        }
+        // A lapped (slow) producer never overwrites a newer event, nor publishes past a
+        // newer drop (get() already reports it Gone).
+        const bool fresh = s.seq < seq && s.lost.load(std::memory_order_relaxed) < seq;
+        if (fresh) {
             s.ev.seq = seq;
             s.ev.ts_ms = ts;
             s.ev.kind = kind;
@@ -503,17 +612,30 @@ private:
             s.seq = seq;
         }
         unlock_(s);
+        if (!fresh) append_failures_.fetch_add(1, std::memory_order_relaxed);
         return seq;   // the evicted body is freed here, outside the slot flag
     }
 
     // ---- writer thread ---------------------------------------------------------
+    struct PendingDelete {
+        fs::path path;
+        uint64_t after_seq;   // its audit_truncated record (0 = main: no notice)
+        std::string notice;
+        std::chrono::steady_clock::time_point retry_at{};
+    };
+
     struct Open {
         std::ofstream out;
         fs::path path;
-        uint64_t bytes = 0;
+        uint64_t good = 0;      // file length after the last successful flush
+        uint64_t pending = 0;   // bytes written since (buffered, unconfirmed)
+        uint64_t pending_n = 0, pending_max = 0;
+        std::vector<uint64_t> announce;   // audit_truncated seqs among the pending lines
+        std::chrono::steady_clock::time_point opened;
     };
 
     void writer_loop_() {
+        auto next_retention = std::chrono::steady_clock::now();
         for (;;) {
             bool closing;
             {
@@ -524,8 +646,16 @@ private:
                 flush_req_ = false;
             }
             if (!paused_.load() || closing) {
-                if (!retention_done_) { retention_(Family::Main); retention_(Family::Audit); retention_done_ = true; }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= next_retention) {   // startup, then on a timer (age bound)
+                    next_retention = now + std::chrono::milliseconds(cfg_.retention_interval_ms);
+                    age_rotate_(now);
+                    retention_(Family::Main);
+                    retention_(Family::Audit);
+                }
                 drain_();
+                // Closing: the drain's own journal_gap (appended past its snapshot) too.
+                for (int k = 0; closing && k < 4 && read_ < next_seq(); ++k) drain_();
                 finish_pending_deletes_();
             }
             {
@@ -535,7 +665,7 @@ private:
             done_cv_.notify_all();
             if (closing) break;
         }
-        for (auto& o : open_) if (o.out.is_open()) o.out.close();
+        for (int f = 0; f < 2; ++f) close_segment_(f);
         {
             std::lock_guard lk(mu_);
             writer_done_ = true;
@@ -546,7 +676,6 @@ private:
     void drain_() {
         const uint64_t hi = next_seq();
         uint64_t gap_from = 0;
-        bool wrote[2] = {false, false};
         auto close_gap = [&](uint64_t to) {
             if (!gap_from) return;
             lost_events_.fetch_add(to - gap_from + 1, std::memory_order_relaxed);
@@ -568,16 +697,12 @@ private:
             }
             close_gap(read_ - 1);
             write_(ev);
-            wrote[(int)ev.family] = true;
-            persisted_.store(read_, std::memory_order_release);
             ++read_;
         }
         close_gap(read_ - 1);
-        for (int f = 0; f < 2; ++f)
-            if (wrote[f] && open_[f].out.is_open()) {
-                open_[f].out.flush();
-                if (!open_[f].out.good()) repair_(f);
-            }
+        commit_(0);
+        commit_(1);
+        written_.store(read_ - 1, std::memory_order_release);
     }
 
     void write_(const Event& ev) {
@@ -586,16 +711,19 @@ private:
         try { line = envelope(cfg_.boot_id, ev); line += '\n'; }
         catch (...) { write_errors_.fetch_add(1); return; }
         Open& o = open_[f];
-        if (o.out.is_open() && o.bytes > 0 && o.bytes + line.size() > cfg_.segment_bytes) {
-            o.out.close();
+        if (o.out.is_open() && o.good + o.pending > 0 && o.good + o.pending + line.size() > cfg_.segment_bytes) {
+            close_segment_(f);
             retention_pending_[f] = true;
         }
         if (!o.out.is_open()) {
-            o.path = cfg_.dir / segment_name(ev.family, start_ms_, cfg_.boot_id, ev.seq);
+            o.path = cfg_.dir / segment_name(ev.family, boot_ord_, cfg_.boot_id, ev.seq);
             o.out.open(o.path, std::ios::binary | std::ios::app);
             std::error_code ec;
-            o.bytes = (uint64_t)fs::file_size(o.path, ec);
-            if (ec) o.bytes = 0;
+            o.good = (uint64_t)fs::file_size(o.path, ec);
+            if (ec) o.good = 0;
+            o.pending = o.pending_n = o.pending_max = 0;
+            o.announce.clear();
+            o.opened = std::chrono::steady_clock::now();
             if (!o.out) {
                 if (!write_failing_) std::fprintf(stderr, "[xinsp2] WARNING: event journal: cannot open segment\n");
                 write_failing_ = true;
@@ -604,29 +732,80 @@ private:
             }
         }
         o.out.write(line.data(), (std::streamsize)line.size());
-        if (!o.out.good()) { repair_(f); write_errors_.fetch_add(1); return; }
-        o.bytes += line.size();
-        if (write_failing_) { std::fprintf(stderr, "[xinsp2] event journal writes recovered\n"); write_failing_ = false; }
+        if (!o.out.good()) { fail_(f); return; }
+        o.pending += line.size();
+        ++o.pending_n;
+        o.pending_max = ev.seq;
+        if (announce_seqs_.count(ev.seq)) o.announce.push_back(ev.seq);
         if (retention_pending_[f]) { retention_pending_[f] = false; retention_(ev.family); }
     }
 
-    // A failed write/flush: cut the segment back to its last good length so the next
-    // record never lands after a partial line; on failure start a new segment.
-    void repair_(int f) {
+    // Flush a family's buffered lines. Only a successful flush counts their bytes,
+    // advances persisted_seq and confirms audit_truncated notices.
+    bool commit_(int f) {
+        Open& o = open_[f];
+        if (!o.out.is_open() || !o.pending_n) return true;
+        o.out.flush();
+        if (fail_flushes_[f].load() > 0) {
+            fail_flushes_[f].fetch_sub(1);
+            o.out.setstate(std::ios::badbit);
+        }
+        if (!o.out.good()) { fail_(f); return false; }
+        o.good += o.pending;
+        o.pending = o.pending_n = 0;
+        for (uint64_t s : o.announce) confirmed_.insert(s);
+        o.announce.clear();
+        if (o.pending_max > persisted_.load(std::memory_order_relaxed))
+            persisted_.store(o.pending_max, std::memory_order_release);
+        if (write_failing_) { std::fprintf(stderr, "[xinsp2] event journal writes recovered\n"); write_failing_ = false; }
+        return true;
+    }
+
+    // Commit and close the open segment of a family (rotation, shutdown).
+    void close_segment_(int f) {
+        Open& o = open_[f];
+        if (!o.out.is_open()) return;
+        const bool ok = commit_(f);   // a failed commit was counted (and the file cut back)
+        if (!o.out.is_open()) return;
+        o.out.close();
+        if (ok && o.out.fail()) write_errors_.fetch_add(1);
+    }
+
+    // A failed write/flush: the buffered lines are lost; cut the segment back to its
+    // last flushed length so the next record never lands after a partial line (on
+    // failure the next write opens a fresh segment).
+    void fail_(int f) {
         Open& o = open_[f];
         if (!write_failing_)
             std::fprintf(stderr, "[xinsp2] WARNING: event journal write failed; records are being lost\n");
         write_failing_ = true;
+        write_errors_.fetch_add(1);
+        lost_events_.fetch_add(o.pending_n, std::memory_order_relaxed);
+        o.pending = o.pending_n = 0;
+        o.announce.clear();
         o.out.close();
         std::error_code ec;
-        fs::resize_file(o.path, o.bytes, ec);
-        if (!ec) o.out.open(o.path, std::ios::binary | std::ios::app);
-        // else: closed -> the next write opens a fresh segment named by its seq.
+        fs::resize_file(o.path, o.good, ec);
+        if (!ec) {
+            o.out.clear();
+            o.out.open(o.path, std::ios::binary | std::ios::app);
+        }
+    }
+
+    // A family's open segment older than its age bound is closed, so retention can age
+    // it out (a low-volume family never reaches segment_bytes).
+    void age_rotate_(std::chrono::steady_clock::time_point now) {
+        for (int f = 0; f < 2; ++f) {
+            const Retention& r = f == (int)Family::Audit ? cfg_.audit : cfg_.main;
+            if (r.max_age_days > 0 && open_[f].out.is_open() &&
+                now - open_[f].opened > std::chrono::hours(24) * r.max_age_days)
+                close_segment_(f);
+        }
     }
 
     // §4.2a: delete oldest segments of `fam` over the size or age bound; never the
     // open one. Audit deletions are announced by an audit_truncated record first and
-    // performed once that record is on disk.
+    // performed once that record is confirmed on disk (re-announced if it was lost).
     void retention_(Family fam) {
         const Retention& r = fam == Family::Audit ? cfg_.audit : cfg_.main;
         auto segs = list_segments(cfg_.dir, fam);
@@ -645,7 +824,10 @@ private:
             if (total <= r.max_bytes && !old) break;
             total -= s.bytes;
             if (fam == Family::Main) {
-                fs::remove(s.path, ec);
+                if (!fs::remove(s.path, ec) && ec && fs::exists(s.path)) {   // e.g. a reader holds it: retry
+                    pending_deletes_.push_back({s.path, 0, {}});
+                    pending_set_.insert(s.path);
+                }
                 continue;
             }
             // Audit: announce first. "before" = the first record that survives.
@@ -659,18 +841,36 @@ private:
                 .set("reason", old ? "age" : "size")
                 .set("before_seq", (int64_t)before_seq)
                 .set("before_boot_id", before_boot);
-            const uint64_t at = append_to(Family::Audit, kLifecycle, j.dump());
-            pending_deletes_.push_back({s.path, at});
+            PendingDelete d{s.path, 0, j.dump()};
+            announce_(d);
+            pending_deletes_.push_back(std::move(d));
             pending_set_.insert(s.path);
         }
     }
 
+    void announce_(PendingDelete& d) {
+        d.after_seq = append_to(Family::Audit, kLifecycle, d.notice);
+        announce_seqs_.insert(d.after_seq);
+        d.retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    }
+
     void finish_pending_deletes_() {
+        const auto now = std::chrono::steady_clock::now();
         for (auto it = pending_deletes_.begin(); it != pending_deletes_.end();) {
-            if (it->after_seq && persisted_seq() < it->after_seq) { ++it; continue; }
+            if (it->after_seq && !confirmed_.count(it->after_seq)) {
+                // Not on disk yet. Once the writer is past it, it never will be
+                // (overwritten in the ring or its write/flush failed): announce again.
+                if (read_ > it->after_seq && now >= it->retry_at) {
+                    announce_seqs_.erase(it->after_seq);
+                    announce_(*it);
+                }
+                ++it;
+                continue;
+            }
             std::error_code ec;
             fs::remove(it->path, ec);
             if (ec && fs::exists(it->path, ec)) { ++it; continue; }   // e.g. a reader holds it: retry
+            if (it->after_seq) { confirmed_.erase(it->after_seq); announce_seqs_.erase(it->after_seq); }
             pending_set_.erase(it->path);
             it = pending_deletes_.erase(it);
         }
@@ -679,11 +879,12 @@ private:
     Config cfg_;
     size_t mask_ = 0;
     std::unique_ptr<Slot[]> ring_;
-    int64_t start_ms_ = 0;
+    int64_t boot_ord_ = 0;
     std::atomic<uint64_t> next_{1};
-    std::atomic<uint64_t> persisted_{0};
+    std::atomic<uint64_t> persisted_{0}, written_{0};
     std::atomic<uint64_t> gap_events_{0}, lost_events_{0}, write_errors_{0}, append_failures_{0}, subscriber_drops_{0};
     std::atomic<bool> paused_{false};
+    std::atomic<int> fail_flushes_[2] = {0, 0};
 
     std::mutex mu_;
     std::condition_variable cv_, done_cv_;
@@ -695,11 +896,10 @@ private:
     uint64_t read_ = 1;
     Open open_[2];
     bool retention_pending_[2] = {false, false};
-    bool retention_done_ = false;
     bool write_failing_ = false;
-    struct PendingDelete { fs::path path; uint64_t after_seq; };
     std::vector<PendingDelete> pending_deletes_;
     std::set<fs::path> pending_set_;
+    std::set<uint64_t> announce_seqs_, confirmed_;
 };
 
 // ---- replay cursor -------------------------------------------------------------
@@ -736,10 +936,17 @@ public:
     bool resumed_gap() const { return resumed_gap_; }
     const std::string& boot() const { return boot_; }
     uint64_t next() const { return next_; }
+    // The last next_batch stopped on its scan budget or `stop` (call again at once).
+    bool more() const { return more_; }
 
-    // Append up to max_events envelope lines; returns how many were added.
-    size_t next_batch(std::vector<std::string>& out, size_t max_events, size_t max_bytes) {
-        size_t n = 0, bytes = 0;
+    // Append up to max_events envelope lines; returns how many were added. At most
+    // `max_scan` records are examined (filtered-out and skipped ones included) and
+    // `stop` is checked between records, so a filtered subscriber scanning a long
+    // history stays cancellable.
+    size_t next_batch(std::vector<std::string>& out, size_t max_events, size_t max_bytes,
+                      size_t max_scan = 4096, const std::atomic<bool>* stop = nullptr) {
+        size_t n = 0, bytes = 0, scanned = 0;
+        more_ = false;
         auto take = [&](const std::string& kind, std::string line) {
             if (kinds_.empty() || kinds_.count(kind)) {
                 bytes += line.size();
@@ -748,6 +955,7 @@ public:
             }
         };
         while (n < max_events && bytes < max_bytes) {
+            if (scanned++ >= max_scan || (stop && stop->load(std::memory_order_relaxed))) { more_ = true; break; }
             if (old_) {
                 const Record* r = reader_->peek();
                 if (!r) {   // end of an old boot: on to the next one, from seq 1
@@ -768,20 +976,44 @@ public:
             }
             if (reader_) {   // current boot, catching up from disk
                 const Record* r = reader_->peek();
-                while (r && r->seq < next_) { reader_->pop(); r = reader_->peek(); }
+                if (r && r->seq < next_) { reader_->pop(); continue; }
                 if (r && r->seq == next_) {
                     next_ = r->seq + 1;
+                    refreshed_ = false;
                     take(r->kind, r->line);
                     reader_->pop();
                     continue;
                 }
-                reader_.reset();
+                // Disk EOF (or a hole). Back to the ring if it still has next_.
+                const bool have = r != nullptr;
+                const uint64_t rseq = have ? r->seq : 0;
                 Event ev;
-                if (j_.get(next_, ev) == Journal::Slot_::Gone) {
-                    // Neither on disk nor in the ring (the writer's journal_gap covers it).
-                    if (r && r->seq > next_) next_ = r->seq;
-                    else next_ = std::max(next_ + 1, j_.ring_low());
+                if (j_.get(next_, ev) != Journal::Slot_::Gone) {
+                    reader_.reset();
+                    refreshed_ = false;
+                    continue;
                 }
+                // Gone from the ring. Read W only now: if the writer had not reached
+                // next_ yet, it will find it gone too (lost, journal_gap), as will every
+                // seq below ring_low it has not reached.
+                const uint64_t w = j_.written_through();
+                if (next_ > w) {
+                    const uint64_t to = std::max(next_ + 1, j_.ring_low());
+                    next_ = have ? std::min(rseq, to) : to;
+                    refreshed_ = false;
+                    continue;
+                }
+                // The writer is past next_: it is on disk or lost. Re-list segments once
+                // (rotation since this reader listed them) before deciding.
+                if (!refreshed_) {
+                    reader_->refresh(j_.config().dir, j_.boot_id());
+                    refreshed_ = true;
+                    refresh_w_ = w;
+                    continue;
+                }
+                const uint64_t to = refresh_w_ + 1;
+                next_ = have ? std::min(rseq, to) : to;
+                refreshed_ = false;
                 continue;
             }
             Event ev;
@@ -789,6 +1021,7 @@ public:
             if (st == Journal::Slot_::NotYet) break;
             if (st == Journal::Slot_::Gone) {
                 reader_ = std::make_unique<BootReader>(j_.config().dir, j_.boot_id());
+                refreshed_ = false;
                 continue;
             }
             ++next_;
@@ -804,7 +1037,8 @@ private:
     size_t bi_ = 0;
     std::string boot_;
     uint64_t next_ = 1;
-    bool old_ = false, resumed_gap_ = false;
+    bool old_ = false, resumed_gap_ = false, more_ = false, refreshed_ = false;
+    uint64_t refresh_w_ = 0;
     std::unique_ptr<BootReader> reader_;
 };
 

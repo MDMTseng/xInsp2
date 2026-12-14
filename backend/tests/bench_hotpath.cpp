@@ -46,8 +46,9 @@
 // SPAN MEASURED: t_emit (just before TriggerBus::emit, steady clock) → the moment
 //   this frame's result clears the ordered EmitTurn. That is: source-emit +
 //   bus funnel + queue wait + dispatch handoff + inspect compute + ordered-gate
-//   wait + result emit (including the P1 event-journal append of the run_result,
-//   memory-only). It EXCLUDES frame capture/allocation (the frame already
+//   wait + result emit (including the P1 event-journal append of a realistic
+//   run_result body, memory-only, with one live subscriber thread copying slots
+//   out of the ring). It EXCLUDES frame capture/allocation (the frame already
 //   exists when a real source emits it) and downstream sink/transport/delivery.
 //
 // TWO LOAD MODELS:
@@ -177,6 +178,17 @@ static Result run_scenario(const Config& cfg) {
     std::atomic<bool>    keep_going{true};
     std::atomic<uint64_t> completed{0};
 
+    // One live event subscriber (as service_events' delivery thread: poll the ring,
+    // copy each new slot out, sleep 5 ms when caught up).
+    std::thread subscriber([&] {
+        xi::journal::Cursor cur(journal, std::string(), 0, {});
+        std::vector<std::string> batch;
+        while (keep_going.load()) {
+            batch.clear();
+            if (!cur.next_batch(batch, 256, 1u << 20)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
     // Per-frame latency slots, indexed by arrival_id-1 (unique, FIFO order).
     std::vector<int64_t> lat((size_t)cfg.frames, -1);
 
@@ -224,9 +236,21 @@ static Result run_scenario(const Config& cfg) {
                 xi::EmitTurn turn(&lane.gate, eseq, &keep_going);
                 turn.wait_turn();
                 // P1 journal append (the delta the real emit_run_result adds: its body is
-                // built for the WS send either way and then MOVED into the ring, so the
-                // body build is not modelled here; an empty body is moved instead).
-                journal.append(xi::journal::kRunResult, std::string());
+                // built for the WS send either way and then MOVED into the ring). A
+                // realistic run_result-sized body is built and moved, while one live
+                // subscriber thread (below) copies slots out of the ring.
+                {
+                    std::string body;
+                    body.reserve(320);
+                    body += "{\"code\":1,\"msg\":\"\",\"run_id\":";
+                    body += std::to_string(rid);
+                    body += ",\"ms\":0,\"vars\":[{\"name\":\"verdict\",\"kind\":\"bool\",\"value\":true},"
+                            "{\"name\":\"count\",\"kind\":\"number\",\"value\":12},"
+                            "{\"name\":\"area\",\"kind\":\"number\",\"value\":1834.25},"
+                            "{\"name\":\"label\",\"kind\":\"string\",\"value\":\"part-OK-0001\"},"
+                            "{\"name\":\"frame\",\"kind\":\"image\",\"gid\":7}]}";
+                    journal.append(xi::journal::kRunResult, std::move(body));
+                }
                 // "emit the result": stamp end-to-end latency for this frame.
                 int64_t now = xi::mono_us();
                 lat[(size_t)rid - 1] = now - ev.timestamp_us;   // timestamp_us == steady t_emit
@@ -313,6 +337,7 @@ static Result run_scenario(const Config& cfg) {
     { std::lock_guard<std::mutex> lk(lane.gate.mu); }
     lane.gate.cv.notify_all();
     for (auto& t : lane.workers) t.join();
+    subscriber.join();
     bus.clear_sink();
 
     Result r;

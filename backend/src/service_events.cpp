@@ -5,6 +5,7 @@
 // then live, with a bounded backlog) and cmd:audit_tail over the audit family.
 // The journal itself is xi/xi_event_journal.hpp.
 //
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -31,39 +32,54 @@ struct Subscriber {
     std::unique_ptr<xi::journal::Cursor> cursor;
     std::mutex mu;
     std::condition_variable cv;
-    bool stop = false;
+    std::atomic<bool> stop{false};
+    bool done = false;   // under mu: the delivery thread has returned
     std::thread th;
 };
 std::mutex g_subs_mu;
 std::map<xi::ws::ConnId, std::shared_ptr<Subscriber>> g_subs;
+// Delivery threads detached after their bounded join timed out. They no longer touch
+// the WS server (they check `stop` before every use of it) but may still read the
+// journal, which is then leaked at shutdown instead of destroyed.
+std::atomic<int> g_detached{0};
 
-void stop_sub_(const std::shared_ptr<Subscriber>& s) {
+// Bounded: unsubscribe / disconnect run on the WS poll thread and shutdown must end.
+// A delivery thread stuck in a stalled read is detached after `timeout`.
+void stop_sub_(const std::shared_ptr<Subscriber>& s,
+               std::chrono::milliseconds timeout = std::chrono::milliseconds(500)) {
     {
         std::lock_guard lk(s->mu);
-        s->stop = true;
+        s->stop.store(true);
     }
     s->cv.notify_all();
-    if (s->th.joinable()) {
-        if (s->th.get_id() == std::this_thread::get_id()) s->th.detach();
-        else s->th.join();
+    if (!s->th.joinable()) return;
+    if (s->th.get_id() == std::this_thread::get_id()) { s->th.detach(); return; }
+    bool done;
+    {
+        std::unique_lock lk(s->mu);
+        done = s->cv.wait_for(lk, timeout, [&] { return s->done; });
     }
+    if (done) { s->th.join(); return; }
+    s->th.detach();
+    g_detached.fetch_add(1);
+    std::fprintf(stderr, "[xinsp2] WARNING: event subscriber conn %llu did not stop within %lld ms; detached\n",
+                 (unsigned long long)s->conn, (long long)timeout.count());
 }
 
 // Delivery thread. Never on dispatch: it only reads the ring (per-slot flag) and the
 // segment files. Backlog over the subscriber bound for longer than stall_ms ->
-// the connection is dropped (it resumes with from = last seq + 1).
-void deliver_(xi::ws::Server* srv, std::shared_ptr<Subscriber> s) {
+// the connection is dropped (it resumes with from = last seq + 1). `stop` is checked
+// between records (the cursor) and before every use of the server.
+void deliver_loop_(xi::ws::Server* srv, Subscriber* s) {
     const auto& cfg = g_journal->config();
     std::vector<std::string> batch;
+    auto stopped = [&] { return s->stop.load(); };
     auto wait = [&](int ms) {
         std::unique_lock lk(s->mu);
-        return !s->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return s->stop; });
+        return !s->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return s->stop.load(); });
     };
     for (;;) {
-        {
-            std::lock_guard lk(s->mu);
-            if (s->stop) return;
-        }
+        if (stopped()) return;
         // Bounded backlog (count + bytes) on this connection's outbound queue.
         size_t frames = 0, bytes = 0;
         if (!srv->backlog(s->conn, frames, bytes)) return;   // gone
@@ -86,7 +102,10 @@ void deliver_(xi::ws::Server* srv, std::shared_ptr<Subscriber> s) {
         }
         batch.clear();
         const size_t room = cfg.sub_max_events > frames ? cfg.sub_max_events - frames : 1;
-        if (!s->cursor->next_batch(batch, std::min<size_t>(room, 256), 1u << 20)) {
+        const size_t n = s->cursor->next_batch(batch, std::min<size_t>(room, 256), 1u << 20, 4096, &s->stop);
+        if (stopped()) return;
+        if (!n) {
+            if (s->cursor->more()) continue;   // scan budget used up on filtered records
             if (!wait(5)) return;
             continue;
         }
@@ -94,9 +113,18 @@ void deliver_(xi::ws::Server* srv, std::shared_ptr<Subscriber> s) {
             std::string msg = "{\"type\":\"event\",\"name\":\"journal\",\"data\":";
             msg += line;
             msg += '}';
-            if (!srv->send_text_to(s->conn, msg)) return;   // gone or byte-capped
+            if (stopped() || !srv->send_text_to(s->conn, msg)) return;   // gone or byte-capped
         }
     }
+}
+
+void deliver_(xi::ws::Server* srv, std::shared_ptr<Subscriber> s) {
+    deliver_loop_(srv, s.get());
+    {
+        std::lock_guard lk(s->mu);
+        s->done = true;
+    }
+    s->cv.notify_all();
 }
 } // namespace
 
@@ -125,7 +153,8 @@ void journal_close_() {
     events_unsubscribe_all_();
     if (g_journal) {
         journal_lifecycle_("shutdown");
-        if (!g_journal->close()) (void)g_journal.release();   // wedged writer still uses it: leak until exit
+        // A wedged writer or a detached delivery thread still uses it: leak until exit.
+        if (!g_journal->close() || g_detached.load()) (void)g_journal.release();
     }
 }
 
@@ -147,7 +176,16 @@ void events_unsubscribe_all_() {
         std::lock_guard lk(g_subs_mu);
         subs.swap(g_subs);
     }
-    for (auto& [c, s] : subs) stop_sub_(s);
+    // Shutdown: signal every thread first, then one shared ~2 s bound for all joins.
+    for (auto& [c, s] : subs) {
+        s->stop.store(true);
+        s->cv.notify_all();
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    for (auto& [c, s] : subs) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+        stop_sub_(s, std::max(left, std::chrono::milliseconds(1)));
+    }
 }
 
 std::string journal_stats_json_() {

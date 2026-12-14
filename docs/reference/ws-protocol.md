@@ -1155,12 +1155,17 @@ an error). The audit kinds (`control`, `config`) are only delivered to the contr
 seat (`audit: true` in the reply); an observer's subscription silently omits them,
 and an observer asking only for audit kinds is refused.
 
-Events lost before they reached disk (the writer fell a full ring behind) are
-covered by one `lifecycle` `journal_gap {from, to}` event and the `journal` block
-of `dispatch_stats`. The last ~10 ms of events can be lost if the process dies.
+Events lost before they reached disk (the writer fell a full ring behind, or the
+producer found its ring slot held by a reader a full lap behind and dropped the
+event instead of waiting: `append_failures`) are covered by one `lifecycle`
+`journal_gap {from, to}` event and the `journal` block of `dispatch_stats`. The
+last ~10 ms of events can be lost if the process dies.
 
 Backpressure: each subscriber has its own delivery thread; catch-up reads never run
-on dispatch. If the connection's outbound backlog stays above the subscriber bound
+on dispatch. A delivery batch examines at most 4096 records (filtered-out ones
+included) and checks for cancellation between records; `unsubscribe_events`,
+a disconnect or shutdown waits for the thread at most ~0.5 s (shutdown ~2 s in
+total) and then detaches it. If the connection's outbound backlog stays above the subscriber bound
 (`subscriber.max_events` / `subscriber.max_bytes` in `events.json`) for longer than
 `subscriber.stall_ms`, the backend **drops the connection** (the same path as the
 outbound byte cap). The client reconnects and resumes with `from = last seq + 1`.
@@ -1808,12 +1813,20 @@ The host event journal (`subscribe_events`) persists under `<machine-dir>/events
 as JSON-lines segment files, one envelope per line:
 
 ```
-events/main-<boot_start_ms>-<boot_id>-<first_seq>.jsonl    run_result, lifecycle (and the P2 kinds)
-events/audit-<boot_start_ms>-<boot_id>-<first_seq>.jsonl   control, config, audit_truncated
+events/main-<boot_ord>-<boot_id>-<first_seq>.jsonl    run_result, lifecycle (and the P2 kinds)
+events/audit-<boot_ord>-<boot_id>-<first_seq>.jsonl   control, config, audit_truncated
+events/boot_counter                                   last boot_ord (orders boots)
 ```
 
-A segment rotates at `segment_bytes` (default 64 MiB). Retention runs at startup
-and at each rotation and never deletes the open segment:
+`boot_ord` orders boots and does not depend on the wall clock: each start takes one
+more than both `boot_counter` and every ordinal already on disk, and persists it
+before use (segments written by older versions carry their boot start ms there; the
+counter continues above them). At startup only the tail of each family's newest
+segment of the previous boot is read (for `boot_boundary.prev_last_seq`).
+
+A segment rotates at `segment_bytes` (default 64 MiB), and also once it has been
+open longer than its family's `max_age_days`. Retention runs at startup, at each
+rotation and every 60 s on the writer thread, and never deletes the open segment:
 
 - **main**: oldest segments deleted while the family is over `main.max_bytes`
   (default 1 GiB) or older than `main.max_age_days` (default 30).
@@ -1821,10 +1834,15 @@ and at each rotation and never deletes the open segment:
   `audit.max_age_days` (default 365). Before an audit segment is deleted the
   journal writes a `lifecycle` `audit_truncated {segment, reason, before_seq,
   before_boot_id}` record into the audit family and deletes the file only once
-  that record is on disk.
+  that record's own write and flush succeeded. If the notice was lost (overwritten
+  in the ring, or its write/flush failed) it is written again (at most once a
+  second) and the file stays until one copy is on disk. A main segment that
+  cannot be deleted (a reader holds it) is retried.
 
-A torn last line (crash mid-write) is skipped on read; a failed write truncates
-the segment back to its last complete line. Long-term archival is a plugin's job
+A torn last line (crash mid-write) is skipped on read. Bytes count only after a
+successful flush: a failed write or flush counts in `write_errors`, its buffered
+lines count in `lost_events`, and the segment is truncated back to its last
+flushed length. Long-term archival is a plugin's job
 (subscribe and store); the core keeps a bounded catch-up window.
 
 Overrides go in `<machine-dir>/events.json` (all keys optional; read at startup;

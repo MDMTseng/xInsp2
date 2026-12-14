@@ -786,13 +786,29 @@ for P2. Journal-fed WS events: only `run_result` (built once, appended, then
 broadcast with its `seq`); the other existing broadcasts (`run_started`,
 `run_finished`, `health_changed`, `status`, `control_changed`, logs) are unchanged
 and not journaled. Live delivery polls the ring (≤ 5 ms latency) so the producer
-never notifies anyone. Per-frame cost: one `fetch_add` + one ring-slot write;
+never notifies anyone. Per-frame cost: one `fetch_add` + one ring-slot write
+under a try-flag (a slot held by a reader a full lap behind drops the event as a
+`journal_gap` instead of waiting: the producer never spins);
 the body built for the WS send is moved into the slot, no allocation (~30 ns per
 append in `test_event_journal`). `bench_hotpath` now includes the append; on the
 reference box its closed-loop mean moved ~+0.3 µs, but the gated p50 lost its
 bimodal 2 µs mode (now mostly 5–6 µs against limit 3) — open, see P1 report.
 Also folded in: `close_project` clears the open project's history identity, and
 `config_swap_probe` lists `get_status` in `readonly_commands`.
+Post-merge review fixes (P1 items of the P1/P2a review): replay use-after-free
+(#1); audit deletion only after its `audit_truncated` notice's own write + flush
+succeeded, re-announced if lost (#3); producer never spins on a held slot (#4);
+catch-up re-lists segments at disk EOF before jumping to the ring, gated on the
+writer's `written_through` (#5); cancellable, scan-bounded delivery batches and
+bounded join/detach on unsubscribe / disconnect / shutdown (#6); bytes counted only
+after a successful flush, flush/close errors counted and truncated (#7); the
+closing drain persists its own `journal_gap` (#15); a reserved seq is lost only
+when its slot was really overwritten or dropped (#16); age retention on a 60 s
+writer timer plus age rotation of the open segment, main deletion errors retried
+(#17); boot order from a persisted `boot_counter`, not the wall clock (#18);
+startup reads only each family's newest-segment tail (#19). `bench_hotpath` now
+appends a realistic run_result body with one live subscriber thread (gated p50
+back at 2 µs, 5/5 runs).
 Not in P1: retention of the config history store (`history/`, P0b) stays
 unbounded; observers never receive `control`/`config` events (scoping by
 principal remains open, as for #13).
@@ -813,6 +829,10 @@ seat changes audited):
 - #20 audit conflates acceptance and outcome, no `run_id`: **closed in P1** (`control` record of a launched `run` carries `run_id`; the outcome is the `run_result` journal event with the same `run_id`).
 - #21 raw args persisted without redaction: redaction later.
 - #25 dispatch integration coverage: partially done (refused run, seat changes); the rest later.
+
+**Deferred P1 review items** (post-merge review of P1/P2a):
+
+- #8 audit kinds survive seat demotion (eligibility captured at `subscribe_events`) and bypass a custom role's `audit_tail` denial: per-role subscribe scoping later, with the permission tightening (CT).
 
 ```
 P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.control@1 + xi.events@1

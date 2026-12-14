@@ -212,6 +212,156 @@ int main() {
             for (size_t i = 0; i < recs.size(); ++i) CHECK(recs[i].seq == i + 5);
         }
 
+        // ---- slot contention: the producer never waits on a reader ---------------
+        // A reader preempted mid-copy holds a slot; the producer lapping onto it drops
+        // its event (append_failures, journal_gap) instead of spinning. A second reader
+        // thread copies realistic bodies the whole time.
+        {
+            Config c; c.dir = root / "slot"; c.boot_id = "s1"; c.ring_size = 16;
+            Journal j(c);
+            CHECK(j.flush());
+            const std::string body = "{\"code\":1,\"msg\":\"\",\"run_id\":7,\"vars\":[" + std::string(400, ' ') + "]}";
+            std::atomic<bool> run{true};
+            std::thread reader([&] {
+                Event ev;
+                while (run.load()) for (uint64_t s = j.ring_low(); s < j.next_seq(); ++s) (void)j.get(s, ev);
+            });
+            const uint64_t held = j.next_seq() + 3;   // its slot, held across many laps
+            j.test_hold_slot(held);
+            double max_us = 0;
+            for (int i = 0; i < 20000; ++i) {
+                std::string b = body;
+                const auto t0 = std::chrono::steady_clock::now();
+                j.append(kRunResult, std::move(b));
+                max_us = std::max(max_us, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+            j.test_release_slot(held);
+            run = false;
+            reader.join();
+            std::printf("append with a held slot + active reader: max %.1f us\n", max_us);
+            CHECK(max_us < 20000);   // never waits for the holder (it never released during the loop)
+            CHECK(j.stats().append_failures >= 1000);   // every lap onto the held slot dropped
+            Event ev;
+            CHECK(j.get(held, ev) == Journal::Slot_::Gone);
+        }
+
+        // ---- shutdown with a pending gap: the final drain persists its journal_gap
+        {
+            Config c; c.dir = root / "shut"; c.boot_id = "sh1"; c.ring_size = 16;
+            {
+                Journal j(c);
+                CHECK(j.flush());
+                j.pause_writer(true);
+                for (int i = 0; i < 1000; ++i) j.append(kRunResult, "{}");
+                CHECK(j.close());
+            }
+            bool gap = false;
+            for (auto& r : all_records(c.dir, "sh1"))
+                if (data_str(r).find("\"journal_gap\"") != std::string::npos) gap = true;
+            CHECK(gap);
+        }
+
+        // ---- rotation during replay: catch-up refreshes the segment list ---------
+        {
+            Config c; c.dir = root / "rot"; c.boot_id = "rr"; c.ring_size = 16; c.segment_bytes = 4096;
+            Journal j(c);
+            const std::string pad(100, 'y');
+            auto put = [&](int n) {
+                for (int i = 0; i < n; ++i) {
+                    j.append(kRunResult, "{\"p\":\"" + pad + "\"}");
+                    if (i % 8 == 7) CHECK(j.flush());
+                }
+                CHECK(j.flush());
+                return 0;
+            };
+            if (put(100)) return 1;
+            Cursor cur(j, "rr", 1, {});
+            std::vector<Record> got;
+            std::vector<std::string> batch;
+            for (int round = 0; round < 50; ++round) {
+                batch.clear();
+                cur.next_batch(batch, 7, 1 << 20);
+                for (auto& l : batch) { Record r; if (parse_record(l, r)) got.push_back(r); }
+                if (put(9)) return 1;   // rotates segments and laps the ring meanwhile
+            }
+            for (auto& r : drain_cursor(cur)) got.push_back(r);
+            CHECK(j.stats().gap_events == 0);
+            CHECK(list_segments(c.dir, Family::Main).size() > 3);
+            CHECK(got.size() == j.next_seq() - 1);
+            for (size_t i = 0; i < got.size(); ++i) CHECK(got[i].seq == i + 1);
+        }
+
+        // ---- failed flush + audit deletion: no delete before the notice is on disk
+        {
+            const auto dir = root / "afail";
+            {
+                Config c; c.dir = dir; c.boot_id = "fa0";
+                Journal j(c);
+                for (int i = 0; i < 20; ++i) j.append(kControl, "{\"i\":" + std::to_string(i) + "}");
+                CHECK(j.flush());
+            }
+            const auto old_seg = list_segments(dir, Family::Audit).at(0).path;
+            Config c; c.dir = dir; c.boot_id = "fa1"; c.retention_interval_ms = 100;
+            Journal j(c);
+            CHECK(j.flush());
+            j.test_fail_flushes(Family::Audit, 1000000);
+            fs::last_write_time(old_seg, fs::file_time_type::clock::now() - std::chrono::hours(24 * 400));
+            for (int i = 0; i < 30; ++i) { j.append(kControl, "{}"); std::this_thread::sleep_for(std::chrono::milliseconds(50)); j.flush(); }
+            CHECK(fs::exists(old_seg));   // the notice never reached disk: nothing deleted
+            CHECK(j.stats().write_errors > 0);
+            j.test_fail_flushes(Family::Audit, 0);
+            for (int i = 0; i < 60 && fs::exists(old_seg); ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); j.flush(); }
+            CHECK(!fs::exists(old_seg));
+            bool notice = false;
+            for (auto& r : tail(dir, Family::Audit, 100000))
+                if (data_str(r).find("\"audit_truncated\"") != std::string::npos &&
+                    data_str(r).find("\"reason\":\"age\"") != std::string::npos) notice = true;
+            CHECK(notice);
+        }
+
+        // ---- boot order: a persisted counter, above legacy (wall-ms) ordinals -----
+        {
+            const auto dir = root / "ord";
+            fs::create_directories(dir);
+            { std::ofstream o(dir / "main-9999999999990-legacy-000000000001.jsonl", std::ios::binary);
+              o << "{\"seq\":1,\"boot_id\":\"legacy\",\"ts_ms\":0,\"kind\":\"lifecycle\",\"data\":{}}\n"; }
+            { Config c; c.dir = dir; c.boot_id = "o1"; Journal j(c); CHECK(j.flush()); }
+            { Config c; c.dir = dir; c.boot_id = "o2"; Journal j(c);
+              CHECK(j.flush());
+              Event first;
+              CHECK(j.get(1, first) == Journal::Slot_::Present);
+              CHECK(first.data.find("\"prev_boot_id\":\"o1\"") != std::string::npos); }
+            auto boots = list_boots(dir);
+            CHECK(boots.size() == 3 && boots[0] == "legacy" && boots[1] == "o1" && boots[2] == "o2");
+            CHECK(fs::exists(dir / "boot_counter"));
+        }
+
+        // ---- cancellation: a filtered cursor over a long history stays bounded ----
+        {
+            const auto dir = root / "scan";
+            {
+                Config c; c.dir = dir; c.boot_id = "sc0"; c.ring_size = 1 << 16;
+                Journal j(c);
+                for (int i = 0; i < 60000; ++i) j.append(kRunResult, "{}");
+                CHECK(j.flush(std::chrono::milliseconds(10000)));
+            }
+            Config c; c.dir = dir; c.boot_id = "sc1";
+            Journal j(c);
+            Cursor cur(j, "sc0", 1, {"config"});   // matches nothing in sc0
+            std::vector<std::string> batch;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(cur.next_batch(batch, 256, 1 << 20, 4096) == 0);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("filtered scan batch: %.1f ms\n", ms);
+            CHECK(cur.more());        // stopped on its scan budget, not at the end
+            CHECK(ms < 2000);
+            std::atomic<bool> stop{true};
+            CHECK(cur.next_batch(batch, 256, 1 << 20, 4096, &stop) == 0 && cur.more());
+            int calls = 0;
+            while (cur.next_batch(batch, 256, 1 << 20, 4096) == 0 && cur.more() && calls < 1000) ++calls;
+            CHECK(calls >= 10 && calls < 1000);   // made progress in bounded steps
+        }
+
         // ---- events.json overrides ---------------------------------------------
         {
             const auto f = root / "events.json";
