@@ -212,7 +212,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert first["ok"], first
         second = cmd(client, "run")
         assert not second["ok"] and "not launched" in second["error"], second
-        runs = [r for r in cmd(client, "audit_tail")["data"]["records"] if r["cmd"] == "run"]
+        runs = [r for r in cmd(client, "audit_tail")["data"]["records"] if r.get("cmd") == "run"]
         assert [r["ok"] for r in runs[-2:]] == [True, False], runs
         assert "not launched" in runs[-1]["error"]
 

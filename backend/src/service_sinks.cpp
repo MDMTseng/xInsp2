@@ -81,11 +81,18 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     // concurrent reset_reinit_fails). The winner runs the whole rebuild + accounting
     // sequence below, exactly as the single-fault case always did.
     if (!adapter->consume_reinit_pending()) return;
+    // Config choke point: a rebuild re-applies the current def (no def snapshot is
+    // taken here — that would re-enter the plugin on the worker), so the record
+    // keeps the instance's current hash. Fault path only, never per frame.
     if (adapter->reinit()) {
         adapter->reset_reinit_fails();
         xi::health().clear_instance_degraded(name);   // recovered → ok / running
-    } else if (adapter->note_reinit_fail() >= xi::kReinitEscalateAfter) {
-        quarantine_instance_(name, adapter);
+        ConfigExtra extra; extra.keep_hash = true;
+        apply_config_change_("host", name, "reinit", std::nullopt, std::nullopt, extra);
+    } else {
+        ConfigExtra extra; extra.ok = false; extra.error = "reinit failed";
+        apply_config_change_("host", name, "reinit", std::nullopt, std::nullopt, extra);
+        if (adapter->note_reinit_fail() >= xi::kReinitEscalateAfter) quarantine_instance_(name, adapter);
     }
 }
 

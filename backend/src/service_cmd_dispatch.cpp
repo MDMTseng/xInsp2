@@ -387,7 +387,12 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
         }
 }
 
-void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+// Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
+// success `data` is the reply payload, on failure `err` the error text.
+static bool prepare_one_(const std::string& name, const std::string& def_str,
+                         const std::optional<std::string>& folder, std::string& data, std::string& err) {
+        const std::string* iname = &name;
+        data = "{}";
         // Orchestrator STAGE (ABI v7, task #69): load a new config's heavy assets
         // into an instance's BACKGROUND staging slot, off the critical path — the
         // live config keeps running. Pair with commit_group to swap them in
@@ -396,15 +401,6 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // to a gated set_def (immediate swap — the tier-1 path). Script-side
         // instances keep the exchange convention.
         // args: { "name": "cam0", "def": { ... }, "folder"?: "..." }
-        auto iname = xp::get_string_field(parsed->args_json, "name");
-        if (!iname) { send_rsp_err(srv, id, "missing name"); return; }
-        std::string def_str;
-        if (!xp::detail::find_key(parsed->args_json.data(),
-                                  parsed->args_json.data() + parsed->args_json.size(),
-                                  "def", def_str)) {
-            def_str = "{}";
-        }
-        auto folder = xp::get_string_field(parsed->args_json, "folder");
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         if (inst) {
             // Wave-2 #1: this site had DRIFTED to a bare `catch (const
@@ -430,25 +426,25 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             });
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (ok) send_rsp_ok(srv, id);
-                else { set_inst_state(*iname, InstState::Faulted, "prepare returned false");
-                       send_rsp_err(srv, id, "prepare returned false"); }
-                break;
+                if (ok) return true;
+                set_inst_state(*iname, InstState::Faulted, "prepare returned false");
+                err = "prepare returned false";
+                return false;
             case PluginCallResult::Kind::Quarantined:
-                send_rsp_err(srv, id, "instance quarantined (on_fault=refuse): " + *iname);
-                break;
+                err = "instance quarantined (on_fault=refuse): " + *iname;
+                return false;
             case PluginCallResult::Kind::Crashed: {
                 char msg[256];
                 std::snprintf(msg, sizeof(msg), "prepare '%s' crashed: 0x%08X (%s)",
                              iname->c_str(), r.seh_code, r.what.c_str());
                 set_inst_state(*iname, InstState::Faulted, msg);
-                send_rsp_err(srv, id, msg);
-                break;
+                err = msg;
+                return false;
             }
             case PluginCallResult::Kind::Threw:
                 set_inst_state(*iname, InstState::Faulted, r.what);
-                send_rsp_err(srv, id, "prepare error: " + r.what);
-                break;
+                err = "prepare error: " + r.what;
+                return false;
             }
         } else {
             // Script-side: exchange convention {command:"prepare", def, folder}.
@@ -466,20 +462,199 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                         [&](char* b, int len) {
                             return g_eng.script().exchange_instance(iname->c_str(), cmd.c_str(), b, len);
                         });
-                    if (n >= 0) send_rsp_ok(srv, id, std::string(buf.data(), (size_t)n));
-                    else        send_rsp_err(srv, id, "prepare failed");
+                    if (n >= 0) { data.assign(buf.data(), (size_t)n); return true; }
+                    err = "prepare failed";
                 } catch (const seh_exception& e) {
                     char msg[256];
                     std::snprintf(msg, sizeof(msg), "script prepare '%s' crashed: 0x%08X (%s)",
                                  iname->c_str(), e.code, e.what());
-                    send_rsp_err(srv, id, msg);
+                    err = msg;
                     xi::recover_seh_stack_or_die(e.code, "cmd script prepare_instance");
                 } catch (const std::exception& e) {
-                    send_rsp_err(srv, id, std::string("script prepare error: ") + e.what());
+                    err = std::string("script prepare error: ") + e.what();
                 }
             } else {
-                send_rsp_err(srv, id, "instance not found: " + *iname);
+                err = "instance not found: " + *iname;
             }
+        }
+        return false;
+}
+
+// Stage + record: a non-staged plugin applies prepare() immediately (tier-1
+// fallback), so the live def moved and the choke point records it. A STAGED plugin
+// leaves the live def untouched; its record is written at commit.
+static bool prepare_recorded_(const std::string& principal, const std::string& name, const std::string& def_str,
+                              const std::optional<std::string>& folder, const std::string& op,
+                              std::string& data, std::string& err, uint64_t& gen) {
+    auto before = snapshot_def_(name);
+    const bool ok = prepare_one_(name, def_str, folder, data, err);
+    gen = config_gen_(name);
+    ConfigExtra extra;
+    if (!ok) {
+        extra.ok = false; extra.error = err;
+        if (before) apply_config_change_(principal, name, op, before, def_str, extra);
+        return false;
+    }
+    auto after = snapshot_def_(name);
+    if (after != before) gen = apply_config_change_(principal, name, op, before, after);
+    return true;
+}
+
+void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        // Orchestrator STAGE (ABI v7, task #69): load a new config's heavy assets
+        // into an instance's BACKGROUND staging slot, off the critical path — the
+        // live config keeps running. Pair with commit_group to swap them in
+        // frame-perfectly. args: { "name": "cam0", "def": { ... }, "folder"?: "..." }
+        auto iname = xp::get_string_field(parsed->args_json, "name");
+        if (!iname) { send_rsp_err(srv, id, "missing name"); return; }
+        std::string def_str;
+        if (!xp::detail::find_key(parsed->args_json.data(),
+                                  parsed->args_json.data() + parsed->args_json.size(),
+                                  "def", def_str)) {
+            def_str = "{}";
+        }
+        auto folder = xp::get_string_field(parsed->args_json, "folder");
+        std::string data, err;
+        uint64_t gen = 0;
+        if (!prepare_recorded_(config_principal_(srv), *iname, def_str, folder, "prepare_instance", data, err, gen))
+            return send_rsp_err(srv, id, err);
+        // Backend instances reply {} + def_gen; script instances keep their exchange reply.
+        send_rsp_ok(srv, id, data == "{}" ? with_def_gen_(data, gen) : data);
+}
+
+// Commit `targets` inside an already-held drain barrier (the body of
+// cmd:commit_group) and route each target whose live def changed through the choke
+// point. `before` holds the pre-barrier snapshots. Replies via finish_commit_.
+struct CommitOutcome { bool ok = false; std::string result; uint64_t def_gen = 0; bool recorded = false; };
+static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>& targets,
+                                                  const std::vector<std::optional<std::string>>& before,
+                                                  const std::string& principal, const std::string& op) {
+        std::vector<CommitOutcome> out(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) {
+            std::string r; bool ok = false;
+            bool backend = false;
+            auto inst = xi::InstanceRegistry::instance().find(targets[i]);
+            if (inst) {
+                backend = true;
+                // First-class commit() slot (ABI v7): swap staging → live. The
+                // result echoes the now-live def. A plugin with no double-slot
+                // gets the InstanceBase no-op (it already swapped in set_def).
+                // Wave-2 #1: this site had the same drifted bare std::exception
+                // catch as cmd_prepare_instance_ (no stack-guard recovery after
+                // an SEH fault, no crash bookkeeping) — inside the drain
+                // barrier. guarded_plugin_call restores the full ritual.
+                // NOT quarantine-gated: a successful commit runs
+                // set_inst_state(Active) below, which is the DOCUMENTED
+                // operator re-enable for an on_fault=refuse quarantine (the
+                // quarantine error message itself names commit_group) — gating
+                // it would make quarantine unrecoverable via its own remedy.
+                auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+                auto gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
+                                              "commit()", /*gate_quarantined=*/false, [&] {
+                    inst->commit(); r = inst->get_def(); ok = true;
+                });
+                if (gr.kind == PluginCallResult::Kind::Crashed) {
+                    char em[256];
+                    std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", gr.seh_code);
+                    r = em; ok = false;
+                } else if (gr.kind == PluginCallResult::Kind::Threw) {
+                    r = "{\"error\":\"" + gr.what + "\"}"; ok = false;
+                }
+            } else {
+                // Script-side instances keep the exchange convention.
+                std::lock_guard<std::mutex> lk(g_eng.script_mu);
+                if (g_eng.script().ok() && g_eng.script().exchange_instance) {
+                    // Script-side commit enters plugin code — guard like the backend
+                    // inst->commit() path above so a throw/fault isn't fatal (record
+                    // it as a per-target failure and keep committing the rest).
+                    try {
+                        const char* commit_cmd = R"({"command":"commit"})";
+                        std::vector<char> buf(64 * 1024);
+                        // -1 = instance not found (terminal); other negatives = grow+retry.
+                        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
+                            [&](char* b, int len) {
+                                return g_eng.script().exchange_instance(targets[i].c_str(), commit_cmd, b, len);
+                            });
+                        if (n >= 0) { r.assign(buf.data(), (size_t)n); ok = true; }
+                    } catch (const seh_exception& e) {
+                        char em[256];
+                        std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", e.code);
+                        r = em;
+                        xi::recover_seh_stack_or_die(e.code, "cmd script commit");
+                    } catch (const std::exception& e) {
+                        r = std::string("{\"error\":\"") + e.what() + "\"}";
+                    }
+                }
+                if (!ok) r = "{\"error\":\"instance not found\"}";
+            }
+            set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
+                           ok ? "" : "commit failed");
+            out[i].ok = ok;
+            out[i].result = r;
+            // Backend commit() echoes the now-live def; a script commit returns its
+            // exchange reply, so re-read the def for the record.
+            std::optional<std::string> after;
+            if (ok) after = backend ? std::optional<std::string>(r.empty() ? "{}" : r) : snapshot_def_(targets[i]);
+            out[i].def_gen = config_gen_(targets[i]);
+            if (!ok) {
+                ConfigExtra extra; extra.ok = false; extra.error = "commit failed";
+                apply_config_change_(principal, targets[i], op, before[i], std::nullopt, extra);
+                out[i].recorded = true;
+            } else if (after && after != before[i]) {
+                out[i].def_gen = apply_config_change_(principal, targets[i], op, before[i], after);
+                out[i].recorded = true;
+            }
+        }
+        return out;
+}
+
+// Build the commit_group-shaped reply; on any failure leave dispatch stopped.
+static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& guard,
+                           const std::vector<std::string>& targets, const std::vector<CommitOutcome>& outs,
+                           std::string extra_fields = {}) {
+        std::string results = "[";
+        bool any_fail = false;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (i) results += ",";
+            results += "{\"name\":"; xp::json_escape_into(results, targets[i]);
+            results += ",\"ok\":"; results += outs[i].ok ? "true" : "false";
+            results += ",\"def_gen\":" + std::to_string(outs[i].def_gen);
+            results += ",\"result\":"; results += outs[i].result.empty() ? "null" : outs[i].result;
+            results += "}";
+            if (!outs[i].ok) any_fail = true;
+        }
+        results += "]";
+        std::string status = any_fail ? "partial" : "committed";
+        std::string data = "{\"status\":\"" + status + "\"" + extra_fields + ",\"results\":" + results + "}";
+        if (any_fail) {
+            // PARTIAL COMMIT (review 04 #5, P0). The group did NOT commit as a unit —
+            // some targets took the new def, at least one faulted (already latched to
+            // InstState::Faulted per-target above). The old behaviour let `guard`
+            // resume dispatch at end-of-scope, so production RESUMED on a half-applied
+            // group and the line silently ran a mix of new+old config. That is the
+            // dishonest auto-resume: on a partial commit we must NOT resume.
+            //
+            // skip_resume() makes the guard leave dispatch STOPPED at scope end (it does
+            // not re-install the trigger sink or respawn continuous mode; one-shot
+            // launches are re-enabled when the guard's destructor releases the launch
+            // pause) — so continuous production stays halted and an operator must
+            // intervene. We also latch a sticky config-fault status under "@commit" so a
+            // status poll / the FE sees the degraded state after this rsp returns.
+            // NOTE: this fixes the dishonest resume + result status only; the all-or-none
+            // commit SEMANTICS (targets still commit sequentially, no rollback of the
+            // ones that took) are the deferred atomic-recipe rework and are unchanged.
+            guard.skip_resume();
+            set_status_internal("@commit",
+                "config fault: partial commit — dispatch stopped, operator intervention required");
+            send_rsp_err(srv, id,
+                "one or more commits failed — partial commit, dispatch stopped (config fault latched)",
+                data);
+        } else {
+            // All committed — clear any prior latched commit fault and let `guard`
+            // resume dispatch at the prior fps at end-of-scope (config switch must not
+            // halt streaming).
+            set_status_internal("@commit", "ok");
+            send_rsp_ok(srv, id, data);
         }
 }
 
@@ -534,107 +709,47 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             send_rsp_err(srv, id, "no targets — pass instances[], group, or plugin");
             return;
         }
+        // Pre-barrier snapshots for the choke-point records (no extra barrier time).
+        const std::string principal = config_principal_(srv);
+        std::vector<std::optional<std::string>> before;
+        for (auto& t : targets) before.push_back(snapshot_def_(t));
         // DRAIN-BARRIER: after this returns there is provably no process() running
         // (pool stopped + workers joined + in-flight cmd:run drained via g_eng.run_mu).
         auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
-        std::string results = "[";
-        bool any_fail = false;
-        for (size_t i = 0; i < targets.size(); ++i) {
-            if (i) results += ",";
-            results += "{\"name\":"; xp::json_escape_into(results, targets[i]);
-            std::string r; bool ok = false;
-            auto inst = xi::InstanceRegistry::instance().find(targets[i]);
-            if (inst) {
-                // First-class commit() slot (ABI v7): swap staging → live. The
-                // result echoes the now-live def. A plugin with no double-slot
-                // gets the InstanceBase no-op (it already swapped in set_def).
-                // Wave-2 #1: this site had the same drifted bare std::exception
-                // catch as cmd_prepare_instance_ (no stack-guard recovery after
-                // an SEH fault, no crash bookkeeping) — inside the drain
-                // barrier. guarded_plugin_call restores the full ritual.
-                // NOT quarantine-gated: a successful commit runs
-                // set_inst_state(Active) below, which is the DOCUMENTED
-                // operator re-enable for an on_fault=refuse quarantine (the
-                // quarantine error message itself names commit_group) — gating
-                // it would make quarantine unrecoverable via its own remedy.
-                auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-                auto gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
-                                              "commit()", /*gate_quarantined=*/false, [&] {
-                    inst->commit(); r = inst->get_def(); ok = true;
-                });
-                if (gr.kind == PluginCallResult::Kind::Crashed) {
-                    char em[256];
-                    std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", gr.seh_code);
-                    r = em; ok = false;
-                } else if (gr.kind == PluginCallResult::Kind::Threw) {
-                    r = "{\"error\":\"" + gr.what + "\"}"; ok = false;
-                }
-            } else {
-                // Script-side instances keep the exchange convention.
-                std::lock_guard<std::mutex> lk(g_eng.script_mu);
-                if (g_eng.script().ok() && g_eng.script().exchange_instance) {
-                    // Script-side commit enters plugin code — guard like the backend
-                    // inst->commit() path above so a throw/fault isn't fatal (record
-                    // it as a per-target failure and keep committing the rest).
-                    try {
-                        const char* commit_cmd = R"({"command":"commit"})";
-                        std::vector<char> buf(64 * 1024);
-                        // -1 = instance not found (terminal); other negatives = grow+retry.
-                        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
-                            [&](char* b, int len) {
-                                return g_eng.script().exchange_instance(targets[i].c_str(), commit_cmd, b, len);
-                            });
-                        if (n >= 0) { r.assign(buf.data(), (size_t)n); ok = true; }
-                    } catch (const seh_exception& e) {
-                        char em[256];
-                        std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", e.code);
-                        r = em;
-                        xi::recover_seh_stack_or_die(e.code, "cmd script commit");
-                    } catch (const std::exception& e) {
-                        r = std::string("{\"error\":\"") + e.what() + "\"}";
-                    }
-                }
-                if (!ok) r = "{\"error\":\"instance not found\"}";
-            }
-            if (!ok) any_fail = true;
-            set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
-                           ok ? "" : "commit failed");
-            results += ",\"ok\":"; results += ok ? "true" : "false";
-            results += ",\"result\":"; results += r.empty() ? "null" : r;
-            results += "}";
+        auto outs = commit_targets_(targets, before, principal, "commit_group");
+        finish_commit_(srv, id, guard, targets, outs);
+}
+
+// rollback {instance, to_gen}: re-apply a stored def through the normal
+// prepare -> commit_group path (drain barrier included), audited as op:rollback.
+void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        auto iname = xp::get_string_field(parsed->args_json, "instance");
+        auto to = xp::get_number_field(parsed->args_json, "to_gen");
+        if (!iname || !to || !(*to >= 1)) return send_rsp_err(srv, id, "rollback: expected {instance, to_gen >= 1}");
+        if (!iname->empty() && iname->front() == '$')
+            return send_rsp_err(srv, id, "rollback: only instance defs can be rolled back");
+        std::string err;
+        auto def = config_def_at_(*iname, (uint64_t)*to, err);
+        if (!def) return send_rsp_err(srv, id, "rollback: " + err);
+        const std::string principal = config_principal_(srv);
+        const uint64_t from_gen = config_gen_(*iname);
+        std::string data;
+        uint64_t gen = 0;
+        if (!prepare_recorded_(principal, *iname, *def, std::nullopt, "rollback", data, err, gen))
+            return send_rsp_err(srv, id, "rollback: " + err);
+        const bool prepared_recorded = gen != from_gen;
+        std::vector<std::string> targets{*iname};
+        std::vector<std::optional<std::string>> before{snapshot_def_(*iname)};
+        auto guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv);
+        auto outs = commit_targets_(targets, before, principal, "rollback");
+        if (outs[0].ok && !outs[0].recorded) {
+            if (prepared_recorded) outs[0].def_gen = gen;
+            else outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], before[0]);
         }
-        results += "]";
-        std::string status = any_fail ? "partial" : "committed";
-        std::string data = "{\"status\":\"" + status + "\",\"results\":" + results + "}";
-        if (any_fail) {
-            // PARTIAL COMMIT (review 04 #5, P0). The group did NOT commit as a unit —
-            // some targets took the new def, at least one faulted (already latched to
-            // InstState::Faulted per-target above). The old behaviour let `guard`
-            // resume dispatch at end-of-scope, so production RESUMED on a half-applied
-            // group and the line silently ran a mix of new+old config. That is the
-            // dishonest auto-resume: on a partial commit we must NOT resume.
-            //
-            // skip_resume() makes the guard leave dispatch STOPPED at scope end (it does
-            // not re-install the trigger sink or respawn continuous mode; one-shot
-            // launches are re-enabled when the guard's destructor releases the launch
-            // pause) — so continuous production stays halted and an operator must
-            // intervene. We also latch a sticky config-fault status under "@commit" so a
-            // status poll / the FE sees the degraded state after this rsp returns.
-            // NOTE: this fixes the dishonest resume + result status only; the all-or-none
-            // commit SEMANTICS (targets still commit sequentially, no rollback of the
-            // ones that took) are the deferred atomic-recipe rework and are unchanged.
-            guard.skip_resume();
-            set_status_internal("@commit",
-                "config fault: partial commit — dispatch stopped, operator intervention required");
-            send_rsp_err(srv, id,
-                "one or more commits failed — partial commit, dispatch stopped (config fault latched)",
-                data);
-        } else {
-            // All committed — clear any prior latched commit fault and let `guard`
-            // resume dispatch at the prior fps at end-of-scope (config switch must not
-            // halt streaming).
-            set_status_internal("@commit", "ok");
-            send_rsp_ok(srv, id, data);
-        }
+        finish_commit_(srv, id, guard, targets, outs,
+                       ",\"instance\":" + [&] { std::string q; xp::json_escape_into(q, *iname); return q; }() +
+                       ",\"to_gen\":" + std::to_string((uint64_t)*to) +
+                       ",\"from_gen\":" + std::to_string(from_gen) +
+                       ",\"def_gen\":" + std::to_string(outs[0].def_gen));
 }
 

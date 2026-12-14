@@ -86,8 +86,8 @@ inline auto daily_file(std::filesystem::path dir) {
     };
 }
 
-// One producer (command thread) owns recent_. Only the bounded pending queue
-// crosses threads. No filesystem operation runs with the queue mutex held.
+// Multi-producer: the command thread appends control records and the config choke
+// point may append from a worker (on_fault reinit). recent_ has its own mutex. No filesystem operation runs with the queue mutex held.
 // Loss is never silent: queue overflow and sink failures bump `dropped` (reported
 // by tail()) and warn on stderr (overflow rate-limited; once per disk-error streak).
 // append() never throws. Shutdown is bounded: the destructor waits at most
@@ -106,6 +106,7 @@ class Writer {
     };
     std::shared_ptr<State> st_;
     std::deque<std::string> recent_;
+    mutable std::mutex recent_mu_;
     std::chrono::milliseconds drain_timeout_;
 
     static void run(std::shared_ptr<State> st) {
@@ -175,23 +176,29 @@ public:
     uint64_t dropped() const { return st_->dropped.load(); }
 
     void append(const Record& record) noexcept {
+        try { append_line(record.ts, record.line()); } catch (...) { drop_("out of memory"); }
+    }
+
+    // Append one already-serialized record (control or config). Empty = dropped.
+    void append_line(int64_t ts, std::string line) noexcept {
         try {
-            std::string line = record.line();
             if (line.empty()) { drop_("serialization failed"); return; }
             bool full;
             {
                 std::lock_guard lock(st_->mu);
                 full = st_->pending.size() >= capacity;
-                if (!full) st_->pending.push_back({record.ts, line});
+                if (!full) st_->pending.push_back({ts, line});
             }
             if (full) drop_("queue full");
             else st_->ready.notify_one();
+            std::lock_guard lock(recent_mu_);
             recent_.push_back(std::move(line));
             if (recent_.size() > history) recent_.pop_front();
         } catch (...) { drop_("out of memory"); }
     }
 
     std::string tail(size_t n) const {
+        std::lock_guard lock(recent_mu_);
         std::string out = "{\"records\":[";
         for (size_t i = recent_.size() - std::min(n, recent_.size()); i < recent_.size(); ++i) {
             if (out.back() != '[') out += ',';
