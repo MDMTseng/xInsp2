@@ -1,0 +1,759 @@
+# Production-ready core — state, audit, overrides, event stream, plugin control
+
+> **Status:** design only (2026-12-15). Nothing here is built. It covers items
+> 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
+> as one design, because they depend on each other: state changes travel on the
+> event stream, audit needs identity, and provenance needs the config history.
+> Roles and principles: [`../architecture-roles.md`](../architecture-roles.md).
+> CT decisions of 2026-12-14 are binding and are quoted as **CT**.
+
+## Ground rules
+
+These apply to every section below.
+
+- **General concepts only.** The core knows *instance*, *image source*,
+  *workflow* and *def*. It does not know "camera", "recipe", "PLC" or "exposure". A per-machine
+  override applies to any instance def. A service outage applies to any plugin.
+- **The script owns the verdict.** The core adds tags to results. It never
+  reduces node outcomes into a verdict. "Not found" is a valid result. A
+  [`xi.fault/1`](../contracts/fault.md) pack means "cannot compute" and is
+  information for the script, not an automatic NG.
+- **Primitives, not per-trigger guarantees.** Results carry `trigger_id` when
+  the source has one, plus sequence numbers and `boot_id`. A gateway that
+  handshakes every trigger with its host can reconcile from those. One that does
+  not can detect gaps from the sequence numbers and the event stream, and that
+  is all the platform promises. When the BE dies, the
+  [comms sidecar](../internals/comms-sidecar.md) reports it.
+- **Speed first.** Everything here is control plane. The per-frame costs that
+  remain are listed in [Hot-path budget](#hot-path-budget). Each is a relaxed
+  atomic or a branch on a cached flag.
+- **No ABI bump.** Every new plugin-facing surface is a `get_interface`
+  id@version. An older host returns NULL for it, so it can ship on v12. The new
+  ids are listed in [`abi-v13.md`](./abi-v13.md#additive-interfaces-planned-not-v13-gates)
+  so the external plugin port can adopt them in its single pass.
+- **One machine-state directory.** Overrides, auth, config history and the
+  event journal live in a *machine directory* outside the project folder:
+  `--machine-dir`, env `XINSP2_MACHINE_DIR`, default `<bin>/../machine/`. A
+  program update replaces `project/`. It never touches `machine/`. On Windows
+  this is a plain folder. Keep the path code cross-platform (no `%ProgramData%`
+  assumption without `#ifdef _WIN32` and a `TODO(linux):`).
+
+---
+
+## 1. State model: instance state table, workflows, result tags, shared instances
+
+### 1.1 Instance state table
+
+**Today**
+
+- `InstState { Created, Active, Faulted }` + `crash_count`, owned by the
+  PluginManager (`backend/include/xi/xi_project_model.hpp:28`).
+- The `xi.health/1` registry (`backend/include/xi/xi_health.hpp`,
+  `backend/src/service_health.cpp`) holds the top-level state machine, the
+  script component and a runtime-fault overlay per instance. `get_health` and
+  `health_changed` serve it. Design:
+  [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md).
+- The item-14 `on_fault` policy (`reuse` / `reinit` / `refuse`) marks instances
+  `degraded` or `quarantined` from the caught-fault branch
+  (`service_sinks.cpp`).
+- A plugin **cannot** report its own service state. A camera plugin that lost
+  its link can only set a free-text `status` string (`xi.log@1.set_status`) or
+  return fault packs.
+
+**Added.** The registry gains one row per instance, the single source of truth
+that remote clients read:
+
+| Field | Values | Writer |
+|---|---|---|
+| `lifecycle` | `starting` / `warming` / `ready` / `stopping` | core only |
+| `service` | `ok` / `degraded` / `fault` / `unavailable` | plugin self-report **or** core fill-in (worst wins) |
+| `custom` | free token declared by the plugin (`calibrating`, `homing`, …) | plugin, for sync only; the core attaches no meaning |
+| `reason_code` | short machine token (`link_down`, `session_failed`, `plugin_fault`, `load_failed`, …) | whoever set the current `service` |
+| `origin` | `plugin` / `core` | which writer holds the current `service` |
+| `since_ms` | wall ms when `service` was entered | core |
+| `used_by` | workflows whose runtime trace contains it (see §1.2); more than one = shared | core, from the trace |
+
+Lifecycle maps onto the existing state. `Created` before the first `set_def`
+becomes `starting`. An outstanding `prepare_instance` (heavy staging) is
+`warming`. `Active` is `ready`. Teardown, hot reload and reinit pass through
+`stopping`, then `starting`. `Faulted` maps to `service: fault` with
+`reason_code: prepare_failed`. The existing `health` enum stays on the wire as a
+derived field (`ok`→`ok`, `degraded`→`degraded`, `fault`/`unavailable`→`failed`),
+so `xi.health/1` changes additively. A cleanup to `xi.health/2` can drop it later.
+
+**Plugin self-report: `xi.health@1`.** A host-published interface
+(`get_interface("xi.health", 1)`):
+
+```c
+typedef struct xi_health_v1 {
+    uint64_t (*self)(void);                       /* token for the calling instance */
+    int32_t  (*report)(uint64_t self, int32_t service,
+                       const char* reason_code, const char* detail);
+    int32_t  (*set_custom)(uint64_t self, const char* token);   /* "" clears */
+} xi_health_v1;
+```
+
+- `self()` is valid only inside a plugin entry point. There the host already
+  has the caller in its owner context, the same attribution
+  `xi.cap.provider@1` uses (`xi_abi.h:700–720`). The token stays valid until
+  the instance is destroyed, so a plugin's own reconnect thread can call
+  `report` later from any thread. A stale token returns `-1` and has no effect.
+- `report` is meant for **service outages**: link down, session lost, device
+  gone. A fault in one frame ("this image is unusable") still travels as an
+  `xi.fault/1` pack and does not touch health, as today.
+- Identical repeats are coalesced, as `set_status_internal` already does
+  (`service_result.cpp:30–49`). A plugin that reports `ok` every frame costs a
+  compare and no event.
+
+**Core fill-ins.** The core writes `service` itself for the cases a plugin
+cannot report:
+
+- A caught SEH or C++ crash. This exists today as the `plugin_fault` overlay.
+- Reinit, quarantine, load failure and `prepare`/`commit` failure. These exist
+  as `degraded`, `quarantined` and `prepare_failed`.
+- Hot reload, rebuild and project open, as `lifecycle` transitions.
+- **Inferred outage (opt-in).** If the instance sets
+  `"health": {"fault_streak": N}` in `instance.json`, N consecutive
+  fault-pack replies from that instance set `degraded/fault_streak`. A
+  non-fault reply clears it. **Hot-path cost:** while the flag is on, each
+  `process()` return costs one `$fault` key probe on the reply plus a relaxed
+  counter. With the flag off (the default) it costs one branch on a cached
+  bool. Timeouts are not inferred. The watchdog stays the only time-based
+  mechanism.
+
+The worse of the plugin value and the core value wins, and `origin` records
+which one holds it. A plugin cannot clear a core-set crash or quarantine
+overlay by reporting `ok`. Those clear only through the existing remedies
+(commit, reinit, reload).
+
+**Remote reads.** `get_health` returns the extended rows. Every change is
+emitted on the event stream (§4) as `instance_state`. `health_changed` stays as
+a WS event, one projection of the same change. A client that connects late can
+take a snapshot, or catch up by `seq`.
+
+**BE death cannot be self-reported.** It shows up as a break in the stream: a
+new `boot_id` on reconnect, `fe_status: down` from the FE, and the comms
+sidecar's death telegram to the PLC. The core does not try to fill this gap.
+
+### 1.2 Workflows
+
+**CT (2026-12-14/15):** the unit of flow is a **workflow**, a named function in
+the script with declared I/O. The core manages workflows: their state,
+per-workflow sequence, health propagation and switch scope. Computation inside a
+workflow is script and plugin code. Aggregation across workflows is not a core
+concept: it is one workflow calling others. (This replaces the earlier "flow
+slot" wording.)
+
+#### Definition: a script function with declared I/O
+
+```cpp
+XI_WORKFLOW(top_insp,
+            XI_IN(image, img),            // required input
+            XI_IN(json,  cfg, "{}"),      // optional, with default
+            XI_OUT(json, report)) {
+    // body: use() plugins, decide, xi::result(...)
+}
+```
+
+- **I/O travels as pack keys.** Inputs are read from the incoming sealed pack
+  and outputs are written to a reply pack. The core knows only the generic
+  pack-plane entry types (`image`/blob, `json`, `str`, `i64`, `f64`, `bytes`,
+  `pack`). It has no domain types.
+- **Checked once, at the boundary.** A missing required input, a wrong type or
+  an unset declared output is an **explicit error**. A call returns the error.
+  A triggered run emits a `run_result` with the new system code
+  `XI_SYS_BAD_IO` (≤ −990000 band) and `reason_code` naming the key. Nothing is
+  silently truncated or defaulted.
+- **Parameters travel per call.** `cfg` and any per-request extras are inputs of
+  that call. There is no global state between calls; cross-frame state stays
+  explicit in `xi::kv`.
+- **One script DLL, several entry points.** All workflows live in the one
+  script DLL (multi-file via `#include`d headers, as today). The macro registers
+  each workflow in a table that the script DLL exports (an optional script
+  export, like `XI_INSPECT_ENTRY`). An existing `inspect.cpp` with no
+  `XI_WORKFLOW` is the single workflow `main` (backward compatible).
+
+#### Two ways in
+
+**(a) Triggered: workflows subscribe to sources.** Project config makes a
+workflow subscribe to one or more source instances, with an optional tag
+filter:
+
+```json
+"workflows": {
+  "top_insp": {
+    "subscribe": [{ "source": "cam0", "tags": ["top"], "map": { "img": "frame" } }],
+    "max_parallel": 2, "queue_depth": 8, "overflow": "drop_oldest",
+    "thread_priority": "high", "result_order": "arrival"
+  }
+}
+```
+
+- **Fan-out without copy.** One emit from `cam0` becomes one event *per
+  subscribing workflow*. Each event holds one refcount on the same sealed pack,
+  so no copy is made.
+- **Each subscriber has its own lane:** a bounded queue, an overflow policy
+  (`drop_oldest` / `drop_newest` / `block`) and `max_parallel`. This is today's
+  dispatch-group machinery (`xi_project_model.hpp:107–125`,
+  [`../internals/dispatch.md`](../internals/dispatch.md) §3), keyed by workflow
+  instead of by source group. A slow workflow drops or blocks only on its own
+  lane. Note that `block` on one subscriber back-pressures the shared source,
+  and so the other subscribers too. It stays opt-in with the same caveats as
+  today.
+- **Tag filter.** A source plugin may stamp `$tag` (a reserved pack key) on each
+  frame, for example the light channel of a two-light camera. A subscription with
+  `tags` receives only matching frames. **Hot-path cost:** one `$tag` key probe
+  per emit, only when some subscription of that source has a filter.
+- **One physical camera = one instance subscribed by many workflows.** The
+  earlier open question of one source instance per slot is resolved this way.
+- **Legacy.** A project with no `workflows` block subscribes `main` to every
+  source. `parallelism.groups` and the source `group` field keep working as
+  `main`'s lanes, so today's routing is unchanged.
+
+**(b) Called from another workflow.**
+
+```cpp
+xi::ScriptPack out = xi::workflow("top_insp").call(in);        // sync, caller's thread
+auto fut           = xi::workflow("top_insp").call_async(in);  // xi::Future
+fut.cancel();                                                  // cancels THIS call only
+```
+
+- `call` runs the callee on the caller's thread and returns its output pack, or
+  an error (bad I/O, unknown workflow).
+- `call_async` rides the existing `xi::async` pool with the `RunContext`
+  propagated, and returns a `Future`. Cancellation uses the existing per-task
+  `CancelToken`/`Future::cancel()` and affects only that call. There is no
+  cancel-all.
+- A called workflow emits **no** `run_result` of its own. Its output goes back
+  to the caller, and the caller's triggered run carries the verdict.
+- A call cycle (a workflow calling itself, directly or not) is refused at call
+  time with an explicit error.
+
+#### Discovery
+
+- In the script, `xi::workflows()` lists the workflows.
+- Externally, the WS command `list_workflows` returns, per workflow: name, I/O
+  signature, subscriptions and state.
+- Adding or removing a workflow (a script reload that changes the table) is an
+  event on the stream (§4, kind `workflow`).
+
+#### State, health propagation and switch scope
+
+**State** is `ready` / `running` / `error`, derived and never set by a command:
+
+| State | When |
+|---|---|
+| `ready` | the workflow is loaded and its lane (if triggered) is not dispatching |
+| `running` | its lane is dispatching |
+| `error` | the script failed to load it, or its last run failed with a system code (crash, bad I/O) until a clean run |
+
+Separately, each workflow has a propagated `health`: `degraded` if an instance
+it uses is not `service: ok` / `lifecycle: ready`. It also has a transient
+`switching` flag while a workflow-scoped barrier holds its lane. Workflow rows
+appear in `get_health` as `kind: "workflow"`, and their changes go on the
+event stream as `workflow_state`. The top-level `xi.health/1` state is
+`degraded` if any workflow is degraded, plus the existing derived rule.
+
+**Which instances a workflow uses is recorded at runtime, not declared.** The
+trace is the same idea as the retired pipeline-graph runtime capture.
+
+- Each instance gets a dense index at load. Each workflow keeps an atomic
+  bitset. On a `use()` resolution, the core does a relaxed load and, only when
+  the bit is new, a `fetch_or`.
+- **Hot-path cost:** in steady state that is one relaxed load and a branch per
+  `use()` call.
+- A called workflow's uses are also attributed to its callers, because their
+  runs depend on them.
+- A script reload resets the trace.
+- **Caveat:** the set is unknown until the first run, and grows as rare branches
+  execute. A workflow with an empty or incomplete trace is treated
+  conservatively: health propagation shows `unknown` for it, and a barrier that
+  touches any instance includes it.
+
+An instance used by more than one workflow is **shared**. Its health propagates
+to every workflow that has used it. A shared instance's config belongs to the
+instance, not to a workflow. If one device needs per-workflow settings, the
+plugin keys them by the caller's workflow. The script passes it, or the plugin
+reads `xi::current_workflow()`, which is taken from the event at no cost.
+
+**Switch scope.** A product changeover is just "switch everything". More often
+one workflow's instances change. `commit_group` gains a `"workflow"` selector:
+
+- The barrier closes and drains only the lanes of the workflows whose trace
+  contains a target instance. Workflows without a trace yet count as touching
+  every instance (see the caveat).
+- Detached one-shot runs (`g_eng.inflight`, `cmd:run`) are drained if they carry
+  an affected workflow. Until that is built, a workflow-scoped commit falls
+  back to today's global barrier, which is correct, only coarser.
+- The reply lists the workflows that were held.
+
+#### Not core
+
+Pairing frames and filling missing images (for example VisionMaster's 300 ms
+two-image pairing, or substituting a black frame so a report still goes out)
+belong in a helper or gathering plugin. That plugin subscribes to the sources,
+pairs, and emits one combined pack. The core does not pair.
+
+### 1.3 Result tags: per-workflow sequence and provenance
+
+**Today.** `run_result` (`xi.run-outcome/1`, `service_result.cpp:234–280`)
+carries `run_id`, `trigger_id` (when present), `boot_id`, `station_id`,
+`inspection_id`, `script_generation`, `class` and `reason_code`
+([`run-result.md`](./run-result.md) §Fields).
+
+**Added.** Each **triggered** workflow run emits its own `run_result`, so one
+frame fanned out to three workflows gives three results. The added fields are
+optional and omitted when unknown:
+
+| Field | Meaning | Per-run cost |
+|---|---|---|
+| `workflow` | the workflow that ran | already on the event |
+| `wf_seq` | per-workflow counter, gapless per boot, assigned where `run_id` is assigned. Drops get one too (they already emit `XI_SYS_DROPPED`), so a gap seen by a consumer means **lost delivery**, not a dropped frame. | one relaxed `fetch_add` on a per-lane counter |
+| `wf_gen` | the workflow's config generation at run start | one relaxed atomic load |
+
+**Provenance stays by reference.** Writing every used instance's version on
+every result would cost a string build per frame. Instead:
+
+- Every successful def change bumps that instance's `def_gen` (§2.3).
+- A workflow's `wf_gen` bumps when an instance in its trace changes `def_gen`,
+  when the trace gains an instance, or when the script generation changes.
+- The config history (§2.3) maps each `wf_gen` to the full tuple
+  `{script_generation, used: {name: def_hash}}`.
+
+On the wire this is one object, **`prov: {workflow, wf_seq, wf_gen}`**,
+expanded by `get_config_gen {workflow, gen}` or from the history files.
+**Decided:** the field is named `prov`, not `$prov`. The pack-plane `$prov` key
+(`xi_pack_contract.hpp`) already means the hop chain a pack passed through.
+
+The `wf_gen` read is taken at run start. A `commit_group` runs under a drain
+barrier, so no run spans it. A plain `set_instance_def` (CallScope-gated, no
+barrier) can land mid-run. The result then reports the generation that was
+current at run start, as `script_generation` already does (snapshotted at run
+start, `service_inspect.cpp:109`).
+
+### 1.4 Result semantics while the BE is alive
+
+- **Workflow switching:** its lane takes no new runs, and triggers queue under
+  that lane's `queue_depth`/`overflow`. An overflow emits the existing
+  `XI_SYS_DROPPED` with its `wf_seq`. Runs after the commit carry the new
+  `wf_gen`. Other workflows on the same source keep running.
+- **Source `unavailable`:** no triggers, so no results. Its subscribers show
+  `degraded` with the source's `reason_code`. The core never synthesizes
+  results for frames that did not arrive.
+- **Dependency outage during a run:** the script sees fault packs and decides.
+  The core does not turn health into NG.
+
+### 1.5 Anti-patterns this avoids
+
+- **A source bound to one flow.** Here sources and workflows are N-to-M through
+  subscriptions.
+- **Copying on fan-out.** Here each subscriber gets a refcount on the same
+  sealed pack.
+- **A global cancel-all.** Here `Future::cancel()` affects one call.
+- **Weakly typed, cast-based I/O.** Here I/O is declared, typed and checked once
+  at the boundary.
+- **Silent truncation or downgrade of I/O.** Here a missing or mistyped key is
+  an explicit error.
+
+### 1.6 Prior art
+
+Three research notes from 2026-12-15 shaped this model:
+
+- *vm-global-script.md* analyses a VisionMaster global script. It had to build
+  sub-flow calls with return values, per-call config injection (the VM's global
+  strings were small and kept stale state), camera ring buffers and two-image
+  pairing by hand.
+- *vm-sdk-api.md* surveys the VisionMaster SDK. Its procedure I/O is declared
+  but loosely typed, and its orchestration lives in a global script.
+- *flow-api-survey.md* compares Cognex VisionPro/Designer, HALCON HDevEngine,
+  MERLIC, Aurora Vision, Matrox DA, Keyence, NI VBAI, ROS 2, Node-RED,
+  GStreamer, NiFi and Temporal. It recommends five patterns: named signed
+  workflows; definition separate from call, with a per-call handle and future;
+  one registry that lists workflows; one source fanned out to subscribers that
+  each have their own bounded queue; and a lane plus a light lifecycle per
+  workflow. The anti-patterns in §1.5 come from the same survey.
+
+---
+
+## 2. Authentication, core-written audit, config history and rollback
+
+### 2.1 Identity
+
+**Today.** `--auth=SECRET` is one shared bearer token
+(`service_main.cpp:774`, `xi_ws_server.hpp:310`). Seats separate one control
+connection from observers (`backend/src/service_seat.cpp`). `claim_control
+force:true` lets any connected client take control. There is no notion of who
+is connected.
+
+**Added.**
+
+- **Principals.** `<machine-dir>/auth.json` lists
+  `{name, token_sha256, role}`. The handshake bearer is hashed with the
+  existing `sha256` (kept for WS auth) and mapped to a principal. `--auth`
+  remains a single principal named `default` with role `control`. With no auth
+  configured, every connection is the principal `anonymous`, so a local dev box
+  behaves as it does today.
+- **Roles are named command allow-lists.** The core ships `observer` (today's
+  `kObserverCmds` plus plugin `readonly_commands`) and `control` (all commands).
+  `auth.json` may define more, such as an operator who may run `commit_group`
+  on workflows but not `compile_and_load`. Taking the seat by force requires
+  `claim_control.force` in the role. **CT** (open now, tighten later): the
+  defaults leave everything open to `control`.
+- **Non-WS principals.** `host` is the headless autostart (`conn 0`). Each
+  plugin calling through `xi.control@1` (§5) is `plugin:<instance>`.
+- The seat model is unchanged. Mutating commands still need the control seat.
+  The principal and role are added on top of it.
+
+### 2.2 Audit at the single entry
+
+**CT:** the audit is written by the core at the one `set_def`/commit entry.
+It must not depend on a plugin subscribing.
+
+There are two layers, both in core:
+
+1. **Command audit at the dispatch shell.** `handle_command`
+   (`service_main.cpp:345–365`) already runs every command through
+   `seat_allows_` before its handler. The audit hook sits next to that check.
+   Every command that is not in the observer allow-list gets a `control`
+   record: principal, connection, command, arguments (size-capped), result
+   (`ok`/error text) and duration. Because it sits at the choke point, it
+   cannot be bypassed: refused commands are audited too, and §5's plugin path
+   enters the same shell.
+2. **Config record at the def choke point.** Every def mutation (`set_def`
+   via `set_instance_def`, `prepare_instance`, `commit_group`, `set_param`,
+   reinit, rollback, override edits, create/remove/rename instance,
+   `compile_and_load`) funnels through one `apply_config_change_(principal,
+   target, op, old_def, new_def)`. It writes a `config` record with
+   old → new, the new `def_gen` and the result. It is the only code that bumps
+   `def_gen`.
+
+Both records are events on the §4 stream (`kind: control` / `kind: config`)
+and share its persistence, so there is one log and not two. All of this is
+control plane, with no hot-path cost.
+
+### 2.3 Config history and rollback
+
+**Today.** The working copy (`.xinsp_work`) makes edits transactional and
+survives crashes ([`../reference/ws-protocol.md`](../reference/ws-protocol.md)
+`open_project`). `instance.json` writes are atomic. Neither keeps history.
+
+**Added.**
+
+- **Content-addressed def store:**
+  `<machine-dir>/history/defs/<sha256>.json`. Each def is the canonical JSON of
+  the *effective* def (after the §3 merge), stored once per hash. An append-only
+  index `history/index.jsonl` records
+  `{def_gen, instance, hash, layer, principal, ts, boot_id}`.
+- **Workflow generations:** `history/workflows.jsonl` records
+  `{workflow, wf_gen, script_generation, used}` as hashes. This is
+  what §1.3 provenance expands to.
+- **Script generations:** at the swap point where `script_generation` bumps
+  (`service_cmd_script.cpp:375`), the core records the script source hash and
+  DLL hash. The source tree is archived once per hash so that the run can be
+  replayed offline (§3.3).
+- **Rollback:** `rollback {instance | workflow, to_gen}` reads the snapshot and
+  applies it through the normal `prepare` → `commit_group` path. It is audited
+  as `op: rollback`. Rollback does not bypass the barrier.
+- **Persistence boundary:** history records the *live* config, whether or not
+  it has been saved. Each entry is marked `persisted: false` until a working-copy
+  commit or save writes it to the project.
+
+---
+
+## 3. Machine base override, per-frame actual settings, save bundle
+
+### 3.1 Machine base override (core merge)
+
+**CT:** the core merges a per-machine override of **any** instance def, and
+a program update does not overwrite the machine values.
+
+**Today.** `instance.json` lives in the project, and a program update replaces
+it. The only per-machine config is the lib-plugin `--lib-config`
+([`../reference/lib-plugin-config.md`](../reference/lib-plugin-config.md)) and
+`XINSP_STATION_ID`.
+
+**Added.**
+
+- `<machine-dir>/overrides/<instance>.json` holds a JSON merge patch
+  (RFC 7386) over that instance's project def.
+- **Effective def = merge(project def, machine patch).** The core computes it on
+  every load and every def change, then hands the plugin the result. The
+  plugin never sees the layers and needs no code for this.
+- **Writing.** `set_instance_def {…, layer: "machine"}` writes the patch;
+  the default is `layer: "project"`. `clear_override {instance, keys?}` removes
+  keys from it. Both go through the §2.2 config choke point, so they are
+  audited and versioned. `get_instance_def {layers: true}` returns
+  `{project, machine, effective}`.
+- **When a program update collides with an override.** The machine value wins.
+  The core stores the project-layer value it last merged against, and if the
+  new program changed a key that is also overridden, it reports this in
+  `open_project_warnings`. An override for an instance that no longer exists is
+  kept and reported as orphaned. `rename_instance` moves the override file.
+- **Hot-path cost:** none. The merge runs only on load and on `set_def`.
+
+### 3.2 Per-frame actual settings: contract only
+
+The core only sees *image sources*. A camera, `record_replay` and a file
+reader are the same thing to it. "What settings did this image actually use"
+becomes an **optional metadata entry in [`xi.frame/1`](../contracts/frame.md)**:
+`acq`, a map whose content the source defines. The source plugin fills it. A
+camera writes back the values it read from the device. Replay and file sources
+restore the saved `acq`. It rides in the frame's sealed pack.
+
+The core does not read or validate `acq`. The contract doc may list
+conventional keys, but they are a convention and not a core schema. When the
+host changes exposure, that is a `set_def` on the source instance. It goes
+through the ordinary command path and is audited (§2.2). Nothing about it is
+camera-specific.
+
+### 3.3 Save bundle and "restore the scene"
+
+**CT:** acceptance means **offline verdict reproduction**. Saved images +
+def snapshot + script version, run through batch, must give the same OK/NG.
+Re-applying camera settings on the real machine is only a helper. Lighting,
+the part and ambient light cannot be reproduced.
+
+- The saving plugin (`record_save`, or a product save plugin) stores the frame
+  pack (including `acq`), the run's `prov` (`workflow`, `wf_gen`) and
+  `script_generation`. It resolves the def snapshot from the history (§2.3)
+  with `get_config_gen`. Defs are stored once, by content hash, so a thousand
+  images under one config reference a single snapshot.
+- **Acceptance test:** a `qa/` project saves N OK/NG frames, then
+  `tools/xi_batch.py` replays them against the saved snapshot and script
+  generation and asserts identical `code` per frame.
+- **Limit:** a script that depends on cross-frame `xi::kv` state reproduces only
+  if the save plugin also saves the kv entries it reads. This is documented as
+  the script author's responsibility.
+
+---
+
+## 4. Host event stream
+
+**CT:** sequence numbers and the journal are core. Consumption (image saving,
+SPC, MES, PLC handshake) is plugins. A plugin cannot run the sequencer itself,
+because it would miss events while it was not subscribed.
+
+**Today.** WS events (`run_result`, `run_finished`, `health_changed`,
+`status`, `control_changed`) are broadcast best-effort with no sequence number
+and no persistence; only `status` has its own `seq`. Each WS connection has an
+outbound queue and its own writer thread. A wedged connection that exceeds the
+byte cap is dropped alone (`xi_ws_server.hpp:28–45`,
+[`../new_gen/23-rt8-async-writer.md`](../new_gen/23-rt8-async-writer.md)).
+
+### 4.1 The journal
+
+- **Envelope `xi.event/1`:**
+  `{seq, boot_id, ts_ms, kind, data, pack?}`. `seq` is a u64, gapless per boot.
+  `(boot_id, seq)` is the global key.
+- **Kinds:**
+
+  | Kind | Data |
+  |---|---|
+  | `run_result` | the existing run_result body, plus §1.3 tags |
+  | `instance_state` | §1.1 row changes |
+  | `workflow_state` | §1.2 workflow state changes |
+  | `workflow` | §1.2 workflow added / removed (script reload) |
+  | `control` | §2.2 command audit: who, when, which command and target, result |
+  | `config` | §2.2 def change: who, when, which instance, old → new, `def_gen`, result |
+  | `lifecycle` | project open/close, script generation swap, start/stop, `journal_gap` |
+
+- **Producer path:** one MPSC ring in memory. Producing an event is one atomic
+  `fetch_add` for `seq` plus a slot write. **Hot-path cost:** only
+  `run_result` is per frame. It already builds its JSON for the WS send today,
+  so the WS send is now fed *from* the journal and the work is not doubled.
+  The net per-frame addition is the `seq` atomic and the ring slot copy.
+- **Persistence:** a writer thread drains the ring into segment files under
+  `<machine-dir>/events/` (the RT8 async-writer pattern). If the writer falls
+  behind and the ring wraps, the producer **never blocks**. The overwritten
+  range is written as a `journal_gap {from, to}` event and counted in
+  `dispatch_stats`.
+- **Delivery:** `subscribe_events {from?: {boot_id, seq}, kinds?}` on WS
+  replays from disk, then from the ring, then goes live. In process, plugins use
+  `xi.events@1` (§5.2).
+- **Across a restart:** a new process means a new `boot_id` and `seq` restarts
+  at 1. A subscriber that asks for `{old_boot_id, seq}` is served the old
+  boot's segment from disk, up to its last flushed event, then a
+  `lifecycle: boot_boundary` record. Events lost when the BE died unflushed show
+  up as a short tail. The FE status and the sidecar's death telegram cover that
+  window.
+
+### 4.2 The three open sub-questions: proposed answers
+
+**(a) Log retention.** Segments rotate by size (default 64 MiB). Two
+retention classes:
+
+- `run_result` / `instance_state` / `workflow_state` / `workflow` / `lifecycle`: keep up to
+  **1 GiB total or 30 days, whichever comes first**. The oldest segment is
+  deleted first.
+- `control` / `config` (the audit): a separate segment family, kept **at
+  least 365 days or up to 256 MiB**. When that bound forces truncation, the
+  core writes an `audit_truncated {before_seq}` record first.
+
+Both bounds are configurable in `<machine-dir>/events.json`. Long-term
+archival, MES export and SPC history are a plugin's job: subscribe and store.
+The core keeps only a bounded catch-up window.
+
+**(b) Slow-subscriber backpressure.** The producer never waits on a
+subscriber. Each subscriber (WS connection or in-process plugin) has a bounded
+queue (count and bytes). When it overflows, the core **drops that subscriber's
+queue**. A WS client is disconnected, the existing byte-cap behaviour. An
+in-process plugin gets one `events_lost {resume_from}` notice. Either way the
+subscriber catches up by asking for `from = last seq + 1`, served from the
+journal on disk. Catch-up reads run on the subscriber's delivery thread and
+never touch dispatch. A subscriber slower than the live rate for good keeps
+cycling through catch-up. Only that subscriber sees it, through its own lag
+counter.
+
+**(c) Referenced-pack release.** A pack ref in an event is **opt-in and held
+only in memory**:
+
+- A `run_result` carries a pack ref only if the script attaches one
+  (`xi::result_attach(pack)`). No attach, no cost.
+- The ring entry holds one retain on the sealed pack. It is released when the
+  entry leaves the in-memory window, by count or by a byte budget
+  (`events.pack_ref_bytes`, default 256 MiB, pinned ImagePool bytes). Hitting
+  the budget evicts the oldest refs first. The event stays and only its ref is
+  dropped.
+- A subscriber that wants to keep the pack (an image-saving plugin) takes its
+  **own** retain while handling the event. Once it has done that, the journal's
+  release cannot free the pack under it.
+- The on-disk journal stores only the pack id and never the bytes. A catch-up
+  subscriber sees `pack: {id, expired: true}`. Keeping images beyond the
+  window means a save plugin must keep up with the live stream, by design.
+
+---
+
+## 5. `xi.control@1`: plugins as control clients
+
+**Today.** A recipe or gateway plugin that wants to switch config has to act as
+a WS client against its own process, or use the exchange convention by hand.
+The command table (`g_cmd_table`, `service_main.cpp:281`) and the seat gate
+(`seat_allows_`, `service_seat.cpp`) apply only to WS connections.
+
+### 5.1 The interface
+
+Host-published, `get_interface("xi.control", 1)`:
+
+```c
+typedef void (*xi_control_done_fn)(void* ctx, int32_t ok,
+                                   const char* rsp_json, int32_t len);
+typedef struct xi_control_v1 {
+    /* Queue a command {"name":..., "args":{...}}; done() runs on a core thread. */
+    int32_t (*submit)(const char* cmd_json, xi_control_done_fn done, void* ctx);
+    /* Blocking form. Refused (XI_CTRL_EDEADLK) on a dispatch worker thread. */
+    int32_t (*call)(const char* cmd_json, char* rsp, int32_t rsp_cap);
+} xi_control_v1;
+```
+
+- **The same table and the same gate.** A submitted command enters the dispatch
+  shell like a WS message, on the same control thread. Plugin commands and
+  client commands are therefore serialized with each other for free. A plugin
+  has a principal (`plugin:<instance>`) and a pseudo-connection id from a
+  reserved range. The WS server's reply routing sends `send_rsp_*` for that id to
+  the plugin's `done` callback. No handler changes.
+- **Deadlock rule.** `commit_group` and lifecycle commands drain dispatch. If a
+  `process()` call waited synchronously for one, it would wait for itself.
+  `call` therefore refuses dispatch threads, and plugins use `submit` from
+  `process()`.
+- **Permissions.** **CT:** open everything for now. Plugin principals default
+  to role `control`. The seat check is waived for plugin principals; the role
+  check and the audit are not. An `instance.json` `"control_role"` narrows a
+  plugin's role later, with no ABI change.
+- **Audit.** Every plugin command is audited by §2.2 with
+  `principal: plugin:<instance>`.
+- **Cost:** none on the hot path. `submit` copies one string and enqueues it.
+
+### 5.2 `xi.events@1`: the in-process subscription
+
+A plugin consumer (image saving, SPC, MES, a PLC handshake gateway) subscribes
+in process:
+
+```c
+typedef struct xi_events_v1 {
+    int32_t (*subscribe)(uint64_t from_seq, const char* kinds_csv,
+                         void (*on_event)(void* ctx, const char* evt_json,
+                                          int32_t len, xi_pack_handle pack),
+                         void* ctx, uint64_t* sub_id);
+    int32_t (*unsubscribe)(uint64_t sub_id);
+} xi_events_v1;
+```
+
+`on_event` runs on a core delivery thread and never on a dispatch worker.
+`pack` is borrowed. The subscriber retains it to keep it (§4.2c). Overflow
+handling follows §4.2b.
+
+---
+
+## Hot-path budget
+
+| Item | Per-run cost | Condition |
+|---|---|---|
+| `wf_seq` | one relaxed `fetch_add` | per triggered workflow run |
+| `wf_gen` read | one relaxed atomic load | per triggered workflow run |
+| fan-out | one retain + one enqueue per extra subscriber | per emit |
+| `$tag` filter | one key probe | per emit, only if a subscription filters |
+| use-trace | one relaxed load + branch (`fetch_or` only on first use) | per `use()` |
+| I/O check | key lookups for declared inputs/outputs | per workflow run / call |
+| journal append | one `fetch_add` + one ring slot write (replaces the direct WS send) | always |
+| `fault_streak` inference | one `$fault` key probe + counter per `process()` | only with the opt-in `health.fault_streak` |
+| pack ref in event | one retain/release | only when the script attaches |
+| health self-report, audit, history, override merge, control | 0 | control plane only |
+
+Re-measure `perf_hotpath` before and after P1 and P2. The journal append and
+the use-trace check are the always-on additions; fan-out cost scales with the
+number of subscribers, which the project chooses.
+
+## ABI and contract impact
+
+| Change | Kind | Bump? |
+|---|---|---|
+| `xi.health@1` (plugin self-report) | new host-published iface | no |
+| `xi.control@1` | new host-published iface | no |
+| `xi.events@1` | new host-published iface | no |
+| `xi.health/1` rows: `lifecycle`, `service`, `custom`, `origin`, `used_by`, `kind: workflow` | additive contract fields (legacy `health` derived) | no; `/2` later drops `health` |
+| `xi.run-outcome/1`: `workflow`, `prov {workflow, wf_seq, wf_gen}`; new system code `XI_SYS_BAD_IO` | additive | no |
+| `xi.frame/1`: optional `acq` | additive contract entry | no |
+| `xi.event/1` envelope | new contract | n/a |
+| `instance.json`: `health.fault_streak`, `control_role` | additive manifest keys | no |
+| WS: `subscribe_events`, `rollback`, `get_config_gen`, `clear_override`, `list_workflows`; args `layer`, `layers`, `workflow` | additive commands/args | no |
+| Script DLL: optional workflow-table export (`XI_WORKFLOW`) + host thunks for `call`/`call_async`/`workflows()` | additive script exports (`reference/c-abi.md` §6.3); absence = single `main` | no (plugins unaffected) |
+| Pack contract: reserved `$tag` key | additive | no |
+| `project.json`: `workflows` block (subscribe, tags, map, lane fields) | additive | no |
+
+All of these resolve to NULL or are ignored on an older host, so none of them
+gates [ABI v13](./abi-v13.md). They are listed there so the external plugin
+port can adopt them in the same pass.
+
+## Phased implementation order
+
+```
+P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.control@1 + xi.events@1
+                               │                     │
+                               ├─► P2 state table + workflows (needs P1 to publish)
+                               │                     │
+                               └─► P4a machine override ──► P4b save bundle + repro
+                                         (needs P0)           (needs P2 prov, P3 events)
+```
+
+| Phase | Contents | Depends on |
+|---|---|---|
+| **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `workflows.jsonl` + script archive; `rollback` | — |
+| **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
+| **P2** | instance state rows + `xi.health@1` + core fill-ins; workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
+| **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
+| **P4a** | machine override merge, `layer`/`layers`, collision warnings | P0 |
+| **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |
+
+P4a can run in parallel with P1–P3. Each phase updates its home docs in the
+same commit (`reference/ws-protocol.md`, `reference/c-abi.md`, the contract
+pages, `new_gen/04-health-contract.md`). This page graduates to `internals/`
+when P2 ships.
+
+## Open questions
+
+1. **Built-in roles beyond `observer`/`control`.** Should an `operator` preset
+   ship? CT has said "open now, tighten later", so P0 ships only the two.
+
+Resolved since the first draft: a shared camera feeding several flows is one
+source instance subscribed by many workflows (§1.2). The result provenance
+field is named `prov`, not `$prov` (§1.3).

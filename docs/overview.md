@@ -95,6 +95,9 @@ script** that orchestrates them per frame. The bets:
 6. The **HMI** renders the verdict; the **PLC** gets the verdict. Same
    run-result, multiple consumers.
 
+Who owns what (core vs FE vs sidecar vs plugins vs clients) and the design
+principles: [`architecture-roles.md`](./architecture-roles.md).
+
 How a trigger becomes a run in detail: [`internals/dispatch.md`](./internals/dispatch.md).
 How a pack crosses zero-copy: [`internals/pack-plane.md`](./internals/pack-plane.md).
 

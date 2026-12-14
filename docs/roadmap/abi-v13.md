@@ -74,6 +74,25 @@ copies them verbatim (`xi_image_pool.hpp:736–743`). Preserve UTF-8 from the
 native path through the callback. Plugins should count bytes for buffer sizing
 and decode UTF-8 before calling wide Windows APIs. Remove ANSI conversions.
 
+## Additive interfaces planned (not v13 gates)
+
+[`production-ready-core.md`](./production-ready-core.md) adds only
+`get_interface` ids and additive contract fields, so none of it needs a
+version bump or blocks v13. They are listed here because the external port is
+the natural time for plugins to adopt them:
+
+- `xi.health@1` — plugin self-report of service state (`self` / `report` /
+  `set_custom`).
+- `xi.control@1` — in-process control commands through the WS command table
+  and role gate (`submit` / `call`).
+- `xi.events@1` — in-process subscription to the host event journal.
+- Contracts: `xi.health/1` row fields, `xi.run-outcome/1` `workflow` + `prov`
+  + system code `XI_SYS_BAD_IO`, `xi.frame/1` optional `acq`, reserved pack key
+  `$tag`, new `xi.event/1`.
+- Script side (not the plugin ABI): an optional workflow-table export from
+  `XI_WORKFLOW` plus host thunks for `xi::workflow(...).call` / `call_async`.
+  Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
+
 ## Manifest warnings — pending
 
 Warn at plugin load when `plugin.json` contains `trigger_policy`, `isolation`

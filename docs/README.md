@@ -13,6 +13,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | File | Question it answers |
 |---|---|
 | [`overview.md`](./overview.md) | What is this? Mental model, architecture-in-one-picture, the core nouns. |
+| [`architecture-roles.md`](./architecture-roles.md) | Who owns what: core, FE, comms sidecar, plugins, plets, contracts, SDK, packages, clients, script — and the design principles. |
 | [`repository-map.md`](./repository-map.md) | What's in the repo? The four products, per-package ownership / version / build / test / outputs. |
 
 ## Do (`guides/`)
@@ -61,6 +62,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 |---|---|
 | [`roadmap/README.md`](./roadmap/README.md) | Shipped-status summary + the roadmap (links, doesn't restate). |
 | [`roadmap/abi-v13.md`](./roadmap/abi-v13.md) | ABI v13 scope, release prerequisites and plugin migration checklist. |
+| [`roadmap/production-ready-core.md`](./roadmap/production-ready-core.md) | Production-ready core design: state table + workflows, auth/audit/history, machine override, event stream, `xi.control@1`. |
 | `roadmap/run-result.md` · `interactive-tool-registry.md` · `production-hmi.md` · `config-bundles-and-orchestration.md` · `linux-port.md` | Forward-looking sketches; graduate to `internals/` on ship. |
 | [`roadmap/known-issues.md`](./roadmap/known-issues.md) | The open bug list (latent correctness, design DO-LATERs, won't-fix rationale). |
 
