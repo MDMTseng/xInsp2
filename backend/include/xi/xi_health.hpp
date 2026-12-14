@@ -29,12 +29,17 @@
 #ifndef XI_HEALTH_HPP
 #define XI_HEALTH_HPP
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xi_clock.hpp"        // xi::wall_ms
@@ -436,11 +441,11 @@ public:
             t = (t->second == name) ? tokens_.erase(t) : std::next(t);
         Row gone = it->second;
         rows_.erase(it);
+        pending_.erase(name);
         if (gone.present && row_notifier_) row_notifier_(row_json_(name, gone, true));
-        const bool legacy_bad = gone.eff != Service::Ok;
-        const SysState before = state_;
+        const bool legacy_bad = gone.pub_h != CompHealth::Ok || !gone.pub_reason.empty();
         recompute_locked_();
-        if (legacy_bad || before != state_) emit_(lk, nullptr);
+        if (legacy_bad || pub_state_ != state_) emit_(lk, nullptr);
     }
 
     void remove_all_rows() {
@@ -607,7 +612,27 @@ public:
         script_name_.clear();
         rows_.clear();
         tokens_.clear();
+        pending_.clear();
         last_reason_.clear();
+        pub_state_ = SysState::Boot;
+    }
+
+    // --- publication coalescing ------------------------------------------------
+    // A plugin-originated row change (xi.health@1 report / set_custom) is
+    // published — one `instance_state` journal record + health_changed if the
+    // legacy view moved — at most once per row per `window` ms. The row itself
+    // (what get_health reads) always holds the latest state at once; changes
+    // inside the window only mark the row pending and count `coalesced`; a
+    // flusher thread publishes the row's FINAL state when the window ends.
+    // Core changes (lifecycle, faults, quarantine) publish immediately and carry
+    // any pending plugin change with them. 0 = publish every change (tests).
+    void set_publish_window_ms(int ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        window_ms_ = ms < 0 ? 0 : ms;
+    }
+    int publish_window_ms() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return window_ms_;
     }
 
 private:
@@ -627,6 +652,11 @@ private:
         bool        eff_core = true;
         std::string eff_reason;
         int64_t     eff_since = 0;
+        // publication state (coalescing)
+        int64_t     pub_ms = 0;               // mono ms of the last published record (0 = never)
+        uint32_t    coalesced = 0;            // changes folded since the last record
+        CompHealth  pub_h = CompHealth::Ok;   // legacy view last projected onto health_changed
+        std::string pub_reason;
     };
 
 public:
@@ -653,7 +683,7 @@ private:
             prune_if_default_(name); return false;
         }
         r.p_svc = s; r.p_reason = rs; r.p_detail = ds; r.p_token = token;
-        changed_(lk, name);
+        changed_(lk, name, /*plugin=*/true);
         return true;
     }
     bool plugin_set_custom_locked_(std::unique_lock<std::mutex>& lk, const std::string& name,
@@ -665,7 +695,7 @@ private:
             prune_if_default_(name); return false;
         }
         r.custom = t; r.p_token = token;
-        changed_(lk, name);
+        changed_(lk, name, /*plugin=*/true);
         return true;
     }
 
@@ -694,15 +724,18 @@ private:
         o += ",\"custom\":";    health_json_str(o, r.custom);
         o += ",\"since_ms\":" + std::to_string(r.eff_since);
         o += ",\"health\":";    health_json_str(o, comp_health_name(legacy_health(r.eff)));
+        o += ",\"coalesced\":" + std::to_string(r.coalesced);
         if (removed) o += ",\"removed\":true";
         o += "}";
         return o;
     }
 
     // A row field changed (caller already mutated it under mu_). Re-derive the
-    // effective service, journal the row, and project onto health_changed when
-    // the legacy view or the top state moved.
-    void changed_(std::unique_lock<std::mutex>& lk, const std::string& name) {
+    // effective service, then publish (journal the row, project onto
+    // health_changed when the legacy view or the top state moved) — or, for a
+    // plugin change inside the row's publication window, only mark it pending
+    // (a compare + store; the flusher publishes the final state).
+    void changed_(std::unique_lock<std::mutex>& lk, const std::string& name, bool plugin = false) {
         Row& r = rows_[name];
         const bool was_present = r.present;
         r.present = true;
@@ -715,26 +748,81 @@ private:
         } else {
             eff = Service::Ok; core = true;
         }
-        const CompHealth old_h = legacy_health(r.eff);
-        const std::string old_reason = r.eff_reason;
         if (!was_present || eff != r.eff || core != r.eff_core || reason != r.eff_reason)
             r.eff_since = now;
         if (r.c_svc != Service::Ok && r.c_since == 0) r.c_since = now;
         if (r.c_svc == Service::Ok) r.c_since = 0;
         r.eff = eff; r.eff_core = core; r.eff_reason = reason;
-        if (row_notifier_) row_notifier_(row_json_(name, r, false));
-        const SysState before = state_;
         recompute_locked_();
+        const int64_t mono = xi::mono_ms();
+        if (plugin && window_ms_ > 0 && r.pub_ms != 0 && mono - r.pub_ms < window_ms_) {
+            ++r.coalesced;
+            if (pending_.insert(name).second) {
+                if (!flusher_started_) {
+                    flusher_started_ = true;
+                    std::thread([this] { flush_loop_(); }).detach();   // leaked like the registry
+                }
+                flush_cv_.notify_one();
+            }
+            return;   // lk still held; caller releases
+        }
+        std::string ev = publish_locked_(name, r, mono);
+        if (ev.empty()) return;
+        Notifier n = notifier_;
+        lk.unlock();
+        if (n) n(ev);
+    }
+
+    // Journal the row and build the health_changed event (empty when the legacy
+    // view and the top state are unchanged since the last projection). Under mu_.
+    std::string publish_locked_(const std::string& name, Row& r, int64_t mono) {
+        pending_.erase(name);
+        if (row_notifier_) row_notifier_(row_json_(name, r, false));
+        r.pub_ms = mono ? mono : 1;
+        r.coalesced = 0;
         // Prepare/load failures stay off the push (unchanged contract: they
         // surface in get_health and in the instance_state journal record).
         auto load_time = [](const std::string& rc) {
             return rc == kReasonPrepareFailed || rc == kReasonLoadFailed;
         };
-        const bool legacy_changed = (legacy_health(eff) != old_h || reason != old_reason)
-                                    && !load_time(reason) && !load_time(old_reason);
-        if (legacy_changed || before != state_) {
-            Comp c{ kKindInstance, name, legacy_health(eff), reason, r.eff_since };
-            emit_(lk, &c);
+        const CompHealth h = legacy_health(r.eff);
+        const bool legacy_changed = (h != r.pub_h || r.eff_reason != r.pub_reason)
+                                    && !load_time(r.eff_reason) && !load_time(r.pub_reason);
+        r.pub_h = h; r.pub_reason = r.eff_reason;
+        if (!legacy_changed && pub_state_ == state_) return {};
+        Comp c{ kKindInstance, name, h, r.eff_reason, r.eff_since };
+        return event_locked_(&c);
+    }
+
+    // The flusher: publishes each pending row when its window has passed. Holds
+    // mu_ only to collect + journal; sends the events after unlocking.
+    void flush_loop_() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            flush_cv_.wait(lk, [&] { return !pending_.empty(); });
+            const int64_t mono = xi::mono_ms();
+            int64_t next = INT64_MAX;
+            std::vector<std::string> evs;
+            for (auto it = pending_.begin(); it != pending_.end();) {
+                auto rit = rows_.find(*it);
+                if (rit == rows_.end()) { it = pending_.erase(it); continue; }
+                Row& r = rit->second;
+                const int64_t due = r.pub_ms + window_ms_;
+                if (mono < due) { next = std::min(next, due); ++it; continue; }
+                const std::string name = *it;
+                ++it;   // publish_locked_ erases `name` from pending_
+                std::string ev = publish_locked_(name, r, mono);
+                if (!ev.empty()) evs.push_back(std::move(ev));
+            }
+            if (!evs.empty()) {
+                Notifier n = notifier_;
+                lk.unlock();
+                if (n) for (auto& e : evs) n(e);
+                lk.lock();
+                continue;
+            }
+            if (next != INT64_MAX)
+                flush_cv_.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(1, next - mono)));
         }
     }
     struct Comp {
@@ -760,6 +848,16 @@ private:
     // Build the health_changed event and fire the notifier OUTSIDE the lock (the
     // send must not hold mu_). Takes the held unique_lock, unlocks it, notifies.
     void emit_(std::unique_lock<std::mutex>& lk, const Comp* comp) {
+        std::string ev = event_locked_(comp);
+        Notifier n = notifier_;
+        lk.unlock();
+        if (n) n(ev);
+    }
+
+    // Render one health_changed event (under mu_) and record the projected top
+    // state.
+    std::string event_locked_(const Comp* comp) {
+        pub_state_ = state_;
         // Maintain the FE-mirror's `last_reason_` off the same events. A component
         // change with a reason (the runtime-fault / compile-fail paths) is what the
         // FE wants to see; the fatal `fault` state carries watchdog_trip even with
@@ -782,9 +880,7 @@ private:
         }
         ev += ",\"ts_ms\":" + std::to_string(xi::wall_ms());
         ev += "}}";
-        Notifier n = notifier_;
-        lk.unlock();
-        if (n) n(ev);
+        return ev;
     }
 
     mutable std::mutex mu_;
@@ -802,6 +898,11 @@ private:
     RowNotifier   row_notifier_;
     std::string last_reason_;   // FE-mirror: reason that drove the last non-ok state
     Notifier notifier_;
+    SysState pub_state_ = SysState::Boot;       // top state last projected onto health_changed
+    int      window_ms_ = 50;                   // per-row publication window (plugin changes)
+    std::set<std::string> pending_;             // rows with an unpublished change (<= #rows)
+    std::condition_variable flush_cv_;
+    bool     flusher_started_ = false;
 };
 
 // Convenience accessor mirroring xi::health() call sites.

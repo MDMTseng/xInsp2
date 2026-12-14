@@ -14,7 +14,11 @@
 //                                  packs (drives the opt-in fault_streak)
 //   exchange {"command":"get_status"}   {bound, last_rc, proc}
 //   exchange {"command":"spam","on":true}   a plugin thread reports non-stop
-//                                  until "on":false or destroy (joins it there)
+//                                  until "on":false or destroy (joins it there);
+//                                  "flip":true flips ok<->unavailable on EVERY
+//                                  pass (a bouncing link: no repeat coalescing),
+//                                  ending on "final_service" (default 0) when
+//                                  stopped
 //   def {"startup_service":N,"startup_reason":"..."}   report from set_def
 //
 // The token is bound in set_def/exchange (any entry point works). A report
@@ -86,12 +90,16 @@ public:
             stop_spam_();
             if (j["on"].as_bool(true)) {
                 spam_on_ = true;
-                spam_ = std::thread([this] {
+                const bool flip = j["flip"].as_bool(false);
+                const int fin = j["final_service"].as_int(0);
+                spam_ = std::thread([this, flip, fin] {
                     int k = 0;
                     while (spam_on_.load(std::memory_order_relaxed)) {
-                        hs_.report(((k++ >> 12) & 1) ? 1 : 0, "spam", "");   // mostly coalesced repeats
-                        std::this_thread::yield();
+                        if (flip) hs_.report((k++ & 1) ? 3 : 0, "link_bounce", "");
+                        else      hs_.report(((k++ >> 12) & 1) ? 1 : 0, "spam", "");   // mostly coalesced repeats
+                        if (!flip) std::this_thread::yield();
                     }
+                    if (flip) hs_.report(fin, "link_bounce", "final");
                 });
             }
             return "{\"ok\":true}";

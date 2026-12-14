@@ -1141,7 +1141,7 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `control` | the command audit record (`audit_tail`) |
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
 | `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
-| `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health[, removed:true]}` (fields as on [`get_health`](#get_health)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
+| `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
 | `workflow_state`, `workflow` | reserved (accepted in `kinds`, not produced yet; P2b) |
 
 Delivery order: without `from` the subscription is live only (from `head_seq + 1`).
