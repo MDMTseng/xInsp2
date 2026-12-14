@@ -11,6 +11,9 @@
 // guarded_* / script_grow_retry fault-boundary templates live in service_guard.hpp.
 //
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -52,13 +55,37 @@ void cmd_shutdown_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
 
 // ---- project + working-copy lifecycle --------------------------------------
 // Config choke point for a project (re)load: every backend instance's def now comes
-// from disk, so each gets one record (persisted:true — it is what the project holds).
+// from disk, so each gets one record. `persisted` is true only when that disk is
+// the canonical project. With a working copy the defs come from the scratch, which
+// may be a resumed (crash-recovered) edit not yet committed (review #8): an
+// instance is persisted only if its scratch instance.json is byte-identical to the
+// canonical one.
+static bool same_file_(const std::filesystem::path& a, const std::filesystem::path& b) {
+    auto read = [](const std::filesystem::path& p, std::string& out) {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return false;
+        out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        return true;
+    };
+    std::string x, y;
+    return read(a, x) && read(b, y) && x == y;
+}
+
 static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
     const std::string principal = config_principal_(srv);
-    std::vector<std::string> names;
-    for (auto& [k, v] : g_eng.plugin_mgr().project().instances) names.push_back(k);
-    for (auto& n : names) {
-        ConfigExtra extra; extra.persisted = true;
+    auto& pm = g_eng.plugin_mgr();
+    std::vector<std::pair<std::string, bool>> names;
+    for (auto& [k, v] : pm.project().instances) {
+        bool persisted = true;
+        if (pm.has_working_copy()) {
+            const auto rel = std::filesystem::u8path("instances") / std::filesystem::u8path(k) / "instance.json";
+            persisted = same_file_(std::filesystem::path(pm.project().folder_path) / rel,
+                                   std::filesystem::path(pm.canonical_path()) / rel);
+        }
+        names.emplace_back(k, persisted);
+    }
+    for (auto& [n, persisted] : names) {
+        ConfigExtra extra; extra.persisted = persisted;
         apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
     }
 }
@@ -111,7 +138,11 @@ void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     if (auto nm = yyjson_get_str(yyjson_obj_get(it, "name"))) saved.push_back(nm);
                 yyjson_doc_free(d);
             }
-            for (auto& t : saved) config_mark_persisted_(&t);
+            // With a working copy the write lands in scratch: persisted at commit.
+            if (!g_eng.plugin_mgr().has_working_copy())
+                config_mark_persisted_(std::set<std::string>(saved.begin(), saved.end()));
+            else
+                for (auto& t : saved) config_wc_note_saved_(t);
             send_rsp_ok(srv, id);
         } else {
             send_rsp_err(srv, id, "failed to write " + *path);
@@ -128,8 +159,10 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         // are concurrently reading/writing.
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
         std::string save_fail;
+        std::set<std::string> saved;
         for (auto& [iname, _] : g_eng.plugin_mgr().project().instances) {
             if (!g_eng.plugin_mgr().save_instance(iname)) save_fail = iname;
+            else saved.insert(iname);
         }
         if (!save_fail.empty()) {
             // An instance config couldn't reach disk (disk full / read-only) — the
@@ -137,7 +170,9 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             send_rsp_err(srv, id, "failed to persist instance '" + save_fail +
                          "' before commit (disk full / read-only?)");
         } else if (g_eng.plugin_mgr().commit_working_copy(_wc_commit_guard.token())) {
-            config_mark_persisted_(nullptr);   // every live def is now in the canonical project
+            // Review #7/#17: exactly what this commit wrote — the instances saved
+            // above, targets saved into scratch earlier, and the removals mirrored.
+            config_wc_commit_(std::move(saved));
             send_rsp_ok(srv, id, "{\"committed\":true,\"canonical\":" +
                         ([]{ std::string s; xp::json_escape_into(s, g_eng.plugin_mgr().canonical_path()); return s; }()) + "}");
         } else {
@@ -154,6 +189,7 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         }
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv);  // resumes at block end
         if (g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token())) {
+            config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
         } else {
@@ -193,8 +229,14 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // otherwise the operator thinks the full recipe loaded while some params
         // silently kept their old/default values (a fail-reads-as-pass for recipes).
         std::vector<std::string> param_warnings;
-        // Applied {target, def}: routed through the config choke point at the end.
-        std::vector<std::pair<std::string, std::string>> loaded;
+        // Review #19: each applied transition is routed through the config choke
+        // point AT APPLICATION TIME with its own before/after snapshots, so a recipe
+        // naming one target twice yields two distinct, correct generations.
+        const std::string principal = config_principal_(srv);
+        auto record_loaded = [&](const std::string& target, std::optional<std::string> before,
+                                 std::optional<std::string> after) {
+            apply_config_change_(principal, target, "load_project", std::move(before), std::move(after));
+        };
         yyjson_val* params = yyjson_obj_get(root, "params");
         if (params && yyjson_is_arr(params)) {
             size_t _i, _n; yyjson_val* item;
@@ -215,18 +257,34 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     // pre-load cache — without this, editing the script + recompiling
                     // silently reverted every param to whatever was last set_param'd
                     // before load_project (the replay shadow had never been refreshed).
+                    const std::string pn = yyjson_get_str(nm);
+                    auto pbefore = param_value_(pn);
+                    bool applied = false;
+                    {
                     std::lock_guard<std::mutex> lk(g_eng.script_mu);
                     if (g_eng.script().ok() && g_eng.script().set_param) {
-                        int rc = g_eng.script().set_param(yyjson_get_str(nm), vbuf);
+                        int rc = g_eng.script().set_param(pn.c_str(), vbuf);
                         if (rc == 0) {
-                            g_eng.param_cache[yyjson_get_str(nm)] = vbuf;
-                            loaded.push_back({std::string("$param:") + yyjson_get_str(nm),
-                                              std::string("{\"value\":") + vbuf + "}"});
+                            g_eng.param_cache[pn] = vbuf;
+                            applied = true;
                         }
-                        else param_warnings.push_back(std::string(yyjson_get_str(nm)) +
+                        else param_warnings.push_back(pn +
                                  (rc == -1 ? ": no such param" : ": value rejected"));
                     } else {
-                        param_warnings.push_back(std::string(yyjson_get_str(nm)) + ": no script loaded");
+                        param_warnings.push_back(pn + ": no script loaded");
+                    }
+                    }
+                    if (applied) {
+                        auto pafter = param_value_(pn);
+                        if (pafter) {
+                            std::lock_guard<std::mutex> lk(g_eng.script_mu);
+                            g_eng.param_cache[pn] = *pafter;
+                        }
+                        auto wrap = [](const std::optional<std::string>& v) {
+                            return v ? std::optional<std::string>("{\"value\":" + *v + "}") : std::nullopt;
+                        };
+                        record_loaded("$param:" + pn, wrap(pbefore),
+                                      wrap(pafter ? pafter : std::optional<std::string>(vbuf)));
                     }
                 }
             }
@@ -252,13 +310,15 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     const char* iname = yyjson_get_str(nm);
                     char* def_str = yyjson_val_write(def, 0, NULL);
                     auto inst = xi::InstanceRegistry::instance().find(iname);
+                    auto ibefore = snapshot_def_(iname);
+                    bool applied = false;
                     // set_def / set_instance_def enter plugin code — a throwing/faulting
                     // plugin must degrade to a recipe warning, not terminate the backend.
                     try {
                     if (inst) {
                         if (!inst->set_def(def_str))
                             instance_warnings.push_back(std::string(iname) + ": set_def returned false");
-                        else loaded.push_back({iname, std::string()});
+                        else applied = true;
                     } else {
                         // Not a backend plugin-manager instance — try the script DLL's
                         // own registry (where script-declared instances live).
@@ -269,7 +329,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             // later compile_and_load replays THIS recipe's def, not a stale
                             // pre-load value — else editing the script + recompiling reverts
                             // the just-loaded instance to the source default.
-                            if (rc == 0) { g_eng.instance_def_cache[iname] = def_str; loaded.push_back({iname, std::string()}); }
+                            if (rc == 0) { g_eng.instance_def_cache[iname] = def_str; applied = true; }
                             else
                                 instance_warnings.push_back(std::string(iname) + ": set_instance_def failed");
                         } else {
@@ -285,17 +345,12 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         instance_warnings.push_back(std::string(iname) + ": set_def threw: " + e.what());
                     }
                     free(def_str);
+                    if (applied) record_loaded(iname, std::move(ibefore), snapshot_def_(iname));
                 }
             }
         }
 
         yyjson_doc_free(doc);
-        {
-            const std::string principal = config_principal_(srv);
-            for (auto& [target, def] : loaded)
-                apply_config_change_(principal, target, "load_project", std::nullopt,
-                                     def.empty() ? snapshot_def_(target) : std::optional<std::string>(def));
-        }
         // Honest result (review 04 #2/#3, P0). status distinguishes:
         //   "ok"      — every param + instance applied (warnings empty)  -> ok:true
         //   "partial" — some applied, some failed (warnings non-empty)   -> ok:false
@@ -349,6 +404,8 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         const bool created = g_eng.plugin_mgr().create_project(create_guard.token(), *folder, *pname);
         create_guard.skip_resume();   // fresh empty project — nothing to stream; the launch pause is still released by the guard's destructor
         if (created) {
+            g_eng.project_folder = *folder;   // history identity of the new project
+            config_wc_discard_();
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
         } else {
             send_rsp_err(srv, id, "failed to create project");
@@ -386,6 +443,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // cross-project-leak rationale) — before tearing it down + opening the
         // new one. A fresh project starts from its own file-scope defaults.
         reset_project_boundary_state_();
+        config_wc_discard_();
         const bool opened = g_eng.plugin_mgr().open_project(open_guard.token(), *folder, working_copy);
         open_guard.skip_resume();   // skip the continuous-resume at scope end (new project autostarts); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         if (opened) {

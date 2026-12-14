@@ -305,6 +305,60 @@ void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         send_rsp_ok(srv, id, R"({"stopped":true})");
 }
 
+// ---- config choke point helpers (exchange / prepare / commit / rollback) ------
+// Canonical equality of two def snapshots (both present).
+static bool same_def_(const std::string& a, const std::string& b) {
+    auto ca = xi::config::canonical(a), cb = xi::config::canonical(b);
+    return ca && cb ? *ca == *cb : a == b;
+}
+
+// A script instance's def changed through prepare/commit/rollback/exchange: refresh
+// the recompile replay shadow so the next compile_and_load replays THIS def.
+static void refresh_script_def_cache_(const std::string& name, const std::optional<std::string>& def) {
+    if (!def || xi::InstanceRegistry::instance().find(name)) return;
+    std::lock_guard<std::mutex> lk(g_eng.script_mu);
+    g_eng.instance_def_cache[name] = *def;
+}
+
+// Record a before/after pair (review #20 rule): both snapshots readable -> record
+// only a real change; a snapshot that could not be read -> an audit-only ok:false
+// record (no generation, the change is unverified), never a hashless generation.
+// Returns the new def_gen, or 0 when nothing was recorded as a change.
+static uint64_t record_transition_(const std::string& principal, const std::string& name, const std::string& op,
+                                   const std::optional<std::string>& before, const std::optional<std::string>& after,
+                                   bool* recorded = nullptr) {
+    if (recorded) *recorded = false;
+    if (!before || !after) {
+        ConfigExtra extra; extra.ok = false;
+        extra.error = std::string("def snapshot unavailable ") + (before ? "after" : "before") + " " + op +
+                      "; change not verified";
+        apply_config_change_(principal, name, op, before, after, extra);
+        if (recorded) *recorded = true;
+        return 0;
+    }
+    if (same_def_(*before, *after)) return 0;
+    if (recorded) *recorded = true;
+    refresh_script_def_cache_(name, after);
+    return apply_config_change_(principal, name, op, before, after);
+}
+
+// Exchange commands the core itself sends to SCRIPT instances (the orchestration
+// convention): a client must use prepare_instance / commit_group / rollback, which
+// carry the snapshots, barrier and generation accounting.
+static bool reserved_script_command_(const std::string& c) { return c == "prepare" || c == "commit"; }
+
+// Is `command` declared read-only by the backend instance's plugin (plugin.json
+// readonly_commands)? Host-internal "$conn..." commands are the core's own.
+static bool exchange_readonly_(const std::shared_ptr<xi::InstanceBase>& inst, const std::string& command) {
+    if (command.rfind("$conn", 0) == 0) return true;
+    if (command.empty()) return false;
+    auto* pi = g_eng.plugin_mgr().find_plugin(inst->plugin_name());
+    if (!pi) return false;
+    for (auto& c : pi->readonly_commands)
+        if (c == command) return true;
+    return false;
+}
+
 void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // Crash-blame: capture which instance/plugin we're about to talk to.
         if (auto in = xp::get_string_field(parsed->args_json, "name")) {
@@ -326,8 +380,16 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
         } else {
             cmd_str = "{}";
         }
+        // Config choke point (review #15): an exchange command the plugin did NOT mark
+        // readonly may change the def, so it is bracketed by get_def snapshots and
+        // recorded (op exchange_instance) only when the def actually changed.
+        const std::string command = xp::get_string_field(cmd_str, "command").value_or(std::string());
+        const std::string principal = config_principal_(srv);
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         if (inst) {
+            const bool track = !exchange_readonly_(inst, command);
+            std::optional<std::string> before;
+            if (track) before = snapshot_def_(*iname);
             // Tell the plugin WHICH client is asking ({"$conn":N,...} - service_seat.cpp)
             // so per-connection state (expose subscriptions) can be keyed by it. Plugin
             // instances only; the script-declared path below keeps the raw cmd.
@@ -346,6 +408,7 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             });
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
+                if (track) record_transition_(principal, *iname, "exchange_instance", before, snapshot_def_(*iname));
                 send_rsp_ok(srv, id, result);
                 break;
             case PluginCallResult::Kind::Quarantined:
@@ -363,6 +426,13 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
                 break;
             }
         } else {
+            if (reserved_script_command_(command))
+                return send_rsp_err(srv, id, "exchange command '" + command + "' is reserved for the core's "
+                                    "orchestration on script instances; use prepare_instance / commit_group / rollback");
+            // Script instances declare no readonly commands: always bracketed.
+            auto before = snapshot_def_(*iname);
+            bool sent = false;
+            {
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                 try {
@@ -372,7 +442,7 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
                         [&](char* b, int len) {
                             return g_eng.script().exchange_instance(iname->c_str(), cmd_str.c_str(), b, len);
                         });
-                    if (n >= 0) send_rsp_ok(srv, id, std::string(rsp.data(), (size_t)n));
+                    if (n >= 0) { send_rsp_ok(srv, id, std::string(rsp.data(), (size_t)n)); sent = true; }
                     else        send_rsp_err(srv, id, "exchange_instance failed");
                 } catch (const seh_exception& e) {
                     char msg[256];
@@ -384,8 +454,14 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             } else {
                 send_rsp_err(srv, id, "instance not found: " + *iname);
             }
+            }
+            if (sent && before) record_transition_(principal, *iname, "exchange_instance", before, snapshot_def_(*iname));
         }
 }
+
+// Script instances: the def last staged by prepare_one_, verified at commit.
+// Command thread only.
+static std::unordered_map<std::string, std::string> g_script_prepared;
 
 // Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
 // success `data` is the reply payload, on failure `err` the error text.
@@ -462,7 +538,14 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                         [&](char* b, int len) {
                             return g_eng.script().exchange_instance(iname->c_str(), cmd.c_str(), b, len);
                         });
-                    if (n >= 0) { data.assign(buf.data(), (size_t)n); return true; }
+                    if (n >= 0) {
+                        // Remember what was staged: commit verifies the effective def
+                        // against it (a script instance without a prepare/commit
+                        // handler answers {} to both and changes nothing — review #2).
+                        g_script_prepared[name] = def_str;
+                        data.assign(buf.data(), (size_t)n);
+                        return true;
+                    }
                     err = "prepare failed";
                 } catch (const seh_exception& e) {
                     char msg[256];
@@ -489,14 +572,13 @@ static bool prepare_recorded_(const std::string& principal, const std::string& n
     auto before = snapshot_def_(name);
     const bool ok = prepare_one_(name, def_str, folder, data, err);
     gen = config_gen_(name);
-    ConfigExtra extra;
     if (!ok) {
+        ConfigExtra extra;
         extra.ok = false; extra.error = err;
         if (before) apply_config_change_(principal, name, op, before, def_str, extra);
         return false;
     }
-    auto after = snapshot_def_(name);
-    if (after != before) gen = apply_config_change_(principal, name, op, before, after);
+    if (uint64_t g = record_transition_(principal, name, op, before, snapshot_def_(name))) gen = g;
     return true;
 }
 
@@ -525,10 +607,18 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
 // Commit `targets` inside an already-held drain barrier (the body of
 // cmd:commit_group) and route each target whose live def changed through the choke
 // point. `before` holds the pre-barrier snapshots. Replies via finish_commit_.
-struct CommitOutcome { bool ok = false; std::string result; uint64_t def_gen = 0; bool recorded = false; };
+struct CommitOutcome {
+    bool ok = false;
+    std::string result;
+    uint64_t def_gen = 0;
+    bool recorded = false;
+    std::optional<std::string> after;   // effective def after the commit (ok only)
+};
+// `record` false: the caller (rollback) writes the one record itself.
 static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>& targets,
                                                   const std::vector<std::optional<std::string>>& before,
-                                                  const std::string& principal, const std::string& op) {
+                                                  const std::string& principal, const std::string& op,
+                                                  bool record = true) {
         std::vector<CommitOutcome> out(targets.size());
         for (size_t i = 0; i < targets.size(); ++i) {
             std::string r; bool ok = false;
@@ -562,6 +652,8 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 }
             } else {
                 // Script-side instances keep the exchange convention.
+                bool found = false;
+                {
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                     // Script-side commit enters plugin code — guard like the backend
@@ -576,16 +668,32 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                                 return g_eng.script().exchange_instance(targets[i].c_str(), commit_cmd, b, len);
                             });
                         if (n >= 0) { r.assign(buf.data(), (size_t)n); ok = true; }
+                        found = n != -1;
                     } catch (const seh_exception& e) {
                         char em[256];
                         std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", e.code);
-                        r = em;
+                        r = em; found = true;
                         xi::recover_seh_stack_or_die(e.code, "cmd script commit");
                     } catch (const std::exception& e) {
-                        r = std::string("{\"error\":\"") + e.what() + "\"}";
+                        r = std::string("{\"error\":\"") + e.what() + "\"}"; found = true;
                     }
                 }
-                if (!ok) r = "{\"error\":\"instance not found\"}";
+                }
+                if (!ok && !found) r = "{\"error\":\"instance not found\"}";
+                // Review #2: a script commit "succeeds" for any reply, so verify the
+                // effective def is the one prepare staged.
+                if (ok) {
+                    auto it = g_script_prepared.find(targets[i]);
+                    if (it != g_script_prepared.end()) {
+                        auto eff = snapshot_def_(targets[i]);
+                        if (!eff || !same_def_(*eff, it->second)) {
+                            ok = false;
+                            r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
+                                "script instance handle the prepare/commit exchange commands?)\"}";
+                        }
+                        g_script_prepared.erase(it);
+                    }
+                }
             }
             set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
                            ok ? "" : "commit failed");
@@ -593,16 +701,16 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             out[i].result = r;
             // Backend commit() echoes the now-live def; a script commit returns its
             // exchange reply, so re-read the def for the record.
-            std::optional<std::string> after;
-            if (ok) after = backend ? std::optional<std::string>(r.empty() ? "{}" : r) : snapshot_def_(targets[i]);
+            if (ok) out[i].after = backend ? std::optional<std::string>(r.empty() ? "{}" : r) : snapshot_def_(targets[i]);
             out[i].def_gen = config_gen_(targets[i]);
+            if (!record) continue;
             if (!ok) {
                 ConfigExtra extra; extra.ok = false; extra.error = "commit failed";
                 apply_config_change_(principal, targets[i], op, before[i], std::nullopt, extra);
                 out[i].recorded = true;
-            } else if (after && after != before[i]) {
-                out[i].def_gen = apply_config_change_(principal, targets[i], op, before[i], after);
-                out[i].recorded = true;
+            } else if (uint64_t g = record_transition_(principal, targets[i], op, before[i], out[i].after,
+                                                       &out[i].recorded)) {
+                out[i].def_gen = g;
             }
         }
         return out;
@@ -720,31 +828,79 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         finish_commit_(srv, id, guard, targets, outs);
 }
 
-// rollback {instance, to_gen}: re-apply a stored def through the normal
-// prepare -> commit_group path (drain barrier included), audited as op:rollback.
+// rollback {instance, to_gen}: re-apply a stored def of the OPEN project through the
+// prepare -> commit path, audited as exactly one op:rollback record.
+//  - A STAGED plugin prepares off-barrier (the live slot is untouched) and commits
+//    inside the drain barrier. Every other instance (tier-1 fallback, script) is
+//    prepared INSIDE the barrier, so no in-flight inspection sees the swap (#1).
+//  - A snapshot recorded for a different plugin than the instance now runs is
+//    refused (#9).
+//  - The record is this operation's own, never inferred from gen movement (#10).
 void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         auto iname = xp::get_string_field(parsed->args_json, "instance");
         auto to = xp::get_number_field(parsed->args_json, "to_gen");
         if (!iname || !to || !(*to >= 1)) return send_rsp_err(srv, id, "rollback: expected {instance, to_gen >= 1}");
         if (!iname->empty() && iname->front() == '$')
             return send_rsp_err(srv, id, "rollback: only instance defs can be rolled back");
-        std::string err;
-        auto def = config_def_at_(*iname, (uint64_t)*to, err);
+        std::string err, plugin;
+        auto def = config_def_at_(*iname, (uint64_t)*to, err, &plugin);
         if (!def) return send_rsp_err(srv, id, "rollback: " + err);
+        auto inst = xi::InstanceRegistry::instance().find(*iname);
+        const std::string current_plugin = inst ? inst->plugin_name() : std::string();
+        if (plugin != current_plugin)
+            return send_rsp_err(srv, id, "rollback: generation " + std::to_string((uint64_t)*to) + " of '" + *iname +
+                                "' was recorded for plugin '" + plugin + "', but the instance now runs '" +
+                                current_plugin + "'");
+        auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        const bool staged = adapter && adapter->staged();
         const std::string principal = config_principal_(srv);
         const uint64_t from_gen = config_gen_(*iname);
-        std::string data;
-        uint64_t gen = 0;
-        if (!prepare_recorded_(principal, *iname, *def, std::nullopt, "rollback", data, err, gen))
-            return send_rsp_err(srv, id, "rollback: " + err);
-        const bool prepared_recorded = gen != from_gen;
         std::vector<std::string> targets{*iname};
         std::vector<std::optional<std::string>> before{snapshot_def_(*iname)};
+        auto fail = [&](const std::string& e) {
+            ConfigExtra extra; extra.ok = false; extra.error = e;
+            apply_config_change_(principal, *iname, "rollback", before[0], *def, extra);
+            send_rsp_err(srv, id, "rollback: " + e);
+        };
+        std::string data;
+        if (staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) return fail(err);
         auto guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv);
-        auto outs = commit_targets_(targets, before, principal, "rollback");
-        if (outs[0].ok && !outs[0].recorded) {
-            if (prepared_recorded) outs[0].def_gen = gen;
-            else outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], before[0]);
+        std::vector<CommitOutcome> outs;
+        if (inst) {
+            if (!staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) return fail(err);
+            outs = commit_targets_(targets, before, principal, "rollback", /*record=*/false);
+        } else {
+            // Script instance: apply the def with the script's own setter inside the
+            // barrier and verify it took (review #2) — the exchange prepare/commit
+            // convention is optional for script instances and answers {} by default.
+            outs.resize(1);
+            int rc = -1;
+            {
+                std::lock_guard<std::mutex> lk(g_eng.script_mu);
+                if (g_eng.script().ok() && g_eng.script().set_instance_def) {
+                    try { rc = g_eng.script().set_instance_def(iname->c_str(), def->c_str()); }
+                    catch (const seh_exception& e) { xi::recover_seh_stack_or_die(e.code, "rollback set_instance_def"); }
+                    catch (const std::exception&) {}
+                }
+            }
+            auto eff = rc == 0 ? snapshot_def_(*iname) : std::nullopt;
+            outs[0].ok = eff && same_def_(*eff, *def);
+            if (outs[0].ok) { outs[0].after = eff; outs[0].result = *eff; }
+            else outs[0].result = rc != 0 ? "{\"error\":\"set_instance_def failed\"}"
+                                          : "{\"error\":\"effective def differs from the requested generation\"}";
+            set_inst_state(*iname, outs[0].ok ? InstState::Active : InstState::Faulted,
+                           outs[0].ok ? "" : "rollback failed");
+        }
+        if (outs[0].ok && !outs[0].after) {
+            outs[0].ok = false;
+            outs[0].result = "{\"error\":\"effective def unreadable after rollback\"}";
+        }
+        if (outs[0].ok) {
+            refresh_script_def_cache_(*iname, outs[0].after);
+            outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], outs[0].after);
+        } else {
+            ConfigExtra extra; extra.ok = false; extra.error = "rollback commit failed: " + outs[0].result;
+            apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
         }
         finish_commit_(srv, id, guard, targets, outs,
                        ",\"instance\":" + [&] { std::string q; xp::json_escape_into(q, *iname); return q; }() +
@@ -752,4 +908,3 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                        ",\"from_gen\":" + std::to_string(from_gen) +
                        ",\"def_gen\":" + std::to_string(outs[0].def_gen));
 }
-

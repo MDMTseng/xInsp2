@@ -1025,6 +1025,15 @@ The plugin receives `cmd` with `"$conn":<requesting connection id>` stamped in a
 the first key (see *Seats*). An observer seat may send only the commands the plugin
 lists in `plugin.json` `readonly_commands`.
 
+A command NOT listed in `readonly_commands` may change the def, so the core reads
+`get_def()` before and after it and writes a [config change](#config-history-and-rollback)
+(`op:"exchange_instance"`) when the def changed. That costs two `get_def` calls per
+such exchange (control plane, never per frame), so list polling/status commands
+in `readonly_commands`. Script-declared instances declare no readonly commands and
+are always bracketed. On script instances the commands `prepare` and `commit` are
+reserved for the core's orchestration and refused here; use `prepare_instance` /
+`commit_group` / `rollback`.
+
 ### `machine_info`
 `args: {}` → `data: {machine_dir, principal, role}`. The absolute machine directory
 and the caller's authenticated identity. Observer-readable. Here `role` is the
@@ -1705,63 +1714,110 @@ audit record next to the command records (same file, same `audit_tail`) and is
 the only code that bumps `def_gen`:
 
 ```json
-{"type":"config","ts":1797292800000,"boot_id":"...","principal":"alice","target":"cam0","op":"set_instance_def","old":{"value":1},"new":{"value":2},"truncated":false,"def_gen":42,"ok":true}
+{"type":"config","ts":1797292800000,"boot_id":"...","principal":"alice","project":"c:/lines/l1","target":"cam0","plugin":"blob_analysis","op":"set_instance_def","old":{"value":1},"new":{"value":2},"truncated":false,"def_gen":42,"ok":true}
 ```
 
 `old`/`new` are the canonical effective defs (`null` when there is none, e.g.
 create/remove). Above 2048 bytes a def becomes a text prefix with
 `truncated:true`. Failed attempts are recorded `ok:false` with `error` and the
-unchanged `def_gen`. `rename_instance` adds `from`.
+unchanged `def_gen`. `rename_instance` adds `from`. A def snapshot that cannot be
+read (plugin `get_def` crashed) yields an `ok:false` record with
+`error:"def snapshot unavailable ..."` and no generation: the change is
+unverified, never a hashless generation. `warning` marks a live change with a
+caveat (a restore the plugin rejected).
+
+**Identity.** History is scoped per project: a target is `(project, target)`,
+where `project` is the open project's canonical folder (normalized: absolute,
+`/` separators, lower-case on Windows; `""` with no project) and `target` an
+instance name, `$param:<name>` or `$script`. Each entry also records the plugin
+name of the instance (`""` for script instances and `$` targets).
 
 | Command | `op` | Target |
 |---|---|---|
 | `set_instance_def` | `set_instance_def` | instance |
+| `exchange_instance` (command not in `readonly_commands`) | `exchange_instance` | instance (only when its def changed) |
 | `prepare_instance` (tier-1 fallback only) / `commit_group` | `prepare_instance` / `commit_group` | instance (only when its live def changed) |
 | `rollback` | `rollback` | instance (exactly one record) |
 | `create_instance` / `remove_instance` / `rename_instance` | same name | instance (`rename`: the new name) |
-| `open_project` / `discard_working_copy` / `load_project` | same name | each (re)loaded instance or param |
-| `set_param` | `set_param` | `$param:<name>` |
+| `open_project` / `discard_working_copy` | same name | each loaded instance |
+| `load_project` | `load_project` | each param / instance, recorded as it is applied (a target named twice gets two generations) |
+| `set_param` | `set_param` | `$param:<name>`; old/new are the values the DLL reports (a ranged param clamps) |
 | `compile_and_load` | `compile_and_load` | `$script` |
-| on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host` |
+| `recompile_project_plugin` / `rebuild_plugins` | same name | each reloaded instance whose effective def differs from its history head |
+| on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host`; the effective def after the restore |
 
 **`def_gen`** comes from one global, monotonically increasing counter that
-resumes from the index after a restart. An instance's generation is the counter
-value of its latest change, so a `(instance, def_gen)` pair is unique across boots
-and per-instance generations increase but are not contiguous.
+resumes from the index after a restart. A target's generation is the counter
+value of its latest change, so a `(project, target, def_gen)` triple is unique
+across boots and per-target generations increase but are not contiguous. A
+change that went live always consumes a generation: if the history write fails
+(disk full, unwritable store) the reply still carries the new `def_gen`, the
+config record carries `history_error`, stderr logs an `ERROR`, and the index has
+no entry for it (after a restart that number may be issued again). With history
+disabled `def_gen` is `0` and the record says `history_error:"config history
+unavailable"`.
 
-**History layout** under `<machine-dir>/history/` (all append-only):
+**Ownership.** The backend holds an exclusive lock on
+`<machine-dir>/history/history.lock` for its lifetime. A second backend on the
+same machine directory runs with history disabled (loud startup warning; its
+changes are audited, not versioned, and `history` / `rollback` fail).
+
+**History layout** under `<machine-dir>/history/` (all `.jsonl` files append-only):
 
 | Path | Content |
 |---|---|
-| `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, written once per hash |
-| `index.jsonl` | `{def_gen, instance, op, hash, layer:"project", principal, ts, boot_id, persisted[, from]}`; `hash:null` = no def (removed) |
-| `scripts.jsonl` | `{script_generation, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
-| `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`), archived once per hash |
-| `workflows.jsonl` | `{workflow:"main", wf_gen, script_generation, used:[]}` per script swap (`used` arrives with workflows, P2) |
+| `history.lock` | ownership lock |
+| `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer:"project", principal, ts, boot_id, persisted[, from]}`; `hash:null` = no def (removed) |
+| `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
+| `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
+| `workflows.jsonl` | `{workflow:"main", wf_gen, script_generation, used:[], project}` per script swap (`used` arrives with workflows, P2) |
+
+On open the backend truncates an unterminated (torn) last line of each `.jsonl`
+file, so the next append starts a clean line.
 
 History records the live config whether or not it is saved. `persisted` starts
-`false` (or `true` when the command itself wrote the canonical project:
-create/remove/rename without a working copy, `open_project`,
-`discard_working_copy`). A
-`commit_working_copy`, a `save_instance_config` without a working copy, or a
-`save_project` (its params and script instances) appends a new line for the
-current head with `persisted:true`. History is keyed by instance name across
-projects. Rotation and retention are not implemented yet.
+`false`, or `true` when the command itself wrote the canonical project:
+create/remove/rename without a working copy, `open_project` /
+`discard_working_copy` for an instance whose `instance.json` matches the
+canonical project (a resumed working-copy scratch with unsaved edits is
+`false`). A new index line with `persisted:true` is appended for exactly the
+heads a save wrote: `save_instance_config` (without a working copy), `save_project`
+(its params and script instances), and `commit_working_copy` (the instances it
+saves, targets saved into the scratch since the last commit, and the removals it
+mirrors). Unsaved heads of other targets and other projects are untouched.
+Rotation and retention are not implemented yet.
 
 ### `history`
-`args: { "instance": "cam0", "limit"?: 50 }` → `data: { "def_gen": <current>,
-"entries": [index entries, oldest first] }`. The newest `limit` index lines for
-the target (also `$param:<name>`, `$script`). Control seat; like `audit_tail` it
-is not on the observer list.
+`args: { "instance": "cam0", "project"?: "<folder>", "limit"?: 50 }` →
+`data: { "project", "instance", "def_gen": <current>, "entries": [index entries,
+oldest first] }`. The newest `limit` index lines for the target (also
+`$param:<name>`, `$script`) in the open project, or in `project` when given. Only
+those lines are read (the backend keeps a per-target line index). Control seat;
+like `audit_tail` it is not on the observer list.
 
 ### `rollback`
 `args: { "instance": "cam0", "to_gen": 17 }` → `data: { "status", "instance",
 "to_gen", "from_gen", "def_gen", "results": [...] }` (the `commit_group` shape).
-Reads the def stored for that generation and applies it through the normal
-`prepare_instance` → `commit_group` path, drain barrier included, so a partial
-failure halts dispatch exactly like `commit_group`. Writes exactly one config
-record with `op:"rollback"`, also when the def already matches. Only instances
-can be rolled back (not `$param:` / `$script`). Mutating: control seat + role.
+Reads the def stored for that generation of the instance in the open project
+(hash-verified) and refuses a generation recorded for another project or for a
+different plugin than the instance runs now. Application:
+
+- A staged plugin (`XI_PLUGIN_STAGED`) prepares off the barrier (the live slot is
+  untouched) and commits inside the drain barrier.
+- Any other backend instance (the tier-1 fallback, where prepare is an immediate
+  `set_def`) is prepared inside the drain barrier, so no in-flight inspection sees
+  the change.
+- A script instance gets the def through its own `set_instance_def` inside the
+  barrier, and the effective def must equal the stored one, else the rollback
+  fails. The recompile replay cache is updated.
+
+A partial failure halts dispatch exactly like `commit_group`. Writes exactly one
+config record with `op:"rollback"` (also when the def already matches). Only
+instances can be rolled back (not `$param:` / `$script`). Mutating: control seat +
+role. For `commit_group` on a script instance, the effective def after `commit`
+must equal what `prepare_instance` staged; a script instance that ignores the
+`prepare`/`commit` exchange commands fails the commit instead of reporting success.
 
 ## Remote mode & auth
 

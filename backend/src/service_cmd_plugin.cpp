@@ -211,6 +211,10 @@ void cmd_recompile_project_plugin_(xi::ws::Server& srv, int64_t id, const xp::Pa
             xp::json_escape_into(data, rr.warning);
         }
         data += "}";
+        // Config choke point (review #16): the reattached instances were restored
+        // with their cached defs; a rebuilt plugin may reject/normalize them, so
+        // record each effective def that differs from its history head.
+        for (auto& n : rr.reattached_instances) config_reconcile_(config_principal_(srv), n, "recompile_project_plugin");
         if (rr.ok) {
             send_rsp_ok(srv, id, data);
             if (!rr.warning.empty()) {
@@ -278,6 +282,17 @@ void cmd_rebuild_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             if (it.status == "failed") any_fail = true;
         }
         data += "]}";
+        // Config choke point (review #16): record each reloaded instance whose
+        // effective def differs from its history head after the restore.
+        {
+            std::set<std::string> reloaded;
+            for (auto& it : rep.items)
+                if (it.status != "failed") reloaded.insert(it.name);
+            std::vector<std::string> names;
+            for (auto& [iname, ii] : g_eng.plugin_mgr().project().instances)
+                if (reloaded.count(ii.plugin_name) && ii.instance) names.push_back(iname);
+            for (auto& n : names) config_reconcile_(config_principal_(srv), n, "rebuild_plugins");
+        }
         // Partial failures (failed[]) are still a completed run — return ok with
         // the per-plugin report; the client surfaces failures.
         send_rsp_ok(srv, id, data);

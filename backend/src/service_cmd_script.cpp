@@ -161,6 +161,10 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         bool prebuilt = src->size() > 4 &&
             (src->compare(src->size() - 4, 4, ".dll") == 0 || src->compare(src->size() - 4, 4, ".DLL") == 0);
         xi::script::CompileResult res;
+        // Config history (review #13): snapshot the source tree the compiler is about
+        // to read, so the archived source is the input of THIS build, not a re-read
+        // after it (an editor save mid-compile would otherwise diverge).
+        xi::config::SourceSnapshot src_snapshot;
         if (prebuilt) {
             std::filesystem::path p(*src);
             if (p.is_relative() && !g_eng.project_folder.empty()) p = std::filesystem::path(g_eng.project_folder) / p;
@@ -227,6 +231,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             srv.send_text(ev.to_json());
         }
 
+        src_snapshot = xi::config::snapshot_sources(std::filesystem::u8path(*src));
         res = xi::script::compile(req);
 
         // Pair the started event with a finished event so drivers can
@@ -533,7 +538,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         uint64_t wf_gen = 0;
         const int64_t script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
         const uint64_t def_gen = config_record_script_(config_principal_(srv), script_gen,
-                                                       prebuilt ? std::string() : *src, res.dll_path, &wf_gen);
+                                                       src_snapshot, res.dll_path, &wf_gen);
         // Health contract: the script component is healthy again.
         xi::health().set_script(xi::CompHealth::Ok, "",
                                 std::filesystem::path(*src).filename().string());

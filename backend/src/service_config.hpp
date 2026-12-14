@@ -5,23 +5,37 @@
 // History, opened on <machine-dir>/history, and only apply_config_change_
 // (service_main.cpp) calls commit(), so it is the only code that bumps def_gen.
 //
+// Identity: a history target is (project, target). `project` is the canonical
+// project folder (normalized; "" when no project is open), `target` an instance
+// name, "$param:<name>" or "$script". Each entry also carries the plugin name, so
+// rollback can refuse a snapshot taken from a different plugin.
+//
 // def_gen comes from ONE global, monotonically increasing counter that resumes
-// from the index after a restart. Each instance's generation is the counter
-// value of its latest change, so per-instance generations increase but are not
-// contiguous, and a (instance, def_gen) pair is unique across boots.
+// from the index after a restart. Each target's generation is the counter value
+// of its latest change, so per-target generations increase but are not
+// contiguous. A generation whose index write FAILED is still consumed in memory
+// (the live change happened) and reported via the audit record's history_error;
+// it is absent from the index and may be reissued after a restart.
+//
+// Ownership: open() takes an exclusive lock on history/history.lock for the
+// object's lifetime. A second backend on the same machine dir fails open() and
+// runs with history disabled (never two writers on one counter).
 //
 // Layout under <machine-dir>/history/:
-//   defs/<sha256>.json   canonical JSON of a def, written once per hash
-//   index.jsonl          {def_gen, instance, op, hash, layer, principal, ts, boot_id, persisted[, from]}
-//   scripts.jsonl        {script_generation, source, source_hash, dll_hash, archived, ...}
+//   history.lock         exclusive ownership lock (held while open)
+//   defs/<sha256>.json   canonical JSON of a def, written once per hash (verified on read)
+//   index.jsonl          {def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}
+//   scripts.jsonl        {script_generation, project, source, source_hash, dll_hash, archived, ...}
 //   scripts/<hash>/...   the script source tree, archived once per source hash
-//   workflows.jsonl      {workflow:"main", wf_gen, script_generation, used:[]} (P2 fills `used`)
-// All files are append-only. A `persisted` flip is a new index line.
+//   workflows.jsonl      {workflow:"main", project, wf_gen, script_generation, used:[]} (P2 fills `used`)
+// All .jsonl files are append-only; open() truncates an unterminated (torn) last
+// line before anything is appended. A `persisted` flip is a new index line.
 
 #include <xi/xi_clock.hpp>
 #include <xi/xi_sha256.hpp>
 #include <yyjson.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -30,9 +44,21 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace xi::config {
 namespace fs = std::filesystem;
@@ -70,39 +96,128 @@ inline std::string write(yyjson_mut_doc* doc) {
     return out;
 }
 
-inline void append_line(const fs::path& file, const std::string& line) {
-    fs::create_directories(file.parent_path());
-    std::ofstream out(file, std::ios::binary | std::ios::app);
-    out.exceptions(std::ios::badbit | std::ios::failbit);
-    out << line << '\n';
-}
-
-inline void write_file_once(const fs::path& file, std::string_view bytes) {
-    if (fs::exists(file)) return;
-    fs::create_directories(file.parent_path());
-    auto tmp = file;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out.exceptions(std::ios::badbit | std::ios::failbit);
-        out.write(bytes.data(), (std::streamsize)bytes.size());
-    }
-    std::error_code ec;
-    fs::rename(tmp, file, ec);
-    if (ec) fs::remove(tmp, ec);
-}
-
-inline std::string read_file(const fs::path& file) {
-    std::ifstream in(file, std::ios::binary);
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
 inline std::string u8(const fs::path& p) {
     auto s = p.u8string();
     return std::string(s.begin(), s.end());
 }
+
+// Append one line; returns the byte offset the line starts at. Throws on failure.
+inline uint64_t append_line(const fs::path& file, const std::string& line) {
+    fs::create_directories(file.parent_path());
+    std::ofstream out(file, std::ios::binary | std::ios::app);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.seekp(0, std::ios::end);
+    const uint64_t at = (uint64_t)out.tellp();
+    out << line << '\n';
+    out.flush();
+    return at;
+}
+
+inline std::optional<std::string> read_file(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (in.bad()) return std::nullopt;
+    return ss.str();
+}
+
+// Write `bytes` to `tmp`, flush + close with error checks, then rename onto
+// `file` (replacing it). Throws on any failure; the tmp file never survives one.
+inline void write_durable(const fs::path& file, const fs::path& tmp, std::string_view bytes) {
+    fs::create_directories(file.parent_path());
+    std::error_code ec;
+    {
+        std::FILE* f = nullptr;
+#ifdef _WIN32
+        if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0) f = nullptr;
+#else
+        f = std::fopen(tmp.c_str(), "wb");
+#endif
+        if (!f) throw std::runtime_error("cannot create " + u8(tmp));
+        const bool wrote = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        const bool flushed = std::fflush(f) == 0;
+        const bool closed = std::fclose(f) == 0;
+        if (!wrote || !flushed || !closed) {
+            fs::remove(tmp, ec);
+            throw std::runtime_error("write failed: " + u8(tmp));
+        }
+    }
+    fs::rename(tmp, file, ec);
+    if (ec) {
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+        throw std::runtime_error("rename " + u8(tmp) + " failed: " + ec.message());
+    }
+}
+
+// Drop an unterminated last line (a crash mid-append) so the next append starts a
+// fresh line. Returns the file's (repaired) content.
+inline std::string load_repaired(const fs::path& file) {
+    std::error_code ec;
+    if (!fs::exists(file, ec)) return {};
+    auto bytes = read_file(file);
+    if (!bytes) throw std::runtime_error("cannot read " + u8(file));
+    if (!bytes->empty() && bytes->back() != '\n') {
+        const auto nl = bytes->rfind('\n');
+        const size_t keep = nl == std::string::npos ? 0 : nl + 1;
+        std::fprintf(stderr, "[xinsp2] config history: dropping torn tail (%zu bytes) of %s\n",
+                     bytes->size() - keep, u8(file).c_str());
+        bytes->resize(keep);
+        fs::resize_file(file, keep, ec);
+        if (ec) throw std::runtime_error("cannot repair torn tail of " + u8(file) + ": " + ec.message());
+    }
+    return *bytes;
+}
+
+template <class Fn>
+inline void for_each_line(const std::string& text, Fn&& fn) {
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) nl = text.size();
+        fn(std::string_view(text).substr(at, nl - at), (uint64_t)at);
+        at = nl + 1;
+    }
+}
+
+// Exclusive, process-lifetime lock on a file (released by the OS on exit).
+class FileLock {
+public:
+    FileLock() = default;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    ~FileLock() { release(); }
+    bool acquire(const fs::path& file) {
+        release();
+        fs::create_directories(file.parent_path());
+#ifdef _WIN32
+        int fd = -1;
+        if (_wsopen_s(&fd, file.c_str(), _O_RDWR | _O_CREAT | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) return false;
+        fd_ = fd;
+#else
+        // TODO(linux): flock is advisory and per open-file-description; fine for
+        // two backend processes, which is the case this guards.
+        int fd = ::open(file.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd < 0) return false;
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); return false; }
+        fd_ = fd;
+#endif
+        return true;
+    }
+    void release() {
+        if (fd_ < 0) return;
+#ifdef _WIN32
+        _close(fd_);
+#else
+        ::close(fd_);
+#endif
+        fd_ = -1;
+    }
+
+private:
+    int fd_ = -1;
+};
 } // namespace detail
 
 // Canonical JSON: object keys sorted bytewise (recursively), no whitespace.
@@ -142,9 +257,57 @@ inline std::vector<fs::path> script_sources(const fs::path& script) {
     return out;
 }
 
+// The script source tree as read at one moment (before compiling it), plus its
+// hash: sha256 over name \0 size \0 bytes of every file in order.
+struct SourceSnapshot {
+    fs::path source;   // the script entry file
+    std::vector<std::pair<fs::path, std::string>> files;
+    std::string hash;   // empty: no source (prebuilt DLL / unreadable)
+};
+
+inline SourceSnapshot snapshot_sources(const fs::path& script) {
+    SourceSnapshot s;
+    s.source = script;
+    std::error_code ec;
+    if (script.empty() || !fs::is_regular_file(script, ec)) return s;
+    const fs::path root = script.parent_path();
+    sha256::detail::State st;
+    for (auto& rel : script_sources(script)) {
+        auto bytes = detail::read_file(root / rel);
+        if (!bytes) continue;
+        const auto name = detail::u8(rel.generic_u8string());
+        const auto size = std::to_string(bytes->size());
+        st.update((const uint8_t*)name.data(), name.size());
+        st.update((const uint8_t*)"", 1);
+        st.update((const uint8_t*)size.data(), size.size());
+        st.update((const uint8_t*)"", 1);
+        st.update((const uint8_t*)bytes->data(), bytes->size());
+        s.files.emplace_back(rel, std::move(*bytes));
+    }
+    uint8_t out[32];
+    st.finalize(out);
+    s.hash = sha256::detail::to_hex(out);
+    return s;
+}
+
+// Normalized project identity for a folder ("" stays "").
+inline std::string project_id(const std::string& folder) {
+    if (folder.empty()) return {};
+    std::error_code ec;
+    const fs::path in(std::u8string(folder.begin(), folder.end()));
+    auto p = fs::weakly_canonical(in, ec);
+    if (ec) p = fs::absolute(in, ec);
+    auto s = detail::u8(p.lexically_normal().generic_u8string());
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+#ifdef _WIN32
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+#endif
+    return s;
+}
+
 struct Entry {
     uint64_t def_gen = 0;
-    std::string instance, op, hash, principal, boot_id, from;
+    std::string project, instance, plugin, op, hash, principal, boot_id, from;
     int64_t ts = 0;
     bool persisted = false;
 };
@@ -156,168 +319,239 @@ public:
         uint64_t wf_gen = 0;
         bool archived = false;
     };
+    // The outcome of one commit: `gen` is always the consumed generation (the
+    // live change happened); `error` is non-empty when the index entry or the
+    // def blob could not be written.
+    struct Commit {
+        uint64_t gen = 0;
+        std::string error;
+    };
 
-    // Resume counters and per-instance heads from an existing index.
+    // Lock the directory, repair torn tails, and resume counters + heads. Throws
+    // when another process owns the directory or the index cannot be read.
     void open(fs::path dir, std::string boot_id) {
         std::lock_guard lock(mu_);
         dir_ = std::move(dir);
         boot_id_ = std::move(boot_id);
         gen_ = wf_gen_ = 0;
         head_.clear();
-        for (auto& e : read_index_locked_()) {
+        lines_.clear();
+        if (!lock_.acquire(dir_ / "history.lock"))
+            throw std::runtime_error("history directory " + detail::u8(dir_) +
+                                     " is locked by another backend process");
+        auto text = detail::load_repaired(dir_ / "index.jsonl");
+        detail::for_each_line(text, [&](std::string_view line, uint64_t at) {
+            Entry e;
+            if (!parse_(line, e)) return;
             gen_ = std::max(gen_, e.def_gen);
-            auto& h = head_[e.instance];
-            if (e.def_gen >= h.def_gen) h = e;
-        }
-        std::ifstream wf(dir_ / "workflows.jsonl", std::ios::binary);
-        for (std::string line; std::getline(wf, line);) {
+            const auto k = key_(e.project, e.instance);
+            lines_[k].push_back({e.def_gen, at});
+            auto& h = head_[k];
+            if (e.def_gen >= h.def_gen) h = std::move(e);
+        });
+        auto wf = detail::load_repaired(dir_ / "workflows.jsonl");
+        detail::for_each_line(wf, [&](std::string_view line, uint64_t) {
             if (yyjson_doc* d = yyjson_read(line.data(), line.size(), 0)) {
                 wf_gen_ = std::max(wf_gen_, (uint64_t)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(d), "wf_gen")));
                 yyjson_doc_free(d);
             }
-        }
+        });
+        detail::load_repaired(dir_ / "scripts.jsonl");
+        open_ = true;
+    }
+
+    // Release the directory lock (tests; the backend keeps it for its lifetime).
+    void close() {
+        std::lock_guard lock(mu_);
+        lock_.release();
+        open_ = false;
     }
 
     const fs::path& dir() const { return dir_; }
 
     // The one def_gen bump. `def` is canonical JSON, or nullopt when the target
-    // no longer has a def (removed) or the def could not be read. `keep_hash`
-    // reuses the target's current hash (a change that does not alter the def,
-    // e.g. reinit). Throws on I/O failure, before the counter moves.
-    uint64_t commit(const std::string& target, const std::string& op, const std::string& principal,
-                    const std::optional<std::string>& def, bool persisted,
-                    const std::string& from = {}, bool keep_hash = false) {
-        std::lock_guard lock(mu_);
+    // no longer has a def (removed). `keep_hash` reuses the target's current hash
+    // (a change that does not alter the def). The def blob is made durable before
+    // the index entry; on an I/O failure the generation is still consumed in
+    // memory and returned with `error` set (no index entry is written).
+    Commit commit(const std::string& project, const std::string& target, const std::string& plugin,
+                  const std::string& op, const std::string& principal, const std::optional<std::string>& def,
+                  bool persisted, const std::string& from = {}, bool keep_hash = false) {
         Entry e;
-        e.def_gen = gen_ + 1;
+        e.project = project;
         e.instance = target;
+        e.plugin = plugin;
         e.op = op;
         e.principal = principal;
         e.boot_id = boot_id_;
         e.from = from;
         e.ts = wall_ms();
         e.persisted = persisted;
+        Commit c;
         if (def) {
             e.hash = sha256::sha256_bytes(def->data(), def->size());
-            detail::write_file_once(dir_ / "defs" / (e.hash + ".json"), *def);
-        } else if (keep_hash) {
-            auto it = head_.find(target);
+            try { put_blob_(e.hash, *def); }   // outside mu_: content-addressed, unique tmp
+            catch (const std::exception& ex) { c.error = std::string("def store: ") + ex.what(); }
+        }
+        std::lock_guard lock(mu_);
+        const auto k = key_(project, target);
+        if (!def && keep_hash) {
+            auto it = head_.find(k);
             if (it != head_.end()) e.hash = it->second.hash;
         }
-        detail::append_line(dir_ / "index.jsonl", line_(e));
-        gen_ = e.def_gen;
-        head_[target] = e;
-        return e.def_gen;
+        e.def_gen = c.gen = ++gen_;
+        if (c.error.empty()) {
+            try { lines_[k].push_back({e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(e))}); }
+            catch (const std::exception& ex) { c.error = std::string("index: ") + ex.what(); }
+        }
+        head_[k] = std::move(e);
+        return c;
     }
 
-    uint64_t gen(const std::string& target) const {
+    uint64_t gen(const std::string& project, const std::string& target) const {
         std::lock_guard lock(mu_);
-        auto it = head_.find(target);
+        auto it = head_.find(key_(project, target));
         return it == head_.end() ? 0 : it->second.def_gen;
     }
-    std::string hash(const std::string& target) const {
+    std::optional<Entry> head(const std::string& project, const std::string& target) const {
         std::lock_guard lock(mu_);
-        auto it = head_.find(target);
-        return it == head_.end() ? std::string() : it->second.hash;
+        auto it = head_.find(key_(project, target));
+        if (it == head_.end()) return std::nullopt;
+        return it->second;
+    }
+    std::string hash(const std::string& project, const std::string& target) const {
+        auto h = head(project, target);
+        return h ? h->hash : std::string();
     }
 
-    // Append a persisted:true line for each current, unpersisted head (one target
-    // or all when `target` is null). Returns how many flipped.
-    size_t mark_persisted(const std::string* target) {
+    // Append a persisted:true line for each current, unpersisted head of `project`
+    // whose target is in `targets`; with `removed`, also every unpersisted
+    // removal (hashless) head of the project. Returns how many flipped.
+    size_t mark_persisted(const std::string& project, const std::set<std::string>& targets, bool removed = false) {
         std::lock_guard lock(mu_);
         size_t n = 0;
-        for (auto& [name, e] : head_) {
-            if (target && name != *target) continue;
-            if (e.persisted || e.hash.empty()) continue;
+        for (auto& [k, e] : head_) {
+            if (e.project != project || e.persisted) continue;
+            if (!targets.count(e.instance) && !(removed && e.hash.empty())) continue;
             Entry flip = e;
             flip.persisted = true;
             flip.ts = wall_ms();
             flip.boot_id = boot_id_;
-            detail::append_line(dir_ / "index.jsonl", line_(flip));
+            lines_[k].push_back({flip.def_gen, detail::append_line(dir_ / "index.jsonl", line_(flip))});
             e.persisted = true;
             ++n;
         }
         return n;
     }
 
-    // The stored def of `target` at generation `gen`.
-    std::optional<std::string> def_at(const std::string& target, uint64_t gen, std::string& err) const {
-        std::lock_guard lock(mu_);
-        for (auto& e : read_index_locked_()) {
-            if (e.instance != target || e.def_gen != gen) continue;
-            if (e.hash.empty()) { err = "generation " + std::to_string(gen) + " of '" + target + "' has no def"; return std::nullopt; }
-            auto file = dir_ / "defs" / (e.hash + ".json");
-            if (!fs::exists(file)) { err = "def " + e.hash + " missing from the history store"; return std::nullopt; }
-            return detail::read_file(file);
+    // The stored entry of `target` at generation `gen` (index lookup).
+    std::optional<Entry> entry_at(const std::string& project, const std::string& target, uint64_t gen,
+                                  std::string& err) const {
+        uint64_t at = 0;
+        bool found = false;
+        {
+            std::lock_guard lock(mu_);
+            auto it = lines_.find(key_(project, target));
+            if (it != lines_.end())
+                for (auto& [g, off] : it->second)
+                    if (g == gen) { at = off; found = true; break; }
         }
-        err = "no generation " + std::to_string(gen) + " for '" + target + "'";
-        return std::nullopt;
+        if (!found) {
+            err = "no generation " + std::to_string(gen) + " for '" + target + "' in this project";
+            return std::nullopt;
+        }
+        auto lines = read_lines_({at});
+        Entry e;
+        if (lines.empty() || !parse_(lines[0], e)) { err = "index line for generation " + std::to_string(gen) + " unreadable"; return std::nullopt; }
+        return e;
     }
 
-    // {"instance":..,"def_gen":<current>,"entries":[newest `limit` entries, oldest first]}
-    std::string entries_json(const std::string& target, size_t limit) const {
-        std::lock_guard lock(mu_);
-        std::vector<std::string> lines;
-        for (auto& e : read_index_locked_())
-            if (target.empty() || e.instance == target) lines.push_back(line_(e));
-        const size_t first = lines.size() - std::min(limit, lines.size());
-        auto it = head_.find(target);
-        std::string out = "{\"def_gen\":" + std::to_string(it == head_.end() ? 0 : it->second.def_gen) + ",\"entries\":[";
-        for (size_t i = first; i < lines.size(); ++i) {
-            if (i > first) out += ',';
-            out += lines[i];
+    // The stored def of an entry, verified against its content hash.
+    std::optional<std::string> def_of(const Entry& e, std::string& err) const {
+        if (e.hash.empty()) { err = "generation " + std::to_string(e.def_gen) + " of '" + e.instance + "' has no def"; return std::nullopt; }
+        auto bytes = detail::read_file(dir_ / "defs" / (e.hash + ".json"));
+        if (!bytes) { err = "def " + e.hash + " missing from the history store"; return std::nullopt; }
+        if (sha256::sha256_bytes(bytes->data(), bytes->size()) != e.hash) {
+            err = "def " + e.hash + " is corrupt in the history store (hash mismatch)";
+            return std::nullopt;
+        }
+        return bytes;
+    }
+
+    std::optional<std::string> def_at(const std::string& project, const std::string& target, uint64_t gen,
+                                      std::string& err) const {
+        auto e = entry_at(project, target, gen, err);
+        if (!e) return std::nullopt;
+        return def_of(*e, err);
+    }
+
+    // {"project":..,"instance":..,"def_gen":<current>,"entries":[newest `limit`
+    // index lines, oldest first]}. Reads only those lines (per-target offsets).
+    std::string entries_json(const std::string& project, const std::string& target, size_t limit) const {
+        std::vector<uint64_t> offs;
+        uint64_t cur = 0;
+        {
+            std::lock_guard lock(mu_);
+            const auto k = key_(project, target);
+            if (auto it = lines_.find(k); it != lines_.end()) {
+                const auto& v = it->second;
+                for (size_t i = v.size() - std::min(limit, v.size()); i < v.size(); ++i) offs.push_back(v[i].second);
+            }
+            if (auto it = head_.find(k); it != head_.end()) cur = it->second.def_gen;
+        }
+        std::string out = "{\"def_gen\":" + std::to_string(cur) + ",\"entries\":[";
+        bool first = true;
+        for (auto& l : read_lines_(offs)) {
+            if (!first) out += ',';
+            first = false;
+            out += l;
         }
         return out + "]}";
     }
 
-    // Script swap: hash the source tree and the DLL, archive the tree once per
-    // hash, append scripts.jsonl and the `main` workflows.jsonl entry.
-    Script record_script(int64_t script_generation, const fs::path& source, const fs::path& dll,
-                         const std::string& principal) {
-        std::lock_guard lock(mu_);
+    // Script swap: archive the snapshot taken before the compile (once per hash),
+    // hash the DLL, append scripts.jsonl and the `main` workflows.jsonl entry.
+    // The file copy runs outside the history mutex.
+    Script record_script(const std::string& project, int64_t script_generation, const SourceSnapshot& src,
+                         const fs::path& dll, const std::string& principal) {
         Script s;
         std::error_code ec;
-        if (!source.empty() && fs::is_regular_file(source, ec)) {
-            const fs::path root = source.parent_path();
-            std::vector<std::pair<fs::path, std::string>> files;
-            std::string blob;
-            for (auto& rel : script_sources(source)) {
-                std::string bytes = detail::read_file(root / rel);
-                auto name = detail::u8(rel.generic_u8string());
-                blob += name;
-                blob += '\0';
-                blob += std::to_string(bytes.size());
-                blob += '\0';
-                blob += bytes;
-                files.emplace_back(rel, std::move(bytes));
-            }
-            s.source_hash = sha256::sha256_bytes(blob.data(), blob.size());
+        s.source_hash = src.hash;
+        if (!s.source_hash.empty()) {
             auto dest = dir_ / "scripts" / s.source_hash;
-            if (!fs::exists(dest)) {
+            if (!fs::exists(dest, ec)) {
                 auto tmp = dest;
-                tmp += ".tmp";
+                tmp += "." + unique_() + ".tmp";
                 fs::remove_all(tmp, ec);
-                for (auto& [rel, bytes] : files) {
-                    fs::create_directories((tmp / rel).parent_path());
-                    std::ofstream out(tmp / rel, std::ios::binary);
-                    out.exceptions(std::ios::badbit | std::ios::failbit);
-                    out.write(bytes.data(), (std::streamsize)bytes.size());
+                for (auto& [rel, bytes] : src.files) {
+                    auto f = tmp / rel;
+                    auto part = f;
+                    part += ".part";
+                    detail::write_durable(f, part, bytes);
                 }
                 fs::create_directories(tmp);
-                fs::rename(tmp, dest);
-                s.archived = true;
+                fs::rename(tmp, dest, ec);
+                if (ec) {
+                    std::error_code ec2;
+                    fs::remove_all(tmp, ec2);
+                    if (!fs::exists(dest, ec2)) throw std::runtime_error("archive rename failed: " + ec.message());
+                } else {
+                    s.archived = true;
+                }
             }
         }
         if (!dll.empty() && fs::is_regular_file(dll, ec)) s.dll_hash = sha256::sha256_file(detail::u8(dll));
-        s.wf_gen = wf_gen_ + 1;
 
+        std::lock_guard lock(mu_);
+        s.wf_gen = wf_gen_ + 1;
         auto doc = yyjson_mut_doc_new(nullptr);
         auto obj = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, obj);
         const auto ts = wall_ms();
         yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
-        auto src = detail::u8(source);
-        yyjson_mut_obj_add_strcpy(doc, obj, "source", src.c_str());
+        yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
+        auto srcpath = detail::u8(src.source);
+        yyjson_mut_obj_add_strcpy(doc, obj, "source", srcpath.c_str());
         add_hash_(doc, obj, "source_hash", s.source_hash);
         add_hash_(doc, obj, "dll_hash", s.dll_hash);
         yyjson_mut_obj_add_bool(doc, obj, "archived", s.archived);
@@ -334,6 +568,7 @@ public:
         yyjson_mut_obj_add_uint(doc, obj, "wf_gen", s.wf_gen);
         yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
         yyjson_mut_obj_add_val(doc, obj, "used", yyjson_mut_arr(doc));
+        yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
         yyjson_mut_obj_add_sint(doc, obj, "ts", ts);
         yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
         std::string wf_line = detail::write(doc);
@@ -346,6 +581,40 @@ public:
     }
 
 private:
+    static std::string key_(const std::string& project, const std::string& target) {
+        return project + '\x1f' + target;
+    }
+
+    std::string unique_() {
+        return boot_id_ + "-" + std::to_string(++tmp_seq_);
+    }
+
+    // Content-addressed put: an existing blob is trusted only if its bytes still
+    // hash to the name; a missing or corrupt one is rewritten.
+    void put_blob_(const std::string& hash, const std::string& bytes) {
+        const auto file = dir_ / "defs" / (hash + ".json");
+        if (auto have = detail::read_file(file); have && sha256::sha256_bytes(have->data(), have->size()) == hash) return;
+        std::error_code ec;
+        if (fs::is_regular_file(file, ec))
+            std::fprintf(stderr, "[xinsp2] config history: rewriting corrupt def %s\n", hash.c_str());
+        auto tmp = file;
+        tmp += "." + unique_() + ".tmp";
+        detail::write_durable(file, tmp, bytes);
+    }
+
+    std::vector<std::string> read_lines_(const std::vector<uint64_t>& offs) const {
+        std::vector<std::string> out;
+        if (offs.empty()) return out;
+        std::ifstream in(dir_ / "index.jsonl", std::ios::binary);
+        for (auto at : offs) {
+            in.clear();
+            in.seekg((std::streamoff)at);
+            std::string l;
+            if (std::getline(in, l)) out.push_back(std::move(l));
+        }
+        return out;
+    }
+
     static void add_hash_(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, const std::string& h) {
         if (h.empty()) yyjson_mut_obj_add_null(doc, obj, key);
         else yyjson_mut_obj_add_strcpy(doc, obj, key, h.c_str());
@@ -356,7 +625,9 @@ private:
         auto obj = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, obj);
         yyjson_mut_obj_add_uint(doc, obj, "def_gen", e.def_gen);
+        yyjson_mut_obj_add_strcpy(doc, obj, "project", e.project.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "instance", e.instance.c_str());
+        yyjson_mut_obj_add_strcpy(doc, obj, "plugin", e.plugin.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "op", e.op.c_str());
         add_hash_(doc, obj, "hash", e.hash);
         yyjson_mut_obj_add_str(doc, obj, "layer", "project");
@@ -370,46 +641,49 @@ private:
         return out;
     }
 
-    std::vector<Entry> read_index_locked_() const {
-        std::vector<Entry> out;
-        std::ifstream in(dir_ / "index.jsonl", std::ios::binary);
-        for (std::string line; std::getline(in, line);) {
-            yyjson_doc* d = yyjson_read(line.data(), line.size(), 0);
-            if (!d) continue;   // a torn last line after a crash
-            auto root = yyjson_doc_get_root(d);
-            auto str = [&](const char* k) {
-                auto v = yyjson_obj_get(root, k);
-                return yyjson_is_str(v) ? std::string(yyjson_get_str(v)) : std::string();
-            };
-            Entry e;
-            e.def_gen = yyjson_get_uint(yyjson_obj_get(root, "def_gen"));
-            e.instance = str("instance");
-            e.op = str("op");
-            e.hash = str("hash");
-            e.principal = str("principal");
-            e.boot_id = str("boot_id");
-            e.from = str("from");
-            e.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
-            e.persisted = yyjson_get_bool(yyjson_obj_get(root, "persisted"));
-            yyjson_doc_free(d);
-            if (e.def_gen && !e.instance.empty()) out.push_back(std::move(e));
-        }
-        return out;
+    static bool parse_(std::string_view line, Entry& e) {
+        yyjson_doc* d = yyjson_read(line.data(), line.size(), 0);
+        if (!d) return false;
+        auto root = yyjson_doc_get_root(d);
+        auto str = [&](const char* k) {
+            auto v = yyjson_obj_get(root, k);
+            return yyjson_is_str(v) ? std::string(yyjson_get_str(v)) : std::string();
+        };
+        e.def_gen = yyjson_get_uint(yyjson_obj_get(root, "def_gen"));
+        e.project = str("project");
+        e.instance = str("instance");
+        e.plugin = str("plugin");
+        e.op = str("op");
+        e.hash = str("hash");
+        e.principal = str("principal");
+        e.boot_id = str("boot_id");
+        e.from = str("from");
+        e.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
+        e.persisted = yyjson_get_bool(yyjson_obj_get(root, "persisted"));
+        yyjson_doc_free(d);
+        return e.def_gen && !e.instance.empty();
     }
 
     mutable std::mutex mu_;
     fs::path dir_;
     std::string boot_id_;
     uint64_t gen_ = 0, wf_gen_ = 0;
+    std::atomic<uint64_t> tmp_seq_{0};
+    bool open_ = false;
+    detail::FileLock lock_;
     std::map<std::string, Entry> head_;
+    std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> lines_;   // key -> (def_gen, byte offset)
 };
 
 // The `config` audit record (one per choke-point call). old/new are embedded as
 // JSON when they fit the cap, otherwise as a text prefix with truncated:true.
+// `history_error`: the change went live but its history entry could not be
+// written. `warning`: the change went live with a caveat (e.g. a def restore the
+// plugin rejected).
 struct Record {
     static constexpr size_t limit = 2048;
     int64_t ts = wall_ms();
-    std::string boot_id, principal, target, op, from, error;
+    std::string boot_id, principal, project, target, plugin, op, from, error, history_error, warning;
     std::optional<std::string> old_def, new_def;
     uint64_t def_gen = 0;
     bool ok = true;
@@ -423,7 +697,9 @@ struct Record {
         yyjson_mut_obj_add_sint(doc, obj, "ts", ts);
         yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "principal", principal.c_str());
+        yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "target", target.c_str());
+        if (!plugin.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "plugin", plugin.c_str());
         yyjson_mut_obj_add_strcpy(doc, obj, "op", op.c_str());
         if (!from.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "from", from.c_str());
         bool truncated = false;
@@ -445,6 +721,10 @@ struct Record {
         yyjson_mut_obj_add_uint(doc, obj, "def_gen", def_gen);
         yyjson_mut_obj_add_bool(doc, obj, "ok", ok);
         if (!ok) yyjson_mut_obj_add_strncpy(doc, obj, "error", error.data(), std::min(error.size(), limit));
+        if (!history_error.empty())
+            yyjson_mut_obj_add_strncpy(doc, obj, "history_error", history_error.data(), std::min(history_error.size(), limit));
+        if (!warning.empty())
+            yyjson_mut_obj_add_strncpy(doc, obj, "warning", warning.data(), std::min(warning.size(), limit));
         char* data = yyjson_mut_write(doc, YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE, nullptr);
         yyjson_mut_doc_free(doc);
         if (!data) return {};

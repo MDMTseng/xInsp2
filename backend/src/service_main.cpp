@@ -21,6 +21,7 @@
 #include <exception>
 #include <fstream>
 #include <map>
+#include <set>
 #include <mutex>
 #include <random>
 #include <typeinfo>
@@ -305,10 +306,17 @@ static void cmd_machine_info_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
 // worker (fault path only, never per frame).
 static xi::config::History config_history;
 static std::atomic<bool> config_history_open{false};
+// Targets saved into the working copy's scratch since the last commit/discard:
+// a commit_working_copy makes exactly these (plus the instances it saves and the
+// removals it mirrors) persisted. Command thread only.
+static std::set<std::string> config_wc_pending;
 
 std::string config_principal_(xi::ws::Server& srv) { return srv.current_identity().principal; }
 
-uint64_t config_gen_(const std::string& target) { return config_history.gen(target); }
+// History identity of the open project: its canonical folder, normalized.
+std::string config_project_() { return xi::config::project_id(g_eng.project_folder); }
+
+uint64_t config_gen_(const std::string& target) { return config_history.gen(config_project_(), target); }
 
 std::string with_def_gen_(std::string json_obj, uint64_t gen) {
     if (json_obj.empty() || json_obj.front() != '{') json_obj = "{}";
@@ -323,68 +331,123 @@ static std::optional<std::string> canonical_or_raw_(std::optional<std::string> d
     return def;   // not JSON: kept verbatim (still hashed and stored)
 }
 
+std::string config_plugin_of_(const std::string& target) {
+    if (target.empty() || target.front() == '$') return {};
+    if (auto inst = xi::InstanceRegistry::instance().find(target)) return inst->plugin_name();
+    return {};   // script-declared instance (no plugin) or gone
+}
+
+// Rule (review #6): a change that went live always consumes a generation. When the
+// history write fails the generation still bumps in memory, the reply carries it,
+// the audit record gets `history_error`, and stderr says so loudly. With history
+// disabled (startup failure / another backend owns the dir) def_gen is 0 and the
+// audit record says why.
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,
                               const ConfigExtra& extra) {
     xi::config::Record rec;
     rec.boot_id = g_eng.boot_id;
     rec.principal = principal;
+    rec.project = config_project_();
     rec.target = target;
+    rec.plugin = extra.plugin ? *extra.plugin : config_plugin_of_(target);
     rec.op = op;
     rec.from = extra.from;
     rec.old_def = canonical_or_raw_(std::move(old_def));
     rec.new_def = canonical_or_raw_(std::move(new_def));
     rec.ok = extra.ok;
     rec.error = extra.error;
+    rec.warning = extra.warning;
     if (rec.ok && config_history_open.load()) {
-        try {
-            rec.def_gen = config_history.commit(target, op, principal, rec.new_def, extra.persisted,
-                                                extra.from, extra.keep_hash);
-        } catch (const std::exception& e) {
-            rec.ok = false;
-            rec.error = std::string("config history write failed: ") + e.what();
-            std::fprintf(stderr, "[xinsp2] WARNING: %s (target '%s')\n", rec.error.c_str(), target.c_str());
+        auto c = config_history.commit(rec.project, target, rec.plugin, op, principal, rec.new_def,
+                                       extra.persisted, extra.from, extra.keep_hash);
+        rec.def_gen = c.gen;
+        if (!c.error.empty()) {
+            rec.history_error = c.error;
+            std::fprintf(stderr, "[xinsp2] ERROR: config change '%s' on '%s' is LIVE as def_gen %llu but its "
+                         "history entry was NOT written: %s\n", op.c_str(), target.c_str(),
+                         (unsigned long long)c.gen, c.error.c_str());
         }
     } else if (rec.ok) {
-        rec.def_gen = 0;   // history not open (startup failure); still audited
+        rec.def_gen = 0;
+        rec.history_error = "config history unavailable";
     } else {
-        rec.def_gen = config_history.gen(target);   // unchanged
+        rec.def_gen = config_history_open.load() ? config_history.gen(rec.project, target) : 0;   // unchanged
     }
     if (audit_writer) audit_writer->append_line(rec.ts, rec.line());
     return rec.ok ? rec.def_gen : 0;
 }
 
-void config_mark_persisted_(const std::string* target) {
+// Record the effective def of `name` when it differs from its history head (after
+// a restore/rebuild that may have changed it). Returns the new gen, or 0 when
+// nothing was recorded.
+uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
+                           const std::string& warning) {
+    auto now = canonical_or_raw_(snapshot_def_(name));
+    if (!now) return 0;
+    const auto project = config_project_();
+    std::optional<std::string> old;
+    std::string old_hash;
+    if (config_history_open.load()) {
+        if (auto h = config_history.head(project, name)) {
+            old_hash = h->hash;
+            std::string err;
+            old = config_history.def_of(*h, err);
+        }
+    }
+    const auto hash = xi::sha256::sha256_bytes(now->data(), now->size());
+    if (hash == old_hash && warning.empty()) return 0;
+    ConfigExtra extra;
+    extra.warning = warning;
+    return apply_config_change_(principal, name, op, std::move(old), std::move(now), extra);
+}
+
+void config_mark_persisted_(const std::set<std::string>& targets, bool removed) {
     if (!config_history_open.load()) return;
-    try { config_history.mark_persisted(target); }
+    try { config_history.mark_persisted(config_project_(), targets, removed); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "[xinsp2] WARNING: config history persisted flag not written: %s\n", e.what());
     }
 }
 
-std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err) {
+void config_wc_note_saved_(const std::string& target) { config_wc_pending.insert(target); }
+void config_wc_commit_(std::set<std::string> saved) {
+    saved.insert(config_wc_pending.begin(), config_wc_pending.end());
+    config_wc_pending.clear();
+    config_mark_persisted_(saved, /*removed=*/true);
+}
+void config_wc_discard_() { config_wc_pending.clear(); }
+
+std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err,
+                                          std::string* plugin) {
     if (!config_history_open.load()) { err = "config history unavailable"; return std::nullopt; }
-    return config_history.def_at(target, gen, err);
+    auto e = config_history.entry_at(config_project_(), target, gen, err);
+    if (!e) return std::nullopt;
+    if (plugin) *plugin = e->plugin;
+    return config_history.def_of(*e, err);
 }
 
 uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
-                               const std::string& source, const std::string& dll, uint64_t* wf_gen) {
-    std::string old_hash = config_history.hash("$script");
+                               const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen) {
+    const auto project = config_project_();
     std::optional<std::string> old_def;
-    if (!old_hash.empty()) {
-        std::string err;
-        old_def = config_history.def_at("$script", config_history.gen("$script"), err);
+    if (config_history_open.load()) {
+        if (auto h = config_history.head(project, "$script"); h && !h->hash.empty()) {
+            std::string err;
+            old_def = config_history.def_of(*h, err);
+        }
     }
     xi::config::History::Script s;
     ConfigExtra extra;
+    extra.plugin = std::string();
     try {
         if (config_history_open.load())
-            s = config_history.record_script(script_generation, std::filesystem::u8path(source),
-                                             std::filesystem::u8path(dll), principal);
+            s = config_history.record_script(project, script_generation, src, std::filesystem::u8path(dll), principal);
     } catch (const std::exception& e) {
-        extra.ok = false;
-        extra.error = std::string("script history write failed: ") + e.what();
-        std::fprintf(stderr, "[xinsp2] WARNING: %s\n", extra.error.c_str());
+        // The swap is live: still a change (history_error-style warning), not a failure.
+        extra.warning = std::string("script history write failed: ") + e.what();
+        std::fprintf(stderr, "[xinsp2] ERROR: %s\n", extra.warning.c_str());
+        s.source_hash = src.hash;
     }
     if (wf_gen) *wf_gen = s.wf_gen;
     auto def = xi::Json::object();
@@ -394,14 +457,23 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
     return apply_config_change_(principal, "$script", "compile_and_load", std::move(old_def), def.dump(), extra);
 }
 
-// history {instance, limit}: the index entries of one target, oldest first.
+// history {instance, project?, limit}: the index entries of one target in the open
+// project (or `project`, a project folder), oldest first.
 static void cmd_history_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     auto name = xp::get_string_field(cmd->args_json, "instance");
     if (!name) return send_rsp_err(srv, id, "history: missing instance");
     double n = xp::get_number_field(cmd->args_json, "limit").value_or(50);
     if (!(n >= 0)) return send_rsp_err(srv, id, "history: expected nonnegative limit");
     if (!config_history_open.load()) return send_rsp_err(srv, id, "config history unavailable");
-    send_rsp_ok(srv, id, config_history.entries_json(*name, size_t(std::min(n, 10000.0))));
+    auto proj = xp::get_string_field(cmd->args_json, "project");
+    const auto project = proj ? xi::config::project_id(*proj) : config_project_();
+    auto out = config_history.entries_json(project, *name, size_t(std::min(n, 10000.0)));
+    std::string head = "{\"project\":";
+    xp::json_escape_into(head, project);
+    head += ",\"instance\":";
+    xp::json_escape_into(head, *name);
+    head += ",";
+    send_rsp_ok(srv, id, head + out.substr(1));
 }
 
 static void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
@@ -969,7 +1041,10 @@ int main(int argc, char** argv) {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[xinsp2] WARNING: config history unavailable: %s\n", e.what());
+        std::fprintf(stderr, "[xinsp2] WARNING: ============================================================\n"
+                             "[xinsp2] WARNING: CONFIG HISTORY DISABLED: %s\n"
+                             "[xinsp2] WARNING: def changes are audited but NOT versioned; rollback is unavailable.\n"
+                             "[xinsp2] WARNING: ============================================================\n", e.what());
     }
 
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);

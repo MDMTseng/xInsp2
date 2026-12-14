@@ -330,7 +330,9 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
     for (auto& p : pending) {
         auto inst = make_adapter_guarded_(pi, plugin_name, p.name, p.max_concurrency, p.on_fault);
         if (!inst) continue;
-        if (!p.def_json.empty()) inst->set_def(p.def_json);
+        if (!p.def_json.empty() && !inst->set_def(p.def_json))
+            std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
+                         "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
         project_.instances[p.name].instance = inst;
         InstanceRegistry::instance().add(inst);
     }
@@ -711,7 +713,9 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
         for (auto& p : pending) {
             auto inst = make_adapter_guarded_(pi_old, plugin_name, p.name, p.max_concurrency, p.on_fault);
             if (!inst) continue;
-            if (!p.def_json.empty()) inst->set_def(p.def_json);
+            if (!p.def_json.empty() && !inst->set_def(p.def_json))
+                std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
+                             "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
             project_.instances[p.name].instance = inst;
             InstanceRegistry::instance().add(inst);
             r.reattached_instances.push_back(p.name);
@@ -761,7 +765,9 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
             for (auto& p : pending) {
                 auto inst = make_adapter_guarded_(pi_it->second, plugin_name, p.name, p.max_concurrency, p.on_fault);
                 if (!inst) continue;
-                if (!p.def_json.empty()) inst->set_def(p.def_json);
+                if (!p.def_json.empty() && !inst->set_def(p.def_json))
+                    std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
+                                 "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
                 project_.instances[p.name].instance = inst;
                 InstanceRegistry::instance().add(inst);
                 r.reattached_instances.push_back(p.name);
@@ -863,7 +869,9 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
     for (auto& p : pending) {
         auto inst = make_adapter_guarded_(pi, plugin_name, p.name, p.max_concurrency, p.on_fault);
         if (!inst) continue;
-        if (!p.def_json.empty()) inst->set_def(p.def_json);
+        if (!p.def_json.empty() && !inst->set_def(p.def_json))
+            std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
+                         "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
         project_.instances[p.name].instance = inst;
         InstanceRegistry::instance().add(inst);
         r.reattached_instances.push_back(p.name);
