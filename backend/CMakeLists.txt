@@ -991,6 +991,11 @@ add_executable(test_sha256 tests/test_sha256.cpp)
 target_link_libraries(test_sha256 PRIVATE xi_core)
 add_test(NAME sha256 COMMAND test_sha256)
 
+add_executable(test_identity_audit tests/test_identity_audit.cpp)
+target_link_libraries(test_identity_audit PRIVATE xi_core)
+add_test(NAME identity_audit COMMAND test_identity_audit)
+set_tests_properties(identity_audit PROPERTIES TIMEOUT 20)
+
 # QA team-loop units (FE/BE split hardening). See docs/design/fe-test-rounds/.
 # qa_fault/qa_race pin the respawn cap + sliding-window math; qa_edge pins the
 # crash-report parser (xi_crash_report.hpp) against crafted fixtures.
@@ -1363,6 +1368,10 @@ set_tests_properties(qa_quarantine_heavy PROPERTIES
 # with a notice so a Python-less configure still succeeds.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME ws_identity_audit
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_identity_audit.py
+                $<TARGET_FILE:xinsp_backend>)
+    set_tests_properties(ws_identity_audit PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     add_test(NAME doc_coverage
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_doc_coverage.py)

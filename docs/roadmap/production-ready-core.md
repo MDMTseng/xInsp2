@@ -1,6 +1,6 @@
 # Production-ready core — state, audit, overrides, event stream, plugin control
 
-> **Status:** design only (2026-12-15). Nothing here is built. It covers items
+> **Status:** P0a shipped (2026-12-15). The remaining phases are planned. This covers items
 > 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
@@ -379,7 +379,7 @@ Three research notes from 2026-12-15 shaped this model:
 
 ### 2.1 Identity
 
-**Today.** `--auth=SECRET` is one shared bearer token
+**Before P0a.** `--auth=SECRET` is one shared bearer token
 (`service_main.cpp:774`, `xi_ws_server.hpp:310`). Seats separate one control
 connection from observers (`backend/src/service_seat.cpp`). `claim_control
 force:true` lets any connected client take control. There is no notion of who
@@ -725,6 +725,10 @@ gates [ABI v13](./abi-v13.md). They are listed there so the external plugin
 port can adopt them in the same pass.
 
 ## Phased implementation order
+
+**P0a done.** [Machine directory and identity](../reference/ws-protocol.md#machine-directory-and-authjson)
+and [command audit](../reference/ws-protocol.md#audit_tail) shipped. P0b owns
+config history and rollback. P1 moves the temporary JSONL writer onto the journal.
 
 ```
 P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.control@1 + xi.events@1

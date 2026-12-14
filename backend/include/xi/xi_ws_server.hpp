@@ -276,6 +276,11 @@ struct BinSpan { const uint8_t* data; size_t len; };
 // ownership, targeted binary sends, per-connection subscription cleanup).
 using ConnId = uint64_t;
 
+struct Identity {
+    std::string principal;
+    std::string role;
+};
+
 // The seat a connection holds. Exactly ONE connection holds Control at a time;
 // every other live connection is an Observer (receives everything the server
 // broadcasts, but the service layer only lets it run read-only commands). The
@@ -307,6 +312,17 @@ public:
     // WebSocket handshake must carry `Authorization: Bearer <secret>`;
     // anything else gets a 401 and is disconnected. Ignored when empty
     // (default) so localhost-only deployments stay friction-free.
+    // Optional bearer resolver. An empty principal rejects the upgrade.
+    std::function<Identity(std::string_view)> resolve_bearer;
+
+    // Poll thread only, like the connection callbacks. Identity survives seat changes.
+    Identity current_identity() const {
+        auto id = current_conn();
+        if (!id) return {"host", "control"};
+        for (const auto& c : conns_) if (c->id == id) return c->identity;
+        return {};
+    }
+
     void set_auth_secret(std::string secret) { auth_secret_ = std::move(secret); }
 
     bool start(int port) {
@@ -657,6 +673,7 @@ private:
     //  • this connection's writer thread — pops out_q under out_mu; is the ONLY user
     //    of the socket for sending; the fd is closed only after it is joined.
     struct Conn {
+        Identity identity{"anonymous", "control"};
         ConnId   id = 0;
         socket_t fd = INVALID_SOCK;
 
@@ -1104,7 +1121,8 @@ private:
         //    plaintext, so for hostile networks use a TLS reverse
         //    proxy (nginx) in front of this. HMAC mode is a layered
         //    defence, not a substitute for TLS.
-        if (!auth_secret_.empty()) {
+        if (resolve_bearer || !auth_secret_.empty()) {
+            c.identity = {"default", "control"};
             const std::string hmac_prefix = "hmac:";
             bool hmac_mode = auth_secret_.compare(0, hmac_prefix.size(), hmac_prefix) == 0;
             std::string hmac_key = hmac_mode
@@ -1117,7 +1135,10 @@ private:
                     hdr->compare(0, prefix.size(), prefix) == 0) {
                     std::string_view got(hdr->data() + prefix.size(),
                                          hdr->size() - prefix.size());
-                    if (hmac_mode) {
+                    if (resolve_bearer) {
+                        c.identity = resolve_bearer(got);
+                        ok = !c.identity.principal.empty();
+                    } else if (hmac_mode) {
                         // Pull X-Xi-Timestamp header.
                         if (auto ts_hdr = detail::get_header_(lc, req, "x-xi-timestamp:")) {
                             const std::string& ts_str = *ts_hdr;

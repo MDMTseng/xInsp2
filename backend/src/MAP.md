@@ -31,8 +31,10 @@ First sentence of each file's top comment (its responsibility).
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
 | `xi_image_io.cpp` | Out-of-line installer of the backend's internal image-decode function. |
+| `service_audit.hpp` | Command audit records, recent tail and bounded background JSONL writer. |
 | `service_cmds.hpp` | PRIVATE command / dispatch layer for the service_*.cpp TUs. |
 | `service_guard.hpp` | the fault-boundary templates shared by every backend TU that enters plugin or script-DLL code: guarded_plugin_call (the ONE plugin-entry SEH/exception boundary with the item-14 quarantine/on-fault… |
+| `service_identity.hpp` | Machine directory resolution, WS principals and role policy. |
 | `service_state.hpp` | PRIVATE shared ENGINE STATE for the split service_*.cpp TUs. |
 | `xi_result_class.hpp` | the ONE home for the run-result reserved band. |
 
@@ -136,6 +138,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 
 | Command | Handler | Defined in |
 | --- | --- | --- |
+| `audit_tail` | `cmd_audit_tail_` | `backend/src/service_main.cpp` |
 | `claim_control` | `cmd_claim_control_` | `backend/src/service_seat.cpp` |
 | `clear_crash_reports` | `cmd_clear_crash_reports_` | `backend/src/service_cmd_observability.cpp` |
 | `close_project` | `cmd_close_project_` | `backend/src/service_cmd_project_lc.cpp` |
@@ -159,6 +162,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `list_params` | `cmd_list_params_` | `backend/src/service_cmd_project.cpp` |
 | `list_plugins` | `cmd_list_plugins_` | `backend/src/service_cmd_plugin.cpp` |
 | `load_project` | `cmd_load_project_` | `backend/src/service_cmd_project_lc.cpp` |
+| `machine_info` | `cmd_machine_info_` | `backend/src/service_main.cpp` |
 | `metrics` | `cmd_metrics_` | `backend/src/service_cmd_observability.cpp` |
 | `open_project` | `cmd_open_project_` | `backend/src/service_cmd_project_lc.cpp` |
 | `open_project_warnings` | `cmd_open_project_warnings_` | `backend/src/service_cmd_observability.cpp` |

@@ -1,0 +1,139 @@
+#pragma once
+// service_identity.hpp — Machine directory resolution, WS principals and role policy.
+
+#include <xi/xi_cli_args.hpp>
+#include <xi/xi_ws_server.hpp>
+#include <yyjson.h>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+namespace xi::identity {
+namespace fs = std::filesystem;
+
+inline fs::path machine_dir(int argc, char** argv) {
+    auto path = cli::parse_str_flag(argc, argv, "--machine-dir");
+    if (path.empty()) {
+        if (auto env = std::getenv("XINSP2_MACHINE_DIR")) path = env;
+    }
+    return fs::absolute(path.empty() ? fs::path(cli::get_exe_dir()).parent_path() / "machine"
+                                     : fs::path(path)).lexically_normal();
+}
+
+// Immutable after startup. Only an absent file enables anonymous access.
+class Policy {
+    struct Role {
+        bool all = false;
+        std::set<std::string> commands;
+    };
+    std::map<std::string, Role> roles_;
+    std::map<std::string, ws::Identity> tokens_;
+
+    static std::string required(yyjson_val* v) {
+        if (!yyjson_is_str(v) || !yyjson_get_len(v) ||
+            std::strlen(yyjson_get_str(v)) != yyjson_get_len(v))
+            throw std::runtime_error("expected nonempty string");
+        return yyjson_get_str(v);
+    }
+
+    static void unique_keys(yyjson_val* obj) {
+        if (!yyjson_is_obj(obj)) throw std::runtime_error("expected object");
+        std::set<std::string> keys;
+        size_t i, n;
+        yyjson_val *key, *value;
+        yyjson_obj_foreach(obj, i, n, key, value) {
+            if (!keys.insert(required(key)).second) throw std::runtime_error("duplicate field");
+        }
+    }
+
+    void parse(const fs::path& path) {
+        if (!fs::is_regular_file(path)) throw std::runtime_error("expected regular file");
+        std::ifstream in(path, std::ios::binary);
+        in.exceptions(std::ios::badbit | std::ios::failbit);
+        std::string bytes(std::istreambuf_iterator<char>(in), {});
+        std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+            yyjson_read(bytes.data(), bytes.size(), 0), yyjson_doc_free);
+        if (!doc) throw std::runtime_error("invalid JSON");
+        auto root = yyjson_doc_get_root(doc.get());
+        unique_keys(root);
+        if (auto roles = yyjson_obj_get(root, "roles")) {
+            unique_keys(roles);
+            size_t i, n;
+            yyjson_val *key, *v;
+            yyjson_obj_foreach(roles, i, n, key, v) {
+                auto name = required(key);
+                if (name == "control" || name == "observer")
+                    throw std::runtime_error("cannot redefine a built-in role");
+                auto& role = roles_[name];
+                if (yyjson_is_arr(v)) {
+                    size_t j, count;
+                    yyjson_val* cmd;
+                    yyjson_arr_foreach(v, j, count, cmd) role.commands.insert(required(cmd));
+                } else if (required(v) == "*") role.all = true;
+                else throw std::runtime_error("expected role command array or wildcard");
+            }
+        }
+        auto list = yyjson_obj_get(root, "principals");
+        if (!yyjson_is_arr(list)) throw std::runtime_error("expected principals array");
+        std::set<std::string> names;
+        size_t i, n;
+        yyjson_val* p;
+        yyjson_arr_foreach(list, i, n, p) {
+            unique_keys(p);
+            auto name = required(yyjson_obj_get(p, "name"));
+            auto role = required(yyjson_obj_get(p, "role"));
+            auto hash = required(yyjson_obj_get(p, "token_sha256"));
+            if (name == "host" || name == "anonymous" || name.starts_with("plugin:") ||
+                !names.insert(name).second) throw std::runtime_error("reserved or duplicate principal");
+            if (role != "control" && role != "observer" && !roles_.count(role))
+                throw std::runtime_error("unknown role");
+            if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+                throw std::runtime_error("invalid token_sha256");
+            for (char& c : hash) if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+            if (!tokens_.emplace(hash, ws::Identity{name, role}).second)
+                throw std::runtime_error("duplicate token_sha256");
+        }
+    }
+
+public:
+    // The server and policy share the main loop lifetime. A bad file installs
+    // a deny-all resolver even if some valid entries preceded the error.
+    bool configure(ws::Server& server, const fs::path& dir, const std::string& secret) {
+        auto path = dir / "auth.json";
+        try {
+            bool file = fs::symlink_status(path).type() != fs::file_type::not_found;
+            if (file) parse(path);
+            if (secret.starts_with("hmac:")) {
+                server.set_auth_secret(secret);
+                return true;
+            }
+            if (!secret.empty()) {
+                tokens_.clear();
+                tokens_[sha256::sha256_bytes(secret.data(), secret.size())] = {"default", "control"};
+            } else if (!file) return false;
+            server.resolve_bearer = [this](std::string_view token) {
+                auto digest = sha256::sha256_bytes(token.data(), token.size());
+                ws::Identity match;
+                for (const auto& [hash, user] : tokens_)
+                    if (ws::detail::ct_equal(hash, digest)) match = user;
+                return match;
+            };
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[xinsp2] auth.json: %s; refusing all WS connections\n", e.what());
+            server.resolve_bearer = [](std::string_view) { return ws::Identity{}; };
+        }
+        return true;
+    }
+
+    bool allows(const std::string& role, const std::string& cmd, bool readonly, bool force) const {
+        if (role == "control") return true;
+        if (role == "observer") return readonly && !force;
+        auto it = roles_.find(role);
+        if (it == roles_.end()) return false;
+        const auto& r = it->second;
+        return r.all || (r.commands.count(cmd) && (!force || r.commands.count("claim_control.force")));
+    }
+};
+} // namespace xi::identity

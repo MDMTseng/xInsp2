@@ -1011,6 +1011,35 @@ The plugin receives `cmd` with `"$conn":<requesting connection id>` stamped in a
 the first key (see *Seats*). An observer seat may send only the commands the plugin
 lists in `plugin.json` `readonly_commands`.
 
+### `machine_info`
+`args: {}` → `data: {machine_dir, principal, role}`. The absolute machine directory
+and the caller's authenticated identity. Observer-readable. Here `role` is the
+permission set. The `role` in `hello` and `claim_control` still describes the seat.
+
+### `audit_tail`
+`args: {"n": 50}` → `data: {records: [...], dropped: N}`. Requires the control seat
+and role permission for `audit_tail`. Returns the newest N completed records of
+this boot in chronological order (default 50, maximum 256), before recording
+this request. Includes pending and dropped writes. `dropped` counts queue
+overflow and failed writes since startup.
+
+The backend records commands outside the observer allow-list and all refusals
+(including failed reads, unknown commands and malformed envelopes). A successful
+`claim_control` is on the allow-list. A record looks like this
+
+```json
+{"type":"control","ts":1797292800000,"boot_id":"00112233445566778899aabbccddeeff","principal":"alice","conn":2,"cmd":"shutdown","args":{},"truncated":false,"ok":false,"error":"role 'observer' denies shutdown","duration_ms":0.04}
+```
+
+`ts` is Unix time in milliseconds at dispatch. Duration and success cover the
+synchronous handler, including its reply, without waiting for asynchronous work.
+Successful records omit `error`. Above 2048 input bytes, `args` becomes a text
+prefix with `truncated:true`. Invalid JSON is also stored as text. Command names
+and error messages are capped at 2048 bytes each. The background writer appends
+to `<machine-dir>/audit/audit-YYYYMMDD.jsonl` (UTC), queues up to 1024 records
+and drains on orderly shutdown. Abrupt exit may lose pending writes. Restrict
+access to these files because arguments can contain sensitive data.
+
 ### `claim_control`
 `args: { "force"?: bool }` → `data: { "conn": <your id>, "role": "control", "previous": <id of the previous holder, 0 = was free, == conn = you already held it> }`
 
@@ -1020,7 +1049,8 @@ observer — there is never a moment with two controllers). When it succeeds and
 holder changed, **every** connection receives `event control_changed`. Without
 `force` on a seat held by another connection it fails with `ok:false`,
 `control seat held by connection <n> (pass force:true to take it)`, and nothing
-changes. Allowed for observers (it is how they get promoted).
+changes. Both seats may attempt a claim. The role must allow `claim_control`
+and, for `force:true`, also `claim_control.force`. Taking a seat leaves the role unchanged.
 
 ### `get_state`
 Orchestrator read: the host-tracked instance state machine.
@@ -1380,7 +1410,7 @@ and holds one of two seats:
 
 | Seat | Who | May |
 |---|---|---|
-| **control** | exactly one connection: the first one while the seat is free, or whoever `claim_control`s it | every command (today's semantics) |
+| **control** | exactly one connection: the first one while the seat is free, or whoever `claim_control`s it | every command allowed by its role |
 | **observer** | every other connection | receives every broadcast (events, logs, push frames) and runs **read-only** commands only |
 
 - **Replies are private.** A command's `rsp` (and its error) goes only to the
@@ -1388,7 +1418,7 @@ and holds one of two seats:
   broadcast to every connection (plugins may narrow their frames to chosen
   connections, e.g. `expose` — see above).
 - **Observer allow-list.** Core commands an observer may run: `ping`, `version`,
-  `claim_control`, `status`, `metrics`, `dispatch_stats`, `image_pool_stats`,
+  `machine_info`, `claim_control`, `status`, `metrics`, `dispatch_stats`, `image_pool_stats`,
   `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`,
   `toolchain_health`, `list_params`, `list_instances`, `list_plugins`,
   `get_instance_def`, `get_state`, `get_plugin_ui`, `get_dashboard`. Anything else
@@ -1548,6 +1578,7 @@ extension, or `xinsp-fe.exe` on a line — see
 |---|---|---|
 | `--port=N` | 7823 | WebSocket port |
 | `--host=ADDR` | 127.0.0.1 | bind address (`0.0.0.0` for remote; pair with `--auth`) |
+| `--machine-dir=DIR` | `<bin>/../machine` | machine state directory (see below) |
 | `--auth=SECRET` | — | require `Bearer SECRET` in the WS handshake |
 | `--plugins-dir=DIR` | — | extra plugin folder (repeatable) |
 | `--watchdog=MS` | 0 (off) | per-inspect wall-clock budget: an inspect still wedged after MS ms + the grace window hard-exits the backend (`_Exit`) for the supervisor to respawn; a frame that returns late is a normal verdict |
@@ -1586,10 +1617,51 @@ This does not affect the FE's rapid backend respawn: closing the old listener
 frees the port immediately, so the new backend rebinds the same fixed port
 without delay.
 
+## Machine directory and auth.json
+
+At startup the backend resolves `--machine-dir=DIR` (also `--machine-dir DIR`),
+then `XINSP2_MACHINE_DIR`, then `<bin>/../machine/`, where `<bin>` contains the
+backend executable. Relative paths use the startup working directory. The first
+audit write creates missing directories. Keep this directory outside the project
+and preserve it during upgrades. Restart to pick up changes.
+
+To configure individual access, put `auth.json` there. Replace the placeholder
+with the 64 hexadecimal digits of SHA-256 over the raw bearer token bytes
+(without the `Bearer ` prefix or a trailing newline).
+
+```json
+{
+  "principals": [
+    {"name":"alice","token_sha256":"<64 hex digits>","role":"line"}
+  ],
+  "roles": {
+    "line":["machine_info","status","claim_control","start","stop"],
+    "supervisor":"*"
+  }
+}
+```
+
+- Names and hashes must be unique. `host` (headless autostart, connection 0),
+  `anonymous` and the `plugin:` prefix are reserved. The optional `roles` object
+  adds exact command lists or `"*"` for full access. Built-ins cannot be replaced.
+- The seat and the role must **both** allow each command. Built-in `control`
+  allows everything including forced takeover. Built-in `observer` follows the
+  seat's observer list including plugin `readonly_commands`, without forced
+  takeover. Custom lists grant only the named commands. Seat assignment is
+  independent, so a viewer can use `?role=observer` to leave the seat free.
+- Send `Authorization: Bearer <token>` at upgrade. Missing and unknown tokens
+  get HTTP 401. A malformed or unreadable file logs a startup error and rejects
+  every upgrade, including when a shared secret is set. An empty principal list
+  grants no file credentials.
+- The legacy shared secret (`XINSP2_AUTH` takes precedence over `--auth`)
+  selects a single `default` principal with role `control` instead of file
+  credentials. Without either a file or a secret, connections are `anonymous`
+  with role `control`. Headless autostart always runs as `host` with role `control`.
+
 ## Remote mode & auth
 
 By default the backend binds to **loopback only** (`127.0.0.1`). To expose it on a
-LAN / factory network, set the bind address and an auth secret — via flags or env
+LAN / factory network, configure the file above or set a bind address and shared secret via flags or env
 (env is preferred on shared hosts; argv leaks to `ps`/Task Manager):
 
 ```bash
@@ -1616,5 +1688,5 @@ The secret gates the WebSocket **handshake** (not per-frame). Two modes:
 
 Either way the WS frames **after** the handshake are plaintext — there is no
 built-in TLS. For a hostile network terminate TLS upstream (nginx / caddy)
-regardless of mode. Binding `--host=0.0.0.0` **without** `--auth` prints a
-prominent stderr warning: the secret is the only access gate.
+regardless of mode. Binding `--host=0.0.0.0` without authentication prints a
+prominent stderr warning.
