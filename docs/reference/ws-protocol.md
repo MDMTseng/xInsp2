@@ -1712,7 +1712,7 @@ extension, or `xinsp-fe.exe` on a line — see
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `--port=N` | 7823 | WebSocket port |
+| `--port=N` | 7823 | WebSocket port. `0` lets the OS pick a free port; the real one is logged as `listening on ws://host:PORT` (tests use this instead of guessing a random port) |
 | `--host=ADDR` | 127.0.0.1 | bind address (`0.0.0.0` for remote; pair with `--auth`) |
 | `--machine-dir=DIR` | `<bin>/../machine` | machine state directory (see below) |
 | `--auth=SECRET` | — | require `Bearer SECRET` in the WS handshake |
