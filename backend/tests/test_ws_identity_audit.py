@@ -18,21 +18,30 @@ except ImportError:
 
 
 @contextmanager
-def backend(directory, *flags):
+def backend(directory, *flags, auth_env=""):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    env = dict(os.environ, XINSP2_MACHINE_DIR=str(directory), XINSP2_AUTH="")
-    proc = subprocess.Popen([str(Path(sys.argv[1]).resolve()), f"--port={port}", *flags], env=env)
+    env = dict(os.environ, XINSP2_MACHINE_DIR=str(directory), XINSP2_AUTH=auth_env)
+    proc = subprocess.Popen([str(Path(sys.argv[1]).resolve()), f"--port={port}", *flags], env=env,
+                            stderr=subprocess.PIPE, text=True, encoding="utf8", errors="replace")
+    stderr_lines = []
+
+    def pump():
+        for line in proc.stderr:
+            stderr_lines.append(line)
+            sys.stderr.write(line)
+    import threading
+    threading.Thread(target=pump, daemon=True).start()
     clients = []
 
-    def connect(token="", denied=False, timestamp=None):
+    def connect(token="", denied=False, timestamp=None, timeout=5):
         headers = [f"Authorization: Bearer {token}"] if token else []
         if timestamp:
             headers.append(f"X-Xi-Timestamp: {timestamp}")
         for _ in range(100):
             try:
-                ws = websocket.create_connection(f"ws://127.0.0.1:{port}/", header=headers, timeout=5)
+                ws = websocket.create_connection(f"ws://127.0.0.1:{port}/", header=headers, timeout=timeout)
             except ConnectionRefusedError:
                 if proc.poll() is not None:
                     raise
@@ -46,6 +55,7 @@ def backend(directory, *flags):
             return ws
         raise TimeoutError("backend failed to listen")
 
+    proc.log = stderr_lines
     try:
         yield connect, proc
     finally:
@@ -62,6 +72,25 @@ def cmd(ws, name, **args):
         msg = json.loads(ws.recv())
         if msg["type"] == "rsp":
             return msg
+
+
+def hello(ws):
+    while True:
+        msg = json.loads(ws.recv())
+        if msg["type"] == "event" and msg["name"] == "hello":
+            return msg["data"]
+
+
+def hmac_token(key, ts):
+    return hmac.new(key.encode(), str(ts).encode(), "sha256").hexdigest()
+
+
+def log_has(proc, text):
+    for _ in range(100):
+        if any(text in line for line in proc.log):
+            return True
+        time.sleep(.05)
+    return False
 
 
 with tempfile.TemporaryDirectory(dir=".") as tmp:
@@ -84,7 +113,16 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         row = cmd(client, "audit_tail")["data"]["records"][0]
         assert (row["principal"], row["conn"], row["cmd"]) == ("host", 0, "open_project")
 
-    machine = base / "custom"
+    # #1: an explicit machine dir that does not exist is fatal (no silent anonymous fallback).
+    missing = base / "no-such-dir"
+    for flags, env_dir in ((("--machine-dir", str(missing)), base), ((), missing)):
+        r = subprocess.run([str(Path(sys.argv[1]).resolve()), "--port=0", *flags], capture_output=True,
+                           text=True, encoding="utf8", errors="replace", timeout=30,
+                           env=dict(os.environ, XINSP2_MACHINE_DIR=str(env_dir), XINSP2_AUTH=""))
+        assert r.returncode == 2 and "does not exist" in r.stderr, (r.returncode, r.stderr[-500:])
+    assert not missing.exists()
+
+    machine = base / "custom dir"   # space: also the FE quoting case
     machine.mkdir()
     auth = machine / "auth.json"
     users = {"viewer": "observer", "ops": "line", "boss": "control"}
@@ -92,26 +130,59 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         principals=[dict(name=k, role=v, token_sha256=hashlib.sha256(k.encode()).hexdigest())
                     for k, v in users.items()],
         roles={"line": ["claim_control", "shutdown"]})))
+
+    # #15/#22 precedence matrix: a secret beats a valid file (reported loudly), env beats CLI.
+    with backend(base, "--machine-dir", str(machine), "--auth=secret") as (connect, proc):
+        assert log_has(proc, "credentials: shared secret") and log_has(proc, "IGNORED")
+        assert log_has(proc, "machine dir: " + str(machine))
+        connect("boss", denied=True)
+        assert cmd(connect("secret"), "machine_info")["data"]["principal"] == "default"
+    with backend(base, "--machine-dir", str(machine), "--auth=cli", auth_env="env") as (connect, proc):
+        connect("cli", denied=True)
+        connect("env")
+    with backend(base, "--machine-dir", str(machine), "--auth=hmac:key") as (connect, proc):
+        assert log_has(proc, "credentials: HMAC")
+        now = int(time.time())
+        connect("boss", denied=True)                                       # file token ignored
+        connect(hmac_token("wrong", now), denied=True, timestamp=now)      # wrong signature
+        connect(hmac_token("key", now), denied=True)                       # missing timestamp
+        connect(hmac_token("key", now - 600), denied=True, timestamp=now - 600)  # stale
+        connect(hmac_token("key", now), timestamp=now)
+    with backend(base) as (connect, proc):
+        assert log_has(proc, "credentials: none")
+
     with backend(base, "--machine-dir", str(machine)) as (connect, proc):
+        assert log_has(proc, "credentials: auth.json")
         connect(denied=True)
         connect("wrong", denied=True)
         viewer = connect("viewer")
+        assert hello(viewer)["role"] == "observer"  # #16: observer role is never auto-seated
         assert cmd(viewer, "machine_info")["data"]["machine_dir"] == str(machine)
-        assert "role" in cmd(viewer, "shutdown")["error"]  # holds the seat
+        assert "seat" in cmd(viewer, "shutdown")["error"]
+        assert cmd(viewer, "claim_control")["ok"]   # free seat; audited as a seat change
+        assert "role" in cmd(viewer, "shutdown")["error"]
         ops = connect("ops")
         assert "seat" in cmd(ops, "shutdown")["error"]
         assert "force" in cmd(ops, "claim_control", force=True)["error"]
         assert "role" in cmd(ops, "ping")["error"]
         boss = connect("boss")
-        assert cmd(boss, "claim_control", force=True)["ok"]
+        assert cmd(boss, "claim_control", force=True)["ok"]   # #17: audited
         assert not cmd(viewer, "claim_control", force=True)["ok"]
+        assert cmd(boss, "claim_control")["ok"]               # already held: no change, not audited
         assert cmd(boss, "ping")["ok"]
         assert not cmd(boss, "get_instance_def")["ok"]  # handler error on a read
         assert not cmd(boss, "unknown", big="x" * 4000)["ok"]
-        rows = cmd(boss, "audit_tail", n=20)["data"]["records"]
-        assert [r["principal"] for r in rows] == ["viewer", "ops", "ops", "ops", "viewer", "boss", "boss"]
-        assert all(not r["ok"] and r["error"] and r["duration_ms"] >= 0 for r in rows)
-        assert rows[2]["args"] == {"force": True}
+        tail = cmd(boss, "audit_tail", n=20)["data"]
+        rows = tail["records"]
+        assert tail["dropped"] == 0
+        assert [(r["principal"], r["cmd"], r["ok"]) for r in rows] == [
+            ("viewer", "shutdown", False), ("viewer", "claim_control", True),
+            ("viewer", "shutdown", False), ("ops", "shutdown", False),
+            ("ops", "claim_control", False), ("ops", "ping", False),
+            ("boss", "claim_control", True), ("viewer", "claim_control", False),
+            ("boss", "get_instance_def", False), ("boss", "unknown", False)], rows
+        assert all(r["duration_ms"] >= 0 and (r["ok"] or r["error"]) for r in rows)
+        assert rows[6]["args"] == {"force": True}
         assert rows[-1]["truncated"] and len(rows[-1]["args"]) == 2048
         assert cmd(boss, "shutdown")["ok"]
         assert proc.wait(timeout=10) == 0
@@ -120,7 +191,33 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     assert lines[:-2] == rows
     assert [r["cmd"] for r in lines[-2:]] == ["audit_tail", "shutdown"]
     assert lines[-1]["ok"] and lines[-1]["boot_id"] == rows[0]["boot_id"]
+
+    # #5: a refused cmd:run (in-flight cap) is an error rsp AND an ok:false audit record.
+    runcap = base / "runcap"
+    runcap.mkdir()
+    (runcap / "project.json").write_text(json.dumps(dict(
+        name="runcap", script="inspect.cpp", parallelism=dict(max_inflight=1))))
+    (runcap / "inspect.cpp").write_text(
+        "#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n#include <chrono>\n#include <thread>\n"
+        "XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame;\n"
+        "  std::this_thread::sleep_for(std::chrono::milliseconds(3000)); }\n")
+    with backend(base, f"--project={runcap}") as (connect, proc):
+        client = connect(timeout=150)   # the headless compile runs before the poll loop serves
+        deadline = time.time() + 150
+        while True:
+            first = cmd(client, "run")
+            if first["ok"] or "no script" not in first.get("error", "") or time.time() > deadline:
+                break
+            time.sleep(.5)
+        assert first["ok"], first
+        second = cmd(client, "run")
+        assert not second["ok"] and "not launched" in second["error"], second
+        runs = [r for r in cmd(client, "audit_tail")["data"]["records"] if r["cmd"] == "run"]
+        assert [r["ok"] for r in runs[-2:]] == [True, False], runs
+        assert "not launched" in runs[-1]["error"]
+
     auth.write_text("{")
-    with backend(machine) as (connect, _):
+    with backend(machine) as (connect, proc):
+        assert log_has(proc, "auth.json INVALID")
         connect(denied=True)
         connect("boss", denied=True)

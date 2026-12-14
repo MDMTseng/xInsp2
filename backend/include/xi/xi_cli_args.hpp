@@ -25,19 +25,52 @@
 
 namespace xi { namespace cli {
 
-inline std::string get_exe_dir() {
+// Directory of the running executable as a filesystem path. On Windows uses the
+// wide API with a growing buffer, so long (>MAX_PATH) and non-ANSI install paths
+// resolve exactly (no silent truncation / codepage loss).
+inline std::filesystem::path get_exe_dir_path() {
 #ifdef _WIN32
-    char buf[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    std::filesystem::path p(std::string(buf, n));
-    return p.parent_path().string();
+    std::wstring buf(260, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+        if (n == 0) return std::filesystem::current_path();
+        if (n < buf.size()) { buf.resize(n); break; }   // n == size => truncated, grow
+        if (buf.size() >= 32768) return std::filesystem::current_path();
+        buf.resize(buf.size() * 2);
+    }
+    return std::filesystem::path(buf).parent_path();
 #else
     // TODO(linux): /proc/self/exe is Linux-only; macOS uses _NSGetExecutablePath.
     std::error_code ec;
     auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (ec) return std::filesystem::current_path().string();
-    return p.parent_path().string();
+    if (ec) return std::filesystem::current_path();
+    return p.parent_path();
 #endif
+}
+
+// Narrow form kept for existing callers (ANSI on Windows).
+inline std::string get_exe_dir() {
+    auto p = get_exe_dir_path();
+    try { return p.string(); }
+    catch (...) { auto u = p.u8string(); return std::string(u.begin(), u.end()); }
+}
+
+// Quote one argument for a Windows command line so CommandLineToArgvW / the MSVC
+// CRT parse it back to exactly `arg` (spaces, tabs, quotes, trailing backslashes).
+// Pure string logic; only Windows command-line builders need it.
+inline std::string quote_win_arg(const std::string& arg) {
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos) return arg;
+    std::string out = "\"";
+    size_t slashes = 0;
+    for (char ch : arg) {
+        if (ch == '\\') { ++slashes; continue; }
+        if (ch == '"') out.append(slashes * 2 + 1, '\\');
+        else out.append(slashes, '\\');
+        slashes = 0;
+        out += ch;
+    }
+    out.append(slashes * 2, '\\');
+    return out + "\"";
 }
 
 inline int parse_port(int argc, char** argv) {

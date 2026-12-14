@@ -730,6 +730,23 @@ port can adopt them in the same pass.
 and [command audit](../reference/ws-protocol.md#audit_tail) shipped. P0b owns
 config history and rollback. P1 moves the temporary JSONL writer onto the journal.
 
+**Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
+and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
+quoting, wide exe path, refused `run` reported, audit writer loss reporting /
+no-throw / bounded shutdown, name cap, explicit `ok`, observer not auto-seated,
+seat changes audited):
+
+- #4 audit JSONL reachable by project-writing commands: protect machine state from project paths later.
+- #9 lexical normalization of the machine dir across symlinks: accepted; operators give a real path.
+- #11 audit `args` keep duplicate keys while dispatch is first-key-wins: canonicalize later.
+- #13 `recent_errors` ring readable by observers: per-principal scoping later.
+- #14 audit retention / disk bound: P1 retention.
+- #18 custom `exchange_instance` permission is all-or-nothing: tighten later (permissions open now).
+- #19 plugin `readonly_commands` is both authorization and audit policy: tighten later.
+- #20 audit conflates acceptance and outcome, no `run_id`: P1 run_id correlation.
+- #21 raw args persisted without redaction: redaction later.
+- #25 dispatch integration coverage: partially done (refused run, seat changes); the rest later.
+
 ```
 P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.control@1 + xi.events@1
                                │                     │

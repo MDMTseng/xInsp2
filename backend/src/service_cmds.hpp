@@ -168,6 +168,8 @@ void cmd_shutdown_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
 // ---- multi-client WS seats (service_seat.cpp) -------------------------------
 void cmd_claim_control_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 // May `conn` run `cmd`? (observer allow-list + plugin readonly_commands); `why` = refusal text.
+// True when `name` is on the observer seat's read-only core command list.
+bool seat_observer_cmd_(std::string_view name);
 bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn, const xp::ParsedCmd& cmd, bool& readonly, std::string& why);
 // A connection closed: notify conn_events plugins; tell observers if the control seat freed.
 void seat_on_close_(xi::ws::Server& srv, xi::ws::ConnId conn, bool was_control);

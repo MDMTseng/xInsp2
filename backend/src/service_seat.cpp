@@ -74,6 +74,8 @@ bool plugin_marks_readonly_(const std::string& instance, const std::string& comm
 
 } // namespace
 
+bool seat_observer_cmd_(std::string_view name) { return kObserverCmds.count(name) != 0; }
+
 // Gate: may `conn` run `cmd`? conn 0 (the headless autostart feeding handle_command
 // directly, no WS client) is the host itself and always may. On refusal `why` carries
 // the client-facing message.

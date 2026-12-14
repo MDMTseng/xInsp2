@@ -94,6 +94,11 @@ reachable — and still inspects).
   README.txt
 ```
 
+Each `--be-arg` value is one backend argument; the FE quotes it when building
+the backend command line, so a value with spaces such as
+`--be-arg="--machine-dir=D:\Line 1\machine"` arrives intact. An explicit machine
+directory must exist, or the backend refuses to start (exit code 2).
+
 **Target requirements:** Windows + (shipped) VC++ runtime DLLs. No MSVC, no OpenCV
 install, no Node — the HMI runs in the machine's browser; the script/plugins are
 prebuilt. The backend loads the prebuilt script DLL instead of compiling (so the

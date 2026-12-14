@@ -1371,7 +1371,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME ws_identity_audit
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_identity_audit.py
                 $<TARGET_FILE:xinsp_backend>)
-    set_tests_properties(ws_identity_audit PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    set_tests_properties(ws_identity_audit PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
     add_test(NAME doc_coverage
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_doc_coverage.py)

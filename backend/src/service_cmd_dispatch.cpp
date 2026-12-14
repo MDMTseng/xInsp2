@@ -9,6 +9,7 @@
 // sibling-named service_dispatch.cpp. The guarded_plugin_call / script_grow_retry
 // fault boundaries live in service_guard.hpp.
 //
+#include <future>
 #include <xi/xi_image_blob_io.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -88,10 +89,12 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
             }
         }
 
-        // Send rsp first (tests expect rsp before vars).
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), R"({"run_id":%lld,"ms":0})", (long long)run_id);
-        send_rsp_ok(srv, id, buf);
+        // The rsp must precede the run's vars, but a refused launch (in-flight cap,
+        // launch pause, teardown, thread-creation failure) must be reported as an
+        // error, not acked. So the run thread is launched GATED and waits until the
+        // ok rsp has been sent (one promise per cmd:run - not a per-frame path).
+        auto rsp_sent = std::make_shared<std::promise<void>>();
+        std::shared_future<void> rsp_gate = rsp_sent->get_future().share();
 
         // Run inspection on a detached thread so a long inspect doesn't block
         // the WS poll loop (and so the watchdog can observe its deadline slot).
@@ -108,11 +111,12 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         crash_set(crash_ctx().last_cmd, sizeof(crash_ctx().last_cmd), "run");
         crash_ctx().last_run_id = (int)run_id;
         // The detached thread dereferences the main-local srv, so g_eng.inflight owns
-        // the bump/bail/drain; teardown waits it out. A launch racing shutdown (or a
-        // spawn failure) just runs nothing — there's no rsp for an async run anyway.
-        g_eng.inflight.launch([&srv, run_id,
+        // the bump/bail/drain; teardown waits it out. A refused launch runs nothing
+        // and is answered with an error rsp below (audited ok:false).
+        const bool launched = g_eng.inflight.launch([&srv, run_id, rsp_gate,
                      frame_path = std::move(frame_path),
                      meta_json  = std::move(meta_json)]() {
+            rsp_gate.wait();
             reserve_fault_stack();   // BUG 2: dump survives a script stack overflow
             xi::install_seh_translator();
             std::lock_guard<std::mutex> lk(g_eng.run_mu);
@@ -200,6 +204,16 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
                 run_one_inspection(srv, /*frame_hint=*/1, run_id, frame_path);
             }
         });
+        if (!launched) {
+            send_rsp_err(srv, id, "run " + std::to_string(run_id) +
+                         " not launched (in-flight limit reached, launches paused, or shutting down)");
+            return;
+        }
+        // Open the gate even if the reply throws, so the run never parks forever.
+        struct OpenGate { std::shared_ptr<std::promise<void>> p; ~OpenGate() { p->set_value(); } } gate{rsp_sent};
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), R"({"run_id":%lld,"ms":0})", (long long)run_id);
+        send_rsp_ok(srv, id, buf);
 }
 
 void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {

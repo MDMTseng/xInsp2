@@ -314,6 +314,11 @@ public:
     // (default) so localhost-only deployments stay friction-free.
     // Optional bearer resolver. An empty principal rejects the upgrade.
     std::function<Identity(std::string_view)> resolve_bearer;
+    // Optional: may a connection with this identity be auto-granted the FREE Control
+    // seat at accept? Unset = yes. (Policy lives in the service layer: a role that can
+    // run no mutating command, e.g. `observer`, must not park on the seat.) Accept
+    // path only, poll thread; claim_control is unaffected.
+    std::function<bool(const Identity&)> may_auto_seat;
 
     // Poll thread only, like the connection callbacks. Identity survives seat changes.
     Identity current_identity() const {
@@ -859,6 +864,7 @@ private:
         // allowed to change the line, e.g. an HMI).
         ConnId none = 0;
         const bool got_seat = !observer_hint &&
+            (!may_auto_seat || may_auto_seat(c->identity)) &&
             control_.compare_exchange_strong(none, c->id, std::memory_order_acq_rel);
         c->writer = std::thread(&Server::writer_loop_, this, c.get());
         {
