@@ -46,7 +46,8 @@
 // SPAN MEASURED: t_emit (just before TriggerBus::emit, steady clock) → the moment
 //   this frame's result clears the ordered EmitTurn. That is: source-emit +
 //   bus funnel + queue wait + dispatch handoff + inspect compute + ordered-gate
-//   wait + result emit. It EXCLUDES frame capture/allocation (the frame already
+//   wait + result emit (including the P1 event-journal append of the run_result,
+//   memory-only). It EXCLUDES frame capture/allocation (the frame already
 //   exists when a real source emits it) and downstream sink/transport/delivery.
 //
 // TWO LOAD MODELS:
@@ -70,6 +71,7 @@
 #include "xi/xi_abi.h"
 #include "xi/xi_clock.hpp"
 #include "xi/xi_emit_gate.hpp"
+#include "xi/xi_event_journal.hpp"
 #include "xi/xi_image_pool.hpp"
 #include "xi/xi_metrics.hpp"
 #include "xi/xi_pack_abi.hpp"
@@ -164,6 +166,11 @@ static Result run_scenario(const Config& cfg) {
     const xi_pack_v1* pk = xi::pack_v1_iface();   // installed once in main()
 
     MiniLane lane;
+    // P1: the real result emit appends the run_result to the host event journal
+    // (memory-only here: the writer thread is not part of the span).
+    xi::journal::Config jcfg;
+    jcfg.boot_id = "bench";
+    xi::journal::Journal journal(jcfg);
     lane.ordered     = cfg.ordered && cfg.parallel > 1;   // ordered only with real concurrency
     lane.queue_depth = cfg.queue_depth;
 
@@ -216,6 +223,10 @@ static Result run_scenario(const Config& cfg) {
                 // --- ordered result emit: the real EmitTurn gate (no-op when eseq<0)
                 xi::EmitTurn turn(&lane.gate, eseq, &keep_going);
                 turn.wait_turn();
+                // P1 journal append (the delta the real emit_run_result adds: its body is
+                // built for the WS send either way and then MOVED into the ring, so the
+                // body build is not modelled here; an empty body is moved instead).
+                journal.append(xi::journal::kRunResult, std::string());
                 // "emit the result": stamp end-to-end latency for this frame.
                 int64_t now = xi::mono_us();
                 lat[(size_t)rid - 1] = now - ev.timestamp_us;   // timestamp_us == steady t_emit

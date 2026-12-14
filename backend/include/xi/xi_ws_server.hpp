@@ -591,6 +591,36 @@ public:
         return enqueue_owned_(0x2, segs, nseg, owner, release, ids ? ids : kNoIds_, nids);
     }
 
+    // Outbound backlog (queued, unsent frames + bytes) of one connection. False when
+    // it is not (or no longer) connected. Used by per-subscriber bounds (event journal).
+    bool backlog(ConnId id, size_t& frames, size_t& bytes) {
+        std::lock_guard<std::mutex> g(conns_mu_);
+        for (auto& c : conns_)
+            if (c->id == id) {
+                std::lock_guard<std::mutex> q(c->out_mu);
+                frames = c->out_q.size();
+                bytes = c->out_bytes;
+                return true;
+            }
+        return false;
+    }
+
+    // Drop one connection through the byte-cap path (shutdown now, poll() closes it
+    // and fires on_close). False when it is not connected.
+    bool drop(ConnId id) {
+        std::lock_guard<std::mutex> g(conns_mu_);
+        for (auto& c : conns_)
+            if (c->id == id) {
+                std::lock_guard<std::mutex> q(c->out_mu);
+                ::shutdown(c->fd, 2 /* SD_BOTH / SHUT_RDWR */);
+                c->drop_requested.store(true, std::memory_order_release);
+                c->out_q.clear();
+                c->out_bytes = 0;
+                return true;
+            }
+        return false;
+    }
+
 private:
     // Upper bound on a single WebSocket frame payload and on the total
     // size of a reassembled fragmented message. 16 MiB comfortably covers

@@ -22,6 +22,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_cmd_project_lc.cpp` | PROJECT + working-copy lifecycle command handlers: open/close/create/save/load_project and commit/discard_working_copy, plus the small session handlers cmd:ping / cmd:version / cmd:shutdown (generic… |
 | `service_cmd_script.cpp` | SCRIPT lifecycle command handler: cmd:compile_and_load (compile-or-load the script .dll, then the run_mu+script_mu hot-swap that makes it the active script) plus the cross-frame state carried across… |
 | `service_dispatch.cpp` | per-group dispatch lanes, pool lifecycle, trigger sink, controlled teardown + host-tracked instance state. |
+| `service_events.cpp` | host event journal wiring (production-ready-core.md §4): the process journal, lifecycle records, cmd:subscribe_events / unsubscribe_events (one delivery thread per subscribed connection: catch-up… |
 | `service_health.cpp` | the core-owned health/state contract's service surface (adoption-map item 10 / triage Bucket E). |
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
 | `service_main.cpp` | xinsp-backend.exe entry point (M2 skeleton). |
@@ -31,7 +32,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
 | `xi_image_io.cpp` | Out-of-line installer of the backend's internal image-decode function. |
-| `service_audit.hpp` | Command audit records, recent tail and bounded background JSONL writer. |
+| `service_audit.hpp` | Command audit (`control`) records. |
 | `service_cmds.hpp` | PRIVATE command / dispatch layer for the service_*.cpp TUs. |
 | `service_config.hpp` | Config history: def generations, content-addressed def store, script archive and rollback lookup. |
 | `service_guard.hpp` | the fault-boundary templates shared by every backend TU that enters plugin or script-DLL code: guarded_plugin_call (the ONE plugin-entry SEH/exception boundary with the item-14 quarantine/on-fault… |
@@ -64,6 +65,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_cv.hpp` | OpenCV convenience helpers with xInsp2's RGB convention baked in. |
 | `xi_dynlib.hpp` | cross-platform dynamic-module loader shim. |
 | `xi_emit_gate.hpp` | ordered-emit gate for the dispatch lanes. |
+| `xi_event_journal.hpp` | the host event journal (`xi.event/1`). |
 | `xi_expose_gate.hpp` | the expose subscription GENERATION WORD (Step Map D5). |
 | `xi_fault_policy.hpp` | the per-instance POST-FAULT policy vocabulary (adoption-map item 14). |
 | `xi_health.hpp` | the core-owned health / state contract (schema xi.health/1). |
@@ -139,7 +141,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 
 | Command | Handler | Defined in |
 | --- | --- | --- |
-| `audit_tail` | `cmd_audit_tail_` | `backend/src/service_main.cpp` |
+| `audit_tail` | `cmd_audit_tail_` | `backend/src/service_events.cpp` |
 | `claim_control` | `cmd_claim_control_` | `backend/src/service_seat.cpp` |
 | `clear_crash_reports` | `cmd_clear_crash_reports_` | `backend/src/service_cmd_observability.cpp` |
 | `close_project` | `cmd_close_project_` | `backend/src/service_cmd_project_lc.cpp` |
@@ -190,7 +192,9 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `start` | `cmd_start_` | `backend/src/service_cmd_dispatch.cpp` |
 | `status` | `cmd_status_` | `backend/src/service_cmd_observability.cpp` |
 | `stop` | `cmd_stop_` | `backend/src/service_cmd_dispatch.cpp` |
+| `subscribe_events` | `cmd_subscribe_events_` | `backend/src/service_events.cpp` |
 | `toolchain_health` | `cmd_toolchain_health_` | `backend/src/service_cmd_plugin.cpp` |
+| `unsubscribe_events` | `cmd_unsubscribe_events_` | `backend/src/service_events.cpp` |
 | `version` | `cmd_version_` | `backend/src/service_cmd_project_lc.cpp` |
 
 ## ③ Plugins (toolbox/*/plugin.json)

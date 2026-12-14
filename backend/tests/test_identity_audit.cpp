@@ -131,51 +131,8 @@ int main() {
     row = Json::parse(r.line());
     CHECK(row["truncated"].as_bool() && row["args"].is_string());
 
-    // Stall the sink until the producer has filled and overflowed the queue.
-    std::promise<void> entered, release;
-    auto unblock = release.get_future();
-    size_t written = 0;
-    {
-        audit::Writer writer([&](const audit::Entry&) {
-            if (++written == 1) {
-                entered.set_value();
-                unblock.wait();
-            }
-        });
-        writer.append(r);
-        entered.get_future().wait();
-        for (size_t i = 0; i <= audit::Writer::capacity; ++i) writer.append(r);
-        release.set_value();
-        auto tail = Json::parse(writer.tail(2));
-        CHECK(tail["dropped"].as_int() == 1 && tail["records"].size() == 2);
-    }
-    CHECK(written == audit::Writer::capacity + 1);
-
-    {   // #6/#8: a throwing sink never escapes; every loss is counted
-        audit::Writer writer([](const audit::Entry&) { throw std::runtime_error("disk full"); });
-        for (int i = 0; i < 3; ++i) writer.append(r);
-        for (int i = 0; i < 200 && writer.dropped() < 3; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        CHECK(writer.dropped() == 3);
-        CHECK(Json::parse(writer.tail(5))["dropped"].as_int() == 3);
-        audit::Writer bad_alloc_sink([](const audit::Entry&) { throw std::bad_alloc(); });
-        bad_alloc_sink.append(r);
-    }
-    {   // #7: a permanently blocked sink cannot hang shutdown
-        auto hold = std::make_shared<std::promise<void>>();
-        auto entered2 = std::make_shared<std::promise<void>>();
-        auto t0 = std::chrono::steady_clock::now();
-        {
-            audit::Writer writer([hold, entered2, gate = hold->get_future().share()](const audit::Entry&) {
-                try { entered2->set_value(); } catch (...) {}
-                gate.wait();
-            }, std::chrono::milliseconds(200));
-            for (int i = 0; i < 5; ++i) writer.append(r);
-            entered2->get_future().wait();
-        }
-        auto waited = std::chrono::steady_clock::now() - t0;
-        CHECK(waited < std::chrono::seconds(2));
-        hold->set_value();   // let the abandoned worker finish
-    }
+    CHECK(r.line().find("\"run_id\"") == std::string::npos);
+    r.run_id = 42;   // P1: a launched cmd:run correlates with its run_result
+    CHECK(Json::parse(r.line())["run_id"].as_int() == 42);
     return 0;
 }

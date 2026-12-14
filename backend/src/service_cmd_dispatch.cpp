@@ -213,6 +213,7 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         struct OpenGate { std::shared_ptr<std::promise<void>> p; ~OpenGate() { p->set_value(); } } gate{rsp_sent};
         char buf[128];
         std::snprintf(buf, sizeof(buf), R"({"run_id":%lld,"ms":0})", (long long)run_id);
+        note_command_run_id_(run_id);   // the `control` record carries it (outcome = the run_result)
         send_rsp_ok(srv, id, buf);
 }
 
@@ -282,6 +283,7 @@ void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         char buf[64];
         std::snprintf(buf, sizeof(buf),
                       R"({"started":true,"dispatch_threads":%d})", n_threads);
+        journal_lifecycle_("start", "{\"dispatch_threads\":" + std::to_string(n_threads) + "}");
         send_rsp_ok(srv, id, buf);
 }
 
@@ -302,6 +304,7 @@ void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // compile_and_load state and the lifecycle guard's restore_sink_ resume.
         install_trigger_sink_(&srv);
         xi::health().set_state(xi::SysState::ProjectLoaded);
+        journal_lifecycle_("stop");
         send_rsp_ok(srv, id, R"({"stopped":true})");
 }
 

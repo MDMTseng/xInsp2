@@ -373,6 +373,9 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
             }
             data += "]";
         }
+        // P1: event journal health (head/persisted seq, journal_gap + lost-event
+        // counters, write errors, subscribers and slow-subscriber drops).
+        data += ",\"journal\":" + journal_stats_json_();
         data += "}";
         send_rsp_ok(srv, id, data);
 }

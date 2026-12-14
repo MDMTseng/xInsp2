@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <yyjson.h>
+#include <xi/xi_json.hpp>
 #include <xi/xi_project.hpp>
 #include <xi/xi_owner_lock.hpp>
 
@@ -406,6 +407,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         if (created) {
             g_eng.project_folder = *folder;   // history identity of the new project
             config_wc_discard_();
+            journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).set("created", true).dump());
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
         } else {
             send_rsp_err(srv, id, "failed to create project");
@@ -513,6 +515,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // <project>/.vscode/c_cpp_properties.json itself, reading the compile
             // paths via cmd:toolchain_health — the core no longer touches .vscode.)
             record_loaded_instances_(srv, "open_project");
+            journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).dump());
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
         } else {
             // Prefer a specific hard-refusal reason (e.g. an unrecognized future
@@ -560,6 +563,11 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         xi::health().set_state(xi::SysState::Boot);
         // (script replay shadows + kv already cleared by
         // reset_project_boundary_state_ above — one primitive, no second copy.)
+        // No project is open now: later config/history records must not be filed
+        // under the project just closed.
+        const std::string closed_folder = std::move(g_eng.project_folder);
+        g_eng.project_folder.clear();
+        journal_lifecycle_("project_close", xi::Json::object().set("folder", closed_folder).dump());
         send_rsp_ok(srv, id, "{\"closed\":true}");
 }
 

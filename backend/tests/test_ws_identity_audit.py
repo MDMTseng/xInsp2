@@ -186,8 +186,12 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert rows[-1]["truncated"] and len(rows[-1]["args"]) == 2048
         assert cmd(boss, "shutdown")["ok"]
         assert proc.wait(timeout=10) == 0
-    lines = [json.loads(line) for path in sorted((machine / "audit").glob("audit-????????.jsonl"))
-             for line in path.read_text(encoding="utf8").splitlines()]
+    # P1: the audit is the journal's audit segment family (xi.event/1 envelopes).
+    envs = [json.loads(line) for path in sorted((machine / "events").glob("audit-*.jsonl"))
+            for line in path.read_text(encoding="utf8").splitlines()]
+    assert all(e["kind"] in ("control", "config") for e in envs)
+    assert [e["seq"] for e in envs] == sorted(e["seq"] for e in envs)
+    lines = [e["data"] for e in envs]
     assert lines[:-2] == rows
     assert [r["cmd"] for r in lines[-2:]] == ["audit_tail", "shutdown"]
     assert lines[-1]["ok"] and lines[-1]["boot_id"] == rows[0]["boot_id"]
@@ -214,6 +218,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert not second["ok"] and "not launched" in second["error"], second
         runs = [r for r in cmd(client, "audit_tail")["data"]["records"] if r.get("cmd") == "run"]
         assert [r["ok"] for r in runs[-2:]] == [True, False], runs
+        assert runs[-2]["run_id"] == first["data"]["run_id"] and "run_id" not in runs[-1], runs
         assert "not launched" in runs[-1]["error"]
 
     auth.write_text("{")

@@ -11,6 +11,8 @@
 #include <yyjson.h>
 
 #include "service_state.hpp"
+#include "service_cmds.hpp"   // journal_()
+#include <xi/xi_event_journal.hpp>
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_pack_abi.hpp>
@@ -272,9 +274,17 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     // drop path where no run ran). Unchanged across a failed compile.
     if (script_generation > 0) data += ",\"script_generation\":" + std::to_string((long long)script_generation);
     data += "}";
-    xp::Event ev;
-    ev.name = "run_result";
-    ev.data_json = data;
-    srv.send_text(ev.to_json());
+    // P1: the run_result is a journal event (xi.event/1). The legacy WS broadcast is
+    // built from the same body (copied into the frame as before), then the body is
+    // MOVED into the journal ring: per frame one fetch_add + one ring-slot write, no
+    // allocation (production-ready-core.md "Hot-path budget").
+    std::string wire = "{\"type\":\"event\",\"name\":\"run_result\",\"data\":";
+    wire += data;
+    if (auto* j = journal_()) {
+        wire += ",\"seq\":";
+        wire += std::to_string(j->append(xi::journal::kRunResult, std::move(data)));
+    }
+    wire += '}';
+    srv.send_text(wire);
 }
 

@@ -539,6 +539,8 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         const int64_t script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
         const uint64_t def_gen = config_record_script_(config_principal_(srv), script_gen,
                                                        src_snapshot, res.dll_path, &wf_gen);
+        journal_lifecycle_("script_swap", "{\"script_generation\":" + std::to_string(script_gen) +
+                                          ",\"def_gen\":" + std::to_string(def_gen) + "}");
         // Health contract: the script component is healthy again.
         xi::health().set_script(xi::CompHealth::Ok, "",
                                 std::filesystem::path(*src).filename().string());

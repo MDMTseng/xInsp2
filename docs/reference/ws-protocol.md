@@ -226,7 +226,10 @@ SEH). Drivers waiting for run completion should listen for
 `run_finished` OR `run_error` — exactly one fires per run.
 
 `run_result` carries the run's **one verdict** (script-set via `xi::result`, or
-`0` = NA if unset): `{code, msg, run_id, ms[, source, group, $origin]}`. Code convention:
+`0` = NA if unset): `{code, msg, run_id, ms[, source, group, $origin]}`.
+Every `run_result` is also an event of the [host event journal](#subscribe_events--unsubscribe_events):
+the broadcast is built from that journal event and carries its journal `seq` as a
+top-level field next to `data` (`{"type":"event","name":"run_result","data":{...},"seq":42}`). Code convention:
 `>0` ok-class, `0` NA, `-1…` ng-class, `<= -990000` framework system-fail enum.
 It fires once per run (before `run_finished`) **and** once per
 **dropped** trigger (queue overflow → `code: -999001` `XI_SYS_DROPPED`, with no
@@ -697,6 +700,7 @@ health since the most recent `cmd:start`:
 | `malformed_cmd_rejected_lifetime` | malformed / unparseable command envelopes rejected by the dispatch shell over the whole **process uptime** — does NOT reset on `cmd:start` (see *Error handling*) |
 | `last_emit_age_ms` | ms since ANY source last emitted a record (monotonic); `-1` if none yet. The "is the line still getting frames" signal — a stalled camera otherwise stops the line silently |
 | `groups` | per-lane detail (always ≥1 — the synthesized `default` lane when no groups are declared): `[{ name, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
+| `journal` | event journal health: `{boot_id, head_seq, persisted_seq, gap_events, lost_events, write_errors, append_failures, subscribers, subscriber_drops}` (process cumulatives; see `subscribe_events`) |
 | `sources` | `[{ source, last_emit_age_ms }]` — per-source emit age, to spot WHICH of N cameras stalled. Scoped to the current project: the per-source list is pruned on a project/script-reload boundary (so source names from a closed project don't linger), then repopulates as the new project's sources emit |
 
 A monitor/FE applies a source-rate-appropriate staleness threshold to
@@ -1041,12 +1045,14 @@ permission set. The `role` in `hello` and `claim_control` still describes the se
 
 ### `audit_tail`
 `args: {"n": 50}` → `data: {records: [...], dropped: N}`. Requires the control seat
-and role permission for `audit_tail`. Returns the newest N completed records of
-this boot in chronological order (default 50, maximum 256), before recording
-this request. Includes pending and dropped writes. `dropped` counts records lost
-since startup: queue overflow, failed writes, serialization/allocation failures
-and records abandoned at shutdown. Loss also warns on stderr (overflow at most
-every 10 s, a failed write once per failure streak, plus a "recovered" line).
+and role permission for `audit_tail`. Returns the `data` of the newest N records of
+the journal's **audit family** (`control` and `config` events plus
+`audit_truncated` notices, all boots still on disk) in chronological order
+(default 50, maximum 10000), before recording this request. The call first waits
+(at most 1 s) until the journal writer has persisted every earlier event.
+`dropped` counts events lost since startup (ring overwrites before persistence,
+failed writes, allocation failures). Loss also warns on stderr (once per failure
+streak, plus a "recovered" line).
 
 The backend records commands outside the observer allow-list and all refusals
 (including failed reads, unknown commands and malformed envelopes). A successful
@@ -1063,12 +1069,61 @@ sent, even with an empty message), never inferred from the error text. A record 
 synchronous handler, including its reply, without waiting for asynchronous work.
 Successful records omit `error`. Above 2048 input bytes, `args` becomes a text
 prefix with `truncated:true`. Invalid JSON is also stored as text. Command names
-and error messages are capped at 2048 bytes each. The background writer appends
-to `<machine-dir>/audit/audit-YYYYMMDD.jsonl` (UTC), queues up to 1024 records
-and drains on orderly shutdown for at most about 2 s; if the disk is stalled the
-backend logs how many records were lost and exits anyway. Abrupt exit may lose
-pending writes. Restrict
-access to these files because arguments can contain sensitive data.
+and error messages are capped at 2048 bytes each. A `run` that was launched also
+carries `run_id`: `ok` is only the acceptance, the outcome is the `run_result`
+event with the same `run_id`. Records are journal events (`kind: control`) in the
+audit segment family `<machine-dir>/events/audit-*.jsonl` (see
+[Event journal files](#event-journal-files-and-eventsjson)). The writer drains on
+orderly shutdown for at most about 2 s; if the disk is stalled the backend logs
+that events were lost and exits anyway. Abrupt exit may lose the last ~10 ms of
+events. Restrict access to these files because arguments can contain sensitive data.
+
+### `subscribe_events` / `unsubscribe_events`
+`args: {"from"?: {"boot_id": "<hex>", "seq": N}, "kinds"?: ["run_result", ...]}` →
+`data: {boot_id, head_seq, from_boot_id, from_seq, resumed_gap, audit}`.
+Observer-readable. Subscribes this connection to the **host event journal**
+(`xi.event/1`, [production-ready-core §4](../roadmap/production-ready-core.md#4-host-event-stream)).
+A new call replaces the connection's subscription; `unsubscribe_events` (`args: {}`)
+ends it; closing the connection ends it too.
+
+Each event arrives as
+`{"type":"event","name":"journal","data":<envelope>}` with the envelope
+
+```json
+{"seq":42,"boot_id":"00112233445566778899aabbccddeeff","ts_ms":1797292800000,"kind":"run_result","data":{"code":1,"msg":"","run_id":7}}
+```
+
+`seq` is a u64, gapless per boot; `(boot_id, seq)` is the global key. A new
+backend process is a new `boot_id` and its `seq` restarts at 1.
+
+| `kind` | `data` |
+|---|---|
+| `run_result` | the `run_result` event body (above), `run_id` included |
+| `control` | the command audit record (`audit_tail`) |
+| `config` | the config change record ([Config history](#config-history-and-rollback)) |
+| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
+| `instance_state`, `workflow_state`, `workflow` | reserved (accepted in `kinds`, not produced yet) |
+
+Delivery order: without `from` the subscription is live only (from `head_seq + 1`).
+With `from` it replays from that point: older boots from their segment files (each
+old boot runs to its last persisted event, then the next boot starts at its seq-1
+`boot_boundary` record), then the current boot from disk and the in-memory ring,
+then live. `from = {boot_id, last_seen_seq + 1}` therefore resumes with no gap and
+no duplicate. An unknown or retired `boot_id` starts at the oldest boot still on disk
+and the reply says `resumed_gap: true`. `kinds` filters by kind (unknown kinds are
+an error). The audit kinds (`control`, `config`) are only delivered to the control
+seat (`audit: true` in the reply); an observer's subscription silently omits them,
+and an observer asking only for audit kinds is refused.
+
+Events lost before they reached disk (the writer fell a full ring behind) are
+covered by one `lifecycle` `journal_gap {from, to}` event and the `journal` block
+of `dispatch_stats`. The last ~10 ms of events can be lost if the process dies.
+
+Backpressure: each subscriber has its own delivery thread; catch-up reads never run
+on dispatch. If the connection's outbound backlog stays above the subscriber bound
+(`subscriber.max_events` / `subscriber.max_bytes` in `events.json`) for longer than
+`subscriber.stall_ms`, the backend **drops the connection** (the same path as the
+outbound byte cap). The client reconnects and resumes with `from = last seq + 1`.
 
 ### `claim_control`
 `args: { "force"?: bool }` → `data: { "conn": <your id>, "role": "control", "previous": <id of the previous holder, 0 = was free, == conn = you already held it> }`
@@ -1662,7 +1717,7 @@ Windows). Relative paths use the startup working directory. An **explicit**
 directory (flag or env) must already exist: otherwise the backend logs
 `FATAL: machine directory '...' (from ...) does not exist` and exits with code 2
 instead of silently running without `auth.json`. The default directory may be
-missing; the first audit write creates it. At startup the backend logs once
+missing; the event journal creates it (and its `events/` folder) at startup. At startup the backend logs once
 `machine dir: <path> (<source>)` and `credentials: <source>`, where the source is
 `none (anonymous, role control)`, `shared secret`, `HMAC secret`,
 `auth.json (N principal(s))` or `auth.json INVALID (...)`; a secret that overrides
@@ -1707,10 +1762,48 @@ with the 64 hexadecimal digits of SHA-256 over the raw bearer token bytes
   credentials. Without either a file or a secret, connections are `anonymous`
   with role `control`. Headless autostart always runs as `host` with role `control`.
 
+### Event journal files and events.json
+
+The host event journal (`subscribe_events`) persists under `<machine-dir>/events/`
+as JSON-lines segment files, one envelope per line:
+
+```
+events/main-<boot_start_ms>-<boot_id>-<first_seq>.jsonl    run_result, lifecycle (and the P2 kinds)
+events/audit-<boot_start_ms>-<boot_id>-<first_seq>.jsonl   control, config, audit_truncated
+```
+
+A segment rotates at `segment_bytes` (default 64 MiB). Retention runs at startup
+and at each rotation and never deletes the open segment:
+
+- **main**: oldest segments deleted while the family is over `main.max_bytes`
+  (default 1 GiB) or older than `main.max_age_days` (default 30).
+- **audit**: the same with `audit.max_bytes` (default 256 MiB) and
+  `audit.max_age_days` (default 365). Before an audit segment is deleted the
+  journal writes a `lifecycle` `audit_truncated {segment, reason, before_seq,
+  before_boot_id}` record into the audit family and deletes the file only once
+  that record is on disk.
+
+A torn last line (crash mid-write) is skipped on read; a failed write truncates
+the segment back to its last complete line. Long-term archival is a plugin's job
+(subscribe and store); the core keeps a bounded catch-up window.
+
+Overrides go in `<machine-dir>/events.json` (all keys optional; read at startup;
+a malformed file logs a warning and the defaults apply):
+
+```json
+{"segment_bytes":67108864,"ring_size":4096,
+ "main":{"max_bytes":1073741824,"max_age_days":30},
+ "audit":{"max_bytes":268435456,"max_age_days":365},
+ "subscriber":{"max_events":4096,"max_bytes":67108864,"stall_ms":2000}}
+```
+
+`ring_size` is the in-memory window (rounded up to a power of two) that live
+subscribers and the writer read from.
+
 ### Config history and rollback
 
 Every def mutation goes through one core choke point. It writes a `config`
-audit record next to the command records (same file, same `audit_tail`) and is
+journal event next to the command records (audit family, same `audit_tail`) and is
 the only code that bumps `def_gen`:
 
 ```json
