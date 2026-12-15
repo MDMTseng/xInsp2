@@ -1133,6 +1133,10 @@ target_include_directories(xinsp_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ven
 if(WIN32)
     target_link_libraries(xinsp_backend PRIVATE Ws2_32)
 endif()
+if(MSVC)
+    # Over 2^16 sections in a Debug object (C1128).
+    set_source_files_properties(src/service_main.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+endif()
 set_target_properties(xinsp_backend PROPERTIES OUTPUT_NAME "xinsp-backend")
 target_compile_definitions(xinsp_backend PRIVATE
     XINSP2_VERSION="${XINSP2_VERSION}"
