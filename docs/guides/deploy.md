@@ -100,6 +100,12 @@ the backend command line, so a value with spaces such as
 `--be-arg="--machine-dir=D:\Line 1\machine"` arrives intact. An explicit machine
 directory must exist, or the backend refuses to start (exit code 2).
 
+The exported `project/` is opened once more before the export reports success, by a backend with
+`--aot` and an empty machine directory. The export fails, and leaves no bundle, when an instance
+of it does not run or is missing: an [asset](../reference/assets.md) that is not in the folder, a
+def the plugin refuses. Left out of the copy are `.xinsp_*`, `snapshots/`, `*.log` and
+`_results_*.json` at the top of the project only.
+
 **Target requirements:** Windows + (shipped) VC++ runtime DLLs. No MSVC, no OpenCV
 install, no Node — the HMI runs in the machine's browser; the script/plugins are
 prebuilt. The backend loads the prebuilt script DLL instead of compiling (so the
@@ -129,9 +135,10 @@ aren't lost.
   instances/<name>/instance.json
   plugins/<name>/...
   inspect.cpp
-  .gitignore                   <- ".xinsp_work/" auto-added
+  .gitignore                   <- ".xinsp_*/" auto-added
   .xinsp_work/                 <- working copy (the BE actually runs on this)
     project.json   instances/   plugins/   inspect.cpp
+  .xinsp_committed/            <- only while a commit is being written
 ```
 
 ### Lifecycle
@@ -139,16 +146,16 @@ aren't lost.
 | Action | Command | Effect |
 |---|---|---|
 | **Open** | `open_project { "path": DIR, "working_copy": true }` | If `.xinsp_work` exists → **resume** it (crash recovery / unsaved session). Else → **seed** it from the canonical project. The BE then runs entirely on the scratch. **If the seed copy fails** (disk full, a locked/permission-denied file), the open is **aborted** with an error and the partial scratch is **removed** — a torn seed that merely happens to carry `project.json` must never be accepted as authoritative, because the eventual `commit_working_copy` mirror would then **prune** the canonical files that only failed to copy in (silent data loss). Removing the partial scratch also stops a later crash-resume from adopting it. |
-| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — the mirror touches files the workers are reading), then mirrors the scratch back onto the canonical project — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates). The commit is journalled: a `.xinsp_commit_pending` marker is written at the canonical root before the mirror and removed after. If a crash/power-loss interrupts the mirror (leaving the canonical torn), the marker survives, and the next `open_project` rolls the commit **forward** — the scratch is never modified by a commit, so it's a complete snapshot, and the mirror is idempotent, so re-running it heals the canonical. |
-| **Discard changes** | `discard_working_copy` | Delete the scratch, re-seed from the canonical project, reopen. Throws away uncommitted edits. **Crash-recovery guard:** if a `.xinsp_commit_pending` marker is present (a prior `commit_working_copy` was interrupted, leaving the canonical possibly torn), Discard **completes that commit first** — it rolls the scratch forward onto the canonical (the same heal `open_project` does) and clears the marker **before** removing the scratch. A pending commit is *not* "uncommitted edits"; it's a half-applied commit the user already requested, and the intact scratch is the only thing that can heal the torn canonical (rolling *back* is impossible — the canonical bytes are already partly overwritten). So Discard never leaves the canonical torn. If the heal mirror fails (persistent disk error), the scratch + marker are **kept** for a later retry rather than discarded. The scratch goes as a whole or not at all: when a file in it is in use, the command fails and nothing is discarded. |
+| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — it writes files the workers are reading). Copies the scratch to `.xinsp_committed`, writes the canonical project from that copy — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates) — and deletes the copy. If a crash, a power loss or a file in use cuts that short, the copy is still there, and the next commit, discard or `open_project` finishes the commit from it, without the edits made since. When a version of an [asset](../reference/assets.md) that a def names cannot be stored in the project, nothing is committed. |
+| **Discard changes** | `discard_working_copy` | Delete the scratch, re-seed from the canonical project, reopen. Throws away uncommitted edits. A commit that was cut short is not uncommitted: it is finished first, and when that is not possible nothing is discarded. The scratch goes as a whole or not at all: when a file in it is in use, the command fails and nothing is discarded. |
 
 `open_project`'s response carries `"working_copy": true`, `"canonical_path"`, and
 `"working_dir"` so a client (the VS Code extension) can target the scratch for
 editing and show a "save" affordance.
 
 **What's excluded** from seed/commit (`xi_working_copy.hpp` `is_excluded`): at the
-project **root only**, the `.xinsp_work` dir itself, `.git`, the
-`.xinsp_commit_pending` marker and the `.xinsp_owner` file; and a `build/`
+project **root only**, everything that starts with `.xinsp_` (the folders above, the
+`.xinsp_owner` file) and `.git`; and a `build/`
 directory **only under `plugins/`** (plugin DLLs are recompiled in the scratch on
 open; committing them back would clobber the canonical build). A user folder
 named `build` elsewhere (e.g. under `instances/<x>/`) is copied normally.

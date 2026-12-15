@@ -91,7 +91,8 @@ def warnings(ws):
 
 
 def eff(ws, name):
-    return ok(ws, "get_instance_def", name=name)
+    """A key that was taken out is sent as null, and this plugin, which has no defaults, keeps that."""
+    return {k: v for k, v in ok(ws, "get_instance_def", name=name).items() if v is not None}
 
 
 def disk(proj, name):
@@ -322,7 +323,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert r["layer"] == "both" and eff(ws, "rb") == old
         lay = layers(ws, "rb")
         assert lay["machine"] == {"thr": 10, "cam": {"gain": 10}} == patch("rb")
-        assert lay["project"] == {"thr": 2, "cam": {"exp": 1, "gain": 2}, "gone": 1}, lay
+        assert lay["project"] == {"thr": 2, "cam": {"exp": 1, "gain": 2}, "gone": 1, "new": None}, lay   # "new": taken out again
         recs = configs(ws)
         assert len(recs) == n_cfg + 1 and len(index(machine)) == n_idx + 1      # one rollback
         assert (recs[-1]["op"], recs[-1]["layer"], recs[-1]["def_gen"]) == ("rollback", "both", r["def_gen"])

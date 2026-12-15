@@ -43,9 +43,17 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -163,6 +171,66 @@ inline void set_read_only(const fs::path& p, bool on) {
     if (on) fs::permissions(p, w, fs::perm_options::remove, ec);
     else fs::permissions(p, fs::perms::owner_write, fs::perm_options::add, ec);
 }
+// What tells one content of a file from the next without reading it: `change` is the time the
+// system sets itself at every write, rename and attribute change. The modification time is
+// no use here: a tool that restores a file puts the old one back.
+struct Stamp {
+    uint64_t size = 0, id = 0;
+    int64_t change = 0;   // 0: this file system has none, so nothing can be remembered
+    bool same(const Stamp& o) const { return change && size == o.size && id == o.id && change == o.change; }
+};
+inline std::optional<Stamp> stamp(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return std::nullopt;
+    Stamp s;
+#ifdef _WIN32
+    const HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    FILE_BASIC_INFO b{};
+    BY_HANDLE_FILE_INFORMATION i{};
+    const bool ok = GetFileInformationByHandle(h, &i) && GetFileInformationByHandleEx(h, FileBasicInfo, &b, sizeof b);
+    CloseHandle(h);
+    if (!ok) return std::nullopt;
+    s = {(uint64_t)i.nFileSizeHigh << 32 | i.nFileSizeLow, (uint64_t)i.nFileIndexHigh << 32 | i.nFileIndexLow, b.ChangeTime.QuadPart};
+#else
+    struct ::stat st {};
+    if (::stat(p.c_str(), &st) != 0) return std::nullopt;
+#ifdef __APPLE__
+    s = {(uint64_t)st.st_size, (uint64_t)st.st_ino, (int64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec};
+#else
+    s = {(uint64_t)st.st_size, (uint64_t)st.st_ino, (int64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec};
+#endif
+#endif
+    return s;
+}
+// While it lives nobody can write, replace or delete the file. Linux has no such lock: there
+// the Stamp has to do.
+class ReadLock {
+public:
+    ReadLock() = default;
+#ifdef _WIN32
+    explicit ReadLock(const fs::path& p) {
+        for (int tries = 0; tries <= 50; ++tries) {   // like open_read()
+            if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            h_ = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h_ != INVALID_HANDLE_VALUE) return;
+            h_ = nullptr;
+            if (const auto e = GetLastError(); e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return;
+        }
+    }
+    ~ReadLock() { if (h_) CloseHandle(h_); }
+    explicit operator bool() const { return h_ != nullptr; }
+private:
+    HANDLE h_ = nullptr;
+public:
+#else
+    explicit ReadLock(const fs::path&) {}
+    explicit operator bool() const { return false; }
+    void* h_ = nullptr;
+#endif
+    ReadLock(ReadLock&& o) noexcept : h_(std::exchange(o.h_, nullptr)) {}
+    ReadLock& operator=(ReadLock&& o) noexcept { std::swap(h_, o.h_); return *this; }
+};
 inline void discard(const fs::path& p) {
     std::error_code ec;
     set_read_only(p, false);
@@ -299,10 +367,10 @@ public:
         return w.finish(want);
     }
 
-    // SHA-256 of any file, "" when it is not there, or (`busy`) there but cannot be read. Hashed again only when its size or
-    // time changed since this process last did.
+    // SHA-256 of any file, "" when it is not there, or (`busy`) there but cannot be read. Hashed
+    // again only when its Stamp changed since this process last did.
     std::string file_sha(const fs::path& file, bool* busy = nullptr) {
-        const auto st = stat_(file);
+        const auto st = detail::stamp(file);
         if (!st) {
             std::error_code ec;
             if (busy && fs::status(file, ec).type() != fs::file_type::not_found) *busy = true;
@@ -311,35 +379,38 @@ public:
         const auto key = u8(file);
         {
             std::lock_guard lk(mu_);
-            if (auto it = files_.find(key); it != files_.end() && it->second.st == *st) return it->second.sha;
+            if (auto it = files_.find(key); it != files_.end() && it->second.st.same(*st)) return it->second.sha;
         }
         const auto sha = hash_(file, busy);
-        if (sha.empty() || stat_(file) != st) return sha;   // it is being written: do not remember
+        const auto after = detail::stamp(file);
+        if (sha.empty() || !after || !after->same(*st)) return sha;   // it is being written: do not remember
         std::lock_guard lk(mu_);
         if (files_.size() > 4096) files_.clear();
         files_[key] = {*st, sha};
         return sha;
     }
 
-    // The blob's file, its bytes checked (once per process). nullopt = it is not there, or
-    // damaged: `err` says which.
+    // The blob's file, its bytes checked. While somebody pins the blob that is done once: the
+    // file is held open so that nobody can change it (ReadLock). Without a pin nothing is
+    // remembered, so whoever acquires it next gets bytes that were checked for him.
+    // nullopt = it is not there, or damaged: `err` says which.
     std::optional<fs::path> find(const std::string& sha, std::string& err, uint64_t* size = nullptr) {
         const auto dir = this->dir();
         if (dir.empty()) { err = "no asset store"; return std::nullopt; }
         const auto p = dir / sha;
-        const auto st = stat_(p);
+        const auto st = detail::stamp(p);
         if (!st) { err = "its content is not in the asset store"; return std::nullopt; }
         if (size) *size = st->size;
         {
             std::lock_guard lk(mu_);
-            if (auto it = verified_.find(sha); it != verified_.end() && it->second == *st) return p;
+            if (auto it = verified_.find(sha); it != verified_.end() && (it->second.lock || it->second.st.same(*st))) return p;
         }
         bool busy = false;
+        detail::ReadLock lock(p);
         const auto have = hash_(p, &busy);
         if (busy) { err = "its file in the asset store is there but cannot be read (in use?)"; return std::nullopt; }
         if (have != sha) { err = "its content in the asset store is damaged (hash mismatch)"; return std::nullopt; }
-        std::lock_guard lk(mu_);
-        verified_[sha] = *st;
+        keep_verified_(sha, *st, std::move(lock));
         return p;
     }
 
@@ -418,7 +489,7 @@ public:
         step_("copied");
         fs::rename(tmp, dest);   // replaces
         litter.p.clear();
-        if (const auto st = stat_(dest)) {
+        if (const auto st = detail::stamp(dest)) {
             std::lock_guard lk(mu_);
             files_[u8(dest)] = {*st, sha};
         }
@@ -454,7 +525,6 @@ public:
                 std::error_code ec;
                 fs::rename(dir_ / sha, trash, ec);
                 if (ec) continue;   // open somewhere: the next pass
-                verified_.erase(sha);
                 touched_.erase(sha);
             }
             detail::discard(trash);
@@ -467,20 +537,18 @@ public:
 private:
     friend class Pin;
     using Clock = std::chrono::steady_clock;
-    struct Stat {
-        uint64_t size = 0;
-        fs::file_time_type time;
-        bool operator==(const Stat&) const = default;
-    };
-    struct Known { Stat st; std::string sha; };
-
-    static std::optional<Stat> stat_(const fs::path& p) {
-        std::error_code ec;
-        if (!fs::is_regular_file(p, ec)) return std::nullopt;
-        Stat s{(uint64_t)fs::file_size(p, ec), {}};
-        if (!ec) s.time = fs::last_write_time(p, ec);
-        return ec ? std::nullopt : std::optional(s);
+    struct Known { detail::Stamp st; std::string sha; };
+    struct Verified { detail::Stamp st; detail::ReadLock lock; };
+#ifdef _WIN32
+    static constexpr bool kLocks = true;
+#else
+    static constexpr bool kLocks = false;   // the Stamp alone
+#endif
+    void keep_verified_(const std::string& sha, const detail::Stamp& st, detail::ReadLock lock) {
+        std::lock_guard lk(mu_);
+        if (pins_.count(sha) && (lock || !kLocks)) verified_[sha] = {st, std::move(lock)};
     }
+
     static std::string hash_(const fs::path& p, bool* busy = nullptr) {
         std::FILE* f = detail::open_read(p, busy);
         if (!f) return {};
@@ -503,7 +571,7 @@ private:
     void unpin_(const std::string& sha) {
         std::lock_guard lk(mu_);
         touch_(sha);
-        if (auto it = pins_.find(sha); it != pins_.end() && --it->second == 0) pins_.erase(it);
+        if (auto it = pins_.find(sha); it != pins_.end() && --it->second == 0) { pins_.erase(it); verified_.erase(sha); }
     }
     // A complete temp file becomes the blob. One that is there already stays when its bytes
     // are right, and is replaced when they are not.
@@ -522,7 +590,8 @@ private:
 #ifndef _WIN32
         if (int d = ::open(dest.parent_path().c_str(), O_RDONLY); d >= 0) { ::fsync(d); ::close(d); }
 #endif
-        if (const auto st = stat_(dest)) { std::lock_guard lk(mu_); verified_[sha] = *st; }
+        // Hashed while it was written, into a file only this process knows.
+        if (const auto st = detail::stamp(dest)) keep_verified_(sha, *st, detail::ReadLock(dest));
         step_("stored");
         return p;
     }
@@ -534,7 +603,7 @@ private:
     std::unordered_map<std::string, int> pins_;
     std::unordered_map<std::string, Clock::time_point> touched_;   // last pinned or unpinned
     Clock::time_point pass_{};
-    std::unordered_map<std::string, Stat> verified_;               // blobs whose bytes were checked
+    std::unordered_map<std::string, Verified> verified_;           // pinned blobs whose bytes were checked
     std::unordered_map<std::string, Known> files_;                 // other files: their last hash
 };
 

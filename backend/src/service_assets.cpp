@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,7 +42,7 @@ constexpr size_t kMaxUploads = 16;
 constexpr auto   kUploadIdle = std::chrono::minutes(10);
 
 fs::path g_machine_assets;                    // <machine-dir>/assets
-bool g_sync = false;                          // a def or an asset changed: look at .pinned again
+bool g_sync = false;                          // a def or an asset changed: look at .pinned again (control thread only, like all here)
 
 // One assets folder: the open project's, or this machine's (layer "machine": no project
 // carries it; a machine override may name it). Layer "package": the folder of a loaded
@@ -174,7 +175,8 @@ std::vector<xi::assets::Ref> project_refs_(const Root& r, bool& busy) {
 // names and no file has any more go along as assets/.pinned/<sha256>: so the project is
 // complete wherever it is copied, committed or exported to. `soon`: the file of that name is
 // about to be replaced (nothing is removed then). Returns what could not be written.
-std::string sync_pinned_(const Root& r, const std::string& soon = {}) {
+// `left`: one that nobody needs could not be removed (in use).
+std::string sync_pinned_(const Root& r, const std::string& soon = {}, bool* left = nullptr) {
     auto& st = xi::assets::store();
     std::string bad;
     std::set<std::string> keep;
@@ -197,7 +199,10 @@ std::string sync_pinned_(const Root& r, const std::string& soon = {}) {
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
             if (const auto n = u8(it->path().filename()); !keep.count(n) && (xi::assets::is_sha(n) || n.ends_with(".tmp")))
                 gone.push_back(it->path());
-        for (auto& p : gone) xi::assets::detail::discard(p);
+        for (auto& p : gone) {
+            xi::assets::detail::discard(p);
+            if (left && fs::exists(p, ec)) *left = true;
+        }
         fs::remove(dir, ec);   // only when it is empty
     }
     return bad;
@@ -257,6 +262,25 @@ void assets_open_(const fs::path& machine_dir, bool history) {
     };
 }
 
+// What names an asset in this machine's folder and is in no history entry: an override. It
+// outlives its instance (a later one of that name gets it again), so also without one.
+void assets_machine_refs_(const fs::path& machine_dir, std::unordered_set<std::string>& out) {
+    const auto dir = machine_dir / "overrides";
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) {
+        if (ec) throw std::runtime_error("cannot look into " + u8(dir) + ": " + ec.message());
+        return;
+    }
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".json") continue;
+        bool busy = false;
+        const auto text = read_text_(it->path(), busy);
+        if (busy) throw std::runtime_error("cannot read " + u8(it->path()));
+        for (auto& r : xi::assets::refs_of(text)) out.insert(r.sha256);
+    }
+    if (ec) throw std::runtime_error("cannot list " + u8(dir) + ": " + ec.message());
+}
+
 void assets_conn_closed_(xi::ws::ConnId conn) {
     std::erase_if(g_uploads, [&](auto& u) { return u.second.conn == conn; });
 }
@@ -309,12 +333,26 @@ void assets_project_loaded_(const std::string& principal, const char* op) {
 }
 
 void assets_note_change_() { g_sync = true; }
+std::string assets_complete_() {
+    g_sync = false;
+    std::string err;
+    const auto r = root_("project", err);
+    if (!r) return {};
+    bool left = false;
+    auto bad = sync_pinned_(*r, {}, &left);
+    if (bad.empty() && g_sync) bad = "a file of the project cannot be read now (in use?)";
+    g_sync = g_sync || left;
+    return bad;
+}
 void assets_sync_() {
     if (!std::exchange(g_sync, false)) return;
     std::string err;
     const auto r = root_("project", err);
     if (!r) return;
-    if (auto bad = sync_pinned_(*r); !bad.empty()) {
+    bool left = false;
+    auto bad = sync_pinned_(*r, {}, &left);
+    if (left) g_sync = true;   // look again after the next command
+    if (!bad.empty()) {
         bad = "the project folder does not have every asset version its defs name: " + bad;
         std::fprintf(stderr, "[xinsp2] WARNING: %s\n", bad.c_str());
         push_recent_error("assets", bad);

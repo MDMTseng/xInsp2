@@ -146,7 +146,7 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         const auto num = [](uint64_t n) { return std::to_string(n); };
         std::string o = "{\"active\":";
-        o += opt_.dir.empty() || !open_ ? "false" : "true";
+        o += open_ ? "true" : "false";   // off is when the last record is written, not when it was asked for
         o += ",\"dir\":" + xi::json_escape(opt_.dir) + ",\"records\":" + num(records_) + ",\"frames\":" + num(frames_);
         uint64_t total = 0;
         std::string by;
@@ -1064,13 +1064,29 @@ private:
         (lost.empty() ? frames_ : skipped_["no_config"]) += ours;
     }
 
-    // Copied in pieces: a model can be larger than the memory one wants to spend on it.
+    static std::string file_sha_(const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        xi::sha256::detail::State hash;
+        std::string buf(1u << 20, '\0');
+        while (in.read(buf.data(), (std::streamsize)buf.size()) || in.gcount())
+            hash.update(reinterpret_cast<const uint8_t*>(buf.data()), (size_t)in.gcount());
+        uint8_t sum[32];
+        hash.finalize(sum);
+        return in.bad() ? std::string() : xi::sha256::detail::to_hex(sum);
+    }
+    // Copied in pieces: a model can be larger than the memory one wants to spend on it. One that
+    // is there already is read once by this writer: a file that was cut off or changed is
+    // written again, not believed.
     void put_asset_(const std::string& sha, const fs::path& from) {
         const auto dir = root_ / "assets", dest = dir / sha;
         if (sha.size() != 64) throw std::runtime_error("get_config_gen: an asset without its hash");
         trash_.erase(dest);
         std::error_code ec;
-        if (fs::is_regular_file(dest, ec)) return;
+        if (const auto have = fs::file_size(dest, ec); !ec) {
+            if (const auto s = sound_.find(sha); s != sound_.end() && s->second == have) return;
+            if (file_sha_(dest) == sha) { sound_[sha] = have; return; }
+            bytes_ -= std::min<uint64_t>(bytes_, have);
+        }
         std::ifstream in(from, std::ios::binary | std::ios::ate);
         if (!in) throw std::runtime_error("cannot read asset " + sha);
         const uint64_t size = (uint64_t)in.tellg();
@@ -1101,6 +1117,7 @@ private:
             fs::rename(tmp, dest, ec);
             if (ec) throw std::runtime_error("cannot write asset " + sha + ": " + ec.message());
         } catch (...) { fs::remove(tmp, ec); throw; }
+        sound_[sha] = size;
         bytes_ += size;
     }
 
@@ -1406,6 +1423,7 @@ private:
     bool           session_lost_ = false;
     Clock::time_point  tick_, retry_, next_age_check_;
     uint64_t           prune_again_ = 0;   // not before the folder holds this much
+    std::map<std::string, uint64_t> sound_;   // assets whose content this writer knows to be right, and their size
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
     fs::path           stuck_;         // the last one that could not be deleted
     Clock::time_point  trash_at_;      // not before: a round left some

@@ -523,10 +523,7 @@ public:
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
         bool ok = set_def_fn_(inst_, j.c_str()) == 0;
-        // item 14: remember the last accepted config so an on_fault=reinit rebuild
-        // can restore it onto a freshly-created instance (dropping the in-flight
-        // state a fault may have corrupted). Cached under the same gate as the call.
-        if (ok) { keep_def_(j); accept_(std::move(hold)); }
+        if (ok) confirm_(j, hold);
         else raise_plugin_fault(take_fault_fn_);
         return ok;
     }
@@ -536,16 +533,17 @@ public:
     // refused by the plugin itself): an `$asset` reference without its bytes. The plugin
     // keeps the def it has.
     std::string asset_error() const { std::lock_guard<std::mutex> lk(def_mu_); return asset_error_; }
-    // The configured def of a NEW object could not be applied for that reason. It must not
-    // run with the plugin's defaults: it is quarantined, and get_def() keeps saying the
-    // configured def (so a save does not replace it) until another one is accepted.
-    void refuse_until_set(const std::string& def) {
-        { std::lock_guard<std::mutex> lk(def_mu_); refused_def_ = def; }
+    // The def of a NEW object could not be applied: an asset of it is not there, or the plugin
+    // did not take it. It must not run with the plugin's defaults: it is quarantined, and
+    // get_def() keeps saying that def (so a save does not replace it) until one is accepted.
+    void refuse_until_set(const std::string& def, const std::string& why) {
+        { std::lock_guard<std::mutex> lk(def_mu_); refused_def_ = def; refused_why_ = why; }
         refused_.store(true, std::memory_order_release);
         quarantined_.store(true, std::memory_order_release);
     }
     // A def that comes in meanwhile may be a part of one: it goes on top of the configured def.
     bool refused() const { return refused_.load(std::memory_order_acquire); }
+    std::string refused_why() const { std::lock_guard<std::mutex> lk(def_mu_); return refused() ? refused_why_ : std::string(); }
 
     std::string exchange(const std::string& cmd_json) override { return exchange_(cmd_json, nullptr); }
     // The def right before and after one exchange, read while nothing else can enter the
@@ -579,12 +577,7 @@ public:
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         if (span) {
             span->after = def_in_call_();
-            if (span->before && span->after && *span->before != *span->after) {
-                keep_def_(*span->after);
-                assets::Hold hold;   // of a template it just taught itself, say
-                if (hold_assets_(*span->after, hold)) keep_assets_(live_assets_, std::move(hold));
-                else std::fprintf(stderr, "[xinsp2] WARNING: '%s': %s\n", name_.c_str(), asset_error().c_str());
-            }
+            if (span->before && span->after && *span->before != *span->after) keep_committed_(*span->after, {});
         }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
@@ -647,11 +640,10 @@ public:
         if (!hold_assets_(def, hold)) return false;
         ImagePool::OwnerGuard g(owner_id_);
         bool ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0;
-        // item 14: the staged config is what commit() will make live — cache it
-        // so a later on_fault=reinit rebuild restores this config (see set_def).
-        if (ok) {
-            keep_def_(def);
-            keep_assets_(staged_assets_, std::move(hold));
+        if (ok) {   // nothing is live yet: the committed def stays what it is
+            std::lock_guard<std::mutex> lk(def_mu_);
+            staged_def_ = def;
+            std::swap(staged_assets_, hold);
             prepared_.store(true, std::memory_order_release);
         } else raise_plugin_fault(take_fault_fn_);
         return ok;
@@ -672,14 +664,19 @@ public:
         raise_plugin_fault(take_fault_fn_);   // commit() has no status: this is how a throw shows
         if (prepared_.exchange(false, std::memory_order_acq_rel)) {
             assets::Hold h;
-            { std::lock_guard<std::mutex> lk(def_mu_); h = std::move(staged_assets_); staged_assets_.clear(); }
-            accept_(std::move(h));
+            std::string def;
+            { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); std::swap(def, staged_def_); }
+            confirm_(def, h);
         }
     }
 
     void* raw_instance() const { return inst_; }
-    // The last def the plugin accepted ("" = none yet).
+    // What the plugin runs, as it said itself right after it took its last def ("" = none yet):
+    // the one def a recovery goes back to. See confirm_().
     std::string committed_def() const { std::lock_guard<std::mutex> lk(def_mu_); return committed_def_; }
+    // What the plugin reports before it got any def: the value a key has that is in no def.
+    const std::string& default_def() const { return default_def_; }
+    const std::vector<std::string>& sticky() const { return sticky_; }
     // The last accepted def as far as it may be given to a NEW object when the old one can
     // no longer be asked. The machine_only keys hold live state too (an operator switched an
     // output off): without knowing it they are left out, and the output is off.
@@ -740,23 +737,27 @@ public:
     bool quarantined() const { return quarantined_.load(std::memory_order_acquire); }
     void set_quarantined(bool q) { quarantined_.store(q || refused(), std::memory_order_release); }   // refused: until a def is accepted
 
-    // on_fault=reinit request bit: set by the fault boundary on a caught fault,
-    // consumed just before the next process() so the rebuild happens off no-frame.
-    bool reinit_pending() const { return reinit_pending_.load(std::memory_order_acquire); }
-    void request_reinit() { reinit_pending_.store(true, std::memory_order_release); }
+    // on_fault=reinit: requested by the fault boundary on a caught fault, and pending until
+    // the rebuild is over. A rebuild loads whatever the def names (a model, a template), so
+    // a host with a control thread never does it on a frame: it sets `may_rebuild_here`,
+    // rebuilds from that thread, and whoever else comes meanwhile is turned away and counted.
+    bool reinit_pending() const { return reinit_.load(std::memory_order_acquire) != kNone; }
+    void request_reinit() { reinit_.store(kRequested, std::memory_order_release); control_due.store(true, std::memory_order_release); }
+    static inline std::atomic<bool (*)()> may_rebuild_here{nullptr};   // null: every thread may
+    // Something waits for the control thread: a rebuild, or a switch a script may have moved.
+    static inline std::atomic<bool> control_due{false};
+    void note_switch_used() { switch_used_.store(true, std::memory_order_release); control_due.store(true, std::memory_order_release); }
+    bool take_switch_used() { return switch_used_.exchange(false, std::memory_order_acq_rel); }
+    static bool rebuild_here() { auto f = may_rebuild_here.load(std::memory_order_acquire); return !f || f(); }
+    void note_turned_away() { turned_away_.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t turned_away() const { return turned_away_.load(std::memory_order_relaxed); }
 
-    // H5: atomically CONSUME the pending-rebuild request — a single test-and-clear.
-    // When several callers fault concurrently on the SAME instance they all observe
-    // reinit_pending()==true; routing the rebuild through this exchange makes exactly
-    // ONE win (gets true) and perform the rebuild + escalation accounting, while the
-    // losers get false and skip. That closes two windows the bare check-then-act had:
-    // the DOUBLE rebuild (a 2nd reinit() destroying the 1st's fresh inst_ and building
-    // a 3rd) and the escalation-ORDERING race (a failing rebuild's note_reinit_fail()
-    // crossing the quarantine threshold before a succeeding rebuild's
-    // reset_reinit_fails(), quarantining a now-healthy instance). reinit() still clears
-    // the bit at its own entry (a direct reinit() consumes its request); after this
-    // exchange that store is the idempotent no-op.
-    bool consume_reinit_pending() { return reinit_pending_.exchange(false, std::memory_order_acq_rel); }
+    // H5: exactly one of several callers that see the request gets true and does the rebuild
+    // with its escalation accounting: one fault, one rebuild.
+    bool consume_reinit_pending() {
+        int want = kRequested;
+        return reinit_.compare_exchange_strong(want, kRunning, std::memory_order_acq_rel);
+    }
 
     // Arm the in-place rebuild with the DLL factory + host so reinit() can
     // reconstruct this instance's plugin object. Called by the PM at each
@@ -768,6 +769,7 @@ public:
         reinit_factory_ = factory; reinit_host_ = host;
         machine_only_ = std::move(machine_only);
         sticky_ = std::move(sticky);
+        (void)quiet_plugin_call(*this, "get_def()", [&] { default_def_ = read_def().value_or("{}"); return true; });
     }
 
     // A1/A2 (redteam doc 21) — the reinit gate. The capability funnel runs the
@@ -800,7 +802,11 @@ public:
     bool last_restore_ok() const { return restore_ok_; }
 
     bool reinit() {
-        reinit_pending_.store(false, std::memory_order_release);
+        struct Running {   // a fault that comes meanwhile asks for another one
+            std::atomic<int>& s;
+            explicit Running(std::atomic<int>& v) : s(v) { s.store(kRunning, std::memory_order_release); }
+            ~Running() { int now = kRunning; s.compare_exchange_strong(now, kNone, std::memory_order_acq_rel); }
+        } running{reinit_};
         if (!reinit_factory_ || !reinit_host_) return false;   // not armed → reuse
         CallScope cs(this);                 // serialize vs process/exchange/set_def
         // xi.control@1 / xi.events@1: the old object's token goes stale and its
@@ -812,10 +818,10 @@ public:
             void now() { ImagePool::bind_client(a->owner_id_, a->name_.c_str()); a = nullptr; }
         } rebind{this};
         if (!ImagePool::close_client(owner_id_)) return false;
-        // The config comes from the last accepted def (the old object may be corrupt), but
+        // The config comes from the committed def (the old object may be corrupt), but
         // the machine_only keys from the old object: they say what an operator switched off
         // since, by whatever command. Read in this CallScope, so no command can slip in.
-        std::string restore = committed_def();
+        std::string restore = refused() ? refused_def() : committed_def();
         if (!machine_only_.empty()) {
             const std::string live = def_in_call_().value_or(override_::all_marked(sticky_));
             restore = override_::with_keys_of(restore.empty() ? "{}" : restore, live, machine_only_);
@@ -874,20 +880,22 @@ public:
         // sweep the old instance's leaked pool images here — both share owner_id_,
         // so a sweep would also free the fresh ctor's images; the rare residual is
         // reclaimed when the adapter is finally destroyed.)
-        // restore_ok_ (review #11): false when the plugin rejected or threw on the
-        // restore, so the caller can record the def that is actually live.
+        // Not taken: the instance is out of service with that def, like at an open.
         restore_ok_ = true;
         if (set_def_fn_ && !restore.empty()) {
             ImagePool::OwnerGuard og(owner_id_);
-            try { restore_ok_ = set_def_fn_(inst_, restore.c_str()) == 0; } catch (...) { restore_ok_ = false; }
-            if (!restore_ok_) {
-                if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
-                    std::fprintf(stderr, "[xinsp2] reinit '%s': set_def %s\n", name_.c_str(), why.c_str());
-                if (override_::is_marked(restore, sticky_)) {   // see set_first_def()
-                    try { set_def_fn_(inst_, override_::pick_keys(restore, sticky_).c_str()); } catch (...) {}
-                    (void)take_plugin_fault_text(take_fault_fn_);
+            assets::Hold hold;
+            std::string why;
+            if (!hold_assets_(restore, hold)) { restore_ok_ = false; why = asset_error(); }
+            else {
+                try { restore_ok_ = set_def_fn_(inst_, restore.c_str()) == 0; } catch (...) { restore_ok_ = false; }
+                if (!restore_ok_) {
+                    why = take_plugin_fault_text(take_fault_fn_);
+                    why = "the plugin did not take its def back after a fault" + (why.empty() ? why : ": set_def " + why);
                 }
             }
+            if (restore_ok_) confirm_(restore, hold);
+            else refuse_until_set(restore, why);
         }
         return true;
     }
@@ -895,7 +903,7 @@ public:
 private:
     std::string refused_def() const { std::lock_guard<std::mutex> lk(def_mu_); return refused_def_; }
     std::string over_refused_(const std::string& def) const {
-        return refused() ? override_::merge_patch(refused_def(), def).value_or(def) : def;
+        return refused() ? override_::overlay(refused_def(), def) : def;
     }
     // Check and pin every asset `def` names. False: asset_error() says why. No asset, no cost.
     bool hold_assets_(const std::string& def, assets::Hold& out) {
@@ -905,16 +913,32 @@ private:
         asset_error_ = ok ? std::string() : err.empty() ? "an asset is not available" : err;
         return ok;
     }
-    void keep_assets_(assets::Hold& slot, assets::Hold h) {
-        std::lock_guard<std::mutex> lk(def_mu_);
-        std::swap(slot, h);   // the old ones go after the new ones are in place
-    }
-    // The plugin runs a def now.
-    void accept_(assets::Hold h) {
-        keep_assets_(live_assets_, std::move(h));
+    // THE rule for what a recovery restores: the def the plugin says it runs, read back in the
+    // call that put it in place, and the pins of exactly the assets that def names. Never what
+    // was sent (it may be a part of a def) and never what is only prepared. A plugin that
+    // reports nothing has the sum of what it took.
+    void confirm_(const std::string& taken, const assets::Hold& fresh) {
         if (refused_.exchange(false, std::memory_order_acq_rel)) set_quarantined(false);
+        auto now = def_in_call_();
+        if (!now || override_::is_empty_object(*now)) { const auto had = committed_def(); now = had.empty() ? taken : override_::overlay(had, taken); }
+        keep_committed_(*now, fresh);
     }
-    void keep_def_(const std::string& d) { std::lock_guard<std::mutex> lk(def_mu_); committed_def_ = d; }
+    // `fresh`: pins the caller has. Those and the live ones are not looked up again.
+    void keep_committed_(const std::string& def, const assets::Hold& fresh) {
+        assets::Hold hold;
+        for (auto& r : assets::refs_of(def)) {
+            const auto has = [&](const assets::Hold& h) { return std::any_of(h.begin(), h.end(), [&](auto& p) { return p.sha256() == r.sha256; }); };
+            bool held = has(fresh);
+            if (!held) { std::lock_guard<std::mutex> lk(def_mu_); held = has(live_assets_); }
+            std::string err;
+            if (held) hold.push_back(assets::store().pin(r.sha256));
+            else if (auto p = assets::store().acquire(r, err)) hold.push_back(std::move(*p));   // it taught itself one
+            else std::fprintf(stderr, "[xinsp2] WARNING: '%s': %s\n", name_.c_str(), err.c_str());
+        }
+        std::lock_guard<std::mutex> lk(def_mu_);
+        committed_def_ = def;
+        std::swap(live_assets_, hold);   // the old ones go after the new ones are in place
+    }
     // get_def() for a caller inside the CallScope: nullopt (and logged) when it fails.
     std::optional<std::string> def_in_call_() const {
         if (!get_def_fn_ || !inst_) return "{}";
@@ -1026,14 +1050,18 @@ private:
     OnFault                on_fault_ = OnFault::Reuse;   // effective policy (from PM)
     std::atomic<bool>      quarantined_{false};          // refuse gate (hot path)
     FaultStreak            fault_streak_;                // P2a opt-in (n == 0 = off; read per process())
-    std::atomic<bool>      reinit_pending_{false};       // deferred-rebuild request
+    enum : int { kNone, kRequested, kRunning };
+    std::atomic<int>       reinit_{kNone};               // deferred rebuild
+    std::atomic<bool>      switch_used_{false};
+    std::atomic<uint64_t>  turned_away_{0};              // calls refused while it was pending
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM
     bool                   restore_ok_ = true;                // last reinit() restored committed_def_
-    mutable std::mutex     def_mu_;                      // committed_def_ only
-    std::string            committed_def_;               // last accepted config (for reinit)
-    std::string            asset_error_, refused_def_;   // under def_mu_, like the holds
+    mutable std::mutex     def_mu_;                      // the defs and holds below
+    std::string            committed_def_, staged_def_;
+    std::string            asset_error_, refused_def_, refused_why_;
+    std::string            default_def_ = "{}";          // set once, by arm_reinit()
     assets::Hold           live_assets_, staged_assets_;
     std::atomic<bool>      refused_{false};              // see refuse_until_set()
     std::atomic<bool>      prepared_{false};             // a prepare() waits for its commit()
@@ -1062,16 +1090,6 @@ bool quiet_plugin_call(const InstanceBase& inst, const char* what, Fn&& fn) {
 }
 inline bool set_def_quiet(InstanceBase& inst, const std::string& def) {
     return quiet_plugin_call(inst, "set_def()", [&] { return inst.set_def(def); });
-}
-// The first def of an object that replaces another one. When the plugin does not take it, it
-// runs its defaults, but still has to get the marks of its sticky keys (an output that is
-// switched off): a later def would be its first and could switch it on.
-inline bool set_first_def(InstanceBase& inst, const std::string& def, const std::vector<std::string>& sticky) {
-    if (set_def_quiet(inst, def)) return true;
-    // It did not see the def, for an asset that is not there: the object must not run at all.
-    if (auto* a = dynamic_cast<CAbiInstanceAdapter*>(&inst); a && !a->asset_error().empty()) return false;
-    if (override_::is_marked(def, sticky)) set_def_quiet(inst, override_::pick_keys(def, sticky));
-    return false;
 }
 inline bool get_def_quiet(const InstanceBase& inst, std::string& out) {
     return quiet_plugin_call(inst, "get_def()", [&] { out = inst.get_def(); return true; });

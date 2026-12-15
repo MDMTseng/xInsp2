@@ -58,7 +58,7 @@ using xi::seh_exception;
 // per-site fork to preserve. A null `adapter` (non-C-ABI instance) skips the
 // gates and policy but keeps the culprit stamp + catch + stack recovery.
 struct PluginCallResult {
-    enum class Kind { Ok, Quarantined, Crashed, Threw };
+    enum class Kind { Ok, Quarantined, Crashed, Threw };   // Quarantined: not entered (also: it is being rebuilt)
     Kind        kind = Kind::Ok;
     unsigned    seh_code = 0;   // Kind::Crashed only
     std::string what;           // e.what() text (Crashed / Threw; "non-std exception" for catch(...))
@@ -77,6 +77,8 @@ PluginCallResult guarded_plugin_call(const char* name,
     if (adapter) {
         if (gate_quarantined && adapter->quarantined()) { r.kind = K::Quarantined; return r; }
         if (adapter->reinit_pending()) {
+            // A frame never waits for a rebuild: control_tick_ does it.
+            if (!xi::CAbiInstanceAdapter::rebuild_here()) { r.kind = K::Quarantined; return r; }
             apply_pending_reinit_(name, adapter);
             if (gate_quarantined && adapter->quarantined()) { r.kind = K::Quarantined; return r; }
         }

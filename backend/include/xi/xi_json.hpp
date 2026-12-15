@@ -290,4 +290,20 @@ private:
     }
 };
 
+// One key of a def, in set_def() / prepare(): the rule for partial defs (write-a-plugin.md) in one call.
+//   absent  -> `live`: nobody said anything about it
+//   null    -> `dflt`: it was taken out of the configuration
+//   a value -> the value (of another type: `live`)
+//
+//   exposure_ = xi::def_value(d["exposure"], exposure_, 10.0);
+template <class T>
+T def_value(const Json& v, const T& live, const T& dflt) {
+    if (!v.valid()) return live;
+    if (v.is_null()) return dflt;
+    if constexpr (std::is_same_v<T, bool>) return v.as_bool(live);
+    else if constexpr (std::is_arithmetic_v<T>) return v.is_number() ? (T)v.as_double() : live;
+    else return T(v.as_string(live));
+}
+inline std::string def_value(const Json& v, const std::string& live, const char* dflt) { return def_value<std::string>(v, live, dflt); }
+
 } // namespace xi

@@ -1,6 +1,7 @@
 // switch_probe_plugin.cpp — an output plugin (xi::OutputSwitch) for test_switch_rebuild.cpp.
 // get_def() can be held at a latch, and made to crash. "t" may be an asset reference: the
-// status has the text of that file as "asset".
+// status has the text of that file as "asset". n = 13 is refused. With PROBE_STAGED it stages
+// n and t (XI_PLUGIN_STAGED).
 #include <xi/xi_abi.hpp>
 #include <xi/xi_asset.hpp>
 #include <xi/xi_json.hpp>
@@ -10,6 +11,8 @@
 #include <chrono>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <optional>
 #include <thread>
 
 static std::atomic<int> g_hold{0}, g_waiting{0};   // hold: get_def() number `hold` waits while it is set
@@ -26,7 +29,7 @@ public:
     using xi::Plugin::Plugin;
     std::string get_def() const override {
         if (crash_) { volatile int* p = nullptr; *p = 1; }
-        auto d = xi::Json::object().set("n", n_).set("t", xi::Json::parse(t_));
+        auto d = xi::Json::object().set("n", conf_.n).set("t", xi::Json::parse(conf_.t));
         out_.write_def(d);
         if (g_hold > 0 && --g_hold == 0) {
             g_waiting = 1;
@@ -37,37 +40,66 @@ public:
     bool set_def(const std::string& j) override {
         if (reject_ > 0) { --reject_; return false; }
         const auto d = xi::Json::parse(j);
+        Conf c = conf_;
+        if (!read_(d, c)) return false;
+        conf_ = c;
+        out_.read_def(d);
+        return true;
+    }
+#ifdef PROBE_STAGED
+    bool prepare(const std::string& j, const std::string&) override {
+        Conf c = conf_;
+        if (!read_(xi::Json::parse(j), c)) return false;
+        std::lock_guard<std::mutex> g(mu_);
+        staged_ = c;
+        staged_def_ = j;
+        return true;
+    }
+    void commit() override {
+        std::lock_guard<std::mutex> g(mu_);
+        if (staged_) { conf_ = *staged_; out_.read_def(xi::Json::parse(staged_def_)); }
+        staged_.reset();
+    }
+#endif
+    std::string exchange(const std::string& j) override {
+        const auto c = xi::Json::parse(j);
+        out_.command(c["command"].as_string());
+        if (c["crash"].as_bool()) { volatile int* p = nullptr; *p = 1; }
+        conf_.n = c["n"].as_int(conf_.n);
+        reject_ = c["reject"].as_int(reject_);   // the next N defs
+        crash_ = c["crash_get_def"].as_bool(crash_);
+        auto s = xi::Json::object().set("n", conf_.n).set("asset", conf_.asset);
+        return out_.write_status(s).dump();
+    }
+
+private:
+    struct Conf { int n = 0; std::string t = "\"\"", asset; };
+    // A part of a def: what it does not have stays as it is in `c`.
+    bool read_(const xi::Json& d, Conf& c) {
         if (d["t"].valid()) {
-            std::string text;
+            c.asset.clear();
             if (const auto ref = xi::AssetRef::from(d["t"])) {
                 assets_.bind(host());
                 const auto a = assets_.open(*ref);
                 if (!a) return false;
                 std::ifstream in(a.path(), std::ios::binary);
-                text.assign(std::istreambuf_iterator<char>(in), {});
+                c.asset.assign(std::istreambuf_iterator<char>(in), {});
             }
-            t_ = d["t"].dump();
-            asset_ = text;
+            c.t = d["t"].dump();
         }
-        n_ = d["n"].as_int(n_);
-        out_.read_def(d);
-        return true;
+        c.n = xi::def_value(d["n"], c.n, 0);
+        return c.n != 13;
     }
-    std::string exchange(const std::string& j) override {
-        const auto c = xi::Json::parse(j);
-        out_.command(c["command"].as_string());
-        n_ = c["n"].as_int(n_);
-        reject_ = c["reject"].as_int(reject_);   // the next N defs
-        crash_ = c["crash_get_def"].as_bool(crash_);
-        auto s = xi::Json::object().set("n", n_).set("asset", asset_);
-        return out_.write_status(s).dump();
-    }
-
-private:
     xi::AssetClient assets_;
-    std::string t_ = "\"\"", asset_;
-    int n_ = 0, reject_ = 0;
+    Conf conf_;
+    std::mutex mu_;
+    std::optional<Conf> staged_;
+    std::string staged_def_;
+    int reject_ = 0;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;
 };
 XI_PLUGIN_IMPL(SwitchProbe)
+#ifdef PROBE_STAGED
+XI_PLUGIN_STAGED(SwitchProbe)
+#endif

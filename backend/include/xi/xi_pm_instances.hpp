@@ -351,7 +351,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
         inst_state_[new_name] = sit->second;
         inst_state_.erase(sit);
     }
-    if (!saved_def.empty()) load_def_locked_(*ii.instance, new_name, plugin_name, saved_def, pi.machine_only);
+    if (!saved_def.empty()) load_def_locked_(*ii.instance, new_name, plugin_name, saved_def);
     InstanceRegistry::instance().add(ii.instance);
 
     project_.instances.erase(old_name);

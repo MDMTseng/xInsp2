@@ -109,14 +109,16 @@ configuration.) Rules:
   another machine never moves anything there. Set it with `set_instance_def
   {layer:"machine"}`. It counts only in the project in which it was set; another project with
   an output of the same name says in a warning that it ignores it.
-- Once somebody has switched the output off, **only `enable` turns it on again** while the
-  backend runs. Not a def change, a recipe, a rollback, a commit, a rename, a discarded working
-  copy, a plugin rebuild, a fault reinit, a script reload, or closing and opening the project.
-  After a restart of the backend `auto_enable` counts again. The helper reports the state in the
-  def as `switched_off`, named in `manifest.sticky`; the host keeps it and puts it in the first def of
+- Once somebody has switched the output off, **only `enable` turns it on again**. Not a def
+  change, a recipe, a rollback, a commit, a rename, a discarded working copy, a plugin rebuild, a
+  fault reinit, a script reload, closing and opening the project, or a restart of the backend.
+  Where nobody switched it off, `auto_enable` turns it on at each open. The helper reports the
+  state in the def as `switched_off`, named in `manifest.sticky`; the host keeps it, [also on
+  disk](../reference/ws-protocol.md#machine-base-overrides), and puts it in the first def of
   each new object. If you write your own switch, do the same: the id of this process = switched
   off, `""` = enabled after that, the id + `":idle"` = off for another reason. An output
-  enabled by hand, without `auto_enable`, is off after a rebuild.
+  enabled by hand, without `auto_enable`, is off after a rebuild. A plugin with `prepare` and
+  `commit` calls `read_def` in both `set_def` and `commit`: either can bring its first def.
 - `off_policy`: `"drop"` (default) forgets what arrives while the gate is closed. `"hold"`
   keeps at most `hold_max` items for at most `hold_max_age_ms`, and sends them in order when
   the gate opens; older ones are dropped and counted in `expired`. The age is checked again

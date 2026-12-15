@@ -16,6 +16,9 @@
 
 #include "service_cmds.hpp"
 #include "service_guard.hpp"          // guarded_plugin_call (the plugin-entry fault boundary)
+#include <xi/xi_assets.hpp>
+#include <xi/xi_plugin_manager.hpp>
+#include <xi/xi_ws_server.hpp>         // Server::wake
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_use.hpp>
 #include <xi/xi_wf_gate.hpp>           // CommitGate (P2b-3)
@@ -60,34 +63,25 @@ static void quarantine_instance_(const char* name, xi::CAbiInstanceAdapter* adap
 void apply_on_fault_policy_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     switch (adapter->on_fault()) {
         case xi::OnFault::Reuse:  break;
-        case xi::OnFault::Reinit: adapter->request_reinit(); break;
+        case xi::OnFault::Reinit:
+            adapter->request_reinit();
+            if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire)) s->wake();   // control_tick_
+            break;
         case xi::OnFault::Refuse: quarantine_instance_(name, adapter); break;
     }
 }
 
-// Perform a requested (on_fault=reinit) rebuild before the next process(). A clean
-// rebuild clears the runtime-fault overlay (the instance is healthy again); a
-// failed rebuild keeps the old instance live and escalates to refuse after
-// kReinitEscalateAfter consecutive failures. Runs on the caller thread just before
-// process(); reinit() serializes itself via the instance's CallScope.
+// Perform a requested (on_fault=reinit) rebuild. Control thread only (control_tick_, or a
+// command that finds it pending): it loads what the def names and records the config change.
+// A clean rebuild clears the runtime-fault overlay; one whose def was not taken leaves the
+// instance out of service with that def, like at an open; a failed one keeps the old object
+// and escalates to refuse after kReinitEscalateAfter consecutive failures.
 // External linkage (not static): shared with cmd_exchange_instance_ — see
 // apply_on_fault_policy_ above.
 void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
-    // H5: CONSUME the pending flag with one atomic test-and-clear before rebuilding.
-    // Two callers can both observe reinit_pending()==true and reach here (the outer
-    // check is a cheap fast-path, not a gate); the exchange lets exactly ONE win.
-    // A loser returns without touching reinit()/escalation, so one fault → exactly
-    // ONE rebuild and the escalation counter is owned by a single thread per fault
-    // episode (no note_reinit_fail crossing the quarantine threshold ahead of a
-    // concurrent reset_reinit_fails). The winner runs the whole rebuild + accounting
-    // sequence below, exactly as the single-fault case always did.
     if (!adapter->consume_reinit_pending()) return;
     ConfigBegan began;
-    // Config choke point (review #11): a rebuild re-applies the committed def; the
-    // record carries the def that is EFFECTIVE afterwards (one get_def — fault path
-    // only, never per frame; this runs before process(), outside any CallScope). A
-    // restore the plugin rejected/threw on is recorded with a warning, since the
-    // instance now runs factory defaults.
+    // Config choke point (review #11): the record carries the def that is EFFECTIVE afterwards.
     // P2a lifecycle: a reinit passes stopping -> starting -> ready (fault path only).
     xi::health().set_lifecycle(name, xi::Lifecycle::Stopping);
     const bool rebuilt = adapter->reinit();
@@ -99,8 +93,11 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
         xi::health().clear_instance_degraded(name);   // recovered → ok / running
         std::string warning;
         if (!adapter->last_restore_ok()) {
-            warning = "reinit: the plugin rejected the restored def; running its factory defaults";
+            warning = "reinit: " + adapter->refused_why() + "; the instance does not run";
             std::fprintf(stderr, "[xinsp2] WARNING: instance '%s': %s\n", name, warning.c_str());
+            push_recent_error(name, warning);
+            set_inst_state(name, InstState::Faulted, adapter->refused_why());
+            xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
         }
         if (!config_reconcile_("host", name, "reinit", warning)) {
             // Effective def unchanged: still one record for the rebuild itself.
@@ -112,6 +109,22 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
         apply_config_change_("host", name, "reinit", std::nullopt, std::nullopt, extra);
         if (adapter->note_reinit_fail() >= xi::kReinitEscalateAfter) quarantine_instance_(name, adapter);
     }
+}
+
+void control_tick_() {
+    if (!xi::CAbiInstanceAdapter::control_due.exchange(false, std::memory_order_acq_rel)) return;
+    for (auto& inst : xi::InstanceRegistry::instance().list()) {
+        auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        if (!a) continue;
+        if (a->reinit_pending()) apply_pending_reinit_(a->name().c_str(), a);
+        if (a->take_switch_used()) {
+            std::optional<std::string> def;
+            std::string err;
+            xi::quiet_plugin_call(*a, "get_def()", [&] { def = a->read_def(); return true; });
+            g_eng.plugin_mgr().keep_switch(a->name(), def, err);   // logs
+        }
+    }
+    assets_sync_();
 }
 
 // ---- ordered output sinks: stage during inspect, flush in frame order -----------
@@ -172,7 +185,10 @@ static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
         xi_pack_handle ack = adapter->run_pack_door(pack);
         if (ack != XI_PACK_NULL) xi::PackRegistry::instance().release(ack);
     });
-    if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
+    if (r.kind == PluginCallResult::Kind::Quarantined) {
+        if (adapter->reinit_pending()) adapter->note_turned_away();
+        return -3;
+    }
     if (!r.ok()) return -2;
     return 0;
 }
@@ -264,6 +280,7 @@ int use_exchange_cb(const char* name, const char* cmd,
         n = need;
     });
     if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
+    if (adapter && !adapter->sticky().empty()) adapter->note_switch_used();   // recorded by control_tick_: no file work here
     if (!r.ok()) return -1;   // crash/throw stays -1 — see the retry note above
     return n;
 }
@@ -324,17 +341,21 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     // -4 check, which in turn must run before the plugin is entered); the
     // re-check inside guarded_plugin_call is a harmless no-op.
     if (adapter->quarantined()) return -3;
-    if (adapter->reinit_pending()) {
-        apply_pending_reinit_(name, adapter);
-        if (adapter->quarantined()) return -3;
-    }
     if (!adapter->has_pack_door()) return -4;      // Record-only plugin
+    // It faulted and is being rebuilt: this frame gets a marker in place of a result, and is
+    // counted (get_health `skipped_recovering`). Checked again by guarded_plugin_call.
+    const auto recovering = [&] {
+        adapter->note_turned_away();
+        *out = xi::pack_contract::propagate_fault(xi::pack_v1_iface(), in, name, xi::pack_contract::kRecovering);
+        return 0;
+    };
+    if (adapter->reinit_pending() && !xi::CAbiInstanceAdapter::rebuild_here()) return recovering();
     // Wave-2 #1: shared fault boundary (data plane ⇒ quarantine-gated).
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "pack door",
                                  /*gate_quarantined=*/true, [&] {
         *out = adapter->run_pack_door(in);         // OwnerGuard + CallScope inside
     });
-    if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
+    if (r.kind == PluginCallResult::Kind::Quarantined) return adapter->reinit_pending() ? recovering() : -3;
     if (!r.ok()) {
         *out = XI_PACK_NULL;                       // a torn result is never handed out
         return -2;

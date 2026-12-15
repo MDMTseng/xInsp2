@@ -121,7 +121,7 @@ XI_PLUGIN_IMPL(Cc)
 XI_PLUGIN_PACK_DOOR(Cc)
 `;
 // A staged plugin that misbehaves after commit(): exchange {"mode":M}. ignore = commit()
-// does nothing; once / mute = get_def() throws once / always from then on.
+// does nothing; once / mute = get_def() throws in that commit (the host reads it twice) / always from then on.
 const ST = `
 #include <xi/xi_abi.hpp>
 #include <xi/xi_json.hpp>
@@ -132,7 +132,7 @@ public:
     using xi::Plugin::Plugin;
     bool set_def(const std::string& j) override { live_ = j; return true; }
     std::string get_def() const override {
-        if (throws_) { if (mode_ == "once") throws_ = false; throw std::runtime_error("no def"); }
+        if (throws_) { if (mode_ == "once") --throws_; throw std::runtime_error("no def"); }
         return live_;
     }
     bool prepare(const std::string& d, const std::string&) override { staged_ = d; return true; }
@@ -140,13 +140,13 @@ public:
         if (mode_ == "ignore") return;
         if (!staged_.empty()) live_ = staged_;
         staged_.clear();
-        if (mode_ == "mute" || (mode_ == "once" && !did_)) throws_ = did_ = true;
+        if (mode_ == "mute" || (mode_ == "once" && !did_)) throws_ = 2, did_ = true;
     }
-    std::string exchange(const std::string& c) override { mode_ = xi::Json::parse(c)["mode"].as_string(); throws_ = did_ = false; return "{}"; }
+    std::string exchange(const std::string& c) override { mode_ = xi::Json::parse(c)["mode"].as_string(); throws_ = 0, did_ = false; return "{}"; }
     void process(xi::PackIn&, xi::PackOut&) override {}
 private:
     std::string live_ = "{}", staged_, mode_;
-    mutable bool throws_ = false;
+    mutable int throws_ = 0;
     bool did_ = false;
 };
 XI_PLUGIN_IMPL(St)

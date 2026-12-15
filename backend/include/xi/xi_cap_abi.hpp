@@ -359,6 +359,8 @@ inline int32_t f_cap_call_impl(const char* name, xi_pack_handle in, xi_pack_hand
     // then pending reinit applied off-frame BEFORE entering plugin code.
     if (adapter->quarantined()) return XI_CAP_EQUARANTINED;
     if (adapter->reinit_pending()) {
+        // The host rebuilds it on its control thread (CAbiInstanceAdapter::may_rebuild_here).
+        if (!CAbiInstanceAdapter::rebuild_here()) { adapter->note_turned_away(); return XI_CAP_EQUARANTINED; }
         apply_pending_reinit_(adapter);
         if (adapter->quarantined()) return XI_CAP_EQUARANTINED;
         // The rebuild swept this owner's registrations and the fresh factory

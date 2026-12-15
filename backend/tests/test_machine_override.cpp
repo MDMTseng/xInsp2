@@ -204,6 +204,28 @@ int main() {
         CHECK(ov::is_marked(ov::all_marked(two), {"held"}) && !ov::is_marked("{}", two) && ov::all_marked({}) == "{}");
         CHECK(ov::sticky_value(R"({"held":""})", "held") == "" && !ov::sticky_value("{}", "held"));
     }
+    {   // A key that is taken out goes to the plugin as its default, or as null when it has none.
+        const std::vector<std::string> none, sw = {"switched_off"};
+        CHECK(C(ov::complete(R"({"n":1})", R"({"n":2,"t":"x","u":3})", R"({"n":0,"t":""})", none)) == C(R"({"n":1,"t":"","u":null})"));
+        CHECK(C(ov::complete(R"({"n":1})", R"({"n":1,"switched_off":"1"})", "{}", sw)) == C(R"({"n":1})"));
+        CHECK(C(ov::complete(R"({"o":{"a":1}})", R"({"o":{"a":1,"b":2}})", "{}", none)) == C(R"({"o":{"a":1}})"));
+    }
+    {   // What was switched off, for the next start: by project and instance; a file that cannot be read is a mark.
+        std::string err;
+        const auto store = [&](auto&& fn) { ov::Store s; s.set_dir(root / "kept"); return fn(s); };
+        CHECK(store([&](ov::Store& s) { return !s.marks("P", "o") && s.put_marks("P", "o", {"plc", {"switched_off"}, true}, err); }));
+        CHECK(store([&](ov::Store& s) {
+            const auto m = s.marks("P", "o");
+            return m && m->known && m->plugin == "plc" && m->keys == std::vector<std::string>{"switched_off"} && !s.marks("Q", "o") && !s.marks("P", "p");
+        }));
+        fs::path file;
+        for (auto& f : fs::recursive_directory_iterator(root))
+            if (f.path().parent_path().filename() == "switched_off") file = f.path();
+        CHECK(!file.empty());
+        { std::ofstream f(file, std::ios::trunc); f << "{\"sch"; }
+        CHECK(store([&](ov::Store& s) { const auto m = s.marks("P", "o"); return m && !m->known; }));
+        CHECK(store([&](ov::Store& s) { return s.put_marks("P", "o", {"plc", {}, true}, err) && !s.marks("P", "o"); }) && !fs::exists(file));
+    }
     {   // Whose override is whose.
         std::vector<std::string> lost;
         using M = std::map<std::string, std::string>;

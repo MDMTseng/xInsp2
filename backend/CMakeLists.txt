@@ -1077,6 +1077,9 @@ set_tests_properties(switch PROPERTIES TIMEOUT 60)
 # ... and what a fault reinit of the host does to them.
 add_library(switch_probe_plugin SHARED tests/switch_probe_plugin.cpp)
 target_link_libraries(switch_probe_plugin PRIVATE xi_core)
+add_library(switch_probe_staged SHARED tests/switch_probe_plugin.cpp)
+target_link_libraries(switch_probe_staged PRIVATE xi_core)
+target_compile_definitions(switch_probe_staged PRIVATE PROBE_STAGED)
 add_executable(test_switch_rebuild tests/test_switch_rebuild.cpp)
 target_link_libraries(test_switch_rebuild PRIVATE xi_core)
 if(WIN32)
@@ -1467,7 +1470,7 @@ if(Python3_Interpreter_FOUND)
     # Random sequences against a reference model; fixed seeds here, any locally.
     add_test(NAME ws_override_model
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_override_model.py
-                $<TARGET_FILE:xinsp_backend> $<TARGET_FILE:switch_probe_plugin> --seeds 1-12)
+                $<TARGET_FILE:xinsp_backend> $<TARGET_FILE:switch_probe_plugin> $<TARGET_FILE:switch_probe_staged> --seeds 1-12)
     set_tests_properties(ws_override_model PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME ws_event_journal
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_event_journal.py
