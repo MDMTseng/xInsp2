@@ -175,7 +175,8 @@ std::vector<xi::assets::Ref> project_refs_(const Root& r, bool& busy) {
 // names and no file has any more go along as assets/.pinned/<sha256>: so the project is
 // complete wherever it is copied, committed or exported to. `soon`: the file of that name is
 // about to be replaced (nothing is removed then). Returns what could not be written.
-std::string sync_pinned_(const Root& r, const std::string& soon = {}) {
+// `left`: one that nobody needs could not be removed (in use).
+std::string sync_pinned_(const Root& r, const std::string& soon = {}, bool* left = nullptr) {
     auto& st = xi::assets::store();
     std::string bad;
     std::set<std::string> keep;
@@ -198,7 +199,10 @@ std::string sync_pinned_(const Root& r, const std::string& soon = {}) {
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
             if (const auto n = u8(it->path().filename()); !keep.count(n) && (xi::assets::is_sha(n) || n.ends_with(".tmp")))
                 gone.push_back(it->path());
-        for (auto& p : gone) xi::assets::detail::discard(p);
+        for (auto& p : gone) {
+            xi::assets::detail::discard(p);
+            if (left && fs::exists(p, ec)) *left = true;
+        }
         fs::remove(dir, ec);   // only when it is empty
     }
     return bad;
@@ -334,8 +338,10 @@ std::string assets_complete_() {
     std::string err;
     const auto r = root_("project", err);
     if (!r) return {};
-    auto bad = sync_pinned_(*r);
+    bool left = false;
+    auto bad = sync_pinned_(*r, {}, &left);
     if (bad.empty() && g_sync) bad = "a file of the project cannot be read now (in use?)";
+    g_sync = g_sync || left;
     return bad;
 }
 void assets_sync_() {
@@ -343,7 +349,10 @@ void assets_sync_() {
     std::string err;
     const auto r = root_("project", err);
     if (!r) return;
-    if (auto bad = sync_pinned_(*r); !bad.empty()) {
+    bool left = false;
+    auto bad = sync_pinned_(*r, {}, &left);
+    if (left) g_sync = true;   // look again after the next command
+    if (!bad.empty()) {
         bad = "the project folder does not have every asset version its defs name: " + bad;
         std::fprintf(stderr, "[xinsp2] WARNING: %s\n", bad.c_str());
         push_recent_error("assets", bad);
