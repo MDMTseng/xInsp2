@@ -45,19 +45,20 @@ class VerifyError(RuntimeError):
     pass
 
 
-def plan(bundle: Path, manifest: dict, create: list[str], allow: list[str]) -> tuple[list[str], list[str]]:
-    """The instances that are not created, and notes. From the manifests, before any starts."""
+def plan(bundle: Path, manifest: dict, create: list[str], allow: list[str]) -> tuple[list[str], list[str], set[str]]:
+    """The instances that are not created, notes, and which of those are sinks. From the manifests, before any starts."""
     plugins = {}
     for f in [*bundle.glob("plugins/**/plugin.json"), *bundle.glob("project/**/plugin.json")]:   # the project's win
         m = json.loads(f.read_text(encoding="utf-8"))
         plugins[m["name"]] = m
-    skip, unknown, notes = [], [], []
+    skip, unknown, notes, sinks = [], [], [], set()
     for name, plugin in manifest["instances"].items():
         m = plugins.get(plugin) or {}
         if name in create:
             continue
         if m.get("sink") is True or m.get("role") == "sink":
             skip.append(name)
+            sinks.add(name)
         elif m.get("external") is True:
             skip.append(name)
             notes.append(f"{name} ({plugin}) works with something outside the backend: not created. --create {name} runs the real one")
@@ -68,7 +69,7 @@ def plan(bundle: Path, manifest: dict, create: list[str], allow: list[str]) -> t
                           f"or false): {', '.join(unknown)}. Declare it, or --allow-undeclared PLUGIN")
     if bad := [n for n in create if n not in manifest["instances"]]:
         raise VerifyError(f"--create: no such instance: {', '.join(bad)}")
-    return skip, notes
+    return skip, notes, sinks
 
 
 class Side:
@@ -126,10 +127,11 @@ class Side:
                 self.configs[key] = {"error": str(e.error or e)}
         return self.configs[key]
 
-    def unreached(self) -> list[str]:
-        """Instances the script called that this run does not have; a push to a sink is none."""
+    def unreached(self, sinks: set[str]) -> list[str]:
+        """Instances the script called that this run does not have. Only pushes to a sink that was
+        left out on purpose are none: push() also runs an instance that is no sink, in place."""
         return sorted({m["name"] for w in self.c.call("list_workflows")["workflows"] for m in w.get("missing") or []
-                       if not m.get("push_only")})
+                       if not (m.get("push_only") and m["name"] in sinks)})
 
     def close(self) -> None:
         if self.c is not None:
@@ -173,7 +175,7 @@ def verify(a, log=print) -> int:
     items = load_testset(resolve_testset(a.testset, str(project)))["items"]
     if not items:
         raise VerifyError("the testset has no images")
-    skip, notes = plan(bundle, manifest, a.create, a.allow_undeclared)
+    skip, notes, sinks = plan(bundle, manifest, a.create, a.allow_undeclared)
     if skip:
         notes.insert(0, f"not created: {', '.join(skip)}")
     tmp = Path(tempfile.mkdtemp(prefix="xi-verify-"))
@@ -204,7 +206,7 @@ def verify(a, log=print) -> int:
             status, what = compare(it, d, b, sides[0].config(d.get("prov")), sides[1].config(b.get("prov")), manifest)
             rows.append({"file": it["file"], "status": status, "what": what,
                          "dev": {k: d.get(k) for k in COMPARED}, "bundle": {k: b.get(k) for k in COMPARED}})
-        away = sorted(set(sides[0].unreached()) | set(sides[1].unreached()))
+        away = sorted(set(sides[0].unreached(sinks)) | set(sides[1].unreached(sinks)))
         if away:
             for r in rows:
                 if r["status"] == "same":

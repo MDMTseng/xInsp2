@@ -67,6 +67,15 @@ class Compare(unittest.TestCase):
             self.assertEqual(vb.plan(b, MAN, ["plc"], ["new"])[0], ["log"])
             with self.assertRaisesRegex(vb.VerifyError, "no such instance"):
                 vb.plan(b, MAN, ["nope"], ["new"])
+            self.assertEqual(vb.plan(b, MAN, [], ["new"])[2], {"log"})
+
+    def test_unreached(self):
+        side = vb.Side.__new__(vb.Side)
+        missing = [{"name": n, "push_only": p} for n, p in (("log", True), ("plc", True), ("typo", True), ("cam", False))]
+        side.c = type("C", (), {"call": lambda self, *a: {"workflows": [{"missing": missing}]}})()
+        # Pushed to, but only `log` is a sink: what the others would have done did not happen.
+        self.assertEqual(side.unreached({"log"}), ["cam", "plc", "typo"])
+        self.assertEqual(side.unreached({"cam"}), ["cam", "log", "plc", "typo"])
 
 
 if __name__ == "__main__":

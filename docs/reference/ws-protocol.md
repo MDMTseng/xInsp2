@@ -948,7 +948,7 @@ Read-only (observers may call it).
 | `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result`. `wf_gen` advances on every script swap and whenever an instance in `used` gets a new `def_gen` (any command that records a config change; a `commit_group` that changes several used instances advances it once). It is current before the new def can be used by a new run, except for an `exchange_instance` that changes the def: the host only learns of that when the exchange returns |
 | `used` | its runtime use-trace (instances `use()`d by its runs, including through workflows it called; reset on script swap and project open/close) |
 | `used_complete` | `false`: more instances than the trace can hold; `used` is a part |
-| `missing` | instances its runs reached for that do not exist (the call got "no such instance"), since the last script swap, at most 64. `push_only`: only `push()`ed to, so the script got no reply it could use |
+| `missing` | instances its runs reached for that do not exist (the call got "no such instance"), since the last script swap, at most 64. `push_only`: only `push()`ed to, so the script got no reply it could use. The instance need not be a sink: `push()` runs any other one in place |
 
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).

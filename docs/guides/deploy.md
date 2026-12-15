@@ -142,10 +142,10 @@ a project that has moved on since the export although no verdict changed. The re
 |---|---|
 | 0 | the same |
 | 1 | something differs |
-| 3 | nothing differs, but a frame did not run, or ran without an instance the script needs: not verified |
+| 3 | nothing differs, but a frame did not run, or ran without an instance the script calls or pushes to that is not a sink: not verified |
 | 2 | nothing was run |
 
-No output is ever on. Sinks are not created, nor are instances whose plugin declares
+No output is ever on. Sinks are not created, and what the script pushes to them is not compared; nor are instances whose plugin declares
 `"external": true` in `plugin.json`, as with [`xi_repro.py`](save-bundle.md). `--create NAME` runs the
 real one after all, twice. `--allow-undeclared PLUGIN` accepts a plugin that does not say.
 Measurements that the script only pushes to `expose` are not compared; put what matters in the message.
