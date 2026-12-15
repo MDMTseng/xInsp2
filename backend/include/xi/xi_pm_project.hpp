@@ -233,6 +233,7 @@ inline PluginManager::Discard PluginManager::reopen_fresh_working_copy(const Qui
 inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                         const std::string& folder_arg, bool working_copy) {
     std::lock_guard<std::mutex> lk(mu_);
+    LoadingHere loading{loading_on_};
 
     // Roll forward an interrupted working-copy commit before touching
     // anything: if the canonical carries the commit-pending marker, a prior
@@ -820,8 +821,19 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             "(its instance.json, or one renamed from that name): '" + n + "' gets its own, overrides/" + keys.at(n) + ".json"});
     if (overrides_) overrides_->set_keys({keys.begin(), keys.end()});
     if (std::filesystem::exists(inst_dir)) {
+        // Capability providers first: what the others load may need one (an encoded asset).
+        std::vector<std::filesystem::directory_entry> entries, others;
         for (auto& entry : std::filesystem::directory_iterator(inst_dir)) {
-            if (!entry.is_directory()) continue;
+            if (!entry.is_directory() || without_.count(entry.path().filename().string())) continue;
+            const auto ij = entry.path() / "instance.json";
+            std::ifstream f(ij);
+            std::stringstream ss;
+            ss << f.rdbuf();
+            const auto it = plugins_.find(extract_string(ss.str(), "plugin").value_or(""));
+            (it != plugins_.end() && it->second.is_lib ? entries : others).push_back(entry);
+        }
+        entries.insert(entries.end(), others.begin(), others.end());
+        for (auto& entry : entries) {
             std::string inst_name = entry.path().filename().string();
             try {
             auto ij = entry.path() / "instance.json";

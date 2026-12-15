@@ -500,8 +500,13 @@ public:
     void set_keys(std::unordered_map<std::string, std::string> keys) { std::lock_guard lk(mu_); keys_ = std::move(keys); }
     std::string key(const std::string& name) const { std::lock_guard lk(mu_); return key_(name); }
 
-    // The open project, and what its plugins declare machine_only.
-    void set_project_folder(const std::string& folder) { std::lock_guard lk(mu_); project_id_ = override_::project_id(folder); }
+    // The open project, and what its plugins declare machine_only. `release`: the id of the
+    // exported bundle it is in. Another one in the same folder is another project here: what
+    // was armed for the old program does not arm the new one.
+    void set_project_folder(const std::string& folder, const std::string& release = {}) {
+        std::lock_guard lk(mu_);
+        project_id_ = override_::project_id(folder) + (release.empty() ? "" : "#" + release);
+    }
     // `sticky`: those of them that are no configuration.
     void set_machine_only(const std::string& plugin, const std::vector<std::string>& keys, const std::vector<std::string>& sticky = {}) {
         std::lock_guard lk(mu_);

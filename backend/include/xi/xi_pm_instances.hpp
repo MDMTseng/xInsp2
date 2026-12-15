@@ -436,7 +436,7 @@ inline bool PluginManager::get_instance_state(const std::string& name, InstState
 // notes the cause; the instance stays its current state (the config is fine, the
 // run crashed) but the count makes a crash loop visible via get_state.
 inline void PluginManager::note_instance_crash(const std::string& name, const std::string& why) {
-    std::lock_guard<std::mutex> lk(mu_);
+    const auto lk = lock_unless_loading_();
     auto& r = inst_state_[name];
     ++r.crash_count;
     r.last_error = why;

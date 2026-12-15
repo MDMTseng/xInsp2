@@ -36,7 +36,7 @@ captured frames, anything bigger than the small `config` blob. Never auto-delete
 
 | Command | What happens |
 |---|---|
-| `open_project` | Read `project.json` (respawn/watchdog/parallelism), scan `instances/`, for each: read `instance.json`, look up the plugin, build a `CAbiInstanceAdapter` via `xi_plugin_create(host, name)`, apply `config` via `set_def`, register. **Skip-bad-instance**: any failure records an `OpenWarning` and continues — the project opens with the survivors (read them via `cmd:open_project_warnings`). |
+| `open_project` | Read `project.json` (respawn/watchdog/parallelism), scan `instances/`, for each: read `instance.json`, look up the plugin (instances of `lib` plugins first, so that others can call them while they load), build a `CAbiInstanceAdapter` via `xi_plugin_create(host, name)`, apply `config` via `set_def`, register. **Skip-bad-instance**: any failure records an `OpenWarning` and continues — the project opens with the survivors (read them via `cmd:open_project_warnings`). |
 | `create_instance` | Validate name (unique, non-empty), create the folder, `xi_plugin_create(host, name)`, register, then write the initial `instance.json` from `get_def()` (a write failure unregisters it again and fails the command — `xi_pm_instances.hpp`). |
 | `save_project` | For each instance: `get_def()` → atomic write `instance.json` (`xi_atomic_io.hpp`, crash-safe). |
 | `remove_instance` | Unregister (proxies start erroring), `xi_plugin_destroy`. **Folder kept by default** (recreate with the same name to resume); arg `delete_folder: true` wipes it. |
