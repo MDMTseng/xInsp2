@@ -225,6 +225,11 @@ Each instance has one row in the registry (`xi_health.hpp`, `HealthRegistry::Row
 instance (served by `get_health`; empty until a workflow has run and `use()`d it).
 Workflows also get their own `kind: "workflow"` rows whose health is propagated
 from the instances they use (see [`list_workflows`](../reference/ws-protocol.md#list_workflows)).
+Within one `get_health` reply, `used_by` and the workflow rows come from one
+workflow snapshot, and the workflow rows are derived against the instance rows
+that same reply lists (PM fault / starting overlay included), so the reply never
+contradicts itself. Workflow health is a projection only: it is **not** folded
+into the top-level system state.
 
 **Lifecycle.** `create_instance` → `starting`; a successful `set_def` / commit
 (`InstState::Active`) → `ready`; a failed one (`Faulted`) → `starting` plus core

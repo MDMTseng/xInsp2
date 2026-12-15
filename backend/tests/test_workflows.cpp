@@ -33,7 +33,8 @@ static void test_parse() {
     SECTION("parse_table: good table, defaults, legacy absence");
     std::vector<xi::wf::Decl> out;
     std::string err;
-    CHECK(xi::wf::parse_table(nullptr, out, err) && out.empty());
+    // An export that returns null is malformed (absent export = legacy, decided by the loader).
+    CHECK(!xi::wf::parse_table(nullptr, out, err) && !err.empty());
 
     const xi_wf_io io[] = {
         {XI_WF_DIR_IN, XI_WF_T_IMAGE, "img", nullptr},
@@ -71,12 +72,34 @@ static void test_parse() {
     const xi_wf_desc nofn[] = {{"a", nullptr, 0, 0, nullptr}};
     xi_wf_table tn{XI_WF_TABLE_VERSION, 1, nofn};
     CHECK(!xi::wf::parse_table(&tn, out, err));
+
+    SECTION("parse_table: strict direction + default metadata (#16)");
+    auto one = [&](xi_wf_io io) {
+        const xi_wf_desc d1[] = {{"a", &io, 1, 0, &dummy_fn}};
+        xi_wf_table t1{XI_WF_TABLE_VERSION, 1, d1};
+        err.clear();
+        return xi::wf::parse_table(&t1, out, err);
+    };
+    CHECK(!one({2, XI_WF_T_I64, "x", nullptr}) && err.find("direction") != std::string::npos);
+    CHECK(!one({-1, XI_WF_T_I64, "x", nullptr}));
+    CHECK(!one({XI_WF_DIR_OUT, XI_WF_T_I64, "x", "3"}) && err.find("default") != std::string::npos);
+    CHECK(!one({XI_WF_DIR_IN, XI_WF_T_JSON, "x", "{not json"}));
+    CHECK(!one({XI_WF_DIR_IN, XI_WF_T_I64, "x", "\"str\""}));
+    CHECK(!one({XI_WF_DIR_IN, XI_WF_T_I64, "x", "1.5"}));
+    CHECK(!one({XI_WF_DIR_IN, XI_WF_T_BOOL, "x", "1"}));
+    CHECK(!one({XI_WF_DIR_IN, XI_WF_T_IMAGE, "x", "{}"}));
+    CHECK(!one({XI_WF_DIR_IN, XI_WF_T_BYTES, "x", "\"\""}));
+    CHECK(one({XI_WF_DIR_IN, XI_WF_T_F64, "x", "5"}));      // a number literal
+    CHECK(one({XI_WF_DIR_IN, XI_WF_T_STR, "x", "\"a\""}));
+    CHECK(one({XI_WF_DIR_IN, XI_WF_T_JSON, "x", "[1,2]"}));
+    CHECK(one({XI_WF_DIR_IN, XI_WF_T_BOOL, "x", "true"}));
 }
 
 static void test_io_check() {
-    SECTION("I/O check: missing / mistyped / defaulted inputs, outputs");
+    SECTION("I/O check: missing / mistyped / defaulted inputs, outputs (one resolve per pack)");
     xi::install_pack_abi();
     const xi_pack_v1* fi = xi::pack_v1_iface();
+    auto& reg = xi::PackRegistry::instance();
     xi::wf::Decl d;
     d.name = "w";
     d.inputs = {{"img", XI_WF_T_IMAGE, true, ""}, {"cfg", XI_WF_T_JSON, false, "{}"},
@@ -84,39 +107,70 @@ static void test_io_check() {
     d.outputs = {{"n", XI_WF_T_I64, true, ""}};
 
     // No pack at all: the first required input is named.
-    CHECK(xi::wf::check_inputs(fi, XI_PACK_NULL, d) == "missing_input:img");
+    CHECK(xi::wf::check_inputs(nullptr, d) == "missing_input:img");
 
     std::vector<uint8_t> px(16, 7);
     xi_pack_builder b = fi->builder_new();
     xi::add_u8_image(xi::pack_v4_iface(), b, "img", 4, 4, 1, px.data());
-    fi->builder_add_i64(b, "thr", 5);   // an i64 satisfies f64 (a number)
+    fi->builder_add_f64(b, "thr", 5.0);
     xi_pack_handle ok = fi->builder_seal(b);
-    CHECK(xi::wf::check_inputs(fi, ok, d).empty());   // cfg absent: optional
-    CHECK(xi::wf::check_outputs(fi, ok, d) == "missing_output:n");
+    CHECK(xi::wf::check_inputs(reg.pack(ok), d).empty());   // cfg absent: optional
+    CHECK(xi::wf::check_outputs(reg.pack(ok), d) == "missing_output:n");
+
+    SECTION("I/O check: f64 is STRICT (an I64 entry is not read by get_f64) (#5)");
+    b = fi->builder_new();
+    xi::add_u8_image(xi::pack_v4_iface(), b, "img", 4, 4, 1, px.data());
+    fi->builder_add_i64(b, "thr", 5);
+    xi_pack_handle int_thr = fi->builder_seal(b);
+    CHECK(xi::wf::check_inputs(reg.pack(int_thr), d) == "bad_type:thr");
+    double dv = 0;
+    CHECK(fi->get_f64(int_thr, "thr", &dv) == 0);   // the reader agrees: no value
+    CHECK(fi->get_f64(ok, "thr", &dv) == 1 && dv == 5.0);
+
+    SECTION("I/O check: image requires an xi/image descriptor; any blob is a blob (#5)");
+    const xi_pack_v4* f4 = xi::pack_v4_iface();
+    b = fi->builder_new();
+    {
+        xi::mp::Writer w;
+        w.map(1); w.key("t"); w.str("acme/pointcloud");
+        auto desc = w.take();
+        uint8_t payload[8] = {};
+        CHECK(f4->builder_add_blob(b, "img", desc.data(), (int32_t)desc.size(), payload, 8) == 1);
+    }
+    fi->builder_add_f64(b, "thr", 1.0);
+    xi_pack_handle notimg = fi->builder_seal(b);
+    CHECK(xi::wf::check_inputs(reg.pack(notimg), d) == "bad_type:img");
+    xi::wf::Decl db = d;
+    db.inputs[0].type = XI_WF_T_BLOB;
+    CHECK(xi::wf::check_inputs(reg.pack(notimg), db).empty());
 
     b = fi->builder_new();
     fi->builder_add_str(b, "img", "x", 1);              // wrong type
     fi->builder_add_f64(b, "thr", 1.0);
     xi_pack_handle bad = fi->builder_seal(b);
-    CHECK(xi::wf::check_inputs(fi, bad, d) == "bad_type:img");
+    CHECK(xi::wf::check_inputs(reg.pack(bad), d) == "bad_type:img");
 
     b = fi->builder_new();
     xi::add_u8_image(xi::pack_v4_iface(), b, "img", 4, 4, 1, px.data());
     fi->builder_add_f64(b, "thr", 1.0);
     fi->builder_add_i64(b, "cfg", 1);                    // optional present but mistyped
     xi_pack_handle badopt = fi->builder_seal(b);
-    CHECK(xi::wf::check_inputs(fi, badopt, d) == "bad_type:cfg");
+    CHECK(xi::wf::check_inputs(reg.pack(badopt), d) == "bad_type:cfg");
 
     b = fi->builder_new();
     fi->builder_add_i64(b, "n", 3);
     xi_pack_handle out = fi->builder_seal(b);
-    CHECK(xi::wf::check_outputs(fi, out, d).empty());
+    CHECK(xi::wf::check_outputs(reg.pack(out), d).empty());
     b = fi->builder_new();
     fi->builder_add_str(b, "n", "3", 1);
     xi_pack_handle out_bad = fi->builder_seal(b);
-    CHECK(xi::wf::check_outputs(fi, out_bad, d) == "bad_type:n");
+    CHECK(xi::wf::check_outputs(reg.pack(out_bad), d) == "bad_type:n");
+    // A workflow that wrote nothing (no reply pack) with no declared outputs is fine.
+    xi::wf::Decl none;
+    CHECK(xi::wf::check_outputs(nullptr, none).empty());
+    CHECK(xi::wf::check_outputs(nullptr, d) == "missing_output:n");
 
-    for (auto h : {ok, bad, badopt, out, out_bad}) fi->release(h);
+    for (auto h : {ok, int_thr, notimg, bad, badopt, out, out_bad}) fi->release(h);
 }
 
 static void test_seq_gapless() {
@@ -143,6 +197,7 @@ static void test_trace() {
     auto& ix = xi::wf::TraceIndex::instance();
     const uint32_t a = ix.index_of("cam0"), b = ix.index_of("blob");
     CHECK(ix.index_of("cam0") == a && a != b && ix.name_of(b) == "blob");
+    ix.release(a);   // the second index_of("cam0") holder
     xi::wf::WorkflowRt rt("t");
     rt.note_use(a);
     CHECK(rt.trace_grew.load());
@@ -167,6 +222,77 @@ static void test_trace() {
     CHECK(ts.note(xi::wf::TraceSet::kBits + 3) && ts.overflow());
     ts.reset();
     CHECK(ts.members().empty() && !ts.overflow());
+    ix.release(a);
+    ix.release(b);
+}
+
+static void test_trace_lifecycle() {
+    SECTION("trace index: retire on removal/rename, no inherited relations, compaction (#2/#15)");
+    auto& ix = xi::wf::TraceIndex::instance();
+    ix.compact();
+    const uint32_t hp = ix.index_of("hp");
+    xi::wf::WorkflowRt rt("lc");
+    rt.note_use(hp);
+    // Remove: the adapter goes (release) and the name is retired.
+    ix.release(hp);
+    ix.retire("hp");
+    bool retired = false;
+    CHECK(ix.name_of(hp, &retired) == "hp" && retired);
+    // Recreate the same name: a NEW index; the old trace still names the old one.
+    const uint32_t hp2 = ix.index_of("hp");
+    CHECK(hp2 != hp);
+    CHECK(ix.name_of(hp2, &retired) == "hp" && !retired);
+    auto m = rt.trace.members();
+    CHECK(m.size() == 1 && m[0] == hp);
+    // Quiescent boundary: everything unheld is reusable; held names survive.
+    const size_t before = ix.capacity_used();
+    rt.trace.reset();
+    ix.compact();
+    CHECK(ix.capacity_used() == 1);   // only hp2 (still held)
+    CHECK(ix.index_of("hp") == hp2);  // live mapping kept
+    ix.release(hp2);
+    (void)before;
+    // Cumulative churn does not leak capacity across project boundaries.
+    for (int round = 0; round < 5; ++round) {
+        std::vector<uint32_t> ids;
+        for (int i = 0; i < 1000; ++i) ids.push_back(ix.index_of("tmp_" + std::to_string(round) + "_" + std::to_string(i)));
+        for (auto id : ids) ix.release(id);
+        ix.compact();
+    }
+    ix.release(ix.index_of("hp"));   // drop the remaining holders of hp2
+    ix.release(hp2);
+    ix.compact();
+    const uint32_t fresh = ix.index_of("after_churn");
+    CHECK(fresh < xi::wf::TraceSet::kBits);
+    ix.release(fresh);
+}
+
+static void test_published_state_order() {
+    SECTION("workflow state follows the highest published wf_seq (#9/#10)");
+    xi::wf::WorkflowRt rt("st");
+    // A (seq 2, crash) publishes AFTER B (seq 3, clean): the state stays clean.
+    CHECK(!rt.publish_outcome(3, false));
+    CHECK(!rt.publish_outcome(2, true) && !rt.error());
+    CHECK(rt.publish_outcome(4, true) && rt.error());
+    CHECK(rt.publish_outcome(5, false) && !rt.error());
+    rt.publish_outcome(6, true);
+    rt.clear_error();
+    CHECK(!rt.error() && !rt.publish_outcome(6, true));   // the seq survives the clear
+    // Concurrent publishers: the final state is the max-seq outcome.
+    xi::wf::WorkflowRt c("conc");
+    std::vector<std::thread> th;
+    std::atomic<uint64_t> next{0};
+    for (int t = 0; t < 8; ++t)
+        th.emplace_back([&] {
+            for (int i = 0; i < 20000; ++i) {
+                const uint64_t s = next.fetch_add(1) + 1;
+                c.publish_outcome(s, (s % 3) == 0);
+            }
+        });
+    for (auto& x : th) x.join();
+    const uint64_t last = next.load();
+    CHECK((c.st.load() >> 1) == last);
+    CHECK(c.error() == ((last % 3) == 0));
 }
 
 int main() {
@@ -174,6 +300,8 @@ int main() {
     test_io_check();
     test_seq_gapless();
     test_trace();
+    test_trace_lifecycle();
+    test_published_state_order();
     if (fails) { std::fprintf(stderr, "\n%d failure(s)\n", fails); return 1; }
     std::fprintf(stderr, "\nall workflow tests passed\n");
     return 0;

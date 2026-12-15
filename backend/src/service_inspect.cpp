@@ -252,14 +252,22 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                 // the input pack (the trigger's) before the body runs, declared
                 // outputs once against the reply after; a violation is
                 // XI_SYS_BAD_IO with reason_code naming the key — never defaulted.
-                const xi_pack_v1* fi = xi::pack_v1_iface();
-                out.bad_io = xi::wf::check_inputs(fi, view.pack, *s.wf_main);
+                // Each pack is resolved ONCE (the dispatch holds the input's ref,
+                // we hold the reply's) and every declared key is checked on that
+                // borrowed view — one registry lookup per boundary, not per key.
+                auto& packs = xi::PackRegistry::instance();
+                const xi::Pack* in_p = view.pack != XI_PACK_NULL ? packs.pack(view.pack) : nullptr;
+                out.bad_io = xi::wf::check_inputs(in_p, *s.wf_main);
                 if (out.bad_io.empty()) {
                     xi_pack_handle reply = XI_PACK_NULL;
                     s.wf_main->fn(&view, frame_hint, &reply);
-                    out.bad_io = xi::wf::check_outputs(fi, reply, *s.wf_main);
-                    // No consumer of a triggered run's reply yet (call() is P2b-3).
-                    if (reply != XI_PACK_NULL && fi && fi->release) fi->release(reply);
+                    if (reply == XI_PACK_NULL) {
+                        out.bad_io = xi::wf::check_outputs(nullptr, *s.wf_main);   // "" when none declared
+                    } else {
+                        out.bad_io = xi::wf::check_outputs(packs.pack(reply), *s.wf_main);
+                        // No consumer of a triggered run's reply yet (call() is P2b-3).
+                        packs.release(reply);
+                    }
                 }
             } else {
                 s.inspect_tv(&view, frame_hint);
@@ -337,7 +345,9 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
     // OQ-7a observability: record this frame's latency + ok/error into the process
     // metrics registry (lock-free). Sub-ms precision from dt_us so fast frames don't
     // all collapse into the 0-bucket. Exported via cmd:metrics (see dispatch below).
-    xi::MetricsRegistry::instance().record_frame((double)out.dt_us / 1000.0, out.inspect_ok);
+    // A bad-I/O frame never ran (or its reply was rejected): not a frame_ok (#11).
+    xi::MetricsRegistry::instance().record_frame((double)out.dt_us / 1000.0,
+                                                 out.inspect_ok && out.bad_io.empty());
     // Ordered mode: block until it's this frame's turn to emit, then advance the
     // cursor (turn.complete()) right after so the next worker can emit promptly.
     // The turn was claimed BEFORE compute; its dtor (in the driver) is the backstop
@@ -346,15 +356,17 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
     if (out.inspect_ok && !out.bad_io.empty()) {
         // P2b-1: a workflow I/O violation — an explicit system outcome, never a
         // silent default. Same shape as the crash path: one run_result + run_error.
+        // The workflow state follows the PUBLISHED result only (#9/#10): a
+        // stop-suppressed outcome moves nothing.
         if (my_turn) {
-            emit_run_result(srv, XI_SYS_BAD_IO, "bad workflow I/O: " + out.bad_io, run_id, dt_ms,
+            const uint64_t ws = emit_run_result(srv, XI_SYS_BAD_IO, "bad workflow I/O: " + out.bad_io, run_id, dt_ms,
                             out.rr_source, out.rr_group, out.rr_trigger_hex, "bad_io",
                             out.bad_io.c_str(), out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen);
             std::string what = "\"what\":";
             xp::json_escape_into(what, "bad_io: " + out.bad_io);
             emit_run_event_(srv, run_id, "run_error", what);
+            wf_after_run_(out.wf, ws, true);
         }
-        wf_after_run_(out.wf, true);
     } else if (out.inspect_ok) {
         // P1 (redteam doc 21): a successful frame's staged sink pushes (PLC
         // actuation / expose) AND its run_result verdict are ONE coupled output —
@@ -378,11 +390,12 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
             int rr_code = g_run_result.set ? g_run_result.code : XI_SYS_NO_VERDICT;
             std::string rr_msg = g_run_result.set ? g_run_result.msg
                                                   : std::string("no verdict (script set no result)");
-            emit_run_result(srv, rr_code, rr_msg,
+            const uint64_t ws = emit_run_result(srv, rr_code, rr_msg,
                             run_id, dt_ms, out.rr_source, out.rr_group,
                             out.rr_trigger_hex, nullptr, nullptr,
                             out.rr_script_gen, out.rr_origin,
                             out.wf, out.wf_gen);   // class derived from code (ok/ng/na/no_verdict)
+            wf_after_run_(out.wf, ws, false);   // P2b-1: edge-only (clears a prior error, trace growth)
             // run_finished carries the run's INSPECT COMPUTE time. `ms` is the legacy
             // integer-ms field (kept, unchanged wire value) — it is inspect compute
             // ONLY (excludes queue wait, emit-gate wait, staged sink flush, JPEG
@@ -394,7 +407,6 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
                             "\"ms\":" + std::to_string((long long)dt_ms) +
                             ",\"inspect_compute_us\":" + std::to_string((long long)out.dt_us));
         }
-        wf_after_run_(out.wf, false);   // P2b-1: edge-only (clears a prior error, trace growth)
         // No per-run TLS to clear here anymore: the A4 RunContext is scoped to
         // run_inspection_compute_ (RunContextScope) and was already torn down when
         // that function returned — so the next run starts clean by construction,
@@ -405,12 +417,14 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
         // so a caught inspect error is no longer indistinguishable from a legit NA
         // verdict on the numeric channel. class="crashed" derives from the code
         // (passed explicitly too), reason_code carries the specific cause.
-        emit_run_result(srv, XI_SYS_CRASHED, "inspect error", run_id, dt_ms,
+        const uint64_t ws = emit_run_result(srv, XI_SYS_CRASHED, "inspect error", run_id, dt_ms,
                         out.rr_source, out.rr_group,
                         out.rr_trigger_hex, "crashed", "inspect_error",
                         out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen);
         emit_run_event_(srv, run_id, "run_error", out.run_error_what);
-        wf_after_run_(out.wf, true);    // P2b-1: workflow state -> error until a clean run
+        // P2b-1: workflow state -> error until a later (in wf_seq) clean result.
+        // The crash result is always published (it is not gated on the turn).
+        wf_after_run_(out.wf, ws, true);
     }
     turn.complete();   // advance the gate now (dtor would otherwise do it at fn exit)
 }

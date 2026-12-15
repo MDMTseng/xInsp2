@@ -487,6 +487,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // drop any runtime-fault overlay for the removed instance so it no
             // longer holds the top-level state `degraded`.
             xi::health().remove_row(*iname);   // P2a: final record, removed:true
+            wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             extra.plugin = old_plugin;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
@@ -523,6 +524,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // P2a: the old row ends (its adapter was destroyed, its tokens are
             // stale); the new name starts a fresh row from the migrated base state.
             xi::health().remove_row(*old_name);
+            wf_instance_gone_(*old_name);   // P2b-1: users of the old name -> dependency_missing
             {
                 InstState base = InstState::Created; std::string e;
                 g_eng.plugin_mgr().get_instance_state(*new_name, base, e);

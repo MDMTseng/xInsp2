@@ -289,6 +289,11 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
         // the follow-up get_instance_state / instance_fault calls re-take mu_, so a
         // copied snapshot (lock released) is required — a locked visitor would deadlock.
         std::set<std::string> listed;
+        // P2b-1 (#14): ONE workflow snapshot for both projections — instance
+        // used_by and the workflow rows — and the workflow rows derive against
+        // the instance rows THIS reply lists (PM fault/starting overlay included).
+        const auto wf_snap = wf_health_snapshot_();
+        std::map<std::string, xi::HealthRegistry::RowView> listed_rows;
         auto append_row = [&](const std::string& iname, bool live, InstState base, long long crashes) {
             xi::HealthRegistry::RowView v;
             const bool has_row = H.row(iname, v);
@@ -303,11 +308,12 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
             }
             std::string extra = ",\"crash_count\":" + std::to_string(crashes)
                               + xi::HealthRegistry::row_extra(v)
-                              + ",\"used_by\":" + wf_used_by_json_(iname);   // P2b-1 use-trace
+                              + ",\"used_by\":" + wf_used_by_json_(wf_snap, iname);   // P2b-1 use-trace
             sep();
             xi::HealthRegistry::append_component(out, xi::kKindInstance, iname, v.health,
                                                  v.reason, v.since_ms, extra);
             listed.insert(iname);
+            listed_rows[iname] = v;
         };
         for (auto& snap : g_eng.plugin_mgr().snapshot_instances()) {
             const std::string& iname = snap.name;
@@ -355,7 +361,7 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
 
         // --- workflows (P2b-1, production-ready-core.md §1.2): state + propagated
         //     health from the use-trace; `health` is the legacy projection.
-        wf_append_health_components_(out, first);
+        wf_append_health_components_(out, first, wf_snap, listed_rows);
 
         out += "]}";
         send_rsp_ok(srv, id, out);

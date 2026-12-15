@@ -553,6 +553,9 @@ public:
         std::lock_guard lock(mu_);
         uint64_t next = wf_gen_;
         for (auto& w : workflows) s.wf_gens[w] = ++next;
+        // Reserve BEFORE the individually fallible appends below (#7): a failed
+        // append leaves a gap in wf_gen, never a reused number.
+        wf_gen_ = next;
         if (auto it = s.wf_gens.find("main"); it != s.wf_gens.end()) s.wf_gen = it->second;
         auto doc = yyjson_mut_doc_new(nullptr);
         auto obj = yyjson_mut_obj(doc);
@@ -589,7 +592,6 @@ public:
 
         detail::append_line(dir_ / "scripts.jsonl", script_line);
         for (auto& l : wf_lines) detail::append_line(dir_ / "workflows.jsonl", l);
-        wf_gen_ = next;
         return s;
     }
 

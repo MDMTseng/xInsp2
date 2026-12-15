@@ -46,6 +46,7 @@
 #include <xi/xi_plugin_manager.hpp>
 #include <xi/xi_certify.hpp>      // Part III G1: --certify-plugin child mode (scan/certification isolation)
 #include <xi/xi_cap_abi.hpp>      // capability plane pilot (doc 14): service fault-note/culprit hooks
+#include <xi/xi_pack_abi.hpp>     // install_pack_abi at init (plugin-free pack plane)
 #include <xi/xi_project.hpp>
 #include <xi/xi_owner_lock.hpp>     // F5: advisory single-writer stamp on the project folder
 #include <cassert>
@@ -1050,6 +1051,11 @@ int main(int argc, char** argv) {
                      policy.source().c_str());
     }
     journal_open_(machine_dir, g_eng.boot_id);
+    // The pack plane (xi.pack@1/@4/@5 + the bus pack releaser) is core: install
+    // it unconditionally, so a plugin-free script (XI_WORKFLOW outputs, script-
+    // built packs) works without a plugin factory or an injected cmd:run having
+    // published it first. Idempotent with the later default_host_api() calls.
+    xi::install_pack_abi();
     // P4a: machine base overrides live in <machine-dir>/overrides (created on first write).
     g_machine_overrides.set_dir(machine_dir / "overrides");
     g_eng.plugin_mgr().set_machine_overrides(&g_machine_overrides);
@@ -1466,6 +1472,7 @@ int main(int argc, char** argv) {
     // the shutdown handler. Runs BEFORE srv.stop() so the pool's workers are
     // joined (no emit) before the server goes away.
     controlled_shutdown_teardown_();
+    wf_shutdown_();     // P2b-1: stop + join the workflow reconcile worker before the journal closes
     journal_close_();   // subscribers use srv: stopped before it; `shutdown` is the last event
     srv.stop();
     std::fprintf(stderr, "[xinsp2] shutdown complete\n");

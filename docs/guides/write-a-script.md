@@ -188,8 +188,19 @@ XI_WORKFLOW(top_insp,
 ```
 
 - **Types** are the generic pack entry types: `image`, `json` (nested value or
-  JSON text), `str`, `i64`, `f64` (accepts an `i64` too), `bool`, `bytes`,
-  `blob`. A misspelled type is a compile error.
+  JSON text), `str`, `i64`, `f64`, `bool`, `bytes`, `blob`. A misspelled type is
+  a compile error. **The check uses exactly the reader's rule:** a declared type
+  accepts only the entry its typed reader returns a value for — `f64` is an F64
+  entry (`get_f64`; an integer `5` injected as I64 is `bad_type`, send `5.0`),
+  `i64` an I64, `str` a STR, `bool` a BOOL, `bytes` a BIN, `blob` any blob,
+  `image` a blob whose descriptor `t` is `xi/image` (descriptor only, no pixel
+  decode), `json` a nested value (`get_mp`) or JSON text (`get_str`).
+- **Defaults** (`XI_IN(type, key, "json")`) must be valid JSON of the declared
+  kind (`i64` an integer, `f64` a number, `str` a string, `bool` a bool, `json`
+  anything); `image` / `blob` / `bytes` and outputs take no default. A bad
+  default (or any malformed table) fails the load.
+- **`wf.out` is lazy:** the reply builder opens on the first `wf.out.add_*`; a
+  workflow that writes nothing costs no builder, seal or reply pack.
 - **Checked once, at the boundary.** The host checks the declared inputs against
   the input pack before the body runs and the declared outputs against `wf.out`
   after it returns. A missing required input, a wrong entry type or an unset
@@ -208,7 +219,14 @@ XI_WORKFLOW(top_insp,
   each workflow actually `use()`d, `wf_gen` and the last `wf_seq`. Every
   `run_result` carries `workflow` + `prov {wf_seq, wf_gen, script_generation}`.
 - A workflow's use-trace is recorded at runtime, so its health is `unknown` until
-  it has run once and grows as rarely-taken branches execute.
+  it has run once and grows as rarely-taken branches execute. Removing or
+  renaming an instance it used makes it `degraded`
+  (`<instance>:dependency_missing`) until the trace is rebuilt (next script swap
+  or project open); a new instance with the old name does not inherit the old
+  relation.
+- **Runner.** `xinsp-runner` drives the legacy `xi_inspect_entry(int)` only; a
+  valid `XI_WORKFLOW(main)` / `XI_INSPECT_ENTRY` script is refused there with
+  `unsupported_in_runner` (run it on the backend), not `compile_error`.
 
 ---
 

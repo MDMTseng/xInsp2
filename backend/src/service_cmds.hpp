@@ -22,7 +22,10 @@
 
 #include "service_state.hpp"
 #include "service_config.hpp"   // SourceSnapshot (config_record_script_)
+#include <map>
+#include <memory>
 #include <set>
+#include <xi/xi_health.hpp>
 
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter — apply_*_policy_ hook args + direct use in handler TUs
 
@@ -94,6 +97,8 @@ void reset_project_boundary_state_();
 BOOL WINAPI console_ctrl_handler_(DWORD type);
 #endif
 
+void wf_reconcile_async_();   // service_workflows.cpp (declared again below)
+
 // ---- dispatch quiesce guard (used by lifecycle-op cmd handlers) ------------
 struct DispatchPoolGuard {
     bool            was_continuous = false;
@@ -137,6 +142,9 @@ struct DispatchPoolGuard {
             int interval_ms = trig_only ? 0 : std::max(1, 1000 / std::max(prior_fps, 1));
             spawn_group_pool_(srv, interval_ms);
             std::fprintf(stderr, "[xinsp2] continuous mode resumed\n");
+            // P2b-1 (#6): workflows reconciled while paused read `ready`; the
+            // lanes run again, so publish `running`.
+            wf_reconcile_async_();
         }
     }
     // skip_resume() (formerly dismiss()): the op ends or replaces the stream
@@ -305,19 +313,35 @@ std::vector<std::string> workflows_names_();
 void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t script_generation);
 // Run snapshot of `main`'s table decl (under g_eng.script_mu); null = legacy entry.
 std::shared_ptr<const xi::wf::Decl> wf_main_decl_locked_();
-// Per-run tail: only acts on an edge (error flag change, trace growth).
-void wf_after_run_(xi::wf::WorkflowRt* wf, bool sys_fail);
+// Per-run tail, ONLY for a result that was actually published (`wf_seq` = the
+// wf_seq emit_run_result assigned it; 0 = nothing published -> no-op). The state
+// follows the published result with the highest wf_seq (one CAS); acts on an
+// edge only (error flag change, trace growth).
+void wf_after_run_(xi::wf::WorkflowRt* wf, uint64_t wf_seq, bool sys_fail);
 // Recompute every workflow's {state, health, used} and journal `workflow_state`
 // for the ones that changed. _async: from threads that must not block (hot path,
 // health row notifier under the registry lock).
 void wf_reconcile_();
 void wf_reconcile_async_();
-// Project closed: instances are gone, reset the traces.
+// Project closed (quiescent boundary): reset every trace + compact the index.
 void wf_project_closed_();
-// get_health support: the workflows whose trace contains `instance` (JSON array),
-// and the kind:"workflow" component rows.
-std::string wf_used_by_json_(const std::string& instance);
-void wf_append_health_components_(std::string& out, bool& first);
+// An instance was removed / renamed away (its old name): retire its trace index.
+void wf_instance_gone_(const std::string& name);
+// Shutdown: stop + join the reconcile worker; no workflow journal writes after.
+// Call before the journal closes.
+void wf_shutdown_();
+// get_health support, from ONE snapshot of the workflows: the workflows whose
+// trace contains `instance` (JSON array), and the kind:"workflow" component rows
+// derived against the instance rows the same reply lists (`rows`).
+struct WfHealthSnap {
+    std::string name;
+    std::vector<std::string> used;
+    std::shared_ptr<const void> opaque;   // the full snapshot (service_workflows.cpp)
+};
+std::vector<WfHealthSnap> wf_health_snapshot_();
+std::string wf_used_by_json_(const std::vector<WfHealthSnap>& snap, const std::string& instance);
+void wf_append_health_components_(std::string& out, bool& first, const std::vector<WfHealthSnap>& snap,
+                                  const std::map<std::string, xi::HealthRegistry::RowView>& rows);
 
 // ---- host event journal (production-ready-core.md §4; service_events.cpp) ----
 namespace xi::journal { class Journal; }

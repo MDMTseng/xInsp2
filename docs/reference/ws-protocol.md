@@ -239,11 +239,22 @@ It fires once per run (before `run_finished`) **and** once per
 **Workflow tags (P2b-1).** Every `run_result` (drops included) names the
 [workflow](#list_workflows) that ran and its provenance by reference:
 `"workflow":"main","prov":{"workflow":"main","wf_seq":N,"wf_gen":G,"script_generation":S}`.
-`wf_seq` counts that workflow's results, gapless per boot (it survives script
-swaps): it is assigned where the result is emitted, so a gap a consumer sees means
-**lost delivery**, not a dropped frame (a drop gets its own `wf_seq`). `wf_gen`
-is the workflow's generation at run start (from `history/workflows.jsonl`; omitted
-when 0 = no config history). In P2b-1 every triggered frame runs `main`. A
+**`wf_seq` contract.** `wf_seq` numbers that workflow's results per boot (it
+survives script swaps). It is *allocated* where a result is emitted (drops
+included: a dropped frame gets its own `wf_seq`), so allocation is **unique and
+gapless**: every number 1..N is used exactly once. It is **not** a publication
+order: results are emitted by concurrent workers (several lanes, completion-order
+dispatch, out-of-band drop markers), so the journal `seq` order and the WS order
+may differ from `wf_seq` order (e.g. `40, 42, 41`). The host takes no per-frame
+lock to serialize them. A consumer that needs workflow order **sorts by
+`wf_seq`**. A missing number is lost delivery (not a dropped frame) only once the
+stream has moved past it: on the WS when a later frame was missed by this
+connection; in the journal when a `journal_gap {from, to}` covers it (or the boot
+ended). A number that is merely late arrives out of order. `wf_gen` is the
+workflow's generation when the run started, or for a drop when the drop was
+decided (from `history/workflows.jsonl`; omitted when 0 = no config history).
+Workflow `state` follows the same order: it reflects the published result with
+the highest `wf_seq` (see [`list_workflows`](#list_workflows)). In P2b-1 every triggered frame runs `main`. A
 workflow whose declared I/O is violated (missing required input, wrong entry
 type, unset declared output) emits `code: -999006` `XI_SYS_BAD_IO`,
 `class: "bad_io"`, `reason_code` `missing_input:<key>` / `bad_type:<key>` /
@@ -819,7 +830,7 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
 | instance extras | `crash_count` — process()-crash count (also on `get_state`); the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
 | instance `used_by` | the workflows whose runtime use-trace contains this instance (P2b-1; more than one = shared). Empty until a workflow has run and `use()`d it |
-| workflow rows (P2b-1) | one per declared workflow: `state` (`ready` \| `running` \| `error`), `service_health` (`ok` \| `degraded` \| `unknown`), `wf_gen`, `used`; `health` is the projection (`error` → `failed`, `degraded` → `degraded`), `reason_code` names the worst used instance (`<instance>:<reason>`). See [`list_workflows`](#list_workflows) |
+| workflow rows (P2b-1) | one per declared workflow: `state` (`ready` \| `running` \| `error`), `service_health` (`ok` \| `degraded` \| `unknown`), `wf_gen`, `used`; `health` is the projection (`error` → `failed`, `degraded` → `degraded`), `reason_code` names the worst used instance (`<instance>:<reason>`, `<instance>:dependency_missing` for a removed/renamed one). `used_by` and these rows come from ONE workflow snapshot and derive against the instance rows of the same reply. See [`list_workflows`](#list_workflows) |
 | group extras | `queue_now` / `running` / `dropped` — as on `dispatch_stats` |
 | source extras | `last_emit_age_ms` — the existing emit-age signal; sources are always `ok` (core does **not** invent a staleness threshold — alerting is the consumer's call, same as `dispatch_stats`) |
 
@@ -861,13 +872,19 @@ Read-only (observers may call it).
 | `legacy` | `main` driven by `XI_INSPECT_ENTRY` / `xi_inspect_entry` (a script with no workflow table, or a table without `main`) |
 | `inputs` / `outputs` | the declared I/O; types are the generic pack types `image` / `json` / `str` / `i64` / `f64` / `bool` / `bytes` / `blob` |
 | `subscriptions` | always `[]` in P2b-1 (every triggered frame runs `main`; routing is P2b-2) |
-| `state` | `error` (its last run ended with a system code: crash, `XI_SYS_BAD_IO`; until a clean run) \| `running` (its lanes are dispatching: `start` is active) \| `ready` |
-| `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`; `reason_code` = `<instance>:<reason>`), `ok` |
+| `state` | `error` (its latest PUBLISHED `run_result`, in `wf_seq` order, was a system failure: crash, `XI_SYS_BAD_IO`; until a later clean result — a result suppressed by `stop` changes nothing) \| `running` (frames are routed to it and `start` is active; in P2b-1 that is `main` only — a declared workflow nothing routes to stays `ready` until P2b-2) \| `ready` |
+| `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`, `reason_code` = `<instance>:<reason>`; or it was removed / renamed since it was used, `reason_code` = `<instance>:dependency_missing`, until the trace is rebuilt by the next script swap or project open), `ok` |
 | `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result` |
 | `used` | its runtime use-trace (instances `use()`d by its runs; reset on script swap and project open/close) |
 
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
+**Ordering vs. replies:** like `cmd:run`, the reply comes first — the
+`workflow` / `workflow_state` events a `compile_and_load`, `start` or `stop`
+causes are journaled only after that command's reply was sent, so a client that
+maps generations from the reply never sees them before it. Workflow `health` is
+not folded into the top-level system state (that is derived from instance and
+core rows only — [health contract](../new_gen/04-health-contract.md)).
 
 ### `list_instances`
 `args: {}` → triggers an `instances` message.

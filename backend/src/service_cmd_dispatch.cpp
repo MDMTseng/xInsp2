@@ -284,8 +284,8 @@ void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         std::snprintf(buf, sizeof(buf),
                       R"({"started":true,"dispatch_threads":%d})", n_threads);
         journal_lifecycle_("start", "{\"dispatch_threads\":" + std::to_string(n_threads) + "}");
-        wf_reconcile_();   // P2b-1: main's lane is dispatching -> workflow_state running
         send_rsp_ok(srv, id, buf);
+        wf_reconcile_();   // P2b-1: main's lane is dispatching -> workflow_state running (after the reply, #19)
 }
 
 void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -306,8 +306,8 @@ void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         install_trigger_sink_(&srv);
         xi::health().set_state(xi::SysState::ProjectLoaded);
         journal_lifecycle_("stop");
-        wf_reconcile_();   // P2b-1: workflow_state back to ready
         send_rsp_ok(srv, id, R"({"stopped":true})");
+        wf_reconcile_();   // P2b-1: workflow_state back to ready (after the reply, #19)
 }
 
 // ---- config choke point helpers (exchange / prepare / commit / rollback) ------

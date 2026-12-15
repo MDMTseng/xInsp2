@@ -113,10 +113,13 @@ consumers are unaffected; the numeric `code` is UNCHANGED for every case):**
 - `workflow` — the workflow that ran (P2b-1, production-ready-core.md §1.3). In
   P2b-1 every triggered frame (and every drop) is `main`.
 - `prov` — provenance by reference: `{workflow, wf_seq, wf_gen, script_generation}`.
-  `wf_seq` is a per-workflow counter, gapless per boot (survives script swaps),
-  assigned where the result is emitted — drops get one too, so a consumer-side gap
-  means lost delivery. `wf_gen` is the workflow's config generation read at run
-  start (expanded from `history/workflows.jsonl`; omitted when 0). Named `prov`,
+  `wf_seq` is a per-workflow counter, allocated unique + gapless per boot
+  (survives script swaps) where the result is emitted — drops get one too. It is
+  not a publication order: concurrent emitters may publish out of `wf_seq` order,
+  consumers sort by it; a number is lost only once the stream has moved past it
+  (ws-protocol.md "`wf_seq` contract"). `wf_gen` is the workflow's config
+  generation read at run start, or when the drop was decided (expanded from
+  `history/workflows.jsonl`; omitted when 0). Named `prov`,
   not `$prov` (the pack key `$prov` is the hop chain).
 - `class: "bad_io"` with `code` `XI_SYS_BAD_IO` = **-999006** — a workflow's
   declared I/O was violated, checked once at the boundary: `reason_code`

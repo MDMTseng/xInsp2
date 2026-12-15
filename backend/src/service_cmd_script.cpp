@@ -546,8 +546,6 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                                                        workflows_names_(), &wf_gens);
         journal_lifecycle_("script_swap", "{\"script_generation\":" + std::to_string(script_gen) +
                                           ",\"def_gen\":" + std::to_string(def_gen) + "}");
-        // P2b-1: workflow generations + `workflow` added/removed journal events.
-        workflows_after_swap_(wf_gens, script_gen);
         // Health contract: the script component is healthy again.
         xi::health().set_script(xi::CompHealth::Ok, "",
                                 std::filesystem::path(*src).filename().string());
@@ -573,6 +571,11 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         }
         data += "}";
         send_rsp_ok(srv, id, data);
+        // P2b-1: workflow generations + `workflow` added/removed/state journal
+        // events — AFTER the reply (#19, like cmd:run): a client that maps
+        // generations from the reply never sees the events first. Dispatch is
+        // still paused here (the reload guard resumes at scope end).
+        workflows_after_swap_(wf_gens, script_gen);
 }
 
 /* [cmd_unload_script_ RETIRED at THE CUT (v12) — app-team confirmed, doc 11.
