@@ -179,7 +179,7 @@ void health_instances_resync_(const std::string& plugin) {
         H.clear_stale_plugin_fields(n);
         H.clear_instance_degraded(n);
         if (base == InstState::Faulted) {
-            H.set_core_service(n, xi::Service::Fault, xi::kReasonPrepareFailed);
+            H.set_core_service(n, xi::Service::Fault, instance_fault_reason_(n));
         } else {
             H.set_lifecycle(n, xi::Lifecycle::Ready);
         }
@@ -218,6 +218,12 @@ void health_open_warnings_() {
         xi::health().set_lifecycle(n, xi::Lifecycle::Starting);
         xi::health().set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed);
     }
+}
+
+const char* instance_fault_reason_(const std::string& name) {
+    const auto inst = xi::InstanceRegistry::instance().find(name);
+    const auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get());
+    return a && a->refused() ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed;
 }
 
 // The project was replaced (open / create / discard-working-copy). `ok`: the PM

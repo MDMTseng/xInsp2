@@ -864,6 +864,51 @@ typedef struct xi_events_v1 {
     int32_t  (*active)(uint64_t self, uint64_t sub_id);
 } xi_events_v1;
 
+/* xi.asset@1 — project assets in a plugin (docs/reference/assets.md).
+ * Resolved via host_api.get_interface("xi.asset", 1); NULL on an older host.
+ * Additive host interface, no ABI bump.
+ *   An asset is named in a def by {"$asset":"<name>","sha256":"<64 hex>"}. The host
+ *   checks every reference before it hands the def to set_def()/prepare(); the
+ *   plugin gets the def as it is, and get_def() must give the reference back.
+ *   self()   token for the CALLING instance; call it inside a plugin entry point
+ *            (set_def/prepare/exchange/process/...). 0 outside one and inside the
+ *            factory. Valid from any thread until the instance is destroyed or
+ *            rebuilt (on_fault=reinit), then stale.
+ *   open()   pin the bytes of one reference; *handle gets the id (0 on failure).
+ *            They are looked up by sha256 alone, the name is for messages.
+ *   path()   the file: absolute, UTF-8, read-only, named after its hash (no
+ *            extension). It exists and never changes until close() or until the
+ *            instance is gone. Returns the length, -needed (with the NUL) when
+ *            `len` is too small, 0 for an unknown handle.
+ *   close()  the bytes are not needed any more. Any thread.
+ *   put()    write a new version of an asset of the open project: the bytes are
+ *            `data`/`size`, or the file at `file` (absolute, UTF-8) when that is not
+ *            NULL. They are hashed and stored before put() returns: sha256_out (65
+ *            bytes) has the hash, and *handle pins them like open(). A put_asset
+ *            command is then queued (xi.control@1: principal "plugin:<instance>",
+ *            audited); done() as in xi_control_v1::submit, its rules apply. The
+ *            name has the new version when done() reports ok = 1. A def may
+ *            name the new hash at once.
+ * open() and put() read and write whole files: any thread, but not process().
+ * Return 0 or XI_ASSET_E*.
+ * Field order frozen forever; a change ships as xi_asset_v2. */
+#define XI_ASSET_EINVAL -1   /* bad name, hash or pointer */
+#define XI_ASSET_ESTALE -2   /* unknown token, or its instance is gone */
+#define XI_ASSET_ENOENT -3   /* open: no such bytes, or damaged; close: unknown handle */
+#define XI_ASSET_EIO    -4   /* the file could not be read or stored */
+#define XI_ASSET_EBUSY  -5   /* put: the command was not accepted; try later */
+#define XI_ASSET_EHOST  -6   /* put: this host has no command queue (xinsp-runner) */
+typedef struct xi_asset_v1 {
+    uint64_t (*self)(void);
+    int32_t  (*open)(uint64_t self, const char* name, const char* sha256, uint64_t* handle);
+    int32_t  (*path)(uint64_t handle, char* buf, int32_t len);
+    int32_t  (*close)(uint64_t handle);
+    int32_t  (*put)(uint64_t self, const char* name, const char* media_type,
+                    const void* data, int64_t size, const char* file,
+                    char* sha256_out, uint64_t* handle,
+                    xi_control_done_fn done, void* ctx);
+} xi_asset_v1;
+
 /* ------------------------------------------------------------------ */
 /* Host API — function table provided by the backend to every plugin  */
 /* ------------------------------------------------------------------ */

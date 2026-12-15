@@ -86,11 +86,13 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
         }
         names.emplace_back(k, persisted);
     }
+    config_drop_gone_(principal, op);   // first: a renamed one has its old name back, and goes on there
     for (auto& [n, persisted] : names) {
         ConfigExtra extra; extra.persisted = persisted;
         apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
     }
     config_sync_providers_(principal);
+    assets_project_loaded_(principal, op);
 }
 
 void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -129,6 +131,7 @@ void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         std::string existing = xi::project::read_text(*path);
         std::string content = xi::project::merge_project_json(existing, params_json, inst_json);
         if (xi::project::write_text(*path, content)) {
+            assets_note_change_();
             // The params and script instances just written are persisted.
             std::vector<std::string> saved;
             {
@@ -160,6 +163,9 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         // / open_project): the commit reads instance configs + does a filesystem
         // mirror (add/overwrite/delete) on the scratch that the lane workers
         // are concurrently reading/writing.
+        if (!g_eng.plugin_mgr().has_working_copy())
+            return send_rsp_err(srv, id, "no working copy active (open with working_copy:true)");
+        assets_sync_();   // every version a def names is in the scratch
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
         std::string save_fail;
         std::set<std::string> saved;
@@ -167,6 +173,8 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             if (!g_eng.plugin_mgr().save_instance(iname)) save_fail = iname;
             else saved.insert(iname);
         }
+        assets_note_change_();
+        assets_sync_();   // versions only the old files named
         if (!save_fail.empty()) {
             // An instance config couldn't reach disk (disk full / read-only) — the
             // scratch we're about to commit is itself stale, so don't claim success.
@@ -179,7 +187,8 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             send_rsp_ok(srv, id, "{\"committed\":true,\"canonical\":" +
                         ([]{ std::string s; xp::json_escape_into(s, g_eng.plugin_mgr().canonical_path()); return s; }()) + "}");
         } else {
-            send_rsp_err(srv, id, "no working copy active (open with working_copy:true)");
+            send_rsp_err(srv, id, "the project could not be written completely (a file is in use, or the disk is full or "
+                                  "read-only). The working copy has everything: commit again, else the next open finishes it");
         }
 }
 
@@ -364,7 +373,9 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             wanted = plan.apply;
                             const bool ok = xi::set_def_quiet(*inst, plan.apply);
                             override_finish_plan_(iname, plan, ok);
-                            if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def failed");
+                            auto* ad = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+                            const std::string why = ad && !ok ? ad->asset_error() : std::string();
+                            if (!ok) instance_warnings.push_back(std::string(iname) + ": " + (why.empty() ? "set_def failed" : why));
                             else applied = true;
                         }
                     } else {

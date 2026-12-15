@@ -329,6 +329,18 @@ public:
         return {};
     }
 
+    // Does the connection being dispatched come from this machine? Decided by the addresses of
+    // its socket; a client cannot claim it. One that came through a proxy that says so in the
+    // handshake does not count. (A tunnel that says nothing looks local: such a client must be
+    // able to work with the answer anyway, e.g. ask get_asset for bytes.) Poll thread.
+    bool current_is_local() const {
+        auto id = current_conn();
+        if (!id) return true;
+        if (auto* v = tl_virtual_(); v && v->id == id) return true;   // a plugin
+        for (const auto& c : conns_) if (c->id == id) return c->local;
+        return false;
+    }
+
     void set_auth_secret(std::string secret) { auth_secret_ = std::move(secret); }
 
     bool start(int port) {
@@ -753,6 +765,7 @@ private:
         Identity identity{"anonymous", "control"};
         ConnId   id = 0;
         socket_t fd = INVALID_SOCK;
+        bool     local = false;   // the peer is this machine (handshake)
 
         // poll-thread only
         std::vector<uint8_t> rx_buf;
@@ -1199,6 +1212,16 @@ private:
         auto key_hdr = detail::get_header_(lc, req, "sec-websocket-key:");
         if (!key_hdr) return false;
         std::string key = std::move(*key_hdr);
+
+        {
+            sockaddr_in peer{}, own{};
+            socklen_t np = sizeof(peer), no = sizeof(own);
+            c.local = ::getpeername(s, reinterpret_cast<sockaddr*>(&peer), &np) == 0 &&
+                      ::getsockname(s, reinterpret_cast<sockaddr*>(&own), &no) == 0 &&
+                      ((ntohl(peer.sin_addr.s_addr) >> 24) == 127 || peer.sin_addr.s_addr == own.sin_addr.s_addr) &&
+                      !detail::get_header_(lc, req, "x-forwarded-for:") && !detail::get_header_(lc, req, "forwarded:") &&
+                      !detail::get_header_(lc, req, "x-real-ip:") && !detail::get_header_(lc, req, "via:");
+        }
 
         // Seat hint: the request target's query string, e.g. `GET /?role=observer`.
         // Matched on the request line only, so a header value can't spoof it.

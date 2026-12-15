@@ -489,6 +489,11 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             case PluginCallResult::Kind::Ok:
                 if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str, nullptr};
                 if (ok) return true;
+                if (adapter) err = adapter->asset_error();
+                if (!err.empty()) {   // the plugin was not asked: nothing changed
+                    xi::health().set_lifecycle(*iname, prior);
+                    return false;
+                }
                 set_inst_state(*iname, InstState::Faulted, "prepare returned false");
                 err = "prepare returned false";
                 return false;
@@ -594,6 +599,9 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
         if (inst && !machine_only_unchanged_(*iname, inst->plugin_name(), def_str, err))
             return send_rsp_err(srv, id, "prepare_instance: " + err);
+        xi::assets::Hold warm;   // looked up (and hashed, once) before any workflow is held
+        std::string no_asset;
+        (void)xi::assets::store().hold(def_str, warm, no_asset);
         if (adapter && !adapter->staged()) {
             std::vector<std::string> one{*iname};
             const auto h = barrier.hold(one, {}, /*from_trace=*/false, err);
@@ -687,6 +695,11 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 if (ok && out[i].unreadable && before[i] && !same_def_(*before[i], "{}")) {
                     ok = false;
                     r = "{\"error\":\"the def could not be read back after commit(); whether it applied is unknown\"}";
+                }
+                if (ok && adapter && adapter->refused()) {   // its configured def is still not in place
+                    ok = false;
+                    r = "{\"error\":\"nothing was prepared for it, and it does not run: its configured def names an asset "
+                        "that is not available\"}";
                 }
                 if (stale) {   // stays marked until the next prepare
                     if (ok) out[i].warning = stale;

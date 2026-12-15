@@ -42,6 +42,7 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
     }
     project_.name = name;
     project_.folder_path = folder;
+    assets::store().set_project(std::filesystem::path(folder) / "assets");
     project_.script_path = (std::filesystem::path(folder) / "inspect.cpp").string();
     project_.instances.clear();
     // New projects start with the local ./plugins root visible + an empty
@@ -138,6 +139,7 @@ inline void PluginManager::close_project(const QuiesceToken& /*quiesced: proof t
     project_loaded_plugins_.clear();
     project_plugin_origin_.clear();
     project_ = ProjectInfo{};
+    assets::store().set_project({});
     project_packages_.clear();
     resolve_packages_locked_();
     // V3: machine-autoloaded lib providers are machine-scoped — they survive the
@@ -323,6 +325,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     project_loaded_plugins_.clear();
     project_plugin_origin_.clear();
     project_.folder_path = folder;
+    assets::store().set_project(std::filesystem::path(folder) / "assets");
 
     // Parse project.json
     std::ifstream f(pj.string());
@@ -1020,12 +1023,12 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                     "<machine-dir>/overrides/" + ii.key() + ".json only)"});
                             cfg_val = override_::with_keys_of(cfg_val, def_to_carry(*ii.instance), pi.machine_only);
                         }
-                        set_first_def(*ii.instance, effective(cfg_val), pi.sticky);
+                        load_def_locked_(*ii.instance, inst_name, *plugin, effective(cfg_val), pi.sticky);
                     } else if (live_state || (overrides_ && overrides_->get(inst_name))) {
                         // No project config: the project layer is the plugin's default def.
                         std::string dflt = def_to_carry(*ii.instance);
                         auto eff = effective(dflt.empty() ? "{}" : dflt);
-                        if (eff != dflt || live_state) set_first_def(*ii.instance, eff, pi.sticky);
+                        if (eff != dflt || live_state) load_def_locked_(*ii.instance, inst_name, *plugin, eff, pi.sticky);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -1122,6 +1125,27 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
         }
     }
     return true;
+}
+
+// The first set_def of a new object. An `$asset` reference in it that cannot be resolved is a
+// load failure of this instance, not a default config: faulted, quarantined, and the def
+// stays its def (CAbiInstanceAdapter::refuse_until_set), so its sticky
+// marks are in the def that brings it back.
+inline bool PluginManager::load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin,
+                                            const std::string& def, const std::vector<std::string>& sticky) {
+    const bool ok = set_first_def(inst, def, sticky);
+    auto* a = dynamic_cast<CAbiInstanceAdapter*>(&inst);
+    const std::string why = a && !ok ? a->asset_error() : std::string();
+    if (!why.empty()) {
+        a->refuse_until_set(def);
+        set_state_locked_(name, InstState::Faulted, why);
+        inst_state_[name].asset = true;
+        last_open_warnings_.push_back({name, plugin, why + "; the instance does not run"});
+        std::fprintf(stderr, "[xinsp2] ERROR: instance '%s' does not run: %s\n", name.c_str(), why.c_str());
+    } else if (auto it = inst_state_.find(name); ok && it != inst_state_.end() && it->second.asset) {
+        set_state_locked_(name, InstState::Created, "");   // its asset is there now
+    }
+    return ok;
 }
 
 inline std::map<std::string, std::string> PluginManager::override_keys_on_disk_(const std::filesystem::path& instances) {

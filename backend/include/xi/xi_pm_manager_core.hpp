@@ -280,6 +280,15 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return with_remembered_locked_(name, plugin, def);
     }
+    // The def a new instance must have, with an asset that is not there: it does not run.
+    void refuse_def(const std::string& name, const std::string& def) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = project_.instances.find(name);
+        if (it == project_.instances.end() || !it->second.instance) return;
+        auto p = plugins_.find(it->second.plugin_name);
+        (void)load_def_locked_(*it->second.instance, name, it->second.plugin_name, def,
+                               p == plugins_.end() ? std::vector<std::string>{} : p->second.sticky);
+    }
     // Why the last rename_instance was rejected, when it was the disk ("" = it was not).
     const std::string& rename_error() const { return rename_error_; }
 
@@ -586,10 +595,13 @@ private:
     // mu_ MUST be held. Set/overwrite the lifecycle state for `name`; last_error
     // is kept only for the Faulted state (cleared otherwise), matching the old
     // free-function semantics in service_main.
+    bool load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin, const std::string& def,
+                          const std::vector<std::string>& sticky);
     void set_state_locked_(const std::string& name, InstState s, const std::string& err) {
         auto& r = inst_state_[name];
         r.state = s;
         r.last_error = (s == InstState::Faulted) ? err : std::string();
+        r.asset = false;
     }
 
     std::mutex mu_;

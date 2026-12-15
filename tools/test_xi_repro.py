@@ -137,6 +137,27 @@ class Reading(Folder):
         for text in ('#include <xi/xi.hpp>\n#include "sub/a.hpp"\n#include <vector>\nint k, v;',):
             self.assertFalse(self.bundle().config(self.config(text))["uses_kv"], text)
 
+    def test_assets(self):
+        (self.root / "assets").mkdir()
+        sha = self.put("assets", "", b"model")
+        ref = {"$asset": "m/a.onnx", "sha256": sha}
+        d = self.put("defs", ".json", json.dumps({"x": [{"deep": ref}]}).encode())
+        targets = [{"name": "d", "plugin": "p", "def": d}]
+        row = {"name": "m/a.onnx", "sha256": sha, "size": 5}
+        h = self.config(targets=targets, assets=[row])
+        self.assertEqual(list(self.bundle().config(h)["asset_files"]), [sha])
+        self.assertEqual(xr.asset_refs([1, {"a": ref, "b": "$asset"}]), [("m/a.onnx", sha)])
+        unlisted = self.put("configs", ".json", (self.root / "configs" / (h + ".json")).read_bytes().replace(b'"assets"', b'"other"'))
+        with self.assertRaisesRegex(xr.BundleError, "does not list"):
+            self.bundle().config(unlisted)
+        (self.root / "assets" / sha).write_bytes(b"other")
+        for check in (True, False):
+            with self.assertRaisesRegex(xr.BundleError, "does not match its hash"):
+                self.bundle(check_hashes=check).config(h)
+        (self.root / "assets" / sha).unlink()
+        with self.assertRaisesRegex(xr.BundleError, "missing from the bundle"):
+            self.bundle().config(h)
+
     def test_changed_script(self):
         h = self.config()
         (next((self.root / "scripts").iterdir()) / "sub" / "a.hpp").write_text("y")

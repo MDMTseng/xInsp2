@@ -230,6 +230,7 @@ struct ConfigExtra {
     std::optional<std::string> plugin;   // plugin name; default: looked up from the live instance
     std::string layer = "project";       // P4a: "machine" for override writes (set/clear), "both" = a rollback that wrote both
     std::map<std::string, uint64_t> wf_gens;   // "$script" only: the generations the swap gave out
+    std::optional<std::string> project;        // history identity; default: the open project (machine assets: "")
 };
 // When did the change being recorded begin, i.e. from which journal seq on can a published
 // result have seen the new value? Set around every command and around a plugin rebuild on a worker thread; the
@@ -283,6 +284,8 @@ void seed_saved_script_values_(const std::string& project_json);
 // Record every machine capability provider ("@auto:<plugin>") that is new in this project
 // session, changed or gone. After anything that can make, replace or drop one.
 void config_sync_providers_(const std::string& principal);
+// After a (re)load: what the history still has as an instance of the project, and is none any more.
+void config_drop_gone_(const std::string& principal, const char* op);
 // After a script swap: record the values the NEW script really has (a param it clamped, a
 // def it refused) and drop the params / script instances it does not declare any more.
 // Part of config_record_script_: the entries belong to the generations the swap gave out.
@@ -299,6 +302,26 @@ void config_wc_discard_();
 // `plugin` receives the entry's plugin name.
 std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err,
                                           std::string* plugin = nullptr);
+// A history head of `project`, and the def an entry stands for.
+std::optional<xi::config::Entry> config_head_(const std::string& project, const std::string& target);
+std::optional<std::string> config_entry_def_(const xi::config::Entry& e, std::string& err);
+std::vector<xi::config::Entry> config_asset_heads_(const std::string& project);   // every asset's newest entry
+std::vector<xi::config::Entry> config_asset_users_();   // live targets of the open project whose def names assets
+
+// ---- project assets (service_assets.cpp) --------------------------------------
+// At startup. `history`: this process owns <machine-dir>/history.
+void assets_open_(const std::filesystem::path& machine_dir, bool history);
+// A project was loaded from disk, its instances are recorded: record what changed in its
+// assets folder since the history last saw it.
+void assets_project_loaded_(const std::string& principal, const char* op);
+// A def that names assets changed. assets_sync_, after the command, does the file work.
+void assets_note_change_();
+void assets_sync_();
+void assets_conn_closed_(xi::ws::ConnId conn);
+void cmd_list_assets_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_put_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+
 // Record a script swap (scripts.jsonl + archive + workflows.jsonl) and route it through
 // the choke point as target "$script". `src` is the source tree read BEFORE the
 // compile. Returns the new def_gen.

@@ -15,6 +15,7 @@ First sentence of each file's top comment (its responsibility).
 | `crash_breakpad.cpp` | Breakpad-backed minidump writer. |
 | `fe_main.cpp` | xinsp-fe.exe, the frontend supervisor. |
 | `runner_main.cpp` | xinsp-runner.exe Headless production runner. |
+| `service_assets.cpp` | project assets over WS: list_assets / get_asset / put_asset, what an open finds changed in the assets folder, and the copies the project carries of versions its defs still name… |
 | `service_cmd_dispatch.cpp` | dispatch-control command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_observability.cpp` | observability command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_override.cpp` | P4a machine base override (production-ready-core.md §3.1). |
@@ -51,9 +52,11 @@ First sentence of each file's top comment (its responsibility).
 | --- | --- |
 | `xi.hpp` | umbrella include for xInsp2 inspection routines. |
 | `xi_abi.hpp` | C++ wrapper over the stable C plugin ABI. |
+| `xi_asset.hpp` | plugin-side helpers over xi.asset@1 (project assets: models, templates, calibration files). |
+| `xi_assets.hpp` | project assets on the host side: the content-addressed blob store, the `$asset` references in defs, and the xi.asset@1 plane (docs/internals/assets.md). |
 | `xi_async.hpp` | parallelism primitives for xInsp2 inspection routines. |
 | `xi_atomic_io.hpp` | crash-safe file writes. |
-| `xi_b64.hpp` | the ONE base64 encoder (RFC 4648, standard alphabet, '=' pad). |
+| `xi_b64.hpp` | the ONE base64 codec (RFC 4648, standard alphabet, '=' pad). |
 | `xi_binary_sink.hpp` | indirection so a plugin's host_api->emit_binary() can reach the backend's WS server without xi_core depending on the backend. |
 | `xi_blob_head.hpp` | the self-describing blob head format + its ONE validation seam (spec 30, docs/new_gen/30-self-describing-blob-plane.md). |
 | `xi_cabi_adapter.hpp` | the primitives for loading and wrapping a SINGLE C-ABI plugin: the ABI-version gate (plugin_abi_compatible), the loaded-plugin descriptor (PluginInfo: manifest fields + DLL handle + factory… |
@@ -174,8 +177,9 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `dispatch_stats` | `cmd_dispatch_stats_` | `backend/src/service_cmd_observability.cpp` |
 | `exchange_instance` | `cmd_exchange_instance_` | `backend/src/service_cmd_dispatch.cpp` |
 | `export_project_plugin` | `cmd_export_project_plugin_` | `backend/src/service_cmd_plugin.cpp` |
+| `get_asset` | `cmd_get_asset_` | `backend/src/service_assets.cpp` |
 | `get_config_gen` | `cmd_get_config_gen_` | `backend/src/service_main.cpp` |
-| `get_dashboard` | `cmd_get_dashboard_` | `backend/src/service_cmd_project.cpp` |
+| `get_dashboard` | `cmd_get_dashboard_` | `backend/src/service_assets.cpp` |
 | `get_health` | `cmd_get_health_` | `backend/src/service_health.cpp` |
 | `get_history_def` | `cmd_get_history_def_` | `backend/src/service_main.cpp` |
 | `get_instance_def` | `cmd_get_instance_def_` | `backend/src/service_cmd_project.cpp` |
@@ -183,6 +187,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `get_state` | `cmd_get_state_` | `backend/src/service_cmd_observability.cpp` |
 | `history` | `cmd_history_` | `backend/src/service_main.cpp` |
 | `image_pool_stats` | `cmd_image_pool_stats_` | `backend/src/service_cmd_observability.cpp` |
+| `list_assets` | `cmd_list_assets_` | `backend/src/service_assets.cpp` |
 | `list_instances` | `cmd_list_instances_` | `backend/src/service_cmd_project.cpp` |
 | `list_params` | `cmd_list_params_` | `backend/src/service_cmd_project.cpp` |
 | `list_plugins` | `cmd_list_plugins_` | `backend/src/service_cmd_plugin.cpp` |
@@ -194,6 +199,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `open_project_warnings` | `cmd_open_project_warnings_` | `backend/src/service_cmd_observability.cpp` |
 | `ping` | `cmd_ping_` | `backend/src/service_cmd_project_lc.cpp` |
 | `prepare_instance` | `cmd_prepare_instance_` | `backend/src/service_cmd_dispatch.cpp` |
+| `put_asset` | `cmd_put_asset_` | `backend/src/service_assets.cpp` |
 | `rebuild_plugins` | `cmd_rebuild_plugins_` | `backend/src/service_cmd_plugin.cpp` |
 | `recent_errors` | `cmd_recent_errors_` | `backend/src/service_cmd_observability.cpp` |
 | `recompile_project_plugin` | `cmd_recompile_project_plugin_` | `backend/src/service_cmd_plugin.cpp` |
@@ -246,6 +252,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `record_save` (toolbox/record_save/plugin.json) | `has_ui` | — | — |
 | `roi_measure` (toolbox/roi_measure/plugin.json) | `has_ui` | — | — |
 | `synced_stereo` (toolbox/synced_stereo/plugin.json) | — | — | — |
+| `template_probe` (toolbox/template_probe/plugin.json) | — | — | — |
 | `ui_egress` (toolbox/ui_egress/plugin.json) | `lib`, `autoload`, `reentrant` | `clear`, `stats` | `xi.ui.egress` |
 
 ## ④ Pluginlets (toolbox/pluginlets/*/pluginlet.json)

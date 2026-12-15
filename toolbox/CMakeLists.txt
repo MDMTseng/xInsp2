@@ -228,6 +228,15 @@ set_target_properties(control_probe PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/control_probe
 )
 
+# template_probe — verification plugin for xi.asset@1 / xi.template/1; driven by
+# backend/tests/test_ws_assets.py.
+add_library(template_probe SHARED template_probe/template_probe.cpp)
+target_include_directories(template_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+set_target_properties(template_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/template_probe
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/template_probe
+)
+
 # synced_stereo — emits left+right frames under one trigger ID
 add_library(synced_stereo SHARED synced_stereo/synced_stereo.cpp)
 target_include_directories(synced_stereo PRIVATE ${XI_INCLUDE} ${XI_VENDOR})

@@ -4,11 +4,11 @@
 import { test, expect } from "@playwright/test";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
-import { serveStatic, REPO } from "./_serve.mjs";
+import { serveStatic, asset, REPO } from "./_serve.mjs";
 
 const SHOTS = process.env.XI_SHOT_DIR || join(REPO, ".fl_progress", "screens", "hmi-seat");
 mkdirSync(SHOTS, { recursive: true });
-const dashboard = { layout: { dir: "row", children: [{ card: { type: "verdict" } }, { card: { type: "yield" } }] } };
+const dashboard = { title: "seat test", layout: { dir: "row", children: [{ card: { type: "verdict" } }, { card: { type: "yield" } }] } };
 let site;
 test.beforeAll(async () => { site = await serveStatic(join(REPO, "hmi")); });
 test.afterAll(async () => site.close());
@@ -22,7 +22,7 @@ async function mock(page, hello) {
     ws.onMessage(raw => {
       const { id, name, args } = JSON.parse(raw);
       if (name === "claim_control") claims.push(args);
-      const data = { get_dashboard: { found: true, dashboard }, get_health: { state: "running" },
+      const data = { get_asset: asset(args, dashboard), get_health: { state: "running" },
                      claim_control: { conn: hello.conn, role: "control", previous: hello.controller } }[name] || {};
       ws.send(JSON.stringify({ type: "rsp", id, ok: true, data }));
     });
@@ -73,6 +73,7 @@ test("write controls are inert with a tooltip while observing, restored on contr
   const m = await mock(page, { conn: 2, role: "observer", controller: 1 });
   await page.goto(site.url + "/?lang=en");
   await expect(chip(page)).toHaveText("Observer");
+  await expect(page).toHaveTitle("seat test");   // the dashboard is there: it replaces the grid
   await page.evaluate(() => {
     const s = document.createElement("xi-slider"); s.id = "probe"; s.title = "gain";
     document.getElementById("grid").appendChild(s); window.__clicks = 0;

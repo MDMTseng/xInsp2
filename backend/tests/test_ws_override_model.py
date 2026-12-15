@@ -1,19 +1,24 @@
 """Random sequences of what can happen to an instance and its machine override, over the real
 backend, against a small reference model: rename, create, remove, enable, disable, override
-edits, save, commit, discard, opening another project, a killed backend, and files that cannot
-be written. After each step every live instance must say what the model says:
+edits, put_asset, defs of both layers that name an asset, rollback, save, commit, discard,
+opening another project, a killed backend, and files that cannot be written. After each step
+every live instance must say what the model says:
 
   1. an output somebody switched off is off until somebody enables it (or the backend restarts);
   2. an override applies to exactly the instance it was written for, under whatever name;
   3. a machine_only value applies only in the project it was set in;
-  4. a command replies ok exactly when it happened.
+  4. a command replies ok exactly when it happened;
+  5. an instance has the bytes its def names, whatever was put under that name since, and the
+     project folder has every version its defs name, and no other old ones.
 
   test_ws_override_model.py <backend> <switch_probe_plugin> [--seeds A-B] [--steps N]
 
 A failing seed prints its steps; the same seed does the same again."""
 import argparse
+import base64
 import copy
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,29 +44,35 @@ WIN = os.name == "nt"
 NAMES = ["a", "b", "c", "d"]
 PLUGINS = ["plc", "robot"]          # the same DLL; an override is for one of them
 PROJECTS = ["p1", "p2"]
+FILES = ["x.bin", "sub/y.bin"]
+NEVER = 99                          # a version nobody put
+def text(v): return f"version {v}"
+def sha(v): return hashlib.sha256(text(v).encode()).hexdigest()
+def ref(t): return {"$asset": t[0], "sha256": sha(t[1])} if t else ""
 
 
 # ---- the model -----------------------------------------------------------------------------
 # An instance is known by its key: the name it was created with, or a fresh one when another
-# instance of the project has that. disk = {"inst": {name: [key, plugin, n]}, "dirs": {names}}.
+# instance of the project has that. disk = {"inst": {name: [key, plugin, n, t]}, "dirs": {names},
+# "files": {asset: version}}. t = (asset, version), () = none.
 
 class Model:
     def __init__(self):
-        self.ov = {}        # key -> {"plugin", "n": int|None, "auto": {project: bool}}
-        self.canon = {p: {"inst": {}, "dirs": set()} for p in PROJECTS}
+        self.ov = {}        # key -> {"plugin", "n": int|None, "t": t|None, "auto": {project: bool}}
+        self.canon = {p: {"inst": {}, "dirs": set(), "files": {}} for p in PROJECTS}
         self.work = {p: None for p in PROJECTS}      # the scratch
         self.pending = set()                         # projects whose commit was cut short
         self.proj = None; self.wc = False
-        self.live = {}                               # name -> dict(key, plugin, n, auto, on, off)
+        self.live = {}                               # name -> dict(key, plugin, n, t, auto, on, off)
         self.off = set()                             # (project, key) somebody switched off
         self.idle = set()                            # off, but nobody said so: until the project is closed
 
     @property
     def disk(self): return self.work[self.proj] if self.wc else self.canon[self.proj]
 
-    def eff(self, i):
+    def eff(self, i, k="n"):
         o = self.ov.get(i["key"])
-        return o["n"] if o and o["plugin"] == i["plugin"] and o["n"] is not None else i["n"]
+        return o[k] if o and o["plugin"] == i["plugin"] and o[k] is not None else i[k]
 
     def gone(self, i):
         k = (self.proj, i["key"])
@@ -71,14 +82,14 @@ class Model:
 
     last_plugin = None
 
-    def make(self, key, plugin, n):
+    def make(self, key, plugin, n, t):
         k = (self.proj, key)
         o = self.ov.get(key)
         auto = bool(o and o["plugin"] == plugin and o["auto"].get(self.proj))
         known = self.last_plugin.get(k, plugin)
         if (k in self.off or k in self.idle or k in self.known) and known != plugin: self.off.add(k)   # in doubt
         off = k in self.off
-        return dict(key=key, plugin=plugin, n=n, auto=auto, off=off, on=auto and not off and k not in self.idle)
+        return dict(key=key, plugin=plugin, n=n, t=t, auto=auto, off=off, on=auto and not off and k not in self.idle)
 
     @property
     def known(self): return self.last_plugin
@@ -116,7 +127,7 @@ class Model:
 
     def save(self, name):
         i = self.live[name]
-        self.disk["inst"][name] = [i["key"], i["plugin"], i["n"]]
+        self.disk["inst"][name] = [i["key"], i["plugin"], i["n"], i["t"]]
         self.disk["dirs"].add(name)
 
     # One command, done. False = it must be refused, and nothing changes.
@@ -125,7 +136,7 @@ class Model:
 
     def do_create(self, name, plugin):
         if name in self.live: return None
-        i = self.make(self.new_key(name), plugin, 0)
+        i = self.make(self.new_key(name), plugin, 0, ())
         self.live[name] = i
         self.save(name)
         return True
@@ -154,6 +165,29 @@ class Model:
         self._applied(self.live[name])
         return True
 
+    def do_ref(self, name, t):
+        if t[1] == NEVER: return False
+        self.live[name]["t"] = t
+        self._applied(self.live[name])
+        return True
+
+    def do_put(self, name, v):
+        self.disk["files"][name] = v
+        return True
+
+    def do_rollback(self, name, gen, n, t):
+        i = self.live[name]
+        o = self.ov.get(i["key"])
+        for k, v in (("n", n), ("t", t)):
+            if o and o["plugin"] == i["plugin"] and o[k] is not None: o[k] = v
+            else: i[k] = v
+        return True
+
+    # Versions the project in `d` names, or an instance runs with from the project layer.
+    def pinned(self, d, live=()):
+        ts = {i[3] for i in d["inst"].values()} | {i["t"] for i in live}
+        return {t[1] for t in ts if t and d["files"].get(t[0]) != t[1]}
+
     def _applied(self, i):   # an effective def: the plugin takes auto_enable from it, if it is there
         o = self.ov.get(i["key"])
         if o and o["plugin"] == i["plugin"] and self.proj in o["auto"]: i["auto"] = o["auto"][self.proj]
@@ -161,9 +195,10 @@ class Model:
     def do_machine(self, name, d):
         i = self.live[name]
         o = self.ov.get(i["key"])
-        if o and o["plugin"] != i["plugin"]: return False
-        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "auto": {}})
+        if o and o["plugin"] != i["plugin"] or d.get("t", (0, 0))[1] == NEVER: return False
+        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "t": None, "auto": {}})
         if "n" in d: o["n"] = d["n"] if d["n"] != i["n"] else None
+        if "t" in d: o["t"] = d["t"] if d["t"] != i["t"] else None
         if "auto_enable" in d: o["auto"][self.proj] = d["auto_enable"]
         self._applied(i)
         self._tidy(i["key"])
@@ -171,15 +206,15 @@ class Model:
 
     def _tidy(self, key):
         o = self.ov[key]
-        if o["n"] is None and not o["auto"]: del self.ov[key]
+        if o["n"] is None and o["t"] is None and not o["auto"]: del self.ov[key]
 
     def do_clear(self, name, key):
         i = self.live[name]
         o = self.ov.get(i["key"])
         if not o: return False
-        if key != "n" and o["plugin"] == i["plugin"]: i["auto"] = False
+        if key not in ("n", "t") and o["plugin"] == i["plugin"]: i["auto"] = False
         if key is None: del self.ov[i["key"]]; return True
-        if key == "n": o["n"] = None
+        if key in ("n", "t"): o[key] = None
         else: o["auto"].pop(self.proj, None)
         self._applied(i)
         self._tidy(i["key"])
@@ -190,8 +225,8 @@ class Model:
         return True
 
     def do_commit(self):
-        for n in self.live: self.save(n)
         if not self.wc: return False
+        for n in self.live: self.save(n)
         self.pending.discard(self.proj)
         self.canon[self.proj] = copy.deepcopy(self.work[self.proj])
         return True
@@ -261,7 +296,11 @@ WIRE = {
     "rename": lambda a, b: ("rename_instance", dict(name=a, new_name=b)),
     "switch": lambda n, on: ("exchange_instance", dict(name=n, cmd=dict(command="enable" if on else "disable"))),
     "project": lambda n, v: ("set_instance_def", {"name": n, "def": {"n": v}}),
-    "machine": lambda n, d: ("set_instance_def", {"name": n, "layer": "machine", "def": d}),
+    "machine": lambda n, d: ("set_instance_def", {"name": n, "layer": "machine",
+                                                  "def": {**d, **({"t": ref(d["t"])} if "t" in d else {})}}),
+    "ref": lambda n, t: ("set_instance_def", {"name": n, "def": {"t": ref(t)}}),
+    "put": lambda n, v: ("put_asset", dict(name=n, bytes=base64.b64encode(text(v).encode()).decode())),
+    "rollback": lambda name, gen, n, t: ("rollback", dict(instance=name, to_gen=gen)),
     "clear": lambda n, k: ("clear_override", dict(instance=n, **({} if k is None else {"keys": [k]}))),
     "save": lambda n: ("save_instance_config", dict(name=n)),
     "commit": lambda: ("commit_working_copy", {}),
@@ -309,6 +348,8 @@ def run(seed, base):
     be.start()
     M = Model()
     M.last_plugin = {}
+    stored = {1}                 # versions whose content the backend has seen
+    gens = {}                    # (project, key, plugin) -> {def_gen: (n, t)}; a rename keeps the history
     count = dict(steps=0, refused=0, faults=0, kills=0)
 
     def root(m): return base / m.proj / (".xinsp_work" if m.wc else "")
@@ -334,12 +375,26 @@ def run(seed, base):
             if o and o["plugin"] == i["plugin"]:
                 want = {}
                 if o["n"] is not None: want["n"] = o["n"]
+                if o["t"] is not None: want["t"] = ref(o["t"])
                 if m.proj in o["auto"]: want["auto_enable"] = o["auto"][m.proj]
-            have = (lay["effective"]["n"], lay["project"]["n"], lay["machine"], lay.get("machine_file", n + ".json"), st["enabled"])
-            need = (m.eff(i), i["n"], want, real_key(m, i["key"]) + ".json", i["on"])
-            if have != need: return f"{n}: (effective n, project n, machine, file, enabled) {have} != {need}"
+            have = (lay["effective"]["n"], lay["project"]["n"], lay["machine"], lay.get("machine_file", n + ".json"), st["enabled"],
+                    lay["effective"]["t"], lay["project"]["t"], st["asset"])
+            need = (m.eff(i), i["n"], want, real_key(m, i["key"]) + ".json", i["on"],
+                    ref(m.eff(i, "t")), ref(i["t"]), text(m.eff(i, "t")[1]) if m.eff(i, "t") else "")
+            if have != need: return f"{n}: (effective n, project n, machine, file, enabled, effective t, project t, asset) {have} != {need}"
         dirs = {d.name for d in (root(m) / "instances").iterdir()}
         if dirs != m.disk["dirs"]: return f"folders {dirs} != {m.disk['dirs']}"
+        listed = {a["name"]: a for a in be.ok("list_assets")["assets"]}
+        if {k: a["sha256"] for k, a in listed.items()} != {k: sha(v) for k, v in m.disk["files"].items()} or \
+                not all(a["def_gen"] for a in listed.values()): return f"list_assets {listed} != {m.disk['files']}"
+        for where, d, live in ((root(m), m.disk, m.live.values()), (base / m.proj, m.canon[m.proj], () if m.wc else m.live.values())):
+            if d is not m.disk and m.proj in m.pending: continue     # half a commit
+            a = where / "assets"
+            have = {f.relative_to(a).as_posix(): f.read_text() for f in a.rglob("*") if f.is_file()}
+            need = {**{k: text(v) for k, v in d["files"].items()}, **{".pinned/" + sha(v): text(v) for v in m.pinned(d, live)}}
+            if d is m.disk and have != need: return f"assets in {where} {have} != {need}"
+            # Committed with the defs of that moment, so it may have more than it needs, never less.
+            if not need.items() <= have.items(): return f"assets in {where} {have} lack some of {need}"
         files = {f.stem for f in (base / "machine" / "overrides").glob("*.json")}
         keys = set()
         for k in m.ov:
@@ -386,10 +441,17 @@ def run(seed, base):
         if r < .28: return "rename", n, rnd.choice(NAMES)
         if r < .34: return "remove", n, rnd.random() < .6
         if r < .43: return "switch", n, True
-        if r < .54: return "switch", n, False
-        if r < .68: return "machine", n, {"auto_enable": rnd.random() < .8} if rnd.random() < .6 else {"n": rnd.randint(1, 5)}
-        if r < .73: return "project", n, rnd.randint(1, 5)
-        if r < .79: return "clear", n, rnd.choice([None, "n", "auto_enable"])
+        if r < .51: return "switch", n, False
+        t = (rnd.choice(FILES), NEVER if rnd.random() < .1 else rnd.choice(sorted(stored)))
+        if r < .60: return "machine", n, {"auto_enable": rnd.random() < .8} if rnd.random() < .5 else \
+            {"n": rnd.randint(1, 5)} if rnd.random() < .5 else {"t": t}
+        if r < .63: return "project", n, rnd.randint(1, 5)
+        if r < .67: return "ref", n, t
+        if r < .72: return "put", rnd.choice(FILES), rnd.randint(1, 9)
+        if r < .76:
+            old = gens.get((M.proj, M.live[n]["key"], M.live[n]["plugin"]))
+            if old: g = rnd.choice(sorted(old)); return "rollback", n, g, *old[g]
+        if r < .79: return "clear", n, rnd.choice([None, "n", "t", "auto_enable"])
         if r < .82: return "save", n
         if r < .88: return ("commit",)
         return ("discard",)
@@ -403,6 +465,7 @@ def run(seed, base):
             if i["key"] in t.ov: return Blocked(ov / (real_key(M, i["key"]) + ".json"))
         if op in ("save", "rename") and i: return Blocked(root(M) / "instances" / a[0] / "instance.json")
         if not WIN: return None
+        if op == "put" and M.disk["files"].get(a[0], a[1]) != a[1]: return Locked(root(M) / "assets" / a[0])
         if op == "remove" and i: return Locked(root(M) / "instances" / a[0] / "instance.json")
         if op == "rename" and i: return Locked(root(M) / "instances" / a[0])
         if op == "discard" and M.wc: return Locked(root(M) / "notes.txt")
@@ -410,6 +473,10 @@ def run(seed, base):
         return None
 
     try:
+        for p in PROJECTS:
+            opened(p, False)
+            be.ok(*[(c := WIRE["put"](FILES[0], 1))[0]], **c[1])
+            M.do_put(FILES[0], 1)
         opened(PROJECTS[0], True)
         for _ in range(A.steps):
             count["steps"] += 1
@@ -441,7 +508,7 @@ def run(seed, base):
                         for n in M.live: M.save(n)
                         M.pending.add(M.proj)
                 elif want and rnd.random() < .04 and not (op == "commit" and any(
-                        M.disk["inst"][n][2] != i["n"] for n, i in M.live.items())):
+                        M.disk["inst"][n][2:] != [i["n"], i["t"]] for n, i in M.live.items())):
                     trace.append((op, *a, "(killed meanwhile)")); count["kills"] += 1
                     be.send(name, args)
                     time.sleep(rnd.choice([0, .001, .003, .01, .03]))
@@ -452,7 +519,7 @@ def run(seed, base):
                         c.disk["dirs"].add(a[0]); both.append(c)
                     if op == "rename":                   # the def of the last save, not the live one
                         c = copy.deepcopy(after)
-                        c.disk["inst"][a[1]][2] = M.disk["inst"][a[0]][2]; both.append(c)
+                        c.disk["inst"][a[1]][2:] = M.disk["inst"][a[0]][2:]; both.append(c)
                     recover(both)
                 else:
                     trace.append((op, *a))
@@ -460,6 +527,11 @@ def run(seed, base):
                     assert rsp["ok"] == want, f"reply {rsp}, expected ok={want}"
                     if want or op == "commit": M = after
                     if not want: count["refused"] += 1
+                    elif op == "put": stored.add(a[1])
+                    elif op in ("project", "ref", "machine", "rollback", "clear"):
+                        d = json.loads(rsp["data"]) if isinstance(rsp["data"], str) else rsp["data"]
+                        i = M.live[a[0]]
+                        if d.get("def_gen"): gens.setdefault((M.proj, i["key"], i["plugin"]), {})[d["def_gen"]] = (M.eff(i), M.eff(i, "t"))
             w = check(M)
             assert w is None, w
         return count
@@ -478,6 +550,7 @@ for seed in range(int(lo), int(hi or lo) + 1):
     tmp = Path(tempfile.mkdtemp(prefix=f"ovm-{seed}-", dir="."))
     try:
         for k, v in run(seed, tmp.resolve()).items(): total[k] = total.get(k, 0) + v
+        for f in tmp.rglob("*"): f.chmod(0o700)   # the stored assets are read-only
         shutil.rmtree(tmp, ignore_errors=True)
     except Exception as e:  # noqa: BLE001
         failed.append(seed)

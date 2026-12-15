@@ -148,6 +148,18 @@ def may_use_kv(src: Path) -> bool:
     return False
 
 
+def hash_present(path: Path, wait: float = 1.0) -> str:
+    """file_sha256 of a file that is there, waiting like read_present."""
+    until = time.monotonic() + wait
+    while True:
+        try:
+            return file_sha256(path)
+        except OSError as e:
+            if time.monotonic() >= until:
+                raise BundleError(f"{path.parent.name}/{path.name[:12]} is there but cannot be read: {e}")
+        time.sleep(0.02)
+
+
 def tree_hash(root: Path) -> str:
     """The backend's script source hash: name \\0 size \\0 bytes of every file in path order."""
     files = [p.relative_to(root) for p in root.rglob("*") if p.is_file()]
@@ -157,6 +169,17 @@ def tree_hash(root: Path) -> str:
         data = (root / rel).read_bytes()
         h.update(rel.as_posix().encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
     return h.hexdigest()
+
+
+def asset_refs(d) -> list[tuple[str, str]]:
+    """(name, sha256) of every {"$asset":..} in a def, at any depth."""
+    if isinstance(d, dict):
+        if "$asset" in d:
+            return [(d["$asset"], d.get("sha256"))]
+        d = d.values()
+    elif not isinstance(d, list):
+        return []
+    return [r for x in d for r in asset_refs(x)]
 
 
 class Cover:
@@ -450,6 +473,18 @@ class Bundle:
             raise BundleError(f"config {name[:12]}: schema {c.get('schema')!r}")
         for t in c["targets"]:
             t["def"] = json.loads(self.blob("defs", t["def"], ".json", bad))
+        c["asset_files"] = {}
+        for x in c.get("assets") or []:
+            f = self.root / "assets" / x["sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", x["sha256"]) or not is_present(f):
+                raise BundleError(f"asset '{x['name']}' ({x['sha256'][:12]}) is missing from the bundle")
+            if hash_present(f) != x["sha256"]:   # also with --ignore-hashes: the backend refuses it
+                raise BundleError(f"asset '{x['name']}' ({x['sha256'][:12]}) does not match its hash (torn or changed)")
+            c["asset_files"][x["sha256"]] = f
+        for t in c["targets"]:
+            for name, sha in asset_refs(t["def"]):
+                if sha not in c["asset_files"]:
+                    raise BundleError(f"{t['name']} uses asset '{name}' ({str(sha)[:12]}), which the config does not list")
         script = c.get("script")
         if not script:
             raise BundleError("the config has no script source (prebuilt script DLL)")
@@ -573,6 +608,11 @@ def write_project(dst: Path, cfg: dict, workflow: str, plan: Plan, live_project:
                                 ignore=shutil.ignore_patterns("build"))
         if any((live_project / "assets").glob("*")):
             plan.relaxed.append("assets/ is the project's of today (--project), not the recorded one")
+    if cfg["asset_files"]:   # where the backend looks for a version a def names
+        pinned = dst / "assets" / ".pinned"
+        pinned.mkdir(parents=True, exist_ok=True)
+        for sha, f in cfg["asset_files"].items():
+            shutil.copyfile(f, pinned / sha)
     insts = dict(plan.create)
     for s in plan.sources:
         insts[s] = {"plugin": REPLAY_PLUGIN, "config": {"enabled": True, "dir": ""}}

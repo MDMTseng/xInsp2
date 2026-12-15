@@ -40,10 +40,10 @@ many frames may wait in memory. Results that could not even be recorded are coun
 
 | `bundle_compress_ok`, `bundle_compress_ng` | how saved frames are kept: `lossless` (default), `off` or `jpeg:<1..100>`. `ng` is everything that is not OK |
 
-A config snapshot, its defs and the script stay as long as a kept frame needs them, and the
+A config snapshot, its defs, the [assets](../reference/assets.md) they name (models, templates) and the script stay as long as a kept frame needs them, and the
 newest frame always stays. Only files the saver wrote are counted and removed; others in the
 folder stay. **Copy a bundle you want to keep**: in the folder itself the limit removes it
-in time.
+in time. Assets count toward `bundle_max_mb`: with a model of several GB, set the limit well above it.
 
 Why these defaults: 50 GB is about 10 000 frames of 5 MP mono. That is long for NGs, but
 under 20 minutes of every frame at 10 per second: set `bundle_ok_every` for a longer history. A
@@ -120,7 +120,7 @@ message has a time or a counter in it differs each time: use `--ignore-details`.
 only to a calling workflow, so neither the `run_result` nor the bundle has them. Put what must be
 compared into the message.
 
-Checked before a frame counts as `reproduced`: the hashes of the image (unpacked, if it is compressed), script, defs and
+Checked before a frame counts as `reproduced`: the hashes of the image (unpacked, if it is compressed), script, defs, assets and
 plugin DLLs; every def and param, read back from the running backend; that no setting was
 changed while the recorded frame ran; that the script calls no instance that is missing
 here; that the result belongs to this very frame (its trigger id). A script that uses

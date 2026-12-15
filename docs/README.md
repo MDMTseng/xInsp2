@@ -38,6 +38,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 ## Exact contracts (`reference/`)
 | Reference | Subject |
 |---|---|
+| [`reference/assets.md`](./reference/assets.md) | Project assets: files, versions, `$asset` references in defs, plugin access. |
 | [`reference/packages.md`](./reference/packages.md) | Package format, discovery order and ABI compatibility. |
 | [`reference/plet-host.md`](./reference/plet-host.md) | `xi.plet-host/1`: what a package's plet UI gets from a client, its manifest and build, and which version is loaded. |
 | [`reference/c-abi.md`](./reference/c-abi.md) | Plugin DLL exports + the `xi_host_api` service table + the `get_interface` planes (`xi.pack@1`, the capability plane) + optional script exports — one ABI doc. |
@@ -105,6 +106,7 @@ that file. (No `status.md` ↔ `architecture.md` re-statement to keep in sync.)
 | What a plet's `mount(el, ctx)` gets, or a `pluginlet.json` key | `reference/plet-host.md` + `PLET_HOST_VERSION` + `sdk/pluginlet.schema.json` |
 | Added / removed a header in `backend/include/xi`, or its audience | `sdk/headers.json` |
 | Instance load / persist / `instance.json` | `reference/instances.md` |
+| Project assets (names, versions, references, retention) | `reference/assets.md` + `internals/assets.md` |
 | The pack plane (container / door / `$`-key contract / ingress / XEX1) | `internals/pack-plane.md` (+ `reference/c-abi.md` §6 if the vtable changed) |
 | A data-layer / dispatch / FE-BE internal | the matching `internals/*.md` |
 | A user-facing workflow (build, script, plugin, debug, UI, deploy) | the matching `guides/*.md` |

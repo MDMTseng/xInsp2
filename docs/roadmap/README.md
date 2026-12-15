@@ -38,6 +38,7 @@ restate it.
 | Working copy (transactional scratch + commit + crash-resume) | [`../reference/ws-protocol.md`](../reference/ws-protocol.md) (`open_project` `working_copy`) |
 | Capture / replay / record as plugins (`cache`, `record_save`, `record_replay`) | [`../reference/plugin-cache.md`](../reference/plugin-cache.md), [`../internals/pack-plane.md`](../internals/pack-plane.md) |
 | Project assets + **testset** (`xi.testset/1`, S3) and the `folder_source` test-input source (`$origin:"inject"`, `$file` / `$label`) | [`../contracts/testset.md`](../contracts/testset.md), [`../../toolbox/folder_source/README.md`](../../toolbox/folder_source/README.md) |
+| Versioned project assets: `list_assets` / `get_asset` / `put_asset`, `$asset` references in defs, `xi.asset@1`, [`xi.template/1`](../contracts/template.md), [`xi.model/1`](../contracts/model.md) | [`../reference/assets.md`](../reference/assets.md), [`../internals/assets.md`](../internals/assets.md) |
 | Frame-perfect config swap verbs (`prepare`/`commit`, ABI v7) + `commit_group` drain barrier | [`../reference/c-abi.md`](../reference/c-abi.md), [`config-bundles-and-orchestration.md`](config-bundles-and-orchestration.md) (partially shipped) |
 | [Declared HMI cards](../reference/hmi-cards.md) | [Contribution points phase 2](../internals/contribution-points.md) |
 | Production HMI v1 + AOT export bundle (`--aot`, `tools/export_bundle.py`) | [`production-hmi.md`](production-hmi.md), [`../guides/deploy.md`](../guides/deploy.md) |
@@ -45,10 +46,10 @@ restate it.
 | Linux (aarch64/GCC) headless backend (merged `d5d73b1`, 2026-07-22) | [`linux-port.md`](linux-port.md) |
 | Backend slim — `service_internal` god-header split, Engine pimpl, lifecycle TU split, generated backend map + agent navigation card (merged `c91b142`) | [`../../backend/src/MAP.md`](../../backend/src/MAP.md), [`../agent/NAVIGATION.md`](../agent/NAVIGATION.md) |
 
-**14 plugins** ship under `toolbox/` (each with a `plugin.json`: blob_analysis,
+**15 plugins** ship under `toolbox/` (each with a `plugin.json`: blob_analysis,
 cache, config_swap_probe, controls_demo, data_output, expose, imgcodec,
 json_source, lut_owner, mock_camera, record_replay, record_save, synced_stereo,
-ui_egress), plus 2 pluginlets under `toolbox/pluginlets/` and a composed example
+template_probe, ui_egress), plus 2 pluginlets under `toolbox/pluginlets/` and a composed example
 project in `toolbox/example/`. SDK demo plugins live under `sdk/examples/`. Full
 test surface: [`../testing.md`](../testing.md).
 
@@ -140,7 +141,7 @@ codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 1's instan
 | 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | P4a (machine override) and P4b (actual settings, save bundle, offline reproduction) shipped. Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
 | 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | P1 shipped: journal, segments + retention, `subscribe_events`, backpressure. P3 shipped: packs attached with `xi::result_attach` (window + `pack_ref_bytes` budget) and `xi.events@1` in-process subscriptions ([`../reference/c-abi.md`](../reference/c-abi.md#66-xievents1--in-process-event-subscription)). |
 | 5 | `xi.control@1` — plugins issue control commands in-process | core | D | Same command table + seat/role allow-list + audit. Permissions: open all now, tighten later. P3 shipped: `submit` / `call`, principal `plugin:<instance>` ([`../reference/c-abi.md`](../reference/c-abi.md#65-xicontrol1--a-plugin-as-a-control-client)). |
-| 6 | Project asset read/write entry + `xi.model/1`, `xi.template/1`; assets switch with prepare/commit | core, contract | T ([design](./project-assets.md)) | `get_dashboard` in core is the symptom of the missing entry. |
+| 6 | Project asset read/write entry + `xi.model/1`, `xi.template/1`; assets switch with prepare/commit | core, contract | shipped 2026-12-15 | [`project-assets.md`](./project-assets.md) has what differs from the design and what is open. `get_dashboard` stays one release as an alias. |
 | 7 | Runtime-only deploy: precompiled script, encrypted assets, licence-check hook | core hook, tools | T ([design](./export-and-production-mode.md)) | Two modes: `export` (no compiler) and `production mode` on the dev box (behaves like export, keeps dev ability). `xinsp-runner.exe` is a candidate base. |
 | 8 | Plets into the SDK + version negotiation; third-party UI renderers loaded at runtime | SDK, clients | D ([design](./plets-in-packages.md)), client side shipped ([reference](../reference/plet-host.md)) | Plets ship in a **package** and load at runtime; core/clients know only "plets a package brought". |
 | 9 | Shared native DLL rules (ORT, OpenCV, camera SDKs) + lint | SDK, tools | T | Shipped: the one-DLL-per-base-name rule, optional `native_deps`, `tools/native_dll_lint.py` and a load-time host warning ([`../guides/write-a-plugin.md`](../guides/write-a-plugin.md#shared-native-dlls)). Linux leg of the host warning open. |
@@ -220,7 +221,7 @@ sealed pack; FR-7 mostly via the instance docs).
   production-readiness supplement: instance state table + workflows (subscribe
   fan-out on the dispatch-lane machinery, `call`), auth + audit + config history, machine override, host event
   stream, `xi.control@1`. Phased P0–P4.
-- [`project-assets.md`](./project-assets.md) — item 6: generic asset read/write entry (hash + media type), `$asset` def refs switched by prepare/commit, `xi.model/1` / `xi.template/1`; replaces `get_dashboard`.
+- [`project-assets.md`](./project-assets.md) — item 6 (shipped): generic asset read/write entry (hash + media type), `$asset` def refs switched by prepare/commit, `xi.model/1` / `xi.template/1`; replaces `get_dashboard`.
 - [`export-and-production-mode.md`](./export-and-production-mode.md) — item 7: `export` bundle + `bundle.json`, `--mode=production` command refusal, decode/licence capability hooks, `export --verify`.
 - [`plets-in-packages.md`](./plets-in-packages.md) — item 8: plets ship prebuilt in packages, runtime `import()` in clients, `xi.plet-host/1` version negotiation.
 

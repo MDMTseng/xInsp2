@@ -944,7 +944,14 @@ private:
             put_script_(source, u8path_(archive));
             text += "{\"source_hash\":\"" + source + "\",\"main\":" + xi::json_escape(str_(script, "main")) + "}";
         }
-        text += ",\"targets\":[" + targets + "],\"plugins\":[" + plugins_json_(plugins, a->plugins.rsp, !a->workflows.ok()) + "]}\n";
+        std::string assets;   // the files the defs name by their hash
+        yyjson_arr_foreach(yyjson_obj_get(data, "assets"), i, n, t) {
+            const auto sha = str_(t, "sha256");
+            put_asset_(sha, u8path_(str_(t, "path")));
+            assets += (assets.empty() ? "" : ",") + std::string("{\"name\":") + xi::json_escape(str_(t, "name")) + ",\"sha256\":\"" + sha +
+                      "\",\"size\":" + num_(t, "size") + "}";
+        }
+        text += ",\"targets\":[" + targets + "]" + (assets.empty() ? "" : ",\"assets\":[" + assets + "]") + ",\"plugins\":[" + plugins_json_(plugins, a->plugins.rsp, !a->workflows.ok()) + "]}\n";
         if (a->workflows.ok()) {
             Doc w(a->workflows.rsp);
             yyjson_val* wd = yyjson_obj_get(w.root, "data");
@@ -1057,6 +1064,46 @@ private:
         (lost.empty() ? frames_ : skipped_["no_config"]) += ours;
     }
 
+    // Copied in pieces: a model can be larger than the memory one wants to spend on it.
+    void put_asset_(const std::string& sha, const fs::path& from) {
+        const auto dir = root_ / "assets", dest = dir / sha;
+        if (sha.size() != 64) throw std::runtime_error("get_config_gen: an asset without its hash");
+        trash_.erase(dest);
+        std::error_code ec;
+        if (fs::is_regular_file(dest, ec)) return;
+        std::ifstream in(from, std::ios::binary | std::ios::ate);
+        if (!in) throw std::runtime_error("cannot read asset " + sha);
+        const uint64_t size = (uint64_t)in.tellg();
+        in.seekg(0);
+        uint64_t floor;
+        { std::lock_guard<std::mutex> g(mu_); floor = opt_.min_free; }
+        if (const auto s = space(root_); s && s->available < size + floor) throw std::runtime_error("no room for asset " + sha);
+        fs::create_directories(dir, ec);
+        auto tmp = dest;
+        tmp += ".tmp";
+        xi::sha256::detail::State hash;
+        try {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            std::string buf(1u << 20, '\0');
+            for (uint64_t at = 0; at < size;) {
+                const auto n = (size_t)std::min<uint64_t>(buf.size(), size - at);
+                { std::lock_guard<std::mutex> g(mu_); if (stopping_ && Clock::now() > stop_at_) throw std::runtime_error("no time left to copy asset " + sha); }
+                if (failing_("asset") || !in.read(buf.data(), (std::streamsize)n) || !out.write(buf.data(), (std::streamsize)n))
+                    throw std::runtime_error("cannot copy asset " + sha);
+                hash.update(reinterpret_cast<const uint8_t*>(buf.data()), n);
+                at += n;
+            }
+            out.close();
+            uint8_t sum[32];
+            hash.finalize(sum);
+            if (!out || xi::sha256::detail::to_hex(sum) != sha) throw std::runtime_error("asset " + sha + (out ? " is damaged" : " cannot be written"));
+            if (!xi::flush_file(tmp)) throw std::runtime_error("cannot write asset " + sha);
+            fs::rename(tmp, dest, ec);
+            if (ec) throw std::runtime_error("cannot write asset " + sha + ": " + ec.message());
+        } catch (...) { fs::remove(tmp, ec); throw; }
+        bytes_ += size;
+    }
+
     void put_script_(const std::string& hash, const fs::path& archive) {
         const auto dest = root_ / "scripts" / hash;
         std::error_code ec;
@@ -1119,7 +1166,7 @@ private:
                n.substr(0, 64).find_first_not_of("0123456789abcdef") == std::string_view::npos;
     }
     static constexpr std::pair<const char*, const char*> kKinds[] = {
-        {"frames", ".xex1"}, {"configs", ".json"}, {"defs", ".json"}, {"scripts", ""}};
+        {"frames", ".xex1"}, {"configs", ".json"}, {"defs", ".json"}, {"assets", ""}, {"scripts", ""}};
     // The compressor's unfinished file: counted in temp_bytes, and not this writer's to remove.
     static bool temp_(const fs::path& p) {
         const auto u = p.filename().u8string();
@@ -1136,7 +1183,7 @@ private:
         for (auto& [dir, ext] : kKinds)
             for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec)) {
                 if (!ours_(it->path(), ext) || temp_(it->path())) continue;
-                if (*ext) { add(*it); continue; }
+                if (it->is_regular_file(e2)) { add(*it); continue; }
                 std::error_code e3;
                 for (fs::recursive_directory_iterator f(it->path(), e3), last; !e3 && f != last; f.increment(e3)) add(*f);
             }
@@ -1263,7 +1310,7 @@ private:
         configs_.clear();
         uses_.clear();
         forget_last_();
-        std::unordered_set<std::string> defs, scripts;
+        std::unordered_set<std::string> defs, assets, scripts;
         bool whole = true;
         for (auto& c : configs) {
             if (c.empty()) continue;
@@ -1274,6 +1321,7 @@ private:
             size_t i, n;
             yyjson_val* v;
             yyjson_arr_foreach(yyjson_obj_get(d.root, "targets"), i, n, v) defs.insert(str_(v, "def"));
+            yyjson_arr_foreach(yyjson_obj_get(d.root, "assets"), i, n, v) assets.insert(str_(v, "sha256"));
         }
         const auto sweep = [&](const char* dir, const char* ext, const std::unordered_set<std::string>& keep) {
             std::error_code ec;
@@ -1282,7 +1330,7 @@ private:
         };
         sweep("frames", ".xex1", frames);
         sweep("configs", ".json", configs);
-        if (whole) { sweep("defs", ".json", defs); sweep("scripts", "", scripts); }
+        if (whole) { sweep("defs", ".json", defs); sweep("assets", "", assets); sweep("scripts", "", scripts); }
         uint64_t left = disk_bytes_();
         std::error_code ec;
         for (auto& p : trash_)

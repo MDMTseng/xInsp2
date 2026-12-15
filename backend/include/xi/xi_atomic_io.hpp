@@ -27,6 +27,10 @@
   #include <windows.h>
 #endif
 
+#ifndef _WIN32
+  #include <fcntl.h>
+  #include <unistd.h>
+#endif
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -35,6 +39,22 @@
 #include <system_error>
 
 namespace xi {
+
+// What was written to a closed file is on the disk when this returns true.
+inline bool flush_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = FlushFileBuffers(h) != 0;
+    CloseHandle(h);
+#else
+    const int fd = ::open(path.c_str(), O_WRONLY);
+    if (fd < 0) return false;
+    const bool ok = ::fsync(fd) == 0;
+    ::close(fd);
+#endif
+    return ok;
+}
 
 inline bool atomic_write(const std::filesystem::path& path,
                          std::string_view content) {

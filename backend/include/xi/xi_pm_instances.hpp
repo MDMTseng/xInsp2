@@ -343,12 +343,6 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->set_fault_streak(ii.fault_streak);   // P2a
     adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);
     ii.instance = std::move(adapter);
-    if (!saved_def.empty()) set_first_def(*ii.instance, saved_def, pi.sticky);
-    InstanceRegistry::instance().add(ii.instance);
-
-    project_.instances.erase(old_name);
-    project_.instances[new_name] = std::move(ii);
-    bind_override_keys_locked_();
     // Carry the host-tracked lifecycle state across the rename in the SAME
     // locked op as the registries (old_name != new_name is guaranteed above).
     // This is why the WS handler no longer needs a separate rename_inst_state
@@ -357,6 +351,12 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
         inst_state_[new_name] = sit->second;
         inst_state_.erase(sit);
     }
+    if (!saved_def.empty()) load_def_locked_(*ii.instance, new_name, plugin_name, saved_def, pi.machine_only);
+    InstanceRegistry::instance().add(ii.instance);
+
+    project_.instances.erase(old_name);
+    project_.instances[new_name] = std::move(ii);
+    bind_override_keys_locked_();
     // Surface a write failure: the runtime + folder are already renamed, so if
     // project.json/instance.json don't persist the new name the next open is
     // inconsistent. Return NotPersisted (NOT Rejected) so the caller still

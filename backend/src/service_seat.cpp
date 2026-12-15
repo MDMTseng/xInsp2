@@ -43,7 +43,7 @@ const std::unordered_set<std::string_view> kObserverCmds = {
     "status", "metrics", "dispatch_stats", "image_pool_stats", "recent_errors",
     "crash_reports", "open_project_warnings", "get_health", "list_workflows", "toolchain_health",
     "list_params", "list_instances", "list_plugins",
-    "get_instance_def", "get_state", "get_plugin_ui", "get_dashboard",
+    "get_instance_def", "get_state", "get_plugin_ui", "list_assets", "get_asset", "get_dashboard",
     "subscribe_events", "unsubscribe_events",   // event journal (audit kinds withheld from observers)
 };
 

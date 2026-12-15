@@ -78,8 +78,9 @@ gracefully on an older backend without `get_health` (feature-detected via the
 behaves exactly as before.
 
 **Dashboard source:** on connect the HMI asks the backend for the *project's*
-dashboard (`cmd:get_dashboard` → `<project>/dashboard.json`, or
-`dashboard.<name>.json` via `?board=<name>`). If the project has one it wins; if
+dashboard: the asset `<project>/assets/dashboard.json` (`get_asset`), or
+`dashboard.<name>.json` via `?board=<name>`. A file beside `project.json`, where it
+was before, still works. If the project has one it wins; if
 not, the HMI falls back to the static `?dashboard=…`/`dashboard.json` it was served.
 So in production the HMI needs **only the BE WS URL** — it pulls the dashboard *and*
 the data from the backend, no filesystem coupling.

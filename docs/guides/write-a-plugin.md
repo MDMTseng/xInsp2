@@ -496,6 +496,11 @@ plain (host-serialized) `set_def` — fine for light plugins. The orchestrator d
 it via `prepare_instance` + `commit_group`; see `toolbox/config_swap_probe/` for a
 complete example and [`../reference/c-abi.md`](../reference/c-abi.md) §1.
 
+The files themselves are [project assets](../reference/assets.md#in-a-plugin). The def names one
+by name and hash, the host checks that it is there, and `xi::AssetClient::open` gives a path to
+bytes that do not change. Do not put a model or an image into the def itself, and do not store an
+absolute path in it.
+
 ### After a caught crash — `on_fault` policy (optional)
 
 The host **catches** a fault (an access violation, a throw) in any entry point —

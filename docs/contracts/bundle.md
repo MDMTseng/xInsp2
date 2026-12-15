@@ -15,10 +15,11 @@ Reader: `tools/xi_repro.py`. The core does not know the format.
     frames/<sha256>.xex1j    the same, its images kept as JPEG: not the recorded pixels
     configs/<sha256>.json    a config snapshot (xi.bundle-config/1)
     defs/<sha256>.json       the effective def of one instance or param
+    assets/<sha256>          a file that a def names ({"$asset":..,"sha256":..})
     scripts/<source_hash>/   the script's source tree
 ```
 
-Every file in `frames/`, `configs/` and `defs/` is named after the SHA-256 of its bytes
+Every file in `frames/`, `configs/`, `defs/` and `assets/` is named after the SHA-256 of its bytes
 and stored once (a compressed frame after the SHA-256 of its `.xex1`, see
 [below](#compressed-frames)): a thousand frames of one config name one snapshot, and workflows that
 share a source share the frame. `<source_hash>` is the
@@ -112,13 +113,17 @@ what the script saw, so a reader must never call a run on them a reproduction.
  "script": {"source_hash": "<hash>", "main": "inspect.cpp"},
  "targets": [{"name": "det", "plugin": "blob_analysis", "def": "<hash>"},
              {"name": "$param:limit", "plugin": "", "def": "<hash>"}],
+ "assets": [{"name": "templates/a.png", "sha256": "<hash>", "size": 48213}],
  "plugins": [{"name": "blob_analysis", "version": "", "dll_sha256": "<hash>", "external": false}]}
 ```
 
 `targets` is every instance and script param that had a def, from
 [`get_config_gen`](../reference/ws-protocol.md#get_config_gen). The defs are the effective
 ones: a machine override is already merged in, and a param has the value the script
-accepted. A script-declared instance has no plugin. `@auto:<plugin>` is a machine
+accepted. A script-declared instance has no plugin. `assets` is every
+[asset](../reference/assets.md) the defs name, at any depth; without the key there is none. A
+config is written after its assets, so it never names one that was not copied. A reader that
+finds one missing or with another hash must not run the frames. `@auto:<plugin>` is a machine
 capability provider. `script` is `null` when the script ran from a prebuilt DLL.
 `dll_sha256` is the DLL that ran, also when its folder has a newer one by now; `""` when the
 host does not know it. `sink` and `external` are the plugin's

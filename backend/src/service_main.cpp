@@ -82,6 +82,7 @@ namespace xp = xi::proto;
 #include <xi/xi_event_journal.hpp>
 #include <xi/xi_wf_gate.hpp>         // CommitGate::on_park = wd_on_park_
 #include "service_config.hpp"
+#include <xi/xi_assets.hpp>
 #include <xi/xi_health.hpp>
 
 // The Engine struct + all shared globals/structs/constants/helpers moved to the
@@ -396,7 +397,7 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     xi::config::Record rec;
     rec.boot_id = g_eng.boot_id;
     rec.principal = principal;
-    rec.project = config_project_();
+    rec.project = extra.project ? *extra.project : config_project_();
     rec.target = target;
     rec.plugin = extra.plugin ? *extra.plugin : config_plugin_of_(target);
     rec.op = op;
@@ -440,7 +441,18 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     // that uses it (§1.3). P4b: a script param and a script-declared instance (no plugin)
     // are read by script code without a use-trace, so they move every workflow's.
     // "$script" has its own generations (record_script).
-    const bool used = rec.ok && rec.def_gen && !target.empty() && target != "$script";
+    // An asset's new version changes no run: a def names the bytes it uses.
+    const bool asset = xi::config::is_asset_target(target);
+    const bool used = rec.ok && rec.def_gen && !target.empty() && target != "$script" && !asset;
+    if (rec.ok && !asset) {
+        for (auto* d : {&rec.old_def, &rec.new_def})
+            if (*d && !xi::assets::refs_of(**d).empty()) { assets_note_change_(); break; }
+        // A def that did not go through a check: an exchange command put it in place.
+        xi::assets::Hold hold;
+        std::string why;
+        if (rec.new_def && !xi::assets::store().hold(*rec.new_def, hold, why))
+            rec.warning += (rec.warning.empty() ? "" : "; ") + why;
+    }
     const bool script_wide = target.rfind("$param:", 0) == 0 || rec.plugin.empty() || provider;
     const uint64_t gen = rec.ok ? rec.def_gen : 0;
     auto record = [rec = std::move(rec), res = std::move(res)](const std::map<std::string, uint64_t>& wf_gens) mutable {
@@ -534,6 +546,19 @@ void config_sync_providers_(const std::string& principal) {
     }
 }
 
+void config_drop_gone_(const std::string& principal, const char* op) {
+    if (!config_history_open.load()) return;
+    const auto& have = g_eng.plugin_mgr().project().instances;
+    for (auto& [t, plugin] : config_history.live_targets(config_project_())) {
+        if (plugin.empty() || t.starts_with("@") || have.count(t)) continue;
+        ConfigExtra extra;
+        extra.plugin = plugin;
+        extra.persisted = true;   // a working copy had it, the project never did
+        if (const auto h = config_head_(config_project_(), t)) extra.key = h->id();
+        apply_config_change_(principal, t, op, std::nullopt, std::nullopt, extra);
+    }
+}
+
 void config_sync_script_(const std::string& principal) {
     if (!config_history_open.load()) return;
     const auto project = config_project_();
@@ -576,10 +601,22 @@ void config_mark_persisted_(const std::set<std::string>& targets, bool removed) 
     }
 }
 
+std::optional<xi::config::Entry> config_head_(const std::string& project, const std::string& target) {
+    return config_history_open.load() ? config_history.head(project, target) : std::nullopt;
+}
+std::optional<std::string> config_entry_def_(const xi::config::Entry& e, std::string& err) { return config_history.def_of(e, err); }
+std::vector<xi::config::Entry> config_asset_heads_(const std::string& project) {
+    return config_history_open.load() ? config_history.asset_heads(project) : std::vector<xi::config::Entry>{};
+}
+std::vector<xi::config::Entry> config_asset_users_() {
+    return config_history_open.load() ? config_history.asset_users(config_project_()) : std::vector<xi::config::Entry>{};
+}
+
 void config_wc_note_saved_(const std::string& target) { config_wc_pending.insert(target); }
 void config_wc_commit_(std::set<std::string> saved) {
     saved.insert(config_wc_pending.begin(), config_wc_pending.end());
     config_wc_pending.clear();
+    for (auto& e : config_asset_heads_(config_project_())) saved.insert(e.instance);   // the folder went along
     config_mark_persisted_(saved, /*removed=*/true);
 }
 void config_wc_discard_() { config_wc_pending.clear(); }
@@ -693,10 +730,12 @@ static void cmd_get_config_gen_(xi::ws::Server& srv, int64_t id, const xp::Parse
                              ? xi::config::detail::u8(archive) : std::string());
     out += "},\"targets\":[";
     bool first = true;
+    std::vector<xi::assets::Ref> refs;
     for (auto& e : c->targets) {
         auto def = config_history.def_of(e, err);
         if (def && !xi::config::canonical(*def)) { def.reset(); err = "the stored def of '" + e.instance + "' is not JSON"; }
         if (!def) return send_rsp_err(srv, id, "get_config_gen: " + err);
+        if (!xi::assets::refs_of(*def, refs, err)) return send_rsp_err(srv, id, "get_config_gen: " + err);
         if (!first) out += ',';
         first = false;
         out += "{\"name\":";
@@ -706,6 +745,21 @@ static void cmd_get_config_gen_(xi::ws::Server& srv, int64_t id, const xp::Parse
         out += ",\"def_gen\":" + std::to_string(e.def_gen);
         text(out, "dll_sha256", e.dll);
         out += ",\"hash\":\"" + e.hash + "\",\"def\":" + *def + "}";
+    }
+    // The exact bytes are a part of the config: without them it is not complete.
+    out += "],\"assets\":[";
+    std::set<std::string> listed;
+    for (auto& r : refs) {
+        if (!listed.insert(r.sha256).second) continue;
+        std::filesystem::path path;
+        uint64_t size = 0;
+        if (!xi::assets::store().acquire(r, err, &path, &size)) return send_rsp_err(srv, id, "get_config_gen: " + err);
+        if (listed.size() > 1) out += ',';
+        out += "{\"name\":";
+        xp::json_escape_into(out, r.name);
+        out += ",\"sha256\":\"" + r.sha256 + "\",\"size\":" + std::to_string(size);
+        if (srv.current_is_local()) text(out, "path", xi::assets::u8(path));
+        out += "}";
     }
     send_rsp_ok(srv, id, out + "]}");
 }
@@ -767,7 +821,10 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"rename_instance", cmd_rename_instance_},
     {"save_instance_config", cmd_save_instance_config_},
     {"get_plugin_ui", cmd_get_plugin_ui_},
-    {"get_dashboard", cmd_get_dashboard_},
+    {"list_assets", cmd_list_assets_},
+    {"get_asset", cmd_get_asset_},
+    {"put_asset", cmd_put_asset_},
+    {"get_dashboard", cmd_get_dashboard_},     // deprecated alias of get_asset
     {"toolchain_health", cmd_toolchain_health_},
     {"set_toolchain_override", cmd_set_toolchain_override_},
     {"get_health", cmd_get_health_},
@@ -837,6 +894,7 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
                 ConfigBegan began;
                 it->second(srv, id, parsed);
             }
+            assets_sync_();   // the command has its reply and holds no lane any more
             seat_changed = srv.control_conn() != seat_before;
             return true;
         });
@@ -1103,6 +1161,7 @@ int main(int argc, char** argv) {
     // instance (machine providers too) is bound. Connected by plugin_clients_open_, which
     // comes before the first instance is made.
     plugin_clients_install_();
+    xi::assets::install();   // xi.asset@1
 
     // Find and scan plugins directory (sibling of backend/)
     //
@@ -1209,6 +1268,7 @@ int main(int argc, char** argv) {
         }
         // (E-P1-1: the per-instance-death dedup set was removed with
         // process isolation in 2026-05; no set to clear here.)
+        assets_conn_closed_(conn);
         events_on_conn_closed_(conn);            // stop this connection's event delivery thread
         seat_on_close_(srv, conn, was_control);   // plugins' per-connection state + seat-free notice
     };
@@ -1260,6 +1320,8 @@ int main(int argc, char** argv) {
     try {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;
+        assets_open_(machine_dir, /*history=*/true);   // before the first retention pass
+        config_history.set_assets(&xi::assets::store());
         xi::config::Retention keep;
         std::string rerr;
         if (!xi::config::load_retention(machine_dir / "events.json", keep, rerr))
@@ -1270,6 +1332,7 @@ int main(int argc, char** argv) {
                              "[xinsp2] WARNING: CONFIG HISTORY DISABLED: %s\n"
                              "[xinsp2] WARNING: def changes are audited but NOT versioned; rollback is unavailable.\n"
                              "[xinsp2] WARNING: ============================================================\n", e.what());
+        if (!xi::assets::store().ready()) assets_open_(machine_dir, /*history=*/false);
     }
 
     xi::wf::CommitGate::instance().on_park = wd_on_park_;

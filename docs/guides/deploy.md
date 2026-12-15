@@ -64,8 +64,8 @@ fe.json "project"  (or launcher --project)   ← single source of truth
 | **BE** | yes (the one that opens it) | FE passes `--project=<DIR>` |
 | **HMI** | **no** | only the BE WS URL; it pulls the dashboard and data from BE |
 
-The HMI's dashboard comes from the backend (`cmd:get_dashboard` →
-`<project>/dashboard.json`), so the HMI is fully decoupled from the filesystem —
+The HMI's dashboard comes from the backend (the [asset](../reference/assets.md)
+`<project>/assets/dashboard.json`, or `<project>/dashboard.json` as before), so the HMI is fully decoupled from the filesystem —
 give it `ws://host:<be-port>/` and it's self-sufficient. Dev mirrors this: the VS
 Code extension is the source (managed mode spawns BE with `--project`; attach mode
 leaves it to FE). Rule everywhere: **whoever spawns BE passes it the project path.**

@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { serveStatic, startBackend, REPO } from "./_serve.mjs";
+import { serveStatic, startBackend, asset, REPO } from "./_serve.mjs";
 import { encodeCanonical } from "../src/canonical-mp.mjs";
 
 const plugin = JSON.parse(readFileSync(join(REPO, "toolbox/blob_analysis/plugin.json")));
@@ -33,7 +33,7 @@ for (const theme of ["light", "dark", "hc"]) test("declared cards and visible su
         { name: "det", plugin: plugin.name }, { name: "view", plugin: "expose" }, { name: "gauge", plugin: "gauge" }
       ] }));
       if (name === "exchange_instance") calls.push(args);
-      const data = { list_plugins: [plugin, metrics], get_dashboard: { found: true, dashboard }, get_health: { state: "running" } }[name] || {};
+      const data = { list_plugins: [plugin, metrics], get_asset: asset(args, dashboard), get_health: { state: "running" } }[name] || {};
       ws.send(JSON.stringify({ type: "rsp", id, ok: true, data }));
     });
   });

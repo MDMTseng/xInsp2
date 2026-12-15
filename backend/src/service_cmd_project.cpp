@@ -3,8 +3,7 @@
 // service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp).
 // The PARAM + INSTANCE surface WITHIN an already-open project: cmd:set_param /
 // list_params, cmd:set_instance_def / get_instance_def / list_instances,
-// cmd:create_instance / remove_instance / rename_instance, save_instance_config,
-// and get_dashboard.
+// cmd:create_instance / remove_instance / rename_instance, save_instance_config.
 //
 // Deliberately NOT here: the project-FILE lifecycle — open/close/create/save/
 // load_project and commit/discard_working_copy — lives in service_cmd_project_lc.cpp.
@@ -277,6 +276,13 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // instance (cv::Mat / vector / shared_ptr) mid-stream would reassign a member
         // while a worker reads it → UAF. Quiesce dispatch for the def swap so no
         // worker is mid-deref, matching the other lifecycle ops (create/remove/...).
+        // Assets it names are looked up (and hashed, once) before, not while dispatch is held.
+        xi::assets::Hold warm;
+        {
+            std::string d, why;
+            if (xp::detail::find_key(parsed->args_json.data(), parsed->args_json.data() + parsed->args_json.size(), "def", d))
+                (void)xi::assets::store().hold(d, warm, why);
+        }
         auto _def_guard = quiesce_dispatch_for_lifecycle_op_("set_instance_def", &srv);
         // Extract the def object as a raw JSON substring
         std::string def_str;
@@ -331,6 +337,10 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                 ok = inst->set_def(plan.apply);
             });
             override_finish_plan_(*iname, plan, r.kind == PluginCallResult::Kind::Ok && ok);
+            if (const auto why = adapter && r.ok() && !ok ? adapter->asset_error() : std::string(); !why.empty()) {
+                record(false, why);   // the plugin was not asked: it runs what it ran
+                return send_rsp_err(srv, id, "set_instance_def: " + why);
+            }
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 if (ok) {
@@ -547,6 +557,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
                                                 old_def, std::nullopt, extra);
             config_sync_providers_(config_principal_(srv));   // one may be back
+            assets_note_change_();             // its file named versions, too
             wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing (they got their new wf_gen above)
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
@@ -590,7 +601,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
                 g_eng.plugin_mgr().get_instance_state(*new_name, base, e);
                 xi::health().set_lifecycle(*new_name, xi::Lifecycle::Starting);
                 if (base != InstState::Faulted) xi::health().set_lifecycle(*new_name, xi::Lifecycle::Ready);
-                else xi::health().set_core_service(*new_name, xi::Service::Fault, xi::kReasonPrepareFailed);
+                else xi::health().set_core_service(*new_name, xi::Service::Fault, instance_fault_reason_(*new_name));
             }
             // Two entries, one new workflow generation: the old name has no def from here
             // on, the new one has it.
@@ -609,6 +620,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
                                                 std::nullopt, snapshot_def_(*new_name), extra);
             config_batch_publish_(batch);
             config_batch_write_(batch);
+            assets_note_change_();          // its file was written again
             wf_instance_gone_(*old_name);   // P2b-1: users of the old name -> dependency_missing (after their bump)
             if (rr == RR::NotPersisted)
                 send_rsp_err(srv, id, "renamed in memory but could not persist to disk "
@@ -625,6 +637,7 @@ void cmd_save_instance_config_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         auto iname = xp::get_string_field(parsed->args_json, "name");
         if (!iname) { send_rsp_err(srv, id, "missing name"); return; }
         if (g_eng.plugin_mgr().save_instance(*iname)) {
+            assets_note_change_();   // the file may name other versions now
             // Written to the canonical project only without a working copy (with one,
             // commit_working_copy is what persists).
             if (!g_eng.plugin_mgr().has_working_copy()) config_mark_persisted_({*iname});
@@ -634,32 +647,3 @@ void cmd_save_instance_config_(xi::ws::Server& srv, int64_t id, const xp::Parsed
             send_rsp_err(srv, id, "instance not found: " + *iname);
         }
 }
-
-void cmd_get_dashboard_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        // Serve the project's HMI dashboard so the HMI only ever needs the BE WS
-        // URL (no filesystem coupling). Reads <project>/dashboard[.<name>].json.
-        // args: { name?: string }. data: { found, name, dashboard:<verbatim JSON> }.
-        auto nm = xp::get_string_field(parsed->args_json, "name");
-        std::string fname = (nm && !nm->empty()) ? ("dashboard." + *nm + ".json") : "dashboard.json";
-        // Guard the name against path escapes (only a simple token allowed).
-        bool bad = fname.find("..") != std::string::npos || fname.find('/') != std::string::npos
-                || fname.find('\\') != std::string::npos;
-        std::string content;
-        bool found = false;
-        bool truncated = false;
-        if (!bad && !g_eng.project_folder.empty()) {
-            // Capped read (review 09 finding 4): a pathological/corrupt dashboard
-            // file must not slurp unbounded into memory (bad_alloc → backend death
-            // past the dispatch shell) nor be embedded verbatim once truncated.
-            std::filesystem::path fp = std::filesystem::path(g_eng.project_folder) / fname;
-            if (read_file_capped(fp, kMaxInlineFileBytes, content, truncated) && !truncated)
-                found = !content.empty();
-        }
-        std::string out = "{\"found\":" + std::string(found ? "true" : "false") + ",\"name\":";
-        xp::json_escape_into(out, (nm && !nm->empty()) ? *nm : "");
-        if (found) out += ",\"dashboard\":" + content;   // verbatim file (already JSON)
-        if (truncated) out += ",\"truncated\":true";     // over-cap: body omitted (would be invalid JSON)
-        out += "}";
-        send_rsp_ok(srv, id, out);
-}
-
