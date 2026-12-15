@@ -63,7 +63,8 @@ if(MSVC)
 endif()
 
 if(MSVC)
-    add_compile_options(/W3 /permissive- /utf-8 /EHa)
+    # /bigobj: a Debug object with the plugin manager has over 2^16 sections (C1128).
+    add_compile_options(/W3 /permissive- /utf-8 /EHa /bigobj)
 else()
     add_compile_options(-Wall -Wextra)
     # Hot-reload correctness on ELF/glibc: a script/plugin module MUST truly
@@ -1166,10 +1167,6 @@ target_link_libraries(xinsp_backend PRIVATE xi_core)
 target_include_directories(xinsp_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor)
 if(WIN32)
     target_link_libraries(xinsp_backend PRIVATE Ws2_32)
-endif()
-if(MSVC)
-    # Over 2^16 sections in a Debug object (C1128).
-    set_source_files_properties(src/service_main.cpp src/service_cmd_project_lc.cpp src/runner_main.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
 endif()
 set_target_properties(xinsp_backend PROPERTIES OUTPUT_NAME "xinsp-backend")
 target_compile_definitions(xinsp_backend PRIVATE
