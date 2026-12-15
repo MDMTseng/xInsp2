@@ -20,6 +20,7 @@
 #include "xi_health.hpp"        // FaultStreak (P2a)
 #include "xi_image_pool.hpp"
 #include "xi_instance.hpp"
+#include "xi_machine_override.hpp"  // the machine_only keys a rebuilt instance keeps
 #include "xi_seh.hpp"           // seh_exception: a plugin's hardware fault, rethrown here
 #include "xi_workflow_table.hpp"  // P2b-1 use-trace index
 
@@ -318,6 +319,9 @@ inline void raise_lifecycle_violation(const char* what, const char* detail) {
 }
 #endif // NDEBUG
 
+// Run `fn`, log any fault or throw of the plugin, report false then (defined below).
+template <class Fn> bool quiet_plugin_call(const InstanceBase& inst, const char* what, Fn&& fn);
+
 // Adapter: wraps a C ABI plugin instance as an InstanceBase
 class CAbiInstanceAdapter : public InstanceBase {
 public:
@@ -488,6 +492,9 @@ public:
 #endif
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
+        return get_def_call_();
+    }
+    std::string get_def_call_() const {   // the caller holds the CallScope
         std::vector<char> buf(4096);
         int n = get_def_fn_(inst_, buf.data(), (int)buf.size());
         // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
@@ -507,12 +514,18 @@ public:
         // item 14: remember the last accepted config so an on_fault=reinit rebuild
         // can restore it onto a freshly-created instance (dropping the in-flight
         // state a fault may have corrupted). Cached under the same gate as the call.
-        if (ok) committed_def_ = j;
+        if (ok) keep_def_(j);
         else raise_plugin_fault(take_fault_fn_);
         return ok;
     }
 
-    std::string exchange(const std::string& cmd_json) override {
+    std::string exchange(const std::string& cmd_json) override { return exchange_(cmd_json, nullptr); }
+    // The def right before and after one exchange, read while nothing else can enter the
+    // instance: no reinit fits between the command and the snapshot. A changed def is the
+    // one a later reinit restores. nullopt = get_def() failed.
+    struct DefSpan { std::optional<std::string> before, after; };
+    std::string exchange(const std::string& cmd_json, DefSpan& span) { return exchange_(cmd_json, &span); }
+    std::string exchange_(const std::string& cmd_json, DefSpan* span) {
         if (!exchange_fn_ || !inst_) return "{}";
 #ifndef NDEBUG
         LcGate lc(this, "exchange"); if (!lc.ok()) return "{}";
@@ -529,12 +542,17 @@ public:
         // handlers directly, never via the adapter), so the scratch cannot be
         // clobbered under our own stack frame. If such a door is ever added,
         // this needs a TLS depth counter falling back to a local vector.
+        if (span) span->before = def_in_call_();
         thread_local std::vector<char> buf;
         if (buf.size() < 64 * 1024) buf.resize(64 * 1024);
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
         // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
         if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size()); }
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
+        if (span) {
+            span->after = def_in_call_();
+            if (span->before && span->after && *span->before != *span->after) keep_def_(*span->after);
+        }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
 
@@ -595,7 +613,7 @@ public:
         bool ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0;
         // item 14: the staged config is what commit() will make live — cache it
         // so a later on_fault=reinit rebuild restores this config (see set_def).
-        if (ok) committed_def_ = def;
+        if (ok) keep_def_(def);
         else raise_plugin_fault(take_fault_fn_);
         return ok;
     }
@@ -617,9 +635,11 @@ public:
 
     void* raw_instance() const { return inst_; }
     // The last def the plugin accepted ("" = none yet).
-    const std::string& committed_def() const { return committed_def_; }
-    // An exchange command changed the live def: a later on_fault=reinit restores this one.
-    void note_def(const std::string& def) { committed_def_ = def; }
+    std::string committed_def() const { std::lock_guard<std::mutex> lk(def_mu_); return committed_def_; }
+    // The last accepted def as far as it may be given to a NEW object when the old one can
+    // no longer be asked. The machine_only keys hold live state too (an operator switched an
+    // output off): without knowing it they are left out, and the plugin's default, off, holds.
+    std::string fallback_def() const { return override_::without_keys(committed_def(), machine_only_); }
     bool reentrant() const { return reentrant_; }
     bool is_sink()   const { return is_sink_; }   // ordered output sink (see PluginInfo::is_sink)
 
@@ -696,8 +716,9 @@ public:
     // reconstruct this instance's plugin object. Called by the PM at each
     // (re)construction site (it owns the factory pointer). If never armed, an
     // on_fault=reinit degrades to reuse (documented) — a safe fallback.
-    void arm_reinit(PluginInfo::CFactoryFn factory, const xi_host_api* host) {
-        reinit_factory_ = factory; reinit_host_ = host;
+    // `machine_only`: the plugin.json keys whose LIVE value a rebuild keeps.
+    void arm_reinit(PluginInfo::CFactoryFn factory, const xi_host_api* host, std::vector<std::string> machine_only = {}) {
+        reinit_factory_ = factory; reinit_host_ = host; machine_only_ = std::move(machine_only);
     }
 
     // A1/A2 (redteam doc 21) — the reinit gate. The capability funnel runs the
@@ -742,6 +763,14 @@ public:
             void now() { ImagePool::bind_client(a->owner_id_, a->name_.c_str()); a = nullptr; }
         } rebind{this};
         if (!ImagePool::close_client(owner_id_)) return false;
+        // The config comes from the last accepted def (the old object may be corrupt), but
+        // the machine_only keys from the old object: they say what an operator switched off
+        // since, by whatever command. Read in this CallScope, so no command can slip in.
+        std::string restore = committed_def();
+        if (!machine_only_.empty()) {
+            const std::string live = def_in_call_().value_or("{}");
+            restore = override_::with_keys_of(restore.empty() ? "{}" : restore, live, machine_only_);
+        }
         // Capability plane (doc 14 pilot): the registry's handler/self pointers
         // belong to the CORRUPTED instance this rebuild replaces — sweep them
         // BEFORE the factory runs so nothing dangles, and so the fresh ctor's
@@ -798,9 +827,9 @@ public:
         // restore_ok_ (review #11): false when the plugin rejected or threw on the
         // restore, so the caller can record the def that is actually live.
         restore_ok_ = true;
-        if (set_def_fn_ && !committed_def_.empty()) {
+        if (set_def_fn_ && !restore.empty()) {
             ImagePool::OwnerGuard og(owner_id_);
-            try { restore_ok_ = set_def_fn_(inst_, committed_def_.c_str()) == 0; } catch (...) { restore_ok_ = false; }
+            try { restore_ok_ = set_def_fn_(inst_, restore.c_str()) == 0; } catch (...) { restore_ok_ = false; }
             if (!restore_ok_)
                 if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
                     std::fprintf(stderr, "[xinsp2] reinit '%s': set_def %s\n", name_.c_str(), why.c_str());
@@ -809,6 +838,15 @@ public:
     }
 
 private:
+    void keep_def_(const std::string& d) { std::lock_guard<std::mutex> lk(def_mu_); committed_def_ = d; }
+    // get_def() for a caller inside the CallScope: nullopt (and logged) when it fails.
+    std::optional<std::string> def_in_call_() const {
+        if (!get_def_fn_ || !inst_) return "{}";
+        std::string d;
+        if (!quiet_plugin_call(*this, "get_def()", [&] { d = get_def_call_(); return true; }) || d.empty()) return std::nullopt;
+        return d;
+    }
+
     // Effective concurrency cap across process/exchange/get_def/set_def:
     //   non-reentrant      -> 1   (serialized; safety — ignores max_concurrency_)
     //   reentrant + cap    -> max_concurrency_ (>=1)
@@ -917,7 +955,9 @@ private:
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM
     bool                   restore_ok_ = true;                // last reinit() restored committed_def_
+    mutable std::mutex     def_mu_;                      // committed_def_ only
     std::string            committed_def_;               // last accepted config (for reinit)
+    std::vector<std::string> machine_only_;              // armed by the PM
     // A1/A2 reinit gate: cap calls take it SHARED, reinit's destroy takes it
     // EXCLUSIVE (see cap_reinit_gate()).
     mutable std::shared_mutex cap_gate_;
@@ -926,7 +966,7 @@ private:
 // For the load / reload paths, which must go on when one plugin faults: log, restore
 // the stack guard page, and report false.
 template <class Fn>
-inline bool quiet_plugin_call(const InstanceBase& inst, const char* what, Fn&& fn) {
+bool quiet_plugin_call(const InstanceBase& inst, const char* what, Fn&& fn) {
     unsigned int code = 0;
     try { return fn(); }
     catch (const seh_exception& e) {
@@ -951,7 +991,7 @@ inline bool get_def_quiet(const InstanceBase& inst, std::string& out) {
 inline std::string def_to_carry(const InstanceBase& inst) {
     std::string d;
     if (!get_def_quiet(inst, d))
-        if (auto* a = dynamic_cast<const CAbiInstanceAdapter*>(&inst)) d = a->committed_def();
+        if (auto* a = dynamic_cast<const CAbiInstanceAdapter*>(&inst)) d = a->fallback_def();
     return d;
 }
 

@@ -336,8 +336,6 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         if (inst) {
             const bool track = !exchange_readonly_(inst, command);
-            std::optional<std::string> before;
-            if (track) before = snapshot_def_(*iname);
             // Tell the plugin WHICH client is asking ({"$conn":N,...} - service_seat.cpp)
             // so per-connection state (expose subscriptions) can be keyed by it. Plugin
             // instances only; the script-declared path below keeps the raw cmd.
@@ -350,17 +348,15 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             // so an exchange()-only crash-loop trips health/reinit/refuse.
             auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
             std::string result;
+            xi::CAbiInstanceAdapter::DefSpan defs;   // read in the same call as the command
             auto r = guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(),
                                          "exchange()", /*gate_quarantined=*/true, [&] {
-                result = inst->exchange(cmd_str);
+                if (track && adapter) result = adapter->exchange(cmd_str, defs);
+                else result = inst->exchange(cmd_str);
             });
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (track) {
-                    auto after = snapshot_def_(*iname);
-                    if (adapter && before && after && !same_def_(*before, *after)) adapter->note_def(*after);
-                    record_transition_(principal, *iname, "exchange_instance", before, after);
-                }
+                if (track && adapter) record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after);
                 send_rsp_ok(srv, id, result);
                 break;
             case PluginCallResult::Kind::Quarantined:

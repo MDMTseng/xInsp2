@@ -25,7 +25,8 @@ public:
     std::string exchange(const std::string& j) override {
         auto p = xi::Json::parse(j);
         const std::string c = p["command"].as_string();
-        if (c == "device") { device_ = p["up"].as_bool(); if (device_) out_.set_connected(true); }
+        if (c == "arm_crash") crash_ = true;
+        else if (c == "device") { device_ = p["up"].as_bool(); if (device_) out_.set_connected(true); }
         else if (!out_.command(c) && c != "get_status") return exchange_unknown_command(c);
         out_.flush(send_);
         auto s = xi::Json::object();
@@ -34,11 +35,14 @@ public:
         for (auto v : last_) last.push(v);
         return s.set("last", last).dump();
     }
-    void process(xi::PackIn& in, xi::PackOut&) override { out_.push(in.i64("$seq").value_or(-1), send_); }
+    void process(xi::PackIn& in, xi::PackOut&) override {
+        if (crash_) { crash_ = false; volatile int* p = nullptr; *p = 1; }
+        out_.push(in.i64("$seq").value_or(-1), send_);
+    }
 
 private:   // not reentrant: the host serializes process / exchange / set_def
     int send_ms_ = 0;
-    bool device_ = true;
+    bool device_ = true, crash_ = false;
     std::vector<int64_t> last_;   // the last commands the device got
     std::function<bool(const int64_t&)> send_ = [this](const int64_t& seq) {
         if (!device_) return false;

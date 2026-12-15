@@ -107,13 +107,19 @@ configuration.) Rules:
   decision about **this machine**, so declare it
   [`machine_only`](../reference/c-abi.md#7-plugin-manifest--pluginjson): a project copied to
   another machine never moves anything there. Set it with `set_instance_def
-  {layer:"machine"}`.
-- A plugin rebuild or a fault reinit must not re-enable an output an operator switched off.
-  The helper carries that over in the def as `switched_off`, also `machine_only`. An output
-  enabled by hand, without `auto_enable`, is off after a rebuild.
+  {layer:"machine"}`. It counts only in the project in which it was set; another project with
+  an output of the same name says in a warning that it ignores it.
+- Once an operator has switched the output off, **only `enable`, or opening the project on a
+  machine with `auto_enable`, turns it on again**. Not a def change, a recipe, a rollback, a
+  commit, a discarded working copy, a plugin rebuild, a fault reinit or a script reload. The
+  helper reports the state in the def as `switched_off`, also `machine_only`, and the host
+  gives the `machine_only` keys of the old object to the new one. If you write your own
+  switch, do the same. An output enabled by hand, without `auto_enable`, is off after a
+  rebuild.
 - `off_policy`: `"drop"` (default) forgets what arrives while the gate is closed. `"hold"`
   keeps at most `hold_max` items for at most `hold_max_age_ms`, and sends them in order when
-  the gate opens; older ones are dropped and counted in `expired`. Use it only for a device
+  the gate opens; older ones are dropped and counted in `expired`. The age is checked again
+  before each send, so a slow device does not get a command that became too old on the way. Use it only for a device
   that may act late (a database, not a rejector).
 - A lost connection closes the same gate: `send` returns false, or `set_connected(false)`.
 

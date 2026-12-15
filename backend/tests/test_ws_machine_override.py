@@ -138,17 +138,39 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         name="defstore", description="verbatim def store", dll="defstore.dll", factory="xi_plugin_create",
         has_ui=False)))
     (proj / "plugins" / "defstore" / "src" / "plugin.cpp").write_text(PLUGIN)
+    # machine_only keys are literal names: the dot in this one is no path.
+    DOT = "dev.auto"
+    (proj / "plugins" / "dotted" / "src").mkdir(parents=True)
+    (proj / "plugins" / "dotted" / "plugin.json").write_text(json.dumps(dict(
+        name="dotted", dll="dotted.dll", factory="xi_plugin_create", has_ui=False, machine_only=[DOT])))
+    (proj / "plugins" / "dotted" / "src" / "plugin.cpp").write_text(PLUGIN)
+    (proj / "instances" / "dot").mkdir(parents=True)
+    (proj / "instances" / "dot" / "instance.json").write_text(json.dumps(dict(
+        plugin="dotted", config={DOT: True, "dev": {"auto": 1}})))
     for n, cfg in (("cam", PROJECT_DEF), ("other", {"v": 1})):
         (proj / "instances" / n).mkdir(parents=True)
         (proj / "instances" / n / "instance.json").write_text(json.dumps(dict(plugin="defstore", config=cfg)))
     (proj / "project.json").write_text(json.dumps(dict(
-        name="ovr", params=[], instances=[], plugins=dict(defstore=dict(path="defstore", compile=True)))))
+        name="ovr", params=[], instances=[], plugins={p: dict(path=p, compile=True) for p in ("defstore", "dotted")})))
     ovdir = machine / "overrides"
 
     with backend(machine) as ws:
         ok(ws, "open_project", folder=str(proj))
         assert eff(ws, "cam") == PROJECT_DEF
-        assert not [w for w in warnings(ws) if "override" in w["reason"]]
+        assert not [w for w in warnings(ws) if "override" in w["reason"] and w["instance"] != "dot"]
+        assert eff(ws, "dot") == {"dev": {"auto": 1}}
+        assert any(w["instance"] == "dot" and DOT in w["reason"] for w in warnings(ws)), warnings(ws)
+        assert DOT in cmd(ws, "set_instance_def", name="dot", **{"def": {DOT: True}})["error"]
+        ok(ws, "set_instance_def", name="dot", layer="machine", **{"def": {DOT: True, "k": 2}})
+        assert eff(ws, "dot") == {"dev": {"auto": 1}, "k": 2, DOT: True}
+        ok(ws, "save_instance_config", name="dot")
+        assert disk(proj, "dot") == {"dev": {"auto": 1}}, disk(proj, "dot")
+        f = json.loads((ovdir / "dot.json").read_text("utf8"))
+        assert f["patch"] == {"k": 2} and list(f["by_project"].values()) == [{DOT: True}], f
+        r = ok(ws, "clear_override", instance="dot", keys=[DOT])
+        assert r["patch"] == {"k": 2} and DOT not in eff(ws, "dot")
+        ok(ws, "clear_override", instance="dot")
+        assert not (ovdir / "dot.json").exists()
 
         # ---- machine layer: patch = diff vs project; plugin gets the merge ----
         r = ok(ws, "set_instance_def", name="cam", layer="machine", **{"def": {"thr": 7, "cam": {"gain": 3}}})

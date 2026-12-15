@@ -1136,7 +1136,8 @@ the **effective** def (project layer merged with the machine patch):
   effective def. Keys absent from `def` keep their current override. Refused when
   an override for this name exists for a different plugin (`clear_override` it
   first). The override file is written (atomic, read back) before `set_def` and
-  restored if `set_def` fails.
+  restored if `set_def` fails. Setting a `machine_only` key here also confirms it
+  for the open project.
 
 ### `get_instance_def`
 Symmetric read of `set_instance_def` — returns an instance's full def JSON.
@@ -1152,15 +1153,18 @@ instances.
 "machine": {...} | null, "effective": {...} }`: the project layer (what
 `instance.json` gets on save), the machine merge patch (`null` when none
 applies) and the def the plugin runs. An override file for a different plugin
-adds `"machine_mismatch": {"plugin": "<name>"}`. Script instances return
-`machine: null`.
+adds `"machine_mismatch": {"plugin": "<name>"}`. `machine_only` keys the file has for another
+project only are not applied and listed in `"machine_ignored": ["auto_enable"]`. Script
+instances return `machine: null`.
 
 ### `clear_override`
 `args: { "instance": "cam0", "keys"?: ["thr", "cam.gain"] }` →
 `data: { "def_gen": N, "patch": {...}, "applied": true | false }`. Removes the
 named keys (dotted paths reach into nested objects; emptied objects are pruned)
 or, without `keys`, the whole patch from `<machine-dir>/overrides/<instance>.json`;
-an empty patch deletes the file. For a live instance of the override's plugin the
+an empty patch deletes the file. Keys the plugin declares `machine_only` are taken as names,
+not paths, and with `keys` only this project's value goes; without `keys` the whole file goes,
+what other projects set included. For a live instance of the override's plugin the
 new effective def is applied (inside the dispatch drain, like
 `set_instance_def`); for an orphaned or plugin-mismatched override only the file
 changes (`applied:false`). Error when there is no override. Recorded as a config
@@ -1177,7 +1181,8 @@ lists in `plugin.json` `readonly_commands`.
 
 A command NOT listed in `readonly_commands` may change the def, so the core reads
 `get_def()` before and after it and writes a [config change](#config-history-and-rollback)
-(`op:"exchange_instance"`) when the def changed. That costs two `get_def` calls per
+(`op:"exchange_instance"`) when the def changed. The three calls are one step for the
+instance: no `on_fault: "reinit"` comes between the command and the snapshot. That costs two `get_def` calls per
 such exchange (control plane, never per frame), so list polling/status commands
 in `readonly_commands`. Script-declared instances declare no readonly commands and
 are always bracketed. On script instances the commands `prepare` and `commit` are
@@ -2185,7 +2190,7 @@ tuning). Layout:
 
 | Path | Content |
 |---|---|
-| `<machine-dir>/overrides/<instance>.json` | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}}` |
+| `<machine-dir>/overrides/<instance>.json` | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}}` |
 
 - **Keyed by instance name, machine-wide, on purpose**: one calibration spans
   recipes and projects. It applies only when `plugin` matches the instance's
@@ -2209,6 +2214,17 @@ tuning). Layout:
   reported (`orphaned machine override`). `remove_instance` leaves it in place.
 - **Rename.** `rename_instance` moves `<old>.json` to `<new>.json` (refused, with a
   `warning` on the config record, if `<new>.json` already exists).
+- **`machine_only` keys are the exception: they apply only in the project in which they were
+  set.** They arm equipment, and another project's instance of the same name may drive other
+  equipment. They are stored under `by_project`, keyed by the normalized canonical project
+  folder. Elsewhere `open_project_warnings` reports `machine override ignored in this project:
+  'auto_enable' ...` until somebody sets the key there too (`set_instance_def
+  {layer:"machine"}`, to any value). A `machine_only` key in `patch` itself (written by hand or
+  by an older backend) belongs to no project and is ignored in the same way.
+- **What an operator switched off stays off.** When the host replaces an instance in the same
+  session (plugin rebuild, `on_fault: "reinit"`, `discard_working_copy`, remove + create), the
+  new object gets the live `machine_only` keys of the old one on top of the configuration. If
+  the old one cannot be asked, the new one gets none and starts with the plugin's defaults.
 - Writes are atomic (temp + rename) and read back. Nothing here runs per frame.
 
 ### `history`

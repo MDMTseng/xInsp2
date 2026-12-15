@@ -6,21 +6,28 @@
 //   <machine-dir>/overrides/<instance>.json
 //     {"schema":"xi.machine-override/1", "instance":..., "plugin":...,
 //      "patch":{...},   // RFC 7386 JSON merge patch over the project def
-//      "base":{...}}    // the project-layer def the patch was last written against
+//      "base":{...},    // the project-layer def the patch was last written against
+//      "by_project":{"<project folder>":{...}}}   // the machine_only keys, per project
 //
 // Effective def = merge_patch(project def, patch). The core computes it on load
 // and on every def change; the plugin only ever sees the effective def. Keyed by
 // instance name MACHINE-WIDE on purpose (a calibration outlives recipes); applied
 // only when `plugin` matches the instance's plugin.
+// Exception: the keys a plugin declares machine_only (they arm equipment) apply only in
+// the project they were set in. Another project with an instance of that name does not get
+// them; Override::ignored names them until somebody sets them there too.
 //
 // Control plane only: nothing here runs per frame. All JSON goes through yyjson.
 //
 #include "xi_atomic_io.hpp"
 #include "yyjson.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -29,6 +36,23 @@
 #include <vector>
 
 namespace xi::override_ {
+
+// The identity of a project on this machine: its normalized folder ("" = none).
+inline std::string project_id(const std::string& folder) {
+    namespace fs = std::filesystem;
+    if (folder.empty()) return {};
+    std::error_code ec;
+    const fs::path in(std::u8string(folder.begin(), folder.end()));
+    auto p = fs::weakly_canonical(in, ec);
+    if (ec) p = fs::absolute(in, ec);
+    const auto u = p.lexically_normal().generic_u8string();
+    std::string s(u.begin(), u.end());
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+#ifdef _WIN32
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+#endif
+    return s;
+}
 
 namespace detail {
 
@@ -298,6 +322,18 @@ inline std::optional<std::string> remove_keys(const std::string& patch, const st
     });
 }
 
+// `json` without its top-level `keys`, taken literally: a dot in a key is part of its name
+// (machine_only keys; remove_keys() is for the dotted paths a client sends).
+inline std::string without_keys(const std::string& json, const std::vector<std::string>& keys) {
+    if (keys.empty()) return json;
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto p = detail::parse(d, json);
+        if (!yyjson_mut_is_obj(p)) return nullptr;
+        for (const auto& k : keys) yyjson_mut_obj_remove_keyn(p, k.data(), k.size());
+        return p;
+    }).value_or(json);
+}
+
 // The top-level `keys` of `json` that are present, as an object ("{}" = none).
 inline std::string pick_keys(const std::string& json, const std::vector<std::string>& keys) {
     return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
@@ -312,9 +348,29 @@ inline std::string pick_keys(const std::string& json, const std::vector<std::str
 // `json` with exactly the `keys` `from` has: the machine_only part comes from there.
 inline std::string with_keys_of(const std::string& json, const std::string& from, const std::vector<std::string>& keys) {
     if (keys.empty()) return json;
-    auto rest = remove_keys(json, keys);
-    if (!rest) return json;
-    return merge_patch(*rest, pick_keys(from, keys)).value_or(json);
+    return merge_patch(without_keys(json, keys), pick_keys(from, keys)).value_or(json);
+}
+
+// `json` with the top-level keys of `from` put in as they are (a null stays a null).
+inline std::string overlay(const std::string& json, const std::string& from) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto p = detail::parse(d, json), f = detail::parse(d, from);
+        if (!yyjson_mut_is_obj(p) || !yyjson_mut_is_obj(f)) return nullptr;
+        size_t i, n; yyjson_mut_val *k, *v;
+        yyjson_mut_obj_foreach(f, i, n, k, v)
+            detail::put(d, p, yyjson_mut_get_str(k), yyjson_mut_get_len(k), yyjson_mut_val_mut_copy(d, v));
+        return p;
+    }).value_or(json);
+}
+
+inline std::vector<std::string> key_names(const std::string& json) {
+    std::vector<std::string> out;
+    yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
+    size_t i, n; yyjson_val *k, *v;
+    if (d && yyjson_is_obj(yyjson_doc_get_root(d)))
+        yyjson_obj_foreach(yyjson_doc_get_root(d), i, n, k, v) out.emplace_back(yyjson_get_str(k), yyjson_get_len(k));
+    if (d) yyjson_doc_free(d);
+    return out;
 }
 
 inline bool is_empty_object(const std::string& json) {
@@ -328,8 +384,11 @@ inline bool is_empty_object(const std::string& json) {
 
 struct Override {
     std::string plugin;
-    std::string patch = "{}";   // RFC 7386 merge patch
+    std::string patch = "{}";   // RFC 7386 merge patch, as it applies in the open project
     std::string base = "{}";    // project-layer def last merged against
+    std::map<std::string, std::string> by_project;   // project id -> its machine_only keys
+    std::string unplaced = "{}";          // machine_only keys in the shared patch: no project set them
+    std::vector<std::string> ignored;     // machine_only keys set elsewhere and not in this project
 };
 
 class Store {
@@ -337,6 +396,13 @@ public:
     // `dir` = <machine-dir>/overrides (created on first write).
     void set_dir(std::filesystem::path dir) { std::lock_guard lk(mu_); dir_ = std::move(dir); }
     bool enabled() const { std::lock_guard lk(mu_); return !dir_.empty(); }
+
+    // The open project, and what its plugins declare machine_only.
+    void set_project_folder(const std::string& folder) { std::lock_guard lk(mu_); project_id_ = override_::project_id(folder); }
+    void set_machine_only(const std::string& plugin, const std::vector<std::string>& keys) {
+        std::lock_guard lk(mu_);
+        machine_only_[plugin] = keys;
+    }
 
     // Instance names are already validated by the core (no separators / dots-only),
     // re-checked here so a bad name can never leave the overrides folder.
@@ -351,7 +417,8 @@ public:
         return read_(name, err);
     }
 
-    // Atomic write + read-back check. False (with `err`) when it did not land.
+    // Atomic write + read-back check. False (with `err`) when it did not land. An override
+    // that holds nothing any more, for no project, is deleted.
     bool put(const std::string& name, const Override& o, std::string& err) {
         std::lock_guard lk(mu_);
         return put_(name, o, err);
@@ -359,6 +426,17 @@ public:
     bool put_(const std::string& name, const Override& o, std::string& err) {
         if (dir_.empty()) { err = "machine overrides unavailable"; return false; }
         if (!valid_name(name)) { err = "invalid instance name"; return false; }
+        auto by_project = o.by_project;
+        auto keys = machine_only_keys_(o.plugin);
+        if (auto it = by_project.find(project_id_); it != by_project.end()) {
+            const auto had = key_names(it->second);
+            keys.insert(keys.end(), had.begin(), had.end());
+        }
+        if (!project_id_.empty()) by_project[project_id_] = pick_keys(o.patch, keys);
+        for (auto it = by_project.begin(); it != by_project.end();)
+            it = is_empty_object(it->second) ? by_project.erase(it) : std::next(it);
+        const std::string shared = overlay(project_id_.empty() ? o.patch : without_keys(o.patch, keys), o.unplaced);
+        if (by_project.empty() && is_empty_object(shared)) return remove_(name, err);
         std::string text;
         {
             yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
@@ -367,10 +445,15 @@ public:
             yyjson_mut_obj_add_str(d, root, "schema", "xi.machine-override/1");
             yyjson_mut_obj_add_strncpy(d, root, "instance", name.data(), name.size());
             yyjson_mut_obj_add_strncpy(d, root, "plugin", o.plugin.data(), o.plugin.size());
-            auto pv = detail::parse(d, o.patch), bv = detail::parse(d, o.base);
+            auto pv = detail::parse(d, shared), bv = detail::parse(d, o.base);
             if (!yyjson_mut_is_obj(pv) || !bv) { yyjson_mut_doc_free(d); err = "patch/base is not JSON"; return false; }
             yyjson_mut_obj_add_val(d, root, "patch", pv);
             yyjson_mut_obj_add_val(d, root, "base", bv);
+            if (!by_project.empty()) {
+                auto bp = yyjson_mut_obj(d);
+                for (auto& [id, v] : by_project) detail::put(d, bp, id.data(), id.size(), detail::parse(d, v));
+                yyjson_mut_obj_add_val(d, root, "by_project", bp);
+            }
             size_t n = 0;
             char* s = yyjson_mut_write(d, YYJSON_WRITE_PRETTY, &n);
             yyjson_mut_doc_free(d);
@@ -389,6 +472,9 @@ public:
 
     bool remove(const std::string& name, std::string& err) {
         std::lock_guard lk(mu_);
+        return remove_(name, err);
+    }
+    bool remove_(const std::string& name, std::string& err) {
         if (dir_.empty() || !valid_name(name)) return true;
         std::error_code ec;
         std::filesystem::remove(path_(name), ec);
@@ -464,6 +550,10 @@ public:
 
 private:
     static std::string u8_(const std::filesystem::path& p) { auto s = p.u8string(); return std::string(s.begin(), s.end()); }
+    std::vector<std::string> machine_only_keys_(const std::string& plugin) const {
+        auto it = machine_only_.find(plugin);
+        return it != machine_only_.end() ? it->second : std::vector<std::string>{};
+    }
     std::filesystem::path path_(const std::string& name) const { return dir_ / std::filesystem::u8path(name + ".json"); }
 
     std::optional<Override> read_(const std::string& name, std::string* err) const {
@@ -496,13 +586,31 @@ private:
         };
         o.patch = w(patch);
         o.base = base ? w(base) : std::string("{}");
+        size_t i, n; yyjson_val *k, *v;
+        if (auto bp = yyjson_obj_get(root, "by_project"); yyjson_is_obj(bp))
+            yyjson_obj_foreach(bp, i, n, k, v)
+                if (yyjson_is_obj(v)) o.by_project[std::string(yyjson_get_str(k), yyjson_get_len(k))] = w(v);
         yyjson_doc_free(d);
+        const auto keys = machine_only_keys_(o.plugin);
+        o.unplaced = pick_keys(o.patch, keys);
+        o.patch = without_keys(o.patch, keys);
+        std::vector<std::string> here, elsewhere = key_names(o.unplaced);
+        for (auto& [id, part] : o.by_project) {
+            const auto names = key_names(part);
+            if (id == project_id_) { here = names; o.patch = overlay(o.patch, part); }
+            else elsewhere.insert(elsewhere.end(), names.begin(), names.end());
+        }
+        for (auto& e : elsewhere)
+            if (std::find(here.begin(), here.end(), e) == here.end() &&
+                std::find(o.ignored.begin(), o.ignored.end(), e) == o.ignored.end()) o.ignored.push_back(e);
         return o;
     }
 
     mutable std::mutex mu_;
     std::filesystem::path dir_;
     std::unordered_map<std::string, std::string> project_;
+    std::string project_id_;
+    std::unordered_map<std::string, std::vector<std::string>> machine_only_;   // by plugin
 };
 
 } // namespace xi::override_

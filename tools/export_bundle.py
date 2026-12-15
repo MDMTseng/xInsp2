@@ -18,7 +18,7 @@ Bundle layout:
     <out>/README.txt
 """
 from __future__ import annotations
-import json, os, shutil, subprocess, sys, time
+import json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -37,13 +37,16 @@ def log(m): print(f"[export] {m}")
 
 def compile_via_backend(project: Path, port: int) -> str:
     """Open the project (compiles plugins) + compile the script. Returns the
-    script DLL path. Uses a throwaway dev backend with the toolchain."""
+    script DLL path. Uses a throwaway dev backend with the toolchain, and with an empty
+    machine directory: opening the project here must not apply this machine's overrides
+    (auto_enable would arm the real equipment)."""
     sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
     from xinsp2 import Client
     iso = Path(os.environ["LOCALAPPDATA"]) / "Temp" / "xi_export_dev"
     iso.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ); env["TEMP"] = env["TMP"] = str(iso)
-    be = subprocess.Popen([str(BACKEND), f"--port={port}"], cwd=str(REPO), env=env,
+    machine = Path(tempfile.mkdtemp(prefix="machine-", dir=iso))
+    be = subprocess.Popen([str(BACKEND), f"--port={port}", f"--machine-dir={machine}"], cwd=str(REPO), env=env,
                           stdout=open(iso / "dev_be.log", "w"), stderr=subprocess.STDOUT)
     try:
         c = None
@@ -63,7 +66,8 @@ def compile_via_backend(project: Path, port: int) -> str:
     finally:
         be.terminate()
         try: be.wait(5)
-        except Exception: be.kill()
+        except Exception: be.kill(); be.wait(5)
+        shutil.rmtree(machine, ignore_errors=True)
 
 
 def main() -> int:

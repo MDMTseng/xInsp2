@@ -52,7 +52,7 @@ inline std::shared_ptr<CAbiInstanceAdapter> PluginManager::make_adapter_guarded_
         inst_name, plugin_name, pi.handle, raw, pi.reentrant, max_concurrency, pi.is_sink);
     inst->adopt_owner_id(owner.release());
     inst->set_on_fault(on_fault);            // item 14: carry the per-instance policy
-    inst->arm_reinit(pi.c_factory, &host);   // enable in-place reinit on this DLL
+    inst->arm_reinit(pi.c_factory, &host, pi.machine_only);   // enable in-place reinit on this DLL
     return inst;
 }
 
@@ -299,6 +299,7 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
         auto oit = project_plugin_origin_.find(plugin_name);
         apply_manifest_flags_(pi, oit != project_plugin_origin_.end()
                                       ? oit->second : pi.folder_path);
+        if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only);
     }
     // Fail-check, BEFORE reloading: if the old module is still mapped, the
     // FreeLibrary in detach didn't drop its last ref (a lingering worker
@@ -600,8 +601,6 @@ inline int PluginManager::compile_plugin_folders_locked_(const std::vector<std::
                 // helper so this path and the reload paths agree (#20/#23).
                 apply_manifest_flags_from_content_(pi, mc);
                 if (pi.has_ui || pi.declarations.has_contributes) pi.ui_path = (entry.path() / "ui").string();
-                std::string mblock;
-                if (detail_find_key(mc, "manifest", mblock)) pi.manifest_json = std::move(mblock);
             }
             // Load the freshly built DLL up-front. Project plugins
             // skip the cert/baseline gate — they are inside the
@@ -854,6 +853,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
     // code reused the stale `pi` flags. Shared helper → agrees with full build +
     // cmake reattach.
     apply_manifest_flags_(pi, source_dir);
+    if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only);
     // Search the plugin's own folder for its dependency DLLs (see
     // load_plugin_dll_ for the rationale).
     pi.handle = load_plugin_dll_(pi, cres.dll_path);

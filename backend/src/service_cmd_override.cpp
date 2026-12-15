@@ -14,6 +14,7 @@
 // Every write goes through apply_config_change_ with layer "machine". Control plane
 // only: nothing here runs per frame.
 //
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
@@ -54,13 +55,6 @@ bool override_guarded_set_def_(const std::string& name, const std::string& def, 
     }
     set_inst_state(name, InstState::Faulted, err);
     return false;
-}
-
-// Write (or, for an empty patch, delete) the override file.
-static bool write_override_(const std::string& name, const ov::Override& o, std::string& err) {
-    auto& store = machine_overrides_();
-    if (ov::is_empty_object(o.patch)) return store.remove(name, err);
-    return store.put(name, o, err);
 }
 
 static bool restore_override_(const std::string& name, const std::optional<ov::Override>& old) {
@@ -113,11 +107,17 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
         const std::string project = applies ? store.project_layer(name, plugin, *eff_now) : *eff_now;
         auto patch = ov::diff_patch(project, requested, applies ? plan.old->patch : "{}");
         if (!patch) { err = "machine layer: def must be a JSON object"; return false; }
+        // A machine_only key another project has is confirmed here by setting it, also to the
+        // plugin's default.
+        if (applies) patch = ov::overlay(*patch, ov::pick_keys(requested, plan.old->ignored));
         auto eff = ov::merge_patch(project, *patch);
         if (!eff) { err = "machine layer: merge failed"; return false; }
         plan.apply = *eff;
         plan.write = true;
-        plan.next = ov::Override{plugin, *patch, project};
+        if (plan.old) plan.next = *plan.old;
+        plan.next.plugin = plugin;
+        plan.next.patch = *patch;
+        plan.next.base = project;
         plan.project = project;
         return true;
     }
@@ -151,14 +151,16 @@ bool override_plan_rollback_(const std::string& name, const std::string& plugin,
     auto l = ov::split_layers(target, plan.old->patch, store.project_layer(name, plugin, *eff_now, *plan.old));
     if (!l) { err = "the stored def cannot be split over the project and the machine override; clear_override it first"; return false; }
     plan.write = true;
-    plan.next = ov::Override{plugin, l->patch, l->project};
+    plan.next = *plan.old;
+    plan.next.patch = l->patch;
+    plan.next.base = l->project;
     plan.project = l->project;
     return true;
 }
 
 bool override_commit_plan_(const std::string& name, const OverridePlan& plan, std::string& err) {
     if (!plan.write) return true;
-    return write_override_(name, plan.next, err);
+    return machine_overrides_().put(name, plan.next, err);
 }
 bool override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok) {
     if (!plan.write) return true;
@@ -186,19 +188,27 @@ std::string override_layers_json_(const std::string& name, const std::string& pl
         for (size_t i = 0; i < keys.size(); ++i) { if (i) out += ","; xp::json_escape_into(out, keys[i]); }
         out += "]";
     }
+    if (applies && !o->ignored.empty()) {   // set in another project only: not applied here
+        out += ",\"machine_ignored\":[";
+        for (size_t i = 0; i < o->ignored.size(); ++i) { if (i) out += ","; xp::json_escape_into(out, o->ignored[i]); }
+        out += "]";
+    }
     return out + "}";
 }
 
 void override_apply_on_create_(const std::string& name, const std::string& plugin) {
     auto& store = machine_overrides_();
     auto o = store.get(name);
-    if (!o || o->plugin != plugin) return;
+    const bool applies = o && o->plugin == plugin;
+    if (!applies && machine_only_keys_(plugin).empty()) return;
     auto def = snapshot_def_(name);
     if (!def) return;
-    store.set_project(name, *def);
-    auto eff = ov::merge_patch(*def, o->patch);
+    if (applies) store.set_project(name, *def);
+    auto eff = applies ? ov::merge_patch(*def, o->patch) : def;
+    if (eff) eff = g_eng.plugin_mgr().with_live_keys(name, plugin, *eff);   // removed in this session: still off
     std::string err;
-    if (eff && *eff != *def && !override_guarded_set_def_(name, *eff, err))
+    // A plugin with machine_only keys always gets a first def, so that a later edit is not its first.
+    if (eff && (*eff != *def || !machine_only_keys_(plugin).empty()) && !override_guarded_set_def_(name, *eff, err))
         std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
                      name.c_str(), err.c_str());
 }
@@ -224,12 +234,20 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
     std::string rerr;
     auto old = store.get(*name, &rerr);
     if (!old) return send_rsp_err(srv, id, rerr.empty() ? "no machine override for '" + *name + "'" : rerr);
-    std::string next_patch = "{}";
+    ov::Override next = *old;   // without keys: the whole file goes, what other projects set included
     if (have_keys) {
-        auto p = ov::remove_keys(old->patch, keys);
+        // machine_only keys are names, not paths. One that no project set goes too.
+        std::vector<std::string> names, paths;
+        const auto& mo = machine_only_keys_(old->plugin);
+        for (auto& k : keys) (std::find(mo.begin(), mo.end(), k) != mo.end() ? names : paths).push_back(k);
+        auto p = ov::remove_keys(ov::without_keys(old->patch, names), paths);
         if (!p) return send_rsp_err(srv, id, "clear_override: override patch is not an object");
-        next_patch = *p;
+        next.patch = *p;
+        next.unplaced = ov::without_keys(old->unplaced, names);
+    } else {
+        next = ov::Override{old->plugin, "{}", old->base};
     }
+    const std::string next_patch = next.patch;
     const std::string principal = config_principal_(srv);
     ConfigExtra extra;
     extra.layer = "machine";
@@ -237,8 +255,7 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
     std::string err;
     if (!inst || inst->plugin_name() != old->plugin) {
         // Orphaned / mismatched: the file only — nothing live to re-apply.
-        ov::Override next{old->plugin, next_patch, old->base};
-        if (!write_override_(*name, next, err)) return send_rsp_err(srv, id, "clear_override: " + err);
+        if (!store.put(*name, next, err)) return send_rsp_err(srv, id, "clear_override: " + err);
         extra.plugin = old->plugin;
         extra.keep_hash = true;
         uint64_t gen = apply_config_change_(principal, *name, "clear_override", std::nullopt, std::nullopt, extra);
@@ -253,7 +270,8 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
     OverridePlan plan;
     plan.old = old;
     plan.write = true;
-    plan.next = ov::Override{old->plugin, next_patch, project};
+    plan.next = next;
+    plan.next.base = project;
     plan.project = project;
     plan.apply = *eff;
     if (!override_commit_plan_(*name, plan, err)) return send_rsp_err(srv, id, "clear_override: " + err);
