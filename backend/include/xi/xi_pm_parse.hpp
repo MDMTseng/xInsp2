@@ -193,6 +193,15 @@ inline std::vector<std::string> parse_pluginlets(const std::string& json) {
     return parse_string_list(json, "pluginlets");
 }
 
+// machine_only and manifest.sticky. A sticky key is no more the project's than the others.
+inline void parse_machine_keys(const std::string& json, PluginInfo& pi) {
+    pi.machine_only = parse_string_list(json, "machine_only");
+    std::string manifest;
+    pi.sticky = detail_find_key(json, "manifest", manifest) ? parse_string_list(manifest, "sticky") : std::vector<std::string>{};
+    for (auto& k : pi.sticky)
+        if (std::find(pi.machine_only.begin(), pi.machine_only.end(), k) == pi.machine_only.end()) pi.machine_only.push_back(k);
+}
+
 // Preserve complete values, including unknown renderer parameters and legacy
 // interface objects in requires. Only string entries feed load diagnostics.
 inline PluginInfo::Declarations parse_declarations(const std::string& json) {
@@ -381,7 +390,7 @@ inline PluginInfo parse_manifest(const std::string& path, const std::string& fol
     // Multi-client seats: observer-safe exchange commands + connection-close events.
     pi.readonly_commands = parse_string_list(content, "readonly_commands");
     pi.conn_events       = json_flag_true(content, "conn_events");
-    pi.machine_only      = parse_string_list(content, "machine_only");
+    parse_machine_keys(content, pi);
     // item 14: per-plugin post-fault policy DEFAULT ("on_fault"). An instance.json
     // "on_fault" overrides it per instance. Absent/unknown → Reuse (unchanged).
     pi.default_on_fault = parse_on_fault(extract_string(content, "on_fault").value_or(""),

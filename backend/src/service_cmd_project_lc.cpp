@@ -86,11 +86,11 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
         }
         names.emplace_back(k, persisted);
     }
+    config_drop_gone_(principal, op);   // first: a renamed one has its old name back, and goes on there
     for (auto& [n, persisted] : names) {
         ConfigExtra extra; extra.persisted = persisted;
         apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
     }
-    config_drop_gone_(principal, op);
     config_sync_providers_(principal);
     assets_project_loaded_(principal, op);
 }

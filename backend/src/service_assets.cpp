@@ -117,24 +117,36 @@ uint64_t record_(const Root& r, const std::string& principal, const std::string&
     return apply_config_change_(principal, target_(name), op, def(old), def(v), x);
 }
 
-std::string read_text_(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+// `busy`: it is there and cannot be read, so nobody knows what it names.
+std::string read_text_(const fs::path& p, bool& busy) {
+    std::string s;
+    std::FILE* f = xi::assets::detail::open_read(p, &busy);
+    if (!f) return s;
+    char buf[4096];
+    while (const size_t n = std::fread(buf, 1, sizeof buf, f)) s.append(buf, n);
+    busy = busy || std::ferror(f);
+    std::fclose(f);
+    return s;
 }
 
 // The versions the project must carry: what its files and its live defs name, without what
 // only the machine's override brings in.
-std::vector<xi::assets::Ref> project_refs_(const Root& r) {
+std::vector<xi::assets::Ref> project_refs_(const Root& r, bool& busy) {
     std::vector<xi::assets::Ref> out;
     const auto add = [&](const std::string& json) {
         for (auto& x : xi::assets::refs_of(json))
             if (std::find(out.begin(), out.end(), x) == out.end()) out.push_back(x);
     };
     const fs::path folder = r.dir.parent_path();
-    add(read_text_(folder / "project.json"));
+    add(read_text_(folder / "project.json", busy));
     std::error_code ec;
     for (fs::directory_iterator it(folder / "instances", ec), end; !ec && it != end; it.increment(ec))
-        add(read_text_(it->path() / "instance.json"));
+        add(read_text_(it->path() / "instance.json", busy));
+    // What an override hides is not in the def that runs, but the next save writes it.
+    auto& over = machine_overrides_();
+    for (auto& [n, ii] : g_eng.plugin_mgr().project().instances)
+        if (const auto o = over.get(n); o && o->plugin == ii.plugin_name)
+            if (const auto p = over.project(n)) add(*p);
     for (auto& e : config_asset_users_()) {
         std::string err;
         if (const auto def = config_entry_def_(e, err))
@@ -152,7 +164,8 @@ std::string sync_pinned_(const Root& r, const std::string& soon = {}) {
     std::string bad;
     std::set<std::string> keep;
     const auto dir = r.dir / xi::assets::kPinnedDir;
-    for (auto& ref : project_refs_(r)) {
+    bool busy = false;
+    for (auto& ref : project_refs_(r, busy)) {
         if (ref.name != soon && st.file_sha(r.dir / path_of(ref.name)) == ref.sha256) continue;
         keep.insert(ref.sha256);
         if (st.file_sha(dir / ref.sha256) == ref.sha256) continue;
@@ -163,7 +176,8 @@ std::string sync_pinned_(const Root& r, const std::string& soon = {}) {
         if (!err.empty()) bad += (bad.empty() ? "" : "; ") + err;
     }
     std::error_code ec;
-    if (soon.empty()) {
+    if (busy) g_sync = true;   // look again after the next command
+    else if (soon.empty()) {
         std::vector<fs::path> gone;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
             if (const auto n = u8(it->path().filename()); !keep.count(n) && (xi::assets::is_sha(n) || n.ends_with(".tmp")))
@@ -242,11 +256,18 @@ void assets_project_loaded_(const std::string& principal, const char* op) {
     // become assets when somebody puts or references them.
     std::set<std::string> names;
     for (auto& e : config_asset_heads_(r->project)) names.insert(name_of_(e));
-    for (auto& ref : project_refs_(*r)) names.insert(ref.name);
+    bool unread = false;
+    for (auto& ref : project_refs_(*r, unread)) names.insert(ref.name);
     for (auto& n : names) {
         const auto old = head_(*r, n);
         const auto f = file_of_(*r, n, err);
-        const auto sha = f ? st.file_sha(*f) : std::string();
+        bool busy = false;
+        const auto sha = f ? st.file_sha(*f, &busy) : std::string();
+        if (busy) {   // not gone: the next open looks again
+            std::fprintf(stderr, "[xinsp2] WARNING: asset '%s' cannot be read now (in use?); its recorded version stays\n",
+                         n.c_str());
+            continue;
+        }
         const bool persisted = !r->working_copy || st.file_sha(canon / path_of(n)) == sha;
         if (sha.empty() ? !old : old && old->sha == sha) {
             // A commit that was cut short, finished by this open.
@@ -354,8 +375,9 @@ void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     } else {
         const auto f = file_of_(*r, *name, err);
         if (!f) return fail(err);
-        const auto sha = st.file_sha(*f);
-        if (sha.empty()) return fail("no asset '" + *name + "'");
+        bool busy = false;
+        const auto sha = st.file_sha(*f, &busy);
+        if (sha.empty()) return fail(busy ? "asset '" + *name + "' is there but cannot be read (in use?)" : "no asset '" + *name + "'");
         try {
             pin = st.pin(sha);
             if (!st.find(sha, err)) pin = st.import(*f);

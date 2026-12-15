@@ -11,9 +11,17 @@
 namespace bc = xi::bundle_codec;
 using bc::Bytes;
 
+// Empty = there is no such file. One that is there but cannot be opened (a virus scanner has
+// it) is waited for; that never counts as absent.
 static Bytes load(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    return {std::istreambuf_iterator<char>(in), {}};
+    for (int i = 0; i < 500; ++i) {
+        if (std::ifstream in(p, std::ios::binary); in) return {std::istreambuf_iterator<char>(in), {}};
+        std::error_code ec;
+        if (fs::status(p, ec).type() == fs::file_type::not_found) return {};
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    std::fprintf(stderr, "%s is there but cannot be opened\n", p.string().c_str());
+    return {'?'};
 }
 static std::string hash(const Bytes& b) { return xi::sha256::sha256_bytes(b.data(), b.size()); }
 static xi_pack_handle picture(int n, std::mt19937& rng) {
@@ -59,8 +67,8 @@ static std::map<std::string, int> rules(const std::string& text) {
     }
     return out;
 }
-// What is wrong with the folder, "" = nothing. The compressor may be at work meanwhile: it
-// removes a file only after the next one is there.
+// What is wrong with the folder, "" = nothing. The compressor may be at work meanwhile: the
+// raw file goes only after the next one is there, so in this order one of them is found.
 static std::string wrong(const fs::path& dir, const std::string& text) {
     for (auto& [h, keep] : rules(text)) {
         const auto at = dir / "frames" / h;
@@ -110,21 +118,20 @@ static bool sequence(unsigned seed) {
     bool good = true;
     uint64_t sent = 0;
     const auto settled = [&] {   // every result is in the records, or counted
-        for (int i = 0; i < 3000; ++i) {
-            if (number(*b, "queued") == 0 && number(*b, "records") + number(*b, "lost") >= sent) return;
+        for (int i = 0; i < 30000; ++i) {
+            if (number(*b, "queued") == 0 && number(*b, "records") + number(*b, "lost") >= sent) return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        return false;
     };
     const auto configure = [&] { b->core->configure(&b->api, fi, xi::pack_v4_iface(), b->opt); };
     const auto look = [&](const char* when) {
-        settled();
-        // The folder may change between two reads of it (retention, a swap, a virus scanner that
-        // has the new file open). What is really lost or spoiled stays so.
-        std::string w;
-        for (int i = 0; i < 20; ++i) {
-            w = wrong(b->dir, b->text());
+        std::string w = settled() ? "" : "the writer hangs: " + b->core->status_json();
+        while (w.empty()) {
+            const auto before = b->text();
+            w = wrong(b->dir, before);
             if (w.empty()) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (b->text() != before) w.clear();   // retention came between: its frames may be gone
         }
         w += "; the folder has";
         for (auto& f : fs::directory_iterator(b->dir / "frames")) w += " " + f.path().filename().string().substr(0, 8) + f.path().extension().string();

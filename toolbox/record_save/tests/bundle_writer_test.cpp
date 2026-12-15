@@ -191,14 +191,21 @@ int main() {
         BundleOptions o;
         o.max_bytes = 400000;
         Bundle b("retention", o);
+        std::ifstream held;   // Windows cannot delete an open file: it goes when it is closed
         for (int i = 0; i < 80; ++i) {
+            if (i == 1) {
+                b.settle();
+                for (auto& f : fs::directory_iterator(b.dir / "frames")) held.open(f.path(), std::ios::binary);
+                CHECK(held.is_open());
+            }
             if (i == 40) b.gen = 2;
             if (i == 79) b.gen = 3;
             b.result(true, "live", 20000);
             if (i % 20 == 19) { b.settle(); std::this_thread::sleep_for(std::chrono::milliseconds(1100)); }
         }
         b.settle();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        held.close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
         b.stop();
         const auto s = read(b.text());
         CHECK(s.pruned > 40 && s.frames == 80 - s.pruned && s.covered.count(80) && !s.lost && s.complete == 1 && s.begins == 1);
@@ -208,6 +215,7 @@ int main() {
             if (f.is_regular_file()) { size += f.file_size(); files.insert(f.path().filename().string()); }
         CHECK(size <= o.max_bytes + 60000);
         const auto text = b.text();
+        for (auto& f : fs::directory_iterator(b.dir / "frames")) CHECK(text.find(f.path().stem().string()) != std::string::npos);
         for (auto& c : s.configs) {
             CHECK(files.count(c + ".json"));
             std::ifstream in(b.dir / "configs" / (c + ".json"));

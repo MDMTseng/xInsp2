@@ -99,6 +99,32 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def is_present(path: Path) -> bool:
+    """Only "there is no such file" is no; one that cannot be looked at now is there."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def read_present(path: Path, wait: float = 1.0) -> bytes | None:
+    """The bytes; None = no such file. One that cannot be opened (a virus scanner, a copy in
+    progress) is tried again for `wait` seconds, then that is the error."""
+    until = time.monotonic() + wait
+    while True:
+        try:
+            return path.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as e:
+            if time.monotonic() >= until:
+                raise BundleError(f"{path.parent.name}/{path.name[:12]}{path.suffix} is there but cannot be read: {e}")
+        time.sleep(0.02)
+
+
 def may_use_kv(src: Path) -> bool:
     """May the script keep state in xi::kv()? Only a clear no counts as one: any mention of it
     in any spelling (`using namespace xi`, an alias, a macro, a comment), code put together by
@@ -120,6 +146,18 @@ def may_use_kv(src: Path) -> bool:
             if path.startswith("/") or ":" in path or not (p.parent / path).resolve().is_relative_to(root):
                 return True
     return False
+
+
+def hash_present(path: Path, wait: float = 1.0) -> str:
+    """file_sha256 of a file that is there, waiting like read_present."""
+    until = time.monotonic() + wait
+    while True:
+        try:
+            return file_sha256(path)
+        except OSError as e:
+            if time.monotonic() >= until:
+                raise BundleError(f"{path.parent.name}/{path.name[:12]} is there but cannot be read: {e}")
+        time.sleep(0.02)
 
 
 def tree_hash(root: Path) -> str:
@@ -399,9 +437,8 @@ class Bundle:
         """A content-addressed file, checked against its name."""
         if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}", name):
             raise BundleError(f"bad {kind} reference {name!r}")
-        try:
-            data = (self.root / kind / (name + ext)).read_bytes()
-        except OSError:
+        data = read_present(self.root / kind / (name + ext))
+        if data is None:
             raise BundleError(f"{kind}/{name[:12]}{ext} is missing from the bundle")
         if sha256(data) != name:
             self.mismatch(f"{kind}/{name[:12]}{ext} does not match its hash (torn or changed)", bad)
@@ -409,13 +446,15 @@ class Bundle:
 
     def frame_files(self, name) -> list[Path]:
         """A frame as it is stored: raw, compressed, or kept as JPEG; the best first. Two of
-        them = the saver was stopped between two steps; each is whole."""
+        them = the saver was stopped between two steps; each is whole. Looked at more than
+        once: a saver at work may put one form in place of another between two looks."""
         if not re.fullmatch(r"[0-9a-f]{64}", str(name)):
             raise Cannot(f"bad frame reference {name!r}")
-        found = [p for ext in FRAME_EXT if (p := (self.root / "frames" / (name + ext)).resolve()).is_file()]
-        if not found:
-            raise Cannot(f"frames/{name[:12]} is missing from the bundle")
-        return found
+        for _ in range(3):
+            found = [p for ext in FRAME_EXT if is_present(p := (self.root / "frames" / (name + ext)).resolve())]
+            if found:
+                return found
+        raise Cannot(f"frames/{name[:12]} is missing from the bundle")
 
     def mismatch(self, what: str, bad: list[str] | None = None) -> None:
         if self.check:
@@ -437,9 +476,9 @@ class Bundle:
         c["asset_files"] = {}
         for x in c.get("assets") or []:
             f = self.root / "assets" / x["sha256"]
-            if not re.fullmatch(r"[0-9a-f]{64}", x["sha256"]) or not f.is_file():
+            if not re.fullmatch(r"[0-9a-f]{64}", x["sha256"]) or not is_present(f):
                 raise BundleError(f"asset '{x['name']}' ({x['sha256'][:12]}) is missing from the bundle")
-            if file_sha256(f) != x["sha256"]:   # also with --ignore-hashes: the backend refuses it
+            if hash_present(f) != x["sha256"]:   # also with --ignore-hashes: the backend refuses it
                 raise BundleError(f"asset '{x['name']}' ({x['sha256'][:12]}) does not match its hash (torn or changed)")
             c["asset_files"][x["sha256"]] = f
         for t in c["targets"]:

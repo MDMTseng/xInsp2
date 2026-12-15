@@ -287,7 +287,7 @@ public:
         if (it == project_.instances.end() || !it->second.instance) return;
         auto p = plugins_.find(it->second.plugin_name);
         (void)load_def_locked_(*it->second.instance, name, it->second.plugin_name, def,
-                               p == plugins_.end() ? std::vector<std::string>{} : p->second.machine_only);
+                               p == plugins_.end() ? std::vector<std::string>{} : p->second.sticky);
     }
     // Why the last rename_instance was rejected, when it was the disk ("" = it was not).
     const std::string& rename_error() const { return rename_error_; }
@@ -414,7 +414,7 @@ private:
         pi.autoload      = json_flag_true(mc, "autoload");
         pi.readonly_commands = parse_string_list(mc, "readonly_commands");
         pi.conn_events       = json_flag_true(mc, "conn_events");
-        pi.machine_only      = parse_string_list(mc, "machine_only");
+        parse_machine_keys(mc, pi);
         // item 14: per-plugin post-fault policy DEFAULT (an instance.json
         // "on_fault" overrides it). Unknown/absent → Reuse (today's behavior).
         pi.default_on_fault = parse_on_fault(extract_string(mc, "on_fault").value_or(""),
@@ -596,7 +596,7 @@ private:
     // is kept only for the Faulted state (cleared otherwise), matching the old
     // free-function semantics in service_main.
     bool load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin, const std::string& def,
-                          const std::vector<std::string>& machine_only);
+                          const std::vector<std::string>& sticky);
     void set_state_locked_(const std::string& name, InstState s, const std::string& err) {
         auto& r = inst_state_[name];
         r.state = s;
@@ -634,9 +634,9 @@ private:
     struct Remembered {
         std::string plugin;
         bool known = true;    // false: it could not be asked
-        std::string mark;     // its override_::kSwitchedOff. off_mark() holds for as long as this
-                              // process runs, until an object says that it was enabled since;
-                              // anything else until the project is closed
+        std::map<std::string, std::string> sticky;   // what it said for each sticky key. A
+                              // sticky_mark() holds for as long as this process runs, until an
+                              // object says ""; anything else until the project is closed
     };
     std::unordered_map<std::string, Remembered> remembered_;
     std::string project_id_;               // override_::project_id of the open (canonical) folder

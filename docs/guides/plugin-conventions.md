@@ -113,7 +113,7 @@ configuration.) Rules:
   backend runs. Not a def change, a recipe, a rollback, a commit, a rename, a discarded working
   copy, a plugin rebuild, a fault reinit, a script reload, or closing and opening the project.
   After a restart of the backend `auto_enable` counts again. The helper reports the state in the
-  def as `switched_off`, also `machine_only`; the host keeps it and puts it in the first def of
+  def as `switched_off`, named in `manifest.sticky`; the host keeps it and puts it in the first def of
   each new object. If you write your own switch, do the same: the id of this process = switched
   off, `""` = enabled after that, the id + `":idle"` = off for another reason. An output
   enabled by hand, without `auto_enable`, is off after a rebuild.
@@ -125,8 +125,8 @@ configuration.) Rules:
 - A lost connection closes the same gate: `send` returns false, or `set_connected(false)`.
 
 ```json
-"machine_only": ["auto_enable", "switched_off"],
-"manifest": { "switch": "output", "inputs": [...], "outputs": [] }
+"machine_only": ["auto_enable"],
+"manifest": { "switch": "output", "sticky": ["switched_off"], "inputs": [...], "outputs": [] }
 ```
 
 ```cpp

@@ -992,14 +992,14 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         adapter->adopt_owner_id(owner.release());
                         adapter->set_on_fault(ii.on_fault);             // item 14
                         adapter->set_fault_streak(ii.fault_streak);     // P2a
-                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);        // enable in-place reinit
+                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);        // enable in-place reinit
                         ii.instance = std::move(adapter);
                         created = true;
                     }
                 }
                 if (created && ii.instance) {
                     std::string cfg_val;
-                    if (overrides_) overrides_->set_machine_only(*plugin, pi.machine_only);
+                    if (overrides_) overrides_->set_machine_only(*plugin, pi.machine_only, pi.sticky);
                     const bool live_state = !pi.machine_only.empty();   // always gets a first def, so a later edit is not its first
                     auto effective = [&](const std::string& cfg) {
                         return with_remembered_locked_(inst_name, *plugin, apply_machine_override_on_load_(inst_name, *plugin, cfg));
@@ -1023,12 +1023,12 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                     "<machine-dir>/overrides/" + ii.key() + ".json only)"});
                             cfg_val = override_::with_keys_of(cfg_val, def_to_carry(*ii.instance), pi.machine_only);
                         }
-                        load_def_locked_(*ii.instance, inst_name, *plugin, effective(cfg_val), pi.machine_only);
+                        load_def_locked_(*ii.instance, inst_name, *plugin, effective(cfg_val), pi.sticky);
                     } else if (live_state || (overrides_ && overrides_->get(inst_name))) {
                         // No project config: the project layer is the plugin's default def.
                         std::string dflt = def_to_carry(*ii.instance);
                         auto eff = effective(dflt.empty() ? "{}" : dflt);
-                        if (eff != dflt || live_state) load_def_locked_(*ii.instance, inst_name, *plugin, eff, pi.machine_only);
+                        if (eff != dflt || live_state) load_def_locked_(*ii.instance, inst_name, *plugin, eff, pi.sticky);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -1129,11 +1129,11 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
 
 // The first set_def of a new object. An `$asset` reference in it that cannot be resolved is a
 // load failure of this instance, not a default config: faulted, quarantined, and the def
-// stays its def (CAbiInstanceAdapter::refuse_until_set), so what was switched off in it is off
-// in the def that brings it back.
+// stays its def (CAbiInstanceAdapter::refuse_until_set), so its sticky
+// marks are in the def that brings it back.
 inline bool PluginManager::load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin,
-                                            const std::string& def, const std::vector<std::string>& machine_only) {
-    const bool ok = set_first_def(inst, def, machine_only);
+                                            const std::string& def, const std::vector<std::string>& sticky) {
+    const bool ok = set_first_def(inst, def, sticky);
     auto* a = dynamic_cast<CAbiInstanceAdapter*>(&inst);
     const std::string why = a && !ok ? a->asset_error() : std::string();
     if (!why.empty()) {
@@ -1183,14 +1183,18 @@ inline void PluginManager::remember_switch_locked_(const InstanceInfo& ii) {
         if (d) def = *d;
         return d.has_value();
     });
-    if (!r.known) r.mark = override_::off_mark();
-    else if (!override_::has_switch(mo)) r.mark.clear();
-    else if (auto m = override_::switch_state(def)) r.mark = *m;   // it says nothing: what was known before holds
+    const auto& sticky = pit->second.sticky;
+    std::erase_if(r.sticky, [&](auto& e) { return std::find(sticky.begin(), sticky.end(), e.first) == sticky.end(); });
+    for (auto& k : sticky)
+        if (!r.known) r.sticky[k] = override_::sticky_mark();
+        else if (auto v = override_::sticky_value(def, k)) r.sticky[k] = *v;   // it says nothing: what was known before holds
 }
 
 inline void PluginManager::remember_all_locked_() {
     for (auto& [n, ii] : project_.instances) remember_switch_locked_(ii);
-    if (!reopening_) std::erase_if(remembered_, [](auto& e) { return e.second.mark != override_::off_mark(); });
+    if (reopening_) return;
+    for (auto& [id, r] : remembered_) std::erase_if(r.sticky, [](auto& e) { return e.second != override_::sticky_mark(); });
+    std::erase_if(remembered_, [](auto& e) { return e.second.known && e.second.sticky.empty(); });
 }
 
 inline std::string PluginManager::with_remembered_locked_(const std::string& name, const std::string& plugin,
@@ -1201,8 +1205,12 @@ inline std::string PluginManager::with_remembered_locked_(const std::string& nam
     const auto& r = it->second;
     const auto& mo = pit->second.machine_only;
     const bool doubt = !r.known || r.plugin != plugin;
-    if (!override_::has_switch(mo)) return doubt ? override_::without_keys(def, mo) : def;   // off by default, so off
-    return override_::with_switch_state(def, doubt ? override_::off_mark() : r.mark);
+    if (doubt && pit->second.sticky.empty()) return override_::without_keys(def, mo);   // off by default, so off
+    std::string out = def;
+    for (auto& k : pit->second.sticky)
+        if (doubt) out = override_::with_sticky(out, k, override_::sticky_mark());
+        else if (auto v = r.sticky.find(k); v != r.sticky.end()) out = override_::with_sticky(out, k, v->second);
+    return out;
 }
 
 inline std::string PluginManager::apply_machine_override_on_load_(const std::string& name,

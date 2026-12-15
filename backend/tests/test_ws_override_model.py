@@ -338,7 +338,7 @@ def run(seed, base):
         d.mkdir(parents=True)
         shutil.copy(A.plugin, d / (p + ".dll"))
         (d / "plugin.json").write_text(json.dumps(dict(name=p, dll=p + ".dll", factory="xi_plugin_create", has_ui=False,
-                                                       machine_only=["auto_enable", "switched_off"])))
+                                                       machine_only=["auto_enable"], manifest=dict(sticky=["switched_off"]))))
     (base / "machine").mkdir()
     for p in PROJECTS:
         (base / p / "instances").mkdir(parents=True)
@@ -349,7 +349,7 @@ def run(seed, base):
     M = Model()
     M.last_plugin = {}
     stored = {1}                 # versions whose content the backend has seen
-    gens = {}                    # (project, name, plugin) -> {def_gen: (n, t)}
+    gens = {}                    # (project, key, plugin) -> {def_gen: (n, t)}; a rename keeps the history
     count = dict(steps=0, refused=0, faults=0, kills=0)
 
     def root(m): return base / m.proj / (".xinsp_work" if m.wc else "")
@@ -449,7 +449,7 @@ def run(seed, base):
         if r < .67: return "ref", n, t
         if r < .72: return "put", rnd.choice(FILES), rnd.randint(1, 9)
         if r < .76:
-            old = gens.get((M.proj, n, M.live[n]["plugin"]))
+            old = gens.get((M.proj, M.live[n]["key"], M.live[n]["plugin"]))
             if old: g = rnd.choice(sorted(old)); return "rollback", n, g, *old[g]
         if r < .79: return "clear", n, rnd.choice([None, "n", "t", "auto_enable"])
         if r < .82: return "save", n
@@ -531,7 +531,7 @@ def run(seed, base):
                     elif op in ("project", "ref", "machine", "rollback", "clear"):
                         d = json.loads(rsp["data"]) if isinstance(rsp["data"], str) else rsp["data"]
                         i = M.live[a[0]]
-                        if d.get("def_gen"): gens.setdefault((M.proj, a[0], i["plugin"]), {})[d["def_gen"]] = (M.eff(i), M.eff(i, "t"))
+                        if d.get("def_gen"): gens.setdefault((M.proj, i["key"], i["plugin"]), {})[d["def_gen"]] = (M.eff(i), M.eff(i, "t"))
             w = check(M)
             assert w is None, w
         return count

@@ -540,7 +540,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         // mis-attribution UAF window and narrows the cap-plane transient.
         auto _rm_guard = quiesce_dispatch_for_lifecycle_op_("remove_instance", &srv);
         auto old_def = xi::InstanceRegistry::instance().find(*iname) ? snapshot_def_(*iname) : std::nullopt;
-        const std::string old_plugin = config_plugin_of_(*iname);
+        const std::string old_plugin = config_plugin_of_(*iname), old_key = machine_overrides_().key(*iname);
         if (xi::InstanceRegistry::instance().find(*iname))
             xi::health().set_lifecycle(*iname, xi::Lifecycle::Stopping);
         std::string rm_err = "instance not found: " + *iname;
@@ -553,9 +553,11 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             config_fault_touch_(*iname);
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             extra.plugin = old_plugin;
+            extra.key = old_key;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
                                                 old_def, std::nullopt, extra);
             config_sync_providers_(config_principal_(srv));   // one may be back
+            assets_note_change_();             // its file named versions, too
             wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing (they got their new wf_gen above)
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
@@ -607,6 +609,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             ConfigExtra gone;
             gone.batch = &batch;
             gone.plugin = old_plugin;
+            gone.key = machine_overrides_().key(*new_name);   // the history goes on under the new name
             gone.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();
             apply_config_change_(config_principal_(srv), *old_name, "rename_instance", std::move(old_def), std::nullopt, gone);
             ConfigExtra extra;
@@ -617,6 +620,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
                                                 std::nullopt, snapshot_def_(*new_name), extra);
             config_batch_publish_(batch);
             config_batch_write_(batch);
+            assets_note_change_();          // its file was written again
             wf_instance_gone_(*old_name);   // P2b-1: users of the old name -> dependency_missing (after their bump)
             if (rr == RR::NotPersisted)
                 send_rsp_err(srv, id, "renamed in memory but could not persist to disk "

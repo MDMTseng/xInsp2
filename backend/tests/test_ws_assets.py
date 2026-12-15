@@ -570,6 +570,16 @@ def test_folder_edits(root):
         assert get_def(ws)["template"]["image"]["sha256"] == sha(v1)
         assert files(proj)[".pinned/" + sha(v1)] == v1
         n = len(index(machine))
+        if os.name == "nt":                                                  # in use while it opens: not gone
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.CreateFileW.restype = ctypes.c_void_p
+            (proj / "assets" / "a.pgm").write_bytes(pgm(8))
+            held = k.CreateFileW(str(proj / "assets" / "a.pgm"), 0x80000000, 0, None, 3, 0, None)
+            ok(ws, "open_project", path=str(proj))
+            no(ws, "cannot be read", "get_asset", name="a.pgm")
+            k.CloseHandle(ctypes.c_void_p(held))
+            (proj / "assets" / "a.pgm").write_bytes(v2)
         ok(ws, "open_project", path=str(proj))                               # nothing changed: nothing recorded
         assert not [e for e in index(machine)[n:] if e["instance"].startswith("$asset:")]
     # A def edited by hand to name the new file.

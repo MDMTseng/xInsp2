@@ -12,6 +12,11 @@
 #include <set>
 #include <thread>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", \
     __LINE__, #expr); return 1; } } while (0)
 
@@ -117,6 +122,21 @@ static int store(const fs::path& root) {
     CHECK(s.acquire({"g", sha("good")}, err, &path) && read(path) == "good");
     force_damage(s.dir() / sha("good"), "evil?");
     CHECK(put(s, "good") && s.find(sha("good"), err) && read(s.dir() / sha("good")) == "good");   // a put repairs it, too
+
+#ifdef _WIN32   // TODO(linux): no such lock there
+    // In use is not gone: waited for, and else said.
+    write(root / "proj" / "busy", "BUSY");
+    const auto lock = [&] { return CreateFileW((root / "proj" / "busy").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); };
+    HANDLE held = lock();
+    bool busy = false;
+    CHECK(s.file_sha(root / "proj" / "busy", &busy).empty() && busy);
+    CHECK(!s.acquire({"busy", sha("BUSY")}, err) && err.find("cannot be read") != std::string::npos);
+    std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); CloseHandle(held); });
+    CHECK(s.acquire({"busy", sha("BUSY")}, err));
+    later.join();
+    busy = false;
+    CHECK(s.file_sha(root / "proj" / "gone", &busy).empty() && !busy);
+#endif
 
     // hold: all or nothing.
     as::Hold h;

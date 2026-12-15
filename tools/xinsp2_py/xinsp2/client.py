@@ -940,7 +940,7 @@ class Client:
                 try:
                     op, data = self._ws.recv_data()
                 except websocket.WebSocketTimeoutException:
-                    continue   # a quiet line (a long compile) is not a closed one; calls have their own timeout
+                    continue   # only silence (a long compile); each call has its own timeout
                 if op == websocket.ABNF.OPCODE_TEXT:
                     self._handle_text(json.loads(data.decode("utf-8")))
                 elif op == websocket.ABNF.OPCODE_BINARY:

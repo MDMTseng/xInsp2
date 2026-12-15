@@ -472,6 +472,34 @@ static int incomplete_history(const fs::path& root) {
         CHECK(c && c->targets.size() == 1 && c->targets[0].instance == "det2");
         h.close();
     }
+    {
+        // The history goes with the instance (its key), not with the name.
+        const auto dir = root / "ids";
+        const auto gens = [&](const History& h, const char* name) {
+            const auto j = h.entries_json(P, name, 100);
+            std::vector<uint64_t> out;
+            yyjson_doc* d = yyjson_read(j.data(), j.size(), 0);
+            size_t i, n; yyjson_val* e;
+            yyjson_arr_foreach(yyjson_obj_get(yyjson_doc_get_root(d), "entries"), i, n, e)
+                out.push_back(yyjson_get_uint(yyjson_obj_get(e, "def_gen")));
+            yyjson_doc_free(d);
+            return out;
+        };
+        using G = std::vector<uint64_t>;
+        History h;
+        h.open(dir, "b1");
+        const auto g1 = set(h, "det", 1);   // a line as every older backend wrote it
+        const auto g2 = h.commit(P, "det", "probe", "rename_instance", "a", std::nullopt, false, {}, false, "project", "det").gen;
+        const auto g3 = h.commit(P, "main", "probe", "rename_instance", "a", def_n(1), false, "det", false, "project", "det").gen;
+        const auto g4 = h.commit(P, "det", "probe", "create_instance", "a", def_n(7), false, {}, false, "project", "det~1").gen;
+        const auto g5 = h.commit(P, "main", "probe", "set_instance_def", "a", def_n(2), false, {}, false, "project", "det").gen;
+        for (int boot = 0; boot < 2; ++boot) {
+            CHECK(gens(h, "main") == (G{g1, g2, g3, g5}) && gens(h, "det") == G{g4});
+            CHECK(h.def_at(P, "main", g1, err) && !h.def_at(P, "det", g1, err) && !h.def_at(P, "main", g4, err));
+            h.close();
+            if (!boot) h.open(dir, "b2");
+        }
+    }
     return 0;
 }
 

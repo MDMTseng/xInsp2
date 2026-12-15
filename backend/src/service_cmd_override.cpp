@@ -173,6 +173,9 @@ bool override_commit_plan_(const std::string& name, const OverridePlan& plan, st
 bool override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok) {
     if (!plan.write) return true;
     if (!set_def_ok) return restore_override_(name, plan.old);
+    // The def that runs may not show it: an override can hide the key.
+    for (const auto& p : {machine_overrides_().project(name).value_or(""), plan.project})
+        if (!xi::assets::refs_of(p).empty()) assets_note_change_();
     machine_overrides_().set_project(name, plan.project);
     return true;
 }
@@ -229,7 +232,8 @@ void override_apply_on_create_(const std::string& name, const std::string& plugi
         g_eng.plugin_mgr().refuse_def(name, *eff);   // not the plugin's defaults instead
         return xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
     }
-    if (ov::says_off(*eff)) override_guarded_set_def_(name, ov::off_def(mo), err);
+    if (const auto* pi = g_eng.plugin_mgr().find_plugin(plugin); pi && ov::is_marked(*eff, pi->sticky))
+        override_guarded_set_def_(name, ov::pick_keys(*eff, pi->sticky), err);
 }
 
 // clear_override {instance, keys?}: drop keys (dotted paths) — or the whole patch —

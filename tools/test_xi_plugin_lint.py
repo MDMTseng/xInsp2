@@ -41,7 +41,7 @@ class PluginLintTest(unittest.TestCase):
         self.assertIn("machine_only", self.check(1, "--strict"))
         self.doc["machine_only"] = ["auto_enable"]
         self.assertIn("switched_off", self.check(1, "--strict"))
-        self.doc["machine_only"] += ["switched_off"]
+        self.doc["manifest"]["sticky"] = ["switched_off"]
         self.check(0, "--strict")
         del self.doc["manifest"]["switch"], self.doc["machine_only"]
         (self.plugin / "probe.cpp").write_text('auto on = def["auto_enable"];', encoding="utf8")

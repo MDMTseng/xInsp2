@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xi_repro as xr  # noqa: E402
@@ -99,6 +100,28 @@ class Reading(Folder):
         for bad in ("0" * 64, "../../x", None):
             with self.assertRaises(xr.Cannot):
                 b.frame_files(bad)
+
+    def test_in_use_is_not_missing(self):
+        b, h = self.bundle(), self.put("frames", ".xex1", b"z")
+        real, calls = Path.read_bytes, []
+
+        def busy(p, times):
+            def read(self):
+                if self.name.startswith(h):
+                    calls.append(1)
+                    if len(calls) <= times:
+                        raise PermissionError(13, "in use")
+                return real(self)
+            return mock.patch.object(Path, "read_bytes", read)
+        with busy(h, 2):
+            self.assertEqual(b.blob("frames", h, ".xex1"), b"z")
+        calls.clear()
+        with busy(h, 10 ** 6), self.assertRaisesRegex(xr.BundleError, "cannot be read"):
+            b.blob("frames", h, ".xex1")
+        with self.assertRaisesRegex(xr.BundleError, "missing"):
+            b.blob("frames", "0" * 64, ".xex1")
+        with mock.patch.object(Path, "stat", side_effect=PermissionError(13, "in use")):
+            self.assertTrue(xr.is_present(Path("x")))
 
     def test_config_and_kv(self):
         c = self.bundle().config(self.config())

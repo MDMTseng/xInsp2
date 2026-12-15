@@ -36,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -136,6 +137,17 @@ inline std::FILE* open(const fs::path& p, const char* mode) {
     f = std::fopen(p.c_str(), mode);
 #endif
     return f;
+}
+// For reading. A file that is there but cannot be opened (a virus scanner, a copy in progress)
+// is waited for, up to a second; then `busy`. Not there: nullptr at once.
+inline std::FILE* open_read(const fs::path& p, bool* busy = nullptr) {
+    for (int tries = 0;; ++tries) {
+        if (std::FILE* f = open(p, "rb")) return f;
+        std::error_code ec;
+        if (fs::status(p, ec).type() == fs::file_type::not_found) return nullptr;
+        if (tries == 50) { if (busy) *busy = true; return nullptr; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 }
 inline bool flush(std::FILE* f) {
     if (std::fflush(f) != 0) return false;
@@ -277,7 +289,7 @@ public:
 
     // Copy a file in. Throws.
     Pin import(const fs::path& file, const std::string& want = {}) {
-        std::FILE* f = detail::open(file, "rb");
+        std::FILE* f = detail::open_read(file);
         if (!f) throw std::runtime_error("cannot read " + u8(file));
         struct Close { std::FILE* f; ~Close() { std::fclose(f); } } close{f};
         Writer w(*this);
@@ -287,17 +299,21 @@ public:
         return w.finish(want);
     }
 
-    // SHA-256 of any file, "" when it cannot be read. Hashed again only when its size or
+    // SHA-256 of any file, "" when it is not there, or (`busy`) there but cannot be read. Hashed again only when its size or
     // time changed since this process last did.
-    std::string file_sha(const fs::path& file) {
+    std::string file_sha(const fs::path& file, bool* busy = nullptr) {
         const auto st = stat_(file);
-        if (!st) return {};
+        if (!st) {
+            std::error_code ec;
+            if (busy && fs::status(file, ec).type() != fs::file_type::not_found) *busy = true;
+            return {};
+        }
         const auto key = u8(file);
         {
             std::lock_guard lk(mu_);
             if (auto it = files_.find(key); it != files_.end() && it->second.st == *st) return it->second.sha;
         }
-        const auto sha = hash_(file);
+        const auto sha = hash_(file, busy);
         if (sha.empty() || stat_(file) != st) return sha;   // it is being written: do not remember
         std::lock_guard lk(mu_);
         if (files_.size() > 4096) files_.clear();
@@ -318,7 +334,10 @@ public:
             std::lock_guard lk(mu_);
             if (auto it = verified_.find(sha); it != verified_.end() && it->second == *st) return p;
         }
-        if (hash_(p) != sha) { err = "its content in the asset store is damaged (hash mismatch)"; return std::nullopt; }
+        bool busy = false;
+        const auto have = hash_(p, &busy);
+        if (busy) { err = "its file in the asset store is there but cannot be read (in use?)"; return std::nullopt; }
+        if (have != sha) { err = "its content in the asset store is damaged (hash mismatch)"; return std::nullopt; }
         std::lock_guard lk(mu_);
         verified_[sha] = *st;
         return p;
@@ -332,12 +351,12 @@ public:
         auto p = find(r.sha256, why, size);
         fs::path from[2];
         { std::lock_guard lk(mu_); from[0] = project_; from[1] = machine_; }
-        bool other = false;
+        bool other = false, busy = false;
         for (int i = 0; i < 4 && !p && ready(); ++i) {
             const auto& root = from[i / 2];
             if (root.empty()) continue;
             const auto f = i % 2 ? root / path_of(r.name) : root / kPinnedDir / r.sha256;
-            const auto have = file_sha(f);
+            const auto have = file_sha(f, &busy);
             other = other || (!have.empty() && have != r.sha256);
             if (have != r.sha256) continue;
             try { import(f, r.sha256); p = find(r.sha256, why, size); }
@@ -345,7 +364,8 @@ public:
         }
         if (!p) {
             err = "asset '" + r.name + "' (sha256 " + r.sha256.substr(0, 12) + "..) is not available: " + why +
-                  (other ? "; the file of that name has other content" : "");
+                  (other ? "; the file of that name has other content" : "") +
+                  (busy ? "; a file in the project or machine folder is there but cannot be read (in use?)" : "");
             return std::nullopt;
         }
         if (path) *path = *p;
@@ -377,7 +397,7 @@ public:
         auto tmp = tmp_dir / (".xi-" + sha.substr(0, 16) + "-" + std::to_string(seq_.fetch_add(1)) + ".tmp");
         struct Litter { fs::path p; ~Litter() { if (!p.empty()) detail::discard(p); } } litter{tmp};
         {
-            std::FILE* in = detail::open(*src, "rb");
+            std::FILE* in = detail::open_read(*src);
             std::FILE* out = in ? detail::open(tmp, "wb") : nullptr;
             bool ok = in && out;
             std::vector<char> buf(kPiece);
@@ -461,8 +481,8 @@ private:
         if (!ec) s.time = fs::last_write_time(p, ec);
         return ec ? std::nullopt : std::optional(s);
     }
-    static std::string hash_(const fs::path& p) {
-        std::FILE* f = detail::open(p, "rb");
+    static std::string hash_(const fs::path& p, bool* busy = nullptr) {
+        std::FILE* f = detail::open_read(p, busy);
         if (!f) return {};
         sha256::detail::State h;
         std::vector<char> buf(kPiece);

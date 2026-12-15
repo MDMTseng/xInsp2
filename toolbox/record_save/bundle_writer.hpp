@@ -381,7 +381,7 @@ private:
         bool have = false;
         {
             std::unique_lock<std::mutex> g(mu_);
-            cv_.wait_for(g, std::chrono::milliseconds(trash_.empty() ? 1000 : 0), [&] { return stopping_ || !queue_.empty() || zip_.done(); });
+            cv_.wait_for(g, std::chrono::milliseconds(trash_.empty() || Clock::now() < trash_at_ ? 1000 : 0), [&] { return stopping_ || !queue_.empty() || zip_.done(); });
             // Healthy again only after a while without a skip, so a watcher sees it.
             if (overload_ && Clock::now() - overload_at_ > std::chrono::seconds(3)) {
                 overload_ = false;
@@ -435,10 +435,17 @@ private:
         ref.reset();
         if (!zip_.saving) compress_step_();
         zip_waiting_ = order_.size() + missed_ + looked_for_ + (zip_.idle() ? scan_due_ : 1);
-        for (int n = have ? 2 : 32; n > 0 && !trash_.empty(); --n) {
+        for (int n = have ? 2 : 32; n > 0 && !trash_.empty() && Clock::now() >= trash_at_; --n) {
+            const auto it = trash_.upper_bound(stuck_);
+            if (it == trash_.end()) {   // the rest is open elsewhere: look again later
+                stuck_.clear();
+                trash_at_ = Clock::now() + std::chrono::seconds(1);
+                break;
+            }
             std::error_code ec;
-            fs::remove_all(*trash_.begin(), ec);
-            trash_.erase(trash_.begin());
+            fs::remove_all(*it, ec);
+            if (ec) stuck_ = *it;       // it stays on the list and does not hold up the others
+            else trash_.erase(it);
         }
         return true;
     }
@@ -1400,6 +1407,8 @@ private:
     Clock::time_point  tick_, retry_, next_age_check_;
     uint64_t           prune_again_ = 0;   // not before the folder holds this much
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
+    fs::path           stuck_;         // the last one that could not be deleted
+    Clock::time_point  trash_at_;      // not before: a round left some
     BundleOptions rules_;              // of this session: ok_every, non_live, keep_*
     bool          begun_ = false;      // its `begin` is on disk; then log_ is open, or torn_
     struct Rule { int keep; bool queued; };
