@@ -8,13 +8,15 @@
 // xi_workflow_table.hpp (WorkflowRt::note_use / next_seq) and wf_after_run_
 // below (one relaxed load per flag; acts only on an edge).
 //
-// P2b-1 scope: every triggered frame still runs `main`; other workflows are
-// declared, listed and tracked but not routed (P2b-2) or callable (P2b-3).
+// P2b-2: a project `workflows` block routes triggered frames to each
+// subscribing workflow's own lane (service_dispatch.cpp); without one, every
+// triggered frame runs `main` (legacy). Calls between workflows are P2b-3.
 //
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +30,7 @@
 #include <xi/xi_health.hpp>
 #include <xi/xi_instance.hpp>
 #include <xi/xi_json_escape.hpp>
+#include <xi/xi_plugin_manager.hpp>
 #include <xi/xi_script_loader.hpp>
 #include <xi/xi_workflow_table.hpp>
 #include <xi/xi_ws_server.hpp>
@@ -41,6 +44,9 @@ using xi::wf::WorkflowRt;
 // decl of `main`. g_main_decl is guarded by g_eng.script_mu (swapped and
 // snapshotted under it); the rest by g_mu.
 std::shared_ptr<const Decl> g_main_decl;
+// P2b-2: run-side decls of every TABLE workflow by name (guarded by
+// g_eng.script_mu, like g_main_decl) — a non-main lane snapshots its own.
+std::map<std::string, std::shared_ptr<const Decl>> g_run_decls;
 
 struct Published { std::string state, health, reason, used; uint64_t gen = 0; };
 
@@ -48,6 +54,7 @@ std::mutex                       g_mu;
 std::vector<Decl>                g_decls;       // the active script's workflows (incl. legacy main)
 std::vector<Decl>                g_pending;     // set under script_mu at swap, applied after
 std::map<std::string, Published> g_pub;         // last journaled workflow_state per workflow
+std::set<std::string>            g_lanes;       // P2b-2: workflows with a spawned lane
 
 Decl legacy_main_() {
     Decl d;
@@ -79,6 +86,7 @@ struct Used { std::string name; bool retired = false; };
 struct Snap {
     std::string       name;
     bool              error = false, overflow = false;
+    bool              laned = false;   // P2b-2: a lane runs it (captured under g_mu)
     uint64_t          gen = 0, seq = 0;
     std::vector<Used> used;
 };
@@ -90,10 +98,19 @@ Snap snap_(WorkflowRt& rt) {
     s.overflow = rt.trace.overflow();
     s.gen = rt.gen.load(std::memory_order_relaxed);
     s.seq = rt.seq.load(std::memory_order_relaxed);
+    s.laned = g_lanes.count(rt.name) != 0;
     for (uint32_t i : rt.trace.members()) {
         Used u;
         u.name = xi::wf::TraceIndex::instance().name_of(i, &u.retired);
-        if (!u.name.empty()) s.used.push_back(std::move(u));
+        if (u.name.empty()) continue;
+        // Dedupe by name: a removed-then-recreated instance leaves a retired
+        // index AND the new one in the trace. Report the name once; the live
+        // entry wins (the workflow now uses the recreated instance), a
+        // retired-only name stays dependency_missing.
+        bool merged = false;
+        for (auto& o : s.used)
+            if (o.name == u.name) { o.retired = o.retired && u.retired; merged = true; break; }
+        if (!merged) s.used.push_back(std::move(u));
     }
     return s;
 }
@@ -116,8 +133,9 @@ bool registry_row_(const std::string& n, xi::HealthRegistry::RowView& v) { retur
 
 // Derived state + propagated health (§1.2 "State, health propagation").
 //   state:  error (the latest PUBLISHED result, in wf_seq order, was a system
-//           failure) / running (the workflow is routed to a dispatching lane:
-//           in P2b-1 only `main`, while the engine is started) / ready.
+//           failure) / running (its OWN lane is spawned and dispatching —
+//           P2b-2: every workflow listed in the `workflows` block, or `main`
+//           in a legacy project, while the engine is started) / ready.
 //   health: unknown (empty or overflowed trace: not yet run) / degraded (an
 //           instance it used is not service ok + lifecycle ready, or was
 //           removed/renamed since it was used: dependency_missing, until the
@@ -125,7 +143,7 @@ bool registry_row_(const std::string& n, xi::HealthRegistry::RowView& v) { retur
 Published derive_(const Snap& s, const RowLookup& row) {
     Published p;
     p.state = s.error ? "error"
-            : (s.name == "main" && g_eng.continuous.load(std::memory_order_relaxed)) ? "running" : "ready";
+            : (s.laned && g_eng.continuous.load(std::memory_order_relaxed)) ? "running" : "ready";
     p.used = used_json_(s);
     p.gen = s.gen;
     if (s.used.empty() || s.overflow) { p.health = "unknown"; return p; }
@@ -173,21 +191,39 @@ struct Reconciler {
     std::mutex mu;
     std::condition_variable cv;
     bool dirty = false, stop = false;
+    int holds = 0;   // P2b-2 reply-before-events: >0 defers every reconcile
     std::thread th;
+    void start_locked_() { if (!th.joinable() && !stop) th = std::thread([this] { run(); }); }
     void post() {
         {
             std::lock_guard<std::mutex> lk(mu);
             if (stop) return;
             dirty = true;
-            if (!th.joinable()) th = std::thread([this] { run(); });
+            start_locked_();
         }
         cv.notify_one();
+    }
+    // A reconcile requested while held: mark dirty, the last release runs it.
+    bool defer_if_held() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (holds == 0) return false;
+        dirty = true;
+        return true;
+    }
+    void hold(bool on) {
+        bool kick = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (on) { ++holds; return; }
+            if (holds > 0 && --holds == 0 && dirty && !stop) { kick = true; start_locked_(); }
+        }
+        if (kick) cv.notify_one();
     }
     void run() {
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return dirty || stop; });
+                cv.wait(lk, [&] { return (dirty && holds == 0) || stop; });
                 if (stop) return;
                 dirty = false;
             }
@@ -219,6 +255,18 @@ WorkflowRt* wf_main_rt_() {
 
 std::shared_ptr<const Decl> wf_main_decl_locked_() { return g_main_decl; }
 
+std::shared_ptr<const Decl> wf_decl_locked_(const std::string& name) {
+    auto it = g_run_decls.find(name);
+    return it == g_run_decls.end() ? nullptr : it->second;
+}
+
+void wf_set_lanes_(const std::vector<std::string>& names) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_lanes = std::set<std::string>(names.begin(), names.end());
+}
+
+void wf_hold_events_(bool on) { reconciler_().hold(on); }
+
 void workflows_swap_locked_(const xi::script::LoadedScript& s) {
     // Activate EXACTLY the declarations validated at load (#17): the export is
     // not called again.
@@ -226,9 +274,15 @@ void workflows_swap_locked_(const xi::script::LoadedScript& s) {
     if (s.wf_decls) decls = *s.wf_decls;
     std::shared_ptr<const Decl> main;
     bool has_main = false;
-    for (auto& d : decls) if (d.name == "main") { has_main = true; main = std::make_shared<const Decl>(d); }
+    std::map<std::string, std::shared_ptr<const Decl>> run;
+    for (auto& d : decls) {
+        auto p = std::make_shared<const Decl>(d);
+        if (d.name == "main") { has_main = true; main = p; }
+        run.emplace(d.name, std::move(p));
+    }
     if (!has_main) decls.insert(decls.begin(), legacy_main_());
     g_main_decl = std::move(main);
+    g_run_decls = std::move(run);
     std::lock_guard<std::mutex> lk(g_mu);
     g_pending = std::move(decls);
 }
@@ -304,6 +358,7 @@ void wf_after_run_(WorkflowRt* wf, uint64_t wf_seq, bool sys_fail) {
 
 void wf_reconcile_() {
     if (g_down.load()) return;
+    if (reconciler_().defer_if_held()) return;   // P2b-2: published after the held reply
     std::lock_guard<std::mutex> lk(g_mu);
     auto* j = journal_();
     auto& reg = xi::wf::Registry::instance();
@@ -395,7 +450,51 @@ void wf_append_health_components_(std::string& out, bool& first, const std::vect
 
 // list_workflows {}: the active script's workflows — name, I/O signature, state,
 // propagated health, wf_gen, the last wf_seq, the use-trace. Read-only.
+// P2b-2: per-workflow subscriptions (from project.json) and lane stats (from
+// the live lane set), built BEFORE g_mu is taken (no g_mu -> lanes_mu order).
+static std::map<std::string, std::string> wf_subs_json_() {
+    std::map<std::string, std::string> m;
+    const auto& pj = g_eng.plugin_mgr().project();
+    if (!pj.has_workflows) { m["main"] = "[{\"source\":\"*\",\"tags\":[]}]"; return m; }
+    for (auto& w : pj.workflows) {
+        std::string o = "[";
+        for (size_t i = 0; i < w.subscribe.size(); ++i) {
+            if (i) o += ',';
+            o += "{\"source\":"; xi::json_escape_into(o, w.subscribe[i].source);
+            std::vector<std::string> t = w.subscribe[i].tags;
+            o += ",\"tags\":" + names_json_(t) + "}";
+        }
+        m[w.name] = o + "]";
+    }
+    return m;
+}
+
+static std::map<std::string, std::string> wf_lanes_json_() {
+    std::vector<std::shared_ptr<GroupLane>> lanes;
+    { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); lanes = g_eng.lanes; }
+    std::map<std::string, std::string> m;
+    for (auto& lp : lanes) {
+        auto& l = *lp;
+        size_t lq; { std::lock_guard<std::mutex> lk(l.mu); lq = l.q.size(); }
+        std::string& o = m[l.wf ? l.wf->name : std::string("main")];
+        o += o.empty() ? "[" : ",";
+        o += "{\"group\":"; xi::json_escape_into(o, l.cfg.name);
+        o += ",\"max_parallel\":" + std::to_string(l.cfg.max_parallel);
+        o += ",\"queue_depth\":" + std::to_string(l.cfg.queue_depth);
+        o += ",\"overflow\":"; xi::json_escape_into(o, l.cfg.overflow);
+        o += ",\"result_order\":"; xi::json_escape_into(o, l.cfg.result_order);
+        o += ",\"queue_now\":" + std::to_string(lq);
+        o += ",\"running\":" + std::to_string(l.running.load());
+        o += ",\"high_watermark\":" + std::to_string(l.high_watermark.load());
+        o += ",\"dropped\":" + std::to_string(l.dropped.load()) + "}";
+    }
+    for (auto& [n, o] : m) o += "]";
+    return m;
+}
+
 void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) {
+    const auto subs  = wf_subs_json_();
+    const auto lanes = wf_lanes_json_();
     std::string out = "{\"script_generation\":" +
                       std::to_string((long long)g_eng.script_generation.load(std::memory_order_relaxed)) +
                       ",\"workflows\":[";
@@ -411,7 +510,10 @@ void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) 
             out += ",\"legacy\":"; out += d.legacy ? "true" : "false";
             out += ",\"inputs\":" + io_json_(d.inputs, true);
             out += ",\"outputs\":" + io_json_(d.outputs, false);
-            out += ",\"subscriptions\":[]";   // P2b-2
+            auto si = subs.find(d.name);
+            out += ",\"subscriptions\":" + (si != subs.end() ? si->second : std::string("[]"));
+            auto li = lanes.find(d.name);
+            out += ",\"lanes\":" + (li != lanes.end() ? li->second : std::string("[]"));
             out += ",\"state\":";       xi::json_escape_into(out, p.state);
             out += ",\"health\":";      xi::json_escape_into(out, p.health);
             out += ",\"reason_code\":"; xi::json_escape_into(out, p.reason);

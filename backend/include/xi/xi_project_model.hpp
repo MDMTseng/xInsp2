@@ -132,6 +132,27 @@ struct ProjectInfo {
     std::vector<DispatchGroup> groups;            // empty = one synthesized default lane
     std::string                default_group;     // group for untagged triggers
 
+    // ---- project.json `workflows` block (P2b-2, production-ready-core.md §1.2) --
+    // Optional. When PRESENT, triggered frames are routed by SUBSCRIPTION instead
+    // of by source group: each listed workflow gets its OWN lane (a DispatchGroup:
+    // queue_depth / overflow / max_parallel / result_order / thread_priority /
+    // min_interval_ms / cpu_affinity — inherited from a named `group` and/or the
+    // project parallelism defaults, then overridden per workflow), and one source
+    // emit fans out to every subscribing workflow (one pack, one ref each). When
+    // ABSENT (`has_workflows == false`) nothing changes: `main` is subscribed to
+    // every source through the groups / default lane above.
+    struct WorkflowSub {
+        std::string              source;   // emitting instance name
+        std::vector<std::string> tags;     // empty = every frame; else the frame's `$tag` must be one of these
+    };
+    struct WorkflowCfg {
+        std::string              name;
+        std::vector<WorkflowSub> subscribe;
+        DispatchGroup            lane;     // lane.name = the inherited group ("" = none)
+    };
+    bool                     has_workflows = false;
+    std::vector<WorkflowCfg> workflows;
+
     // project.json "runtime" block — operational knobs that are also live-settable
     // (cmd:set_process_priority / set_timer_fps). Applied by the backend on open.
     std::string                runtime_priority;  // "" = leave OS priority as-is

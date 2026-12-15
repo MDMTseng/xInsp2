@@ -78,7 +78,7 @@ Recognised top-level keys (anything else ignored, no error):
 | `plugin` | string | yes | The plugin this instance is bound to. |
 | `config` | object | no | Passed verbatim to `set_def(json)` after construction. |
 | `max_concurrency` | number | no | Per-instance concurrency cap under a parallel dispatch pool. Honoured only for a **reentrant** plugin (`plugin.json reentrant: true`); `0`/absent = unlimited; a non-reentrant plugin is always 1. |
-| `group` | string | no | Dispatch group this source instance's triggers route to (a `project.json` `parallelism.groups[].name`). `""`/absent = `default_group`. Round-tripped by save. |
+| `group` | string | no | Dispatch group this source instance's triggers route to (a `project.json` `parallelism.groups[].name`). `""`/absent = `default_group`. Round-tripped by save. **Ignored for routing when `project.json` has a `workflows` block** (P2b-2: frames go to the workflows that subscribe to this instance — see below). |
 | `on_fault` | string | no | Per-instance override of the plugin's `on_fault` default (`reuse` / `reinit` / `refuse`). See [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "After a caught crash". |
 | `health` | object | no | `{"fault_streak": N}` (N ≥ 1): opt-in inferred outage — N consecutive `xi.fault/1` replies from the pack door set core `degraded`/`fault_streak` on the instance state row; a good reply clears it. Absent/0 = off. See [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md#instance-state-rows-p2a). |
 | `isolation` | string | no | **Deprecated, ignored** (any value) with a one-time warning — all instances run in-process (process isolation + SHM removed 2026-05; see [`../internals/fe-be.md`](../internals/fe-be.md)). |
@@ -103,6 +103,15 @@ dispatches one inspection, which the script reads from the trigger view
 (`t.pack()`). There is no bus correlation — multi-camera capture is a
 "gathering" plugin that emits one pack carrying N named image entries. Full
 mechanics in [`../internals/dispatch.md`](../internals/dispatch.md).
+
+**Subscriptions (P2b-2).** A `project.json` `workflows` block makes workflows
+subscribe to source instances by name (`"subscribe": [{"source": "cam0",
+"tag": "top"}]`): one emit fans out to every subscribing workflow (one shared
+pack, one ref each — no copy), each on its own lane. One physical camera is ONE
+source instance subscribed by many workflows; a source may stamp the reserved
+`$tag` str key so a subscription with `tag`/`tags` takes only matching frames.
+Without the block, `main` takes every frame (legacy). Full reference:
+[`../guides/write-a-script.md`](../guides/write-a-script.md#workflows-block--subscriptions-and-tag).
 
 ## See also
 

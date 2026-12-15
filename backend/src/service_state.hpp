@@ -110,6 +110,16 @@ struct RecentError {
 // holds shared_ptr<GroupLane>, so a forward declaration suffices.
 struct GroupLane;
 
+// P2b-2: one subscription of a source, resolved to its workflow's lane at spawn.
+struct WfRoute {
+    std::shared_ptr<GroupLane> lane;
+    std::vector<std::string>   tags;   // empty = every frame
+};
+struct WfSourceRoutes {
+    std::vector<WfRoute> routes;
+    bool                 any_filter = false;   // read `$tag` only when true
+};
+
 struct Engine {
     // pimpl: opaque holder for the two heaviest by-value members — the
     // xi::PluginManager and the xi::script::LoadedScript — reached via the
@@ -177,6 +187,17 @@ struct Engine {
     std::vector<std::shared_ptr<GroupLane>> lanes;
     std::mutex lanes_mu;
     std::string default_group_snapshot;
+    // P2b-2 subscription routing, captured with the lane set at spawn (guarded
+    // by lanes_mu, like default_group_snapshot). wf_mode = the project has a
+    // `workflows` block: the sink fans out by wf_routes[source] instead of
+    // routing by source group; timer ticks go to wf_timer_lane (`main`'s lane,
+    // null if `main` is not listed).
+    bool wf_mode = false;
+    std::unordered_map<std::string, WfSourceRoutes> wf_routes;
+    std::shared_ptr<GroupLane> wf_timer_lane;
+    // Frames no subscription accepted (source not subscribed / no tag matched),
+    // process-uptime cumulative. Released at once — not a drop (no lane had it).
+    std::atomic<uint64_t> unrouted_lifetime{0};
     std::string boot_id;
     std::string station_id;
 };
@@ -187,6 +208,9 @@ extern Engine g_eng;
 // reads its members). Depends on EmitGate (xi_emit_gate.hpp, included above).
 struct GroupLane {
     xi::ProjectInfo::DispatchGroup cfg;
+    // P2b-2: the workflow this lane runs (immortal per name; never null once
+    // spawned — legacy group lanes run `main`).
+    xi::wf::WorkflowRt*            wf = nullptr;
     std::deque<xi::TriggerEvent>   q;
     std::mutex                     mu;
     std::condition_variable        cv;           // WORKERS wait here (notify_one on push/pop)

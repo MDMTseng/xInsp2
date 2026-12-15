@@ -20,6 +20,8 @@
 #include "mock_camera_keys.gen.h"
 
 #include <atomic>
+#include <mutex>
+#include <vector>
 #include <chrono>
 
 #include <cstdio>
@@ -93,7 +95,10 @@ public:
     ~MockCamera() override { stop_(); }
 
     std::string get_def() const override {
+        auto tags = xi::Json::array();
+        { std::lock_guard<std::mutex> lk(tags_mu_); for (auto& t : tags_) tags.push(t); }
         return xi::Json::object()
+            .set("tags", tags)
             .set(keys::kWidth, w_.load())
             .set(keys::kHeight, h_.load())
             .set(keys::kFps, fps_.load())
@@ -127,6 +132,15 @@ public:
         // Live-UI preview push (spec 31), param-gated, DEFAULT OFF: when on, each
         // emitted frame is also pushed to xi.ui.egress on ui/<instance>.
         if (p["ui_preview"].is_bool()) ui_preview_ = p["ui_preview"].as_bool();
+        // P2b-2 frame tags (workflow `$tag` subscriptions): frame N carries the
+        // reserved pack key `$tag` = tags[N % size]; [] (default) = untagged.
+        // Simulates e.g. a two-light camera whose frames alternate channels.
+        if (p["tags"].is_array()) {
+            std::vector<std::string> v;
+            p["tags"].for_each([&](const char*, const xi::Json& t) { if (t.is_string()) v.push_back(t.as_string()); });
+            std::lock_guard<std::mutex> lk(tags_mu_);
+            tags_ = std::move(v);
+        }
         return true;
     }
 
@@ -223,6 +237,8 @@ private:
     std::atomic<double> gain_{1.0};        // polaris2 ex-feedback brightness gain
     std::atomic<int> seq_{0};              // frame counter (door acks read it)
     std::atomic<bool> ui_preview_{false};  // spec 31 live-UI preview push (default off)
+    mutable std::mutex       tags_mu_;     // P2b-2 `$tag` cycle (set_def vs capture thread)
+    std::vector<std::string> tags_;
     const xi_cap_v1*  ui_cap_ = nullptr;   // xi.ui.egress funnel (resolved in ctor)
     std::string       ui_channel_;         // ui/<instance>
     std::thread thread_;
@@ -307,6 +323,10 @@ private:
             xi::PackOut f = new_pack();
             f.i64(keys::kSeq, seq);
             f.f64(keys::kGain, g);
+            {
+                std::lock_guard<std::mutex> lk(tags_mu_);
+                if (!tags_.empty()) f.str("$tag", tags_[(size_t)seq % tags_.size()]);
+            }
             add_image_blob_(f, keys::kFrame, w, h, 3, [&](xi::Image& img) {
                 uint8_t* p = img.data();
                 // Background: gradient that shifts with frame.

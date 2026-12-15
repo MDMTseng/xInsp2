@@ -123,6 +123,32 @@ Cost: a group holds its N threads even when idle (a blocked worker ≈ a stack, 
 CPU) — fine for a handful of priority classes; dozens of groups would want a
 shared pool instead, but that's not the use case.
 
+### 3a. Workflow lanes + subscription fan-out (P2b-2)
+
+With a `project.json` `workflows` block the lane set is **one `GroupLane` per
+listed workflow** (`GroupLane::wf` names it; legacy lanes carry `main`). The lane
+config is a `DispatchGroup`, parsed by the same `parse_lane_fields` as a group
+(project defaults → `"group"` template → per-workflow fields), so a group IS a
+lane config. `spawn_group_pool_` also builds `g_eng.wf_routes` — source name →
+`[{lane, tags}]` + `any_filter` — under `lanes_mu`, captured with the lane set
+(like `default_group_snapshot`), and cleared by `stop_group_pool_`.
+
+The sink's `route_by_subscription_` (continuous) does: one `lanes_mu` + one hash
+lookup; the `$tag` probe (`xi::wf::frame_tag`, one pack resolve + key lookup)
+only when a subscription of that source filters; then
+`xi::wf::fan_out` (`xi_wf_subscribe.hpp`): **one `retain_n`** for the extra
+subscribers and one `enqueue_into_lane_` per subscriber, each an event aliasing
+the same pack handle. A single subscriber takes no extra ref. Each lane applies
+its own `queue_depth`/`overflow` (a drop is charged to that lane and its
+`XI_SYS_DROPPED` marker carries that lane's workflow); `block` on one lane parks
+the shared source thread, so it back-pressures every subscriber of that source.
+Workers call `run_one_inspection(..., lane->wf)`; the compute half snapshots that
+workflow's table decl (`wf_decl_locked_`) under `script_mu` (`main` keeps its
+dedicated snapshot). Not started, the same matching fans out to one detached
+one-shot per subscriber. Timer ticks feed `main`'s lane (`wf_timer_lane`) only.
+With no block, nothing of this runs: `route_by_subscription_` returns at its
+`wf_mode` check and routing is by source group exactly as below.
+
 ## 4. Ordered output — `result_order` + staged sinks
 
 Under a parallel pool (`parallelism.dispatch_threads > 1`, or a group's

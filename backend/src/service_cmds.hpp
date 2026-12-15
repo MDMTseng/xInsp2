@@ -78,7 +78,8 @@ void run_one_inspection(xi::ws::Server& srv,
                         int64_t run_id = 0,
                         const std::string& frame_path = "",
                         int64_t emit_seq = -1,
-                        xi::EmitGate* gate = nullptr);   // null = no ordering gate
+                        xi::EmitGate* gate = nullptr,    // null = no ordering gate
+                        xi::wf::WorkflowRt* wf = nullptr);   // P2b-2: the lane's workflow (null = main)
 
 // ---- dispatch pool lifecycle -----------------------------------------------
 void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms);
@@ -313,6 +314,24 @@ std::vector<std::string> workflows_names_();
 void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t script_generation);
 // Run snapshot of `main`'s table decl (under g_eng.script_mu); null = legacy entry.
 std::shared_ptr<const xi::wf::Decl> wf_main_decl_locked_();
+// P2b-2: run snapshot of any declared TABLE workflow by name (under
+// g_eng.script_mu); null = not declared by the active script (or legacy main).
+std::shared_ptr<const xi::wf::Decl> wf_decl_locked_(const std::string& name);
+// P2b-2: the workflows whose lane is spawned (set by spawn_group_pool_, cleared
+// by stop_group_pool_). `state: running` = listed here while dispatching. No
+// event is published from here (the callers' reconciles run after their reply).
+void wf_set_lanes_(const std::vector<std::string>& names);
+// P2b-2 reply-before-events: while at least one hold is open, workflow_state
+// reconciles are deferred (coalesced); the last release runs one. Lifecycle
+// handlers that change workflow state (open/close/create/discard/load project)
+// hold across their reply. RAII: WfEventHold.
+void wf_hold_events_(bool on);
+struct WfEventHold {
+    WfEventHold()  { wf_hold_events_(true); }
+    ~WfEventHold() { wf_hold_events_(false); }
+    WfEventHold(const WfEventHold&) = delete;
+    WfEventHold& operator=(const WfEventHold&) = delete;
+};
 // Per-run tail, ONLY for a result that was actually published (`wf_seq` = the
 // wf_seq emit_run_result assigned it; 0 = nothing published -> no-op). The state
 // follows the published result with the highest wf_seq (one CAS); acts on an

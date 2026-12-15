@@ -79,6 +79,7 @@
 #include "xi/xi_trigger_bus.hpp"
 #include "xi/xi_use.hpp"              // xi_trigger_view (the workflow entry's view)
 #include "xi/xi_workflow_table.hpp"
+#include "xi/xi_wf_subscribe.hpp"     // P2b-2 fan-out (the real one the sink uses)
 
 #include <algorithm>
 #include <atomic>
@@ -88,6 +89,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -137,6 +139,13 @@ struct Config {
     // directly to its registration), the reply resolved + output-checked +
     // released, and the published-state CAS.
     int  workflow = 0;
+    // P2b-2: subscribing workflows per source emit. 1 = today's single lane (no
+    // fan-out). N > 1 = N MiniLanes, each with its own workers + queue + its own
+    // workflow record; the sink fans the ONE sealed pack out to all N through the
+    // real xi::wf::fan_out (one retain_n + one enqueue per extra subscriber). A
+    // frame completes when every subscriber emitted its result; latency is
+    // reported per result (emit -> that subscriber's result).
+    int  subscribers = 1;
 };
 
 // The bench's "script": the table entry fn the host calls (what the SDK
@@ -183,14 +192,19 @@ static Result run_scenario(const Config& cfg) {
     auto& pool  = xi::ImagePool::instance();
     const xi_pack_v1* pk = xi::pack_v1_iface();   // installed once in main()
 
-    MiniLane lane;
+    const int nsub = cfg.subscribers < 1 ? 1 : cfg.subscribers;
+    std::vector<std::unique_ptr<MiniLane>> lanes;
+    for (int i = 0; i < nsub; ++i) lanes.push_back(std::make_unique<MiniLane>());
+    MiniLane& lane = *lanes[0];
     // P1: the real result emit appends the run_result to the host event journal
     // (memory-only here: the writer thread is not part of the span).
     xi::journal::Config jcfg;
     jcfg.boot_id = "bench";
     xi::journal::Journal journal(jcfg);
-    lane.ordered     = cfg.ordered && cfg.parallel > 1;   // ordered only with real concurrency
-    lane.queue_depth = cfg.queue_depth;
+    for (auto& l : lanes) {
+        l->ordered     = cfg.ordered && cfg.parallel > 1;   // ordered only with real concurrency
+        l->queue_depth = cfg.queue_depth;
+    }
 
     std::atomic<bool>    keep_going{true};
     std::atomic<uint64_t> completed{0};
@@ -206,8 +220,11 @@ static Result run_scenario(const Config& cfg) {
         }
     });
 
-    // Per-frame latency slots, indexed by arrival_id-1 (unique, FIFO order).
-    std::vector<int64_t> lat((size_t)cfg.frames, -1);
+    // Per-frame latency slots, indexed by arrival_id-1 (unique, FIFO order), per
+    // subscriber lane; `remaining` counts the subscribers still to finish a frame.
+    std::vector<std::vector<int64_t>> lats((size_t)nsub, std::vector<int64_t>((size_t)cfg.frames, -1));
+    std::unique_ptr<std::atomic<int>[]> remaining(new std::atomic<int>[(size_t)cfg.frames]);
+    for (int i = 0; i < cfg.frames; ++i) remaining[(size_t)i].store(nsub, std::memory_order_relaxed);
 
     // Closed-loop permit: at most `inflight` frames outstanding. mutex+cv counting
     // semaphore (portable). Unused (huge budget) in open-loop.
@@ -221,9 +238,11 @@ static Result run_scenario(const Config& cfg) {
     };
 
     // P2b-1: the workflow record every run of `main` touches (immortal, per name).
-    xi::wf::WorkflowRt* wf_main = xi::wf::Registry::instance().get("main");
+    std::vector<xi::wf::WorkflowRt*> wfs;
+    for (int i = 0; i < nsub; ++i)
+        wfs.push_back(xi::wf::Registry::instance().get(i == 0 ? std::string("main") : "sub" + std::to_string(i)));
     const uint32_t wf_idx = xi::wf::TraceIndex::instance().index_of("bench_inst");
-    wf_main->note_use(wf_idx);   // the trace is warm (steady state)
+    for (auto* w : wfs) w->note_use(wf_idx);   // the trace is warm (steady state)
     xi::wf::Decl wf_decl;
     wf_decl.name = "main";
     if (cfg.workflow) {
@@ -233,8 +252,12 @@ static Result run_scenario(const Config& cfg) {
         wf_decl.fn = cfg.workflow == 2 ? &bench_wf_entry_out_ : &bench_wf_entry_;
     }
     // ---- workers: the real dequeue→inspect→ordered-emit→release loop ----------
+    for (int li = 0; li < nsub; ++li)
     for (int w = 0; w < cfg.parallel; ++w) {
-        lane.workers.emplace_back([&] {
+        lanes[(size_t)li]->workers.emplace_back([&, li] {
+            MiniLane& lane = *lanes[(size_t)li];
+            xi::wf::WorkflowRt* wf_main = wfs[(size_t)li];
+            std::vector<int64_t>& lat = lats[(size_t)li];
             while (keep_going.load()) {
                 xi::TriggerEvent ev; bool have = false; int64_t rid = 0; int64_t eseq = -1;
                 {
@@ -314,14 +337,16 @@ static Result run_scenario(const Config& cfg) {
                 turn.complete();
 
                 release_event_(ev);
-                completed.fetch_add(1, std::memory_order_relaxed);
-                if (cfg.inflight > 0) release_permit();
+                if (remaining[(size_t)rid - 1].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    completed.fetch_add(1, std::memory_order_relaxed);
+                    if (cfg.inflight > 0) release_permit();
+                }
             }
         });
     }
 
     // ---- sink: TriggerBus → MiniLane enqueue (mirrors enqueue_to_lane_) --------
-    bus.set_sink([&](xi::TriggerEvent ev) {
+    auto enqueue = [&](MiniLane& lane, xi::TriggerEvent ev) {
         std::unique_lock<std::mutex> lk(lane.mu);
         if ((int)lane.q.size() < lane.queue_depth) {
             ev.arrival_id = lane.run_id.fetch_add(1) + 1;   // FIFO arrival id, 1-based
@@ -349,7 +374,17 @@ static Result run_scenario(const Config& cfg) {
             release_event_(old);
             if (cfg.inflight > 0) release_permit();
         }
-    });
+    };
+    if (nsub == 1) {
+        bus.set_sink([&](xi::TriggerEvent ev) { enqueue(lane, std::move(ev)); });
+    } else {
+        // P2b-2: the real fan-out — one pack, one ref per subscriber.
+        bus.set_sink([&](xi::TriggerEvent ev) {
+            xi::wf::fan_out(std::move(ev), (size_t)nsub, [&](size_t i, xi::TriggerEvent&& e) {
+                enqueue(*lanes[i], std::move(e));
+            });
+        });
+    }
 
     // ---- producer: offer cfg.frames frames under the load model ---------------
     auto t_start = clk::now();
@@ -389,11 +424,13 @@ static Result run_scenario(const Config& cfg) {
 
     // ---- teardown -------------------------------------------------------------
     keep_going.store(false);
-    { std::lock_guard<std::mutex> lk(lane.mu); }
-    lane.cv.notify_all();
-    { std::lock_guard<std::mutex> lk(lane.gate.mu); }
-    lane.gate.cv.notify_all();
-    for (auto& t : lane.workers) t.join();
+    for (auto& l : lanes) {
+        { std::lock_guard<std::mutex> lk(l->mu); }
+        l->cv.notify_all();
+        { std::lock_guard<std::mutex> lk(l->gate.mu); }
+        l->gate.cv.notify_all();
+    }
+    for (auto& l : lanes) for (auto& t : l->workers) t.join();
     subscriber.join();
     bus.clear_sink();
 
@@ -401,8 +438,7 @@ static Result run_scenario(const Config& cfg) {
     r.drops     = lane.dropped.load();
     r.completed = completed.load();
     r.elapsed_s = elapsed;
-    r.lat_us.reserve(lat.size());
-    for (int64_t v : lat) if (v >= 0) r.lat_us.push_back(v);
+    for (auto& lat : lats) for (int64_t v : lat) if (v >= 0) r.lat_us.push_back(v);
     return r;
 }
 
@@ -490,6 +526,27 @@ static int gate_main() {
                     wf == 1 ? "XI_IN(image) no output" : "XI_IN(image) + XI_OUT(i64) written",
                     (long long)wbest, (long long)best_p50);
     }
+    // P2b-2: one source subscribed by 1 vs 3 workflows (fan-out through the real
+    // xi::wf::fan_out). Same closed-loop inflight=1 scenario; informational.
+    {
+        int64_t sb[2] = {0, 0};
+        const int subs[2] = {1, 3};
+        for (int k = 0; k < 2; ++k) {
+            Config sc = cfg;
+            sc.subscribers = subs[k];
+            run_scenario(sc);
+            int64_t best = (int64_t)1e18;
+            for (int rep = 0; rep < 7; ++rep) {
+                Result r = run_scenario(sc);
+                std::sort(r.lat_us.begin(), r.lat_us.end());
+                best = std::min(best, pct(r.lat_us, 50));
+            }
+            sb[k] = best;
+        }
+        std::printf("# hotpath fan-out best-of-7 p50 per result: 1 subscriber=%lld us  3 subscribers=%lld us "
+                    "(one pack, retain_n + 2 extra enqueues; informational)\n",
+                    (long long)sb[0], (long long)sb[1]);
+    }
     xi_perf::print_fingerprint();
     return 0;
 }
@@ -512,6 +569,7 @@ int main(int argc, char** argv) {
         else if (a == "--channels")  cfg.channels = next(cfg.channels);
         else if (a == "--queue-depth") cfg.queue_depth = next(cfg.queue_depth);
         else if (a == "--ordered")   cfg.ordered  = true;
+        else if (a == "--subscribers") cfg.subscribers = next(cfg.subscribers);
     }
 
     std::printf("Per-frame hot path — SPAN: emit -> trigger bus -> dispatch lane -> tiny inspect "
@@ -523,7 +581,7 @@ int main(int argc, char** argv) {
                 "STUBBED: lane queue plumbing (MiniLane).  NOT in span: script compute, "
                 "JPEG/expose, WS/PLC.\n\n");
 
-    if (cfg.parallel != 1 || cfg.frames != 20000 || cfg.inflight || cfg.pace_us) {
+    if (cfg.parallel != 1 || cfg.frames != 20000 || cfg.inflight || cfg.pace_us || cfg.subscribers != 1) {
         // Explicit single-scenario run from the CLI knobs.
         Result r = run_scenario(cfg);
         std::printf("scenario p=%d inflight=%d pace=%dus ordered=%d frames=%d:\n",
