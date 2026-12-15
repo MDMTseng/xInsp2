@@ -15,7 +15,7 @@ import { dirname, resolve } from 'node:path';
 
 import {
     parseRunOutcome, parseRunFinished, outcomeClass, outcomeClassForCode,
-    VerdictTally, RUN_RESULT_SCHEMA,
+    VerdictTally, tallyText, RUN_RESULT_SCHEMA,
     XI_SYS_CRASHED, XI_SYS_NO_VERDICT, XI_SYS_DROPPED, XI_SYS_BAD_IO, CLASS_BAD_IO,
     CLASS_OK, CLASS_NG, CLASS_NA, CLASS_CRASHED, CLASS_NO_VERDICT, CLASS_DROPPED,
 } from '../src/runOutcome.ts';
@@ -102,7 +102,11 @@ test('VerdictTally rolls counts and tracks the last verdict', () => {
     assert.equal(t.record(parseRunOutcome({ data: { code: XI_SYS_BAD_IO, msg: 'bad workflow I/O' } })), CLASS_BAD_IO);
     assert.equal(t.bad_io, 1);
     assert.equal(t.other, 0);
+    // Drops, bad I/O and crashes are named apart; none is counted as another.
+    for (let i = 0; i < 3; i++) t.record(parseRunOutcome({ data: { code: XI_SYS_DROPPED, msg: 'dropped' } }));
+    assert.equal(tallyText(t), 'ok 1 · ng 1 · na 0 · crashed 1 · bad I/O 1 · dropped 3');
     t.reset();
+    assert.equal(tallyText(t), 'ok 0 · ng 0 · na 0');
     assert.equal(t.total, 0);
     assert.equal(t.bad_io, 0);
     assert.equal(t.last, undefined);

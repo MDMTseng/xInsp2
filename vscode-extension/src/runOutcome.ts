@@ -131,6 +131,15 @@ export function parseRunFinished(ev: unknown): RunFinished {
     };
 }
 
+/** The status bar text. Runs that did not end in a verdict come after it, each
+ *  under its own name: a dropped frame never ran, so it is not a crash. */
+export function tallyText(t: VerdictTally): string {
+    return [`ok ${t.ok}`, `ng ${t.ng}`, `na ${t.na}`,
+        t.crashed ? `crashed ${t.crashed}` : '',
+        t.bad_io ? `bad I/O ${t.bad_io}` : '',
+        t.dropped ? `dropped ${t.dropped}` : ''].filter(Boolean).join(' · ');
+}
+
 // Rolling verdict tally for the status bar — the ok/ng/na/crashed counts plus
 // the last verdict seen. `record` returns the class it counted so the caller can
 // react (colour the status bar, log the line) without re-deriving it.
