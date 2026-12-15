@@ -97,6 +97,11 @@ buffer isn't zero-filled before the real pixel write. Guard refcount/generation 
 concurrency carefully (the pool is lock-free). Measure with `bench_image_pool`.
 
 ### A-1 — per-frame group routing pays two global mutexes for single-group projects
+**FIXED (P2b-2 review fix):** the emit path now resolves the source's lane from an
+immutable routing snapshot (`RoutingSnap`, one atomic `shared_ptr` load + one hash
+lookup, no `PluginManager::mu_`, no `lanes_mu`) — see
+[`../internals/dispatch.md`](../internals/dispatch.md#3a-workflow-lanes--subscription-fan-out-p2b-2).
+Original finding:
 `service_dispatch.cpp:678` (`instance_group` under `PluginManager::mu_` + map lookup
 + `std::string` return) then `lane_for_` (`:115-129`, global `lanes_mu` + linear
 string-compare scan). Paid **every emit even by the overwhelmingly common

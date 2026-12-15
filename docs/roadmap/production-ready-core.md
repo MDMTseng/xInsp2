@@ -893,6 +893,30 @@ edit command); a listed workflow the script does not declare keeps its lane and
 reports `XI_SYS_BAD_IO` `workflow_not_declared`; a workflow-scoped drain barrier
 and `call`/`call_async` are P2b-3.
 
+**P2b-2 review fix** (25-item skeptical review; supersedes the hot-path note
+above). The emit path no longer takes `lanes_mu` at all — the earlier claim that
+the legacy check rode "the `lanes_mu` it already takes" was wrong (it took it
+twice: the mode check + `lane_for_`). Routing now reads ONE immutable
+`RoutingSnap` (one atomic `shared_ptr` load per emit, then a hash lookup and tag
+match outside any global lock; no PluginManager mutex either), built and swapped
+only at quiescent points (start, resume, stop, project switch, script swap) with
+each workflow's declaration resolved at bind time (no per-run map lookup).
+Legacy (no block) is the same snapshot holding today's source→group-lane result.
+CT decisions: timer ticks are the generic source `$timer` (any workflow may
+subscribe; no block = `main` gets ticks as before); a subscription to a workflow
+the script does not declare is reported (compile reply `unrouted_workflows`,
+`dispatch_stats.unrouted_workflows`) and not routed (unrouted, no per-frame
+`bad_io`); `map` stays deferred (warned at the subscription level). Also fixed:
+a project switch unloads the previous script; `create_project` resets the
+workflows/parallelism config; holds synchronize with an already-admitted
+reconcile and `start`/`stop`/`compile_and_load` hold too; a one-shot fan-out is
+one admission (whole frame drops over `max_inflight`, never crosses a script
+generation); removed workflows carry `wf_gen` 0; malformed tag filters and
+duplicate workflow keys are rejected; a workflow `cpu_affinity` replaces the
+template's; a source rename updates subscriptions (memory + saved block); legacy
+group entries keep ignoring `dispatch_threads`; `fan_out` is exception-safe; the
+multi-subscriber bench no longer hangs and gains a `--fanout` core matrix.
+
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
 quoting, wide exe path, refused `run` reported, audit writer loss reporting /

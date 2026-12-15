@@ -21,6 +21,7 @@
 #include <xi/xi_cap_abi.hpp>   // R2: cap_abi_detail::CapMetrics for cmd:metrics "capabilities"
 
 #include "service_cmds.hpp"
+#include <xi/xi_pack_abi.hpp>   // packs_live (image_pool_stats)
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -264,7 +265,12 @@ void cmd_image_pool_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                         + std::to_string(cum.high_water)
                         + ",\"live_now\":"
                         + std::to_string(cum.live_now)
-                        + "},\"by_owner\":[";
+                        // Live sealed packs (xi.pack@1 registry) — the event
+                        // payload plane; the ownership tests assert it returns
+                        // to its baseline across drops/stop/reload/switch.
+                        + "},\"packs_live\":"
+                        + std::to_string(xi::PackRegistry::instance().live_frames())
+                        + ",\"by_owner\":[";
         for (size_t i = 0; i < by_owner.size(); ++i) {
             if (i) out += ",";
             out += "{\"owner\":"   + std::to_string(by_owner[i].owner)
@@ -396,6 +402,13 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
             }
             data += ",\"routing\":"; data += g_eng.plugin_mgr().project().has_workflows ? "\"workflows\"" : "\"groups\"";
             data += ",\"unrouted_lifetime\":" + std::to_string(g_eng.unrouted_lifetime.load());
+            data += ",\"unrouted_workflows\":[";   // subscribed but not declared by the script
+            if (auto rs = g_eng.routing.load(); rs && rs->wf_mode)
+                for (size_t i = 0; i < rs->undeclared.size(); ++i) {
+                    if (i) data += ",";
+                    xp::json_escape_into(data, rs->undeclared[i]);
+                }
+            data += "]";
             data += ",\"workflows\":[";
             for (size_t i = 0; i < wfs.size(); ++i) {
                 const auto& [n, a] = wfs[i];

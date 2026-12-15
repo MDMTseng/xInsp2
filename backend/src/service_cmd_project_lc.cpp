@@ -422,12 +422,14 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         health_instances_stopping_();
         const bool created = g_eng.plugin_mgr().create_project(create_guard.token(), *folder, *pname);
         health_project_replaced_(created);   // P2a: drop the replaced project's rows (only if replaced)
+        const bool unloaded = created && unload_script_for_project_switch_();   // P2b-2 #2: never run the replaced project's script
         create_guard.skip_resume();   // fresh empty project — nothing to stream; the launch pause is still released by the guard's destructor
         if (created) {
             g_eng.project_folder = *folder;   // history identity of the new project
             config_wc_discard_();
             journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).set("created", true).dump());
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+            if (unloaded) workflows_after_swap_({}, g_eng.script_generation.load(std::memory_order_relaxed));
         } else {
             send_rsp_err(srv, id, "failed to create project");
         }
@@ -472,6 +474,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // adapters (keeping their startup reports) and mark real load failures;
         // on failure the surviving project keeps its rows (review #22).
         health_project_replaced_(opened);
+        const bool unloaded = opened && unload_script_for_project_switch_();   // P2b-2 #2: never run the previous project's script
         open_guard.skip_resume();   // skip the continuous-resume at scope end (new project autostarts); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         if (opened) {
             // F5: advisory single-writer stamp. If another LIVE backend already
@@ -543,6 +546,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             record_loaded_instances_(srv, "open_project");
             journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).dump());
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+            if (unloaded) workflows_after_swap_({}, g_eng.script_generation.load(std::memory_order_relaxed));
         } else {
             // Prefer a specific hard-refusal reason (e.g. an unrecognized future
             // project-file schema) over the generic message.

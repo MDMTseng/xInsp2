@@ -79,7 +79,8 @@ void run_one_inspection(xi::ws::Server& srv,
                         const std::string& frame_path = "",
                         int64_t emit_seq = -1,
                         xi::EmitGate* gate = nullptr,    // null = no ordering gate
-                        xi::wf::WorkflowRt* wf = nullptr);   // P2b-2: the lane's workflow (null = main)
+                        xi::wf::WorkflowRt* wf = nullptr,    // P2b-2: the lane's workflow (null = main)
+                        const std::shared_ptr<const xi::wf::Decl>* decl = nullptr);   // its bound decl (non-main)
 
 // ---- dispatch pool lifecycle -----------------------------------------------
 void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms);
@@ -321,6 +322,19 @@ std::shared_ptr<const xi::wf::Decl> wf_decl_locked_(const std::string& name);
 // by stop_group_pool_). `state: running` = listed here while dispatching. No
 // event is published from here (the callers' reconciles run after their reply).
 void wf_set_lanes_(const std::vector<std::string>& names);
+// P2b-2 routing bind (review #5/#20): the active script's table decls by name
+// (empty when no script is loaded) + whether `main` is runnable (legacy entry or
+// XI_WORKFLOW(main)). Takes g_eng.script_mu — call outside it.
+std::map<std::string, std::shared_ptr<const xi::wf::Decl>> wf_bind_decls_(bool* main_declared);
+// Rebuild + publish the immutable routing snapshot (RoutingSnap) from the
+// current lane set, project config and script decls. Control plane only.
+void publish_routing_();
+// Unload the active script at a project switch (review #2): the new project
+// never runs the previous project's script. Call inside the lifecycle quiesce.
+// Returns whether a script was unloaded; if so the caller publishes the
+// workflow-table change with workflows_after_swap_({}, script_generation) AFTER
+// its reply.
+bool unload_script_for_project_switch_();
 // P2b-2 reply-before-events: while at least one hold is open, workflow_state
 // reconciles are deferred (coalesced); the last release runs one. Lifecycle
 // handlers that change workflow state (open/close/create/discard/load project)

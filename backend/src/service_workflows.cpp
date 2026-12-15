@@ -192,6 +192,12 @@ struct Reconciler {
     std::condition_variable cv;
     bool dirty = false, stop = false;
     int holds = 0;   // P2b-2 reply-before-events: >0 defers every reconcile
+    // Publish lock (review #7): a reconcile holds it from its hold check to its
+    // last journal append, and hold(true) takes it before counting the hold — so
+    // a hold waits out a reconcile that was already admitted (it can no longer
+    // publish after the holder's state change but before its reply). Order:
+    // pub_mu -> mu, pub_mu -> g_mu -> health registry. post() takes mu only.
+    std::mutex pub_mu;
     std::thread th;
     void start_locked_() { if (!th.joinable() && !stop) th = std::thread([this] { run(); }); }
     void post() {
@@ -213,8 +219,13 @@ struct Reconciler {
     void hold(bool on) {
         bool kick = false;
         {
+            if (on) {
+                std::lock_guard<std::mutex> pk(pub_mu);   // waits out an admitted reconcile
+                std::lock_guard<std::mutex> lk(mu);
+                ++holds;
+                return;
+            }
             std::lock_guard<std::mutex> lk(mu);
-            if (on) { ++holds; return; }
             if (holds > 0 && --holds == 0 && dirty && !stop) { kick = true; start_locked_(); }
         }
         if (kick) cv.notify_one();
@@ -258,6 +269,17 @@ std::shared_ptr<const Decl> wf_main_decl_locked_() { return g_main_decl; }
 std::shared_ptr<const Decl> wf_decl_locked_(const std::string& name) {
     auto it = g_run_decls.find(name);
     return it == g_run_decls.end() ? nullptr : it->second;
+}
+
+std::map<std::string, std::shared_ptr<const Decl>> wf_bind_decls_(bool* main_declared) {
+    std::lock_guard<std::mutex> lk(g_eng.script_mu);
+    const auto& sc = g_eng.script();
+    if (main_declared)
+        *main_declared = sc.module_lifetime &&
+                         (sc.inspect || sc.inspect_tv || (g_main_decl && g_main_decl->fn));
+    std::map<std::string, std::shared_ptr<const Decl>> m;
+    if (sc.module_lifetime) m = g_run_decls;
+    return m;
 }
 
 void wf_set_lanes_(const std::vector<std::string>& names) {
@@ -323,6 +345,9 @@ void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t 
                 rt->clear_error();
                 g_pub.erase(old.name);
                 events.push_back(body(old, "removed", rt->gen.load(std::memory_order_relaxed)));
+                // #11: a removed workflow keeps no stale provenance — results /
+                // drops that still name it carry wf_gen 0 (no generation).
+                rt->gen.store(0, std::memory_order_relaxed);
             }
         }
         for (auto& d : next) {
@@ -358,6 +383,7 @@ void wf_after_run_(WorkflowRt* wf, uint64_t wf_seq, bool sys_fail) {
 
 void wf_reconcile_() {
     if (g_down.load()) return;
+    std::lock_guard<std::mutex> pk(reconciler_().pub_mu);   // #7: synchronizes with hold(true)
     if (reconciler_().defer_if_held()) return;   // P2b-2: published after the held reply
     std::lock_guard<std::mutex> lk(g_mu);
     auto* j = journal_();

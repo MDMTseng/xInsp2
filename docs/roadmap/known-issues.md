@@ -98,7 +98,8 @@ load-bearing contract that lives only in a comment/convention.
   `xi::script::load_script` into a shared helper and also call it after the plugin
   `LoadLibraryExA` (`xi_pm_manager_core.hpp`).
 - ~~**F4 — lane group config is a copy, not a live view**~~ **(FIXED 2026-06-27 —
-  made self-consistent.)** `lane_for_` used to mix the lane's *copied* `cfg.name`
+  made self-consistent.)** (P2b-2 review fix: `lane_for_` is now `resolve_lane_`,
+  run once per routing-snapshot publish, not per emit.) `lane_for_` used to mix the lane's *copied* `cfg.name`
   with a *live* read of `project_.default_group`. It now reads
   `g_default_group_snapshot` (now `g_eng.default_group_snapshot`,
   `backend/src/service_dispatch.cpp:150`), captured under the lanes mutex in `spawn_group_pool_`

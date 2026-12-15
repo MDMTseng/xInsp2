@@ -12,6 +12,7 @@
 #include <deque>
 #include <cstdio>
 #include <set>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -398,6 +399,37 @@ static void test_subscriptions() {
     reg.release(tagged); reg.release(untagged); reg.release(badtag);
 }
 
+// Review #16: a throw part-way through a fan-out releases every ref not yet
+// handed to a subscriber (incl. ev's own) — the pack returns to its baseline.
+static void test_fan_out_exception_safety() {
+    SECTION("fan_out: a throwing deliver releases the undispatched refs");
+    auto& reg = xi::PackRegistry::instance();
+    const xi_pack_v1* fi = xi::pack_v1_iface();
+    xi_pack_builder b = fi->builder_new();
+    fi->builder_add_i64(b, "n", 1);
+    xi_pack_handle h = fi->builder_seal(b);   // our ref (rc 1)
+    reg.retain_n(h, 1);                       // the event's ref (rc 2)
+    xi::TriggerEvent ev;
+    ev.pack = h;
+    size_t delivered = 0;
+    bool threw = false;
+    try {
+        xi::wf::fan_out(std::move(ev), 4, [&](size_t i, xi::TriggerEvent&& e) {
+            if (i == 1) throw std::runtime_error("enqueue failed");
+            ++delivered;
+            reg.release(e.pack);   // the subscriber consumed its ref
+        });
+    } catch (const std::exception&) { threw = true; }
+    CHECK(threw && delivered == 1);
+    // Subscriber 1 owned its ref when it threw (its own releaser's job — here
+    // nobody released it, so release it as that subscriber would have).
+    reg.release(h);
+    // Back to our single ref: the release below must be the last one.
+    CHECK(reg.pack(h) != nullptr);
+    reg.release(h);
+    CHECK(reg.pack(h) == nullptr);
+}
+
 int main() {
     test_parse();
     test_io_check();
@@ -406,6 +438,7 @@ int main() {
     test_trace_lifecycle();
     test_published_state_order();
     test_subscriptions();
+    test_fan_out_exception_safety();
     if (fails) { std::fprintf(stderr, "\n%d failure(s)\n", fails); return 1; }
     std::fprintf(stderr, "\nall workflow tests passed\n");
     return 0;

@@ -572,7 +572,13 @@ plane.
            "diagnostics": [...],
            "resumed_continuous": true (optional),
            "script_generation": N, "def_gen": N, "wf_gen": N,
-           "workflows": { "main": N, "top_insp": N } }`
+           "workflows": { "main": N, "top_insp": N },
+           "unrouted_workflows": ["ghost"] (optional) }`
+
+`unrouted_workflows` (only when non-empty): workflows the project's `workflows`
+block subscribes but the new script does not declare. Their subscriptions are
+not routed (frames count in `dispatch_stats.unrouted_lifetime`) until a script
+declares them; a `warn` log names them too.
 
 A successful swap is a [config change](#config-history-and-rollback) of target
 `$script`: the source tree hash and DLL hash go to `history/scripts.jsonl`, the
@@ -738,7 +744,8 @@ health since the most recent `cmd:start`:
 | `groups` | per-lane detail (≥1 while started — the synthesized `default` lane when no groups are declared; one lane per workflow with a `workflows` block): `[{ name, workflow, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; `workflow` = the workflow the lane runs (`main` for every legacy lane); the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
 | `routing` | `groups` (no `workflows` block: legacy routing by source group, all lanes run `main`) \| `workflows` (P2b-2 subscription routing) |
 | `workflows` | per-workflow blocks (P2b-2): `[{ workflow, lanes, workers, queue_now, running, high_watermark, dropped }]` aggregated over the lanes that run it — a slow subscriber's drops are charged to it alone. Per-run like `groups` |
-| `unrouted_lifetime` | frames a `workflows`-block project accepted on no subscription (source not subscribed, or no `tag` matched) and released at once — process-uptime cumulative, not a drop |
+| `unrouted_lifetime` | frames a `workflows`-block project accepted on no subscription (source not subscribed, no `tag` matched, or only subscriptions of workflows the script does not declare) and released at once — process-uptime cumulative, not a drop |
+| `unrouted_workflows` | workflows the `workflows` block subscribes but the active script does not declare (not routed; `[]` otherwise) |
 | `journal` | event journal health: `{boot_id, head_seq, persisted_seq, gap_events, lost_events, write_errors, append_failures, subscribers, subscriber_drops}` (process cumulatives; see `subscribe_events`) |
 | `sources` | `[{ source, last_emit_age_ms }]` — per-source emit age, to spot WHICH of N cameras stalled. Scoped to the current project: the per-source list is pruned on a project/script-reload boundary (so source names from a closed project don't linger), then repopulates as the new project's sources emit |
 
@@ -894,9 +901,11 @@ events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
 `workflow` / `workflow_state` events a `compile_and_load`, `start`, `stop`,
 `open_project`, `close_project`, `create_project`, `discard_working_copy` or
 `load_project` causes are journaled only after that command's reply was sent
-(the project commands hold workflow reconciles across the reply and publish one
-coalesced reconcile after it), so a client that maps generations from the reply
-never sees them before it. `used` lists each instance name once: after an
+(each of these commands holds workflow reconciles across its reply and publishes
+one coalesced reconcile after it; a hold also waits out a reconcile that was
+already in progress, so no reconcile admitted before the command can publish the
+command's intermediate state ahead of its reply), so a client that maps
+generations from the reply never sees them before it. `used` lists each instance name once: after an
 instance is removed and recreated under the same name, the name appears once
 (the live instance wins; a name whose only entry is the removed one stays
 `<name>:dependency_missing`). Workflow `health` is
@@ -1053,6 +1062,7 @@ should be releasing.
   "cumulative": { "total_created": 8210,
                    "high_water":    52,
                    "live_now":      47 },
+  "packs_live": 3,
   "by_owner": [
     { "owner": 1, "label": "script:inspect_v3.dll",
       "handles": 32, "bytes": 9830400 },
@@ -1071,6 +1081,9 @@ they typically drop to zero, which can be confusing. `cumulative` solves that:
 - `total_created` — every `image_create` since backend startup.
 - `high_water`   — peak `live_now` ever observed.
 - `live_now`     — same as `total.handles` (alias for clarity).
+- `packs_live`   — sealed xi.pack@1 packs alive right now (the event payload
+  plane). With no frame in flight it returns to its idle baseline; a value that
+  climbs across stop/reload/project switch is a leaked event ref.
 
 For "did this script ever allocate?" / "is the peak growing across
 runs?" use `cumulative`. For "what's holding memory right now?"
@@ -1375,7 +1388,12 @@ not schema-stamped.)
 
 `load_project` / `open_project` reattach instances and restore Param
 values, but **do NOT recompile the inspection script** — call
-`compile_and_load` separately afterwards. Cold opens of a project with
+`compile_and_load` separately afterwards. A successful `open_project` /
+`create_project` **unloads** the previous project's script (P2b-2 review: the new
+project must never run the old project's inspection logic or workflow table);
+until the next `compile_and_load` a run reports "no script loaded" and
+subscription frames are unrouted. A failed open keeps the current project and
+script. Cold opens of a project with
 N project-local plugins compile each plugin under `cl.exe` and can
 take 30–120 s; clients should pass a long timeout for this command.
 

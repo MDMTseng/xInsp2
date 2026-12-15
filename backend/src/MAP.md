@@ -22,7 +22,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_cmd_project.cpp` | project-CRUD command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_project_lc.cpp` | PROJECT + working-copy lifecycle command handlers: open/close/create/save/load_project and commit/discard_working_copy, plus the small session handlers cmd:ping / cmd:version / cmd:shutdown (generic… |
 | `service_cmd_script.cpp` | SCRIPT lifecycle command handler: cmd:compile_and_load (compile-or-load the script .dll, then the run_mu+script_mu hot-swap that makes it the active script) plus the cross-frame state carried across… |
-| `service_dispatch.cpp` | per-group dispatch lanes, pool lifecycle, trigger sink, controlled teardown + host-tracked instance state. |
+| `service_dispatch.cpp` | per-group / per-workflow dispatch lanes, the immutable routing snapshot (publish_routing_), pool lifecycle, trigger sink, controlled teardown + host-tracked instance state. |
 | `service_events.cpp` | host event journal wiring (production-ready-core.md §4): the process journal, lifecycle records, cmd:subscribe_events / unsubscribe_events (one delivery thread per subscribed connection: catch-up… |
 | `service_health.cpp` | the core-owned health/state contract's service surface (adoption-map item 10 / triage Bucket E). |
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
