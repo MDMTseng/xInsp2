@@ -55,6 +55,8 @@ struct CapTestInstance {
     int  reg_rc_dup     = -999;  // same-owner duplicate (must overwrite: OK)
     int  reg_in_process_rc = -999;  // set by xi_plugin_process (must be ECONTEXT)
     std::atomic<int> echo_calls{0};
+    int         set_defs = 0;
+    std::string last_def = "null";
 };
 
 // ---- handlers (pack-door-shaped: sealed pack in, NEW sealed pack out) ------
@@ -201,10 +203,17 @@ XI_EXPORT void xi_plugin_destroy(void* p) {
     delete static_cast<CapTestInstance*>(p);
 }
 
-XI_EXPORT int xi_plugin_get_def(void* /*p*/, char* buf, int cap) {
-    return std::snprintf(buf, (size_t)cap, "{}");
+// get_def says which defs this instance got: {"set_defs":N,"last":<the last one>}.
+XI_EXPORT int xi_plugin_get_def(void* p, char* buf, int cap) {
+    auto* i = static_cast<CapTestInstance*>(p);
+    return std::snprintf(buf, (size_t)cap, "{\"set_defs\":%d,\"last\":%s}", i->set_defs, i->last_def.c_str());
 }
-XI_EXPORT int xi_plugin_set_def(void* /*p*/, const char* /*json*/) { return 0; }
+XI_EXPORT int xi_plugin_set_def(void* p, const char* json) {
+    auto* i = static_cast<CapTestInstance*>(p);
+    ++i->set_defs;
+    i->last_def = json ? json : "null";
+    return 0;
+}
 
 XI_EXPORT int xi_plugin_exchange(void* p, const char* cmd, char* buf, int cap) {
     auto* i = static_cast<CapTestInstance*>(p);

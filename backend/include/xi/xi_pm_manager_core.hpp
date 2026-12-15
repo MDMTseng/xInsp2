@@ -489,6 +489,8 @@ private:
     bool load_plugin_locked_(const std::string& name, std::string* err);
     // The reconciler body (autoload_machine_providers wraps it under the lock).
     int  autoload_machine_providers_locked_();
+    // set_def of a provider just made: its --lib-config entry, else {}.
+    void configure_machine_provider_locked_(CAbiInstanceAdapter& inst, const std::string& name);
     // Destroy the machine provider for `plugin_name` (adapter dtor owner-sweeps
     // its capability registrations); no-op if none. Called BEFORE a project
     // instance of that plugin runs its factory, so the project instance registers
