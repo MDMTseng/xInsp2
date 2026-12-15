@@ -133,11 +133,17 @@ ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm 
                          namespace, no XI_TRACE_RUN), CRLF = LF, qa_steps, 20k
                          lines in budget. Regenerate scan-* goldens after a
                          reviewed change: UPDATE_SCAN_FIXTURES=1
+                         plet-host.mjs / plet-files.mjs / pluginlet-mount.dom.mjs:
+                         xi.plet-host/1 — version ranges, plets of packages on disk,
+                         artifact → bundled → automatic panel, errors kept apart;
+                         fails when the example package's artifact is not rebuilt
 ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
                          (`npm run e2e`). hmi.spec.mjs: the demo dashboard —
                          verdict/yield/throughput/steps cards, live OK/NG, the
                          Steps map coloured from xi.steps (ok / NG / not run),
-                         click → xi-step-select
+                         click → xi-step-select. plets.spec.mjs: the settings card
+                         with a package's plet and every fallback, no backend
+                         (PLETS_SCREENS=<dir> saves a PNG per state)
 ```
 
 ---
@@ -266,6 +272,7 @@ that state or needs it across a restart.
 | `stop_all.test.mjs` | Stop All (`stopAll.ts`): every output confirmed off before the first source, failures reported, the list fetched anew and an incomplete one refused; the switch states in words |
 | `core_state.test.mjs` / `instance_config.test.mjs` | view models of the Instances / Workflows views and the instance settings page (`npm run test:corestate`): state texts and icons, events, warnings, layers, edits, history rows, diff, older-backend replies |
 | `ws_core_views.test.mjs` | the same models on a live backend: instance and workflow state from the journal, machine / project edits, collision + orphan warnings, stored defs, rollback, what an observer may read |
+| `plet_panel_shots.mjs` (run by hand: `node test/plet_panel_shots.mjs [outDir]`) | the plet page in a real VS Code window on a live backend: a package's plet runs and stores an edit, a refused edit, a plet for another host API, one that throws, the bundled `controls`; a screenshot per state × theme × width |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
 | `step_map_sources.test.mjs` | Step map host side, P2a (`src/stepMapSources.ts` + `src/stepMapDiagnostics.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order and scanned by site with the shared scanner (`ui-components/src/step-scan.mjs`); lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes → UTF-8, `u8`, concatenation); include resolution (quoted / `<…>` / `include_dirs`, root-bounded, `#if 0`); stale check (edited / unsaved / added / removed file since the last compile); Problems diagnostics (`xinsp2.steps`, per file, cleared on rescan). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
 | `step_map_editor.test.mjs` | Step map editor side, pure half (`src/stepMapLens.ts`, `npm run test:stepmap`), on the shared fixtures: CodeLens texts (status, ms, focused iteration, first failing check), default focus = verdict chain, §5.1 reconcile, `xi::each` lens counts, idle / stale / truncated / crashed, replay current + future, line → step, the D9 `instanceOverview` and `useBadges`. |

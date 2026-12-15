@@ -61,7 +61,8 @@ function startServer(port) {
                     state.frozen.push(ws);
                     return;
                 }
-                ws.send(JSON.stringify({ type: 'rsp', id: m.id, ok: true, data: { pong: m.name } }));
+                ws.send(JSON.stringify({ type: 'rsp', id: m.id, ok: true, data: { pong: m.name },
+                    ...(m.name === 'list_plugins' ? { packages: [{ name: 'p' }] } : {}) }));
             });
         });
     });
@@ -375,6 +376,23 @@ test('kick() never supersedes an open / in-flight connection; it only skips a pe
         await sleep(100);
         assert.deepEqual(seq, ['open', 'close', 'open']);
         assert.equal(server.live, 1, 'exactly one live connection');
+    } finally {
+        client.dispose();
+        await stopServer(server);
+    }
+});
+
+test('a reply keeps what stands next to data (list_plugins: packages)', { timeout: 20000 }, async () => {
+    const port = await randomPort();
+    const server = await startServer(port);
+    const client = new WsClient({ url: `ws://127.0.0.1:${port}` });
+    client.on('error', () => {});
+    try {
+        client.connect();
+        assert.ok(await waitConnected(client, 3000));
+        const r = waitRsp(client, 7, 2000);
+        client.sendCmd(7, 'list_plugins');
+        assert.deepEqual((await r).packages, [{ name: 'p' }]);
     } finally {
         client.dispose();
         await stopServer(server);

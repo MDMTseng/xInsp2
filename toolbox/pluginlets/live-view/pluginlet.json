@@ -1,6 +1,8 @@
 {
   "name": "live-view",
   "version": "0.2.0",
+  "pletApi": "^1.0",
+  "ui": { "artifact": "dist/live-view.mjs" },
   "doc": "docs/new_gen/37-pluginlet-model.md",
   "summary": "A plugin's self-owned live-preview egress: demand-gated, content-deduped, viewport-cropped JPEG streaming. Parasitic (doc 37) — no owner identity, no cap registration; bills the host plugin.",
   "halves": {
@@ -41,7 +43,7 @@
         "ui/widgets/xi-image-viewer.svelte",
         "ui/widgets/xi-image-editor.svelte"
       ],
-      "note": "SOURCE form — the webui build compiles these; the plet ships no artifact."
+      "note": "SOURCE form — the webui build compiles these; `npm run build:plets` makes ui.artifact from the same files."
     }
   }
 }

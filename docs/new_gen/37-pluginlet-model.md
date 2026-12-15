@@ -20,6 +20,13 @@ and the `xi_use_pluginlet` / `plugin.json "pluginlets"` build wiring. See the
 OWNS its UI half (source), the app depends on the plet — and records the webui build
 consumer; see "Frontend layering". Items still marked DESIGN ONLY below are unbuilt.
 
+> **Superseded in part (2026-12): the UI half is no longer build-time only.** A package
+> can ship a plet's UI prebuilt (`ui.artifact`), and clients load it at run time with a
+> version check. The contract is [`reference/plet-host.md`](../reference/plet-host.md).
+> Where this document says that a plet's UI is bundled "at BUILD time" with "no runtime
+> UI-plugin loader", or that a plet "never ships a prebuilt artifact", it describes only
+> the copy that clients bundle as the fallback. The native half is unchanged.
+
 ## The observation (CT)
 
 > 這功能其實也算是一個跟 plugin 模式相似的 lib，只是它寄生在 plugin 裡面。
@@ -597,7 +604,7 @@ roles" pattern again (identity / build address / bind address):
 |---|---|---|
 | **C++ build** | `xi_wire_pluginlets(target dir)` reads it → `xi_use_pluginlet(target <name>)` per entry → applies the plet's include root + `build.native.links` from its manifest | **landed** |
 | **webui build** | the `xi-pluginlet-ui` vite plugin scans each manifest's `build.ui.widgets` and compiles/bundles them | **landed** |
-| **runtime** | the backend surfaces `pluginlets` on `list_plugins`; `mountPluginlets(host,{client,instance,pluginlets})` mounts each plet's UI from a manifest-generated registry | **landed** |
+| **runtime** | the backend surfaces `pluginlets` on `list_plugins`; `mountPluginlets(host,{client,instance,pluginlets})` mounts each plet's UI: a package's prebuilt artifact, else the manifest-generated registry ([plet host API](../reference/plet-host.md)) | **landed** |
 
 The C++ consumer is landed: `xi_use_pluginlet` / `xi_wire_pluginlets`
 (toolbox/CMakeLists.txt) turn "declare the plet in plugin.json" into the only step —

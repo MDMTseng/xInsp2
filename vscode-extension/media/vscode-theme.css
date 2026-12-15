@@ -17,6 +17,10 @@
   --xi-bg: var(--vscode-input-background, #fff);
   --xi-border: var(--vscode-input-border, var(--vscode-widget-border, #ccc));
   --xi-accent: var(--vscode-focusBorder, #3b82f6);
+  --xi-muted: var(--vscode-descriptionForeground, #777);
+  --xi-ok: var(--vscode-testing-iconPassed, #22863a);
+  --xi-ng: var(--vscode-errorForeground, #c62828);
+  --xi-warn: var(--vscode-editorWarning-foreground, #b26a00);
 
   --xi-btn-bg: var(--vscode-button-background, #3b82f6);
   --xi-btn-fg: var(--vscode-button-foreground, #fff);

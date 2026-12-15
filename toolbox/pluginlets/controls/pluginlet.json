@@ -1,6 +1,8 @@
 {
   "name": "controls",
   "version": "0.2.0",
+  "pletApi": "^1.0",
+  "ui": { "artifact": "dist/controls.mjs" },
   "doc": "docs/new_gen/37-pluginlet-model.md",
   "summary": "The DEFAULT plugin UI (doc 37 tier-1): declare params once as a UI tree (tabs/sections of sliders/numpads/toggles/dropdowns/buttons/readouts) and get get_def/set_def/$schema/thread-safe access. Parasitic — a plain host member, no owner identity, no ABI surface.",
   "halves": {
@@ -41,7 +43,7 @@
         "ui/widgets/xi-file.svelte",
         "ui/widgets/xi-color.svelte"
       ],
-      "note": "SOURCE form — the webui build (vite/svelte) compiles these; the plet ships no artifact.",
+      "note": "SOURCE form — the webui build compiles these; `npm run build:plets` makes ui.artifact from the same files.",
       "numpad": "ui/lib/numpad.mjs — the HOST-OWNED touch keypad surface (one per page); numeric widgets request it, they do not each embed one."
     }
   },

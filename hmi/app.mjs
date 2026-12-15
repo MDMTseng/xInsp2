@@ -472,6 +472,7 @@ function renderSeat() {
   if (chip) { chip.hidden = !v.visible; chip.textContent = v.label; chip.title = v.tooltip; chip.dataset.kind = v.kind; }
   if (btn) { btn.hidden = !v.button; btn.textContent = v.buttonText; }
   applyWriteTitles(seat.readOnly ? v.tooltip : "");
+  for (const el of cards) if ("readOnly" in el) el.readOnly = seat.readOnly;
 }
 // Cards mount after the seat is known (and on tab switches): keep their titles current.
 new MutationObserver(() => { if (seat.readOnly) renderSeat(); }).observe(document.getElementById("grid"), { childList: true, subtree: true });

@@ -8,55 +8,122 @@
 //                         each plet's UI, so a plugin gets a working panel with no
 //                         bespoke UI of its own.
 //
-// This is APP-LAYER code: it depends on the plets (via the generated registry),
-// never the reverse. The registry maps plet name → mount function and is built
-// from each pluginlet.json's build.ui.entry + halves.ui.symbol, so adding a plet
-// needs no edit here.
+// A plet's UI comes from a package (a prebuilt module loaded at run time,
+// docs/reference/plet-host.md) or, failing that, from this bundle: the registry maps
+// plet name → mount function and is built from each toolbox pluginlet.json.
+//
+// This is APP-LAYER code: it depends on the plets, never the reverse.
+
+import { createPletContext, label, resolvePlets, sentence } from "./plet-host.mjs";
 
 /**
- * Mount every pluginlet a plugin declares, in declaration order.
+ * Mount every pluginlet a plugin declares, each in its own child element of `host`
+ * (class `xi-plet` + data-pluginlet), in declaration order.
  *
  * opts:
- *   client      — needs getInstanceDef / setInstanceDef (+ exchangeInstance for buttons)
+ *   client      — needs getInstanceDef / setInstanceDef / exchange (an XiClient)
  *   instance    — the instance name to bind to
  *   pluginlets  — the plugin's declared list (from list_plugins' `pluginlets`)
- *   registry    — name → mount(host, {client, instance}); defaults to the generated one
- *   onMissing   — called with a plet name that has no registered UI (default: warn)
+ *   source      — PletSource of the loaded packages (plet-source.mjs); default: none
+ *   registry    — name → mount(el, ctx) of the bundled plets; defaults to the generated one
+ *   onMissing   — called with a plet name that has no UI anywhere
+ *   onWarning   — called with a text for the log (default: console.warn)
  *
- * Each plet gets its own child host element (class `xi-plet` + data-pluginlet), so
- * one panel can carry several plets without them fighting over `host`.
- * Returns { mounted: [{name, panel}], destroy() }.
+ * Per plet: the packages' versions this host can run (highest first), then the bundled
+ * one. A plet that fails to load or throws in mount() leaves a visible reason in its
+ * own element; the others are not affected. mount() may return null to decline.
+ * Returns { mounted: [{name, panel}], failed: [name], refresh(), destroy() }.
  */
 export async function mountPluginlets(host, opts) {
-  const { client, instance, pluginlets = [], registry, onMissing } = opts;
+  const { pluginlets = [], source, onMissing, onWarning = (t) => console.warn(`[pluginlet] ${t}`) } = opts;
   const doc = host.ownerDocument || globalThis.document;
-  const reg = registry || (await defaultRegistry());
-  const mounted = [];
+  const ctx = createPletContext(opts);
+  const reg = opts.registry || (await defaultRegistry());
+  let brought = new Map(), sourceError = "";
+  if (source && pluginlets.length) {
+    try { brought = resolvePlets(await source.list()); }
+    catch (e) { sourceError = `The plets of the packages could not be read: ${reason(e)}`; }
+  }
 
-  for (const name of pluginlets) {
-    const mount = reg[name];
-    if (typeof mount !== "function") {
-      (onMissing || ((n) => console.warn(`[pluginlet] no UI registered for "${n}"`)))(name);
-      continue;
+  async function mountOne(name, slot) {
+    const { candidates = [], problems: known = [], warning } = brought.get(name) ?? {};
+    const problems = [...known];
+    if (warning) onWarning(warning);
+    const tries = candidates.map((entry) => ({
+      what: label(entry),
+      load: async () => {
+        const mod = await import(/* @vite-ignore */ await source.url(entry));
+        if (typeof mod.mount !== "function") throw new Error("the module does not export mount(el, ctx)");
+        return mod.mount;
+      },
+    }));
+    if (Object.hasOwn(reg, name)) tries.push({ what: "the built-in version", load: async () => reg[name] });
+
+    const note = (text) => { onWarning(text); slot.prepend(pletNotice(doc, text)); };
+    for (const { what, load } of tries) {
+      const el = doc.createElement("div");
+      slot.appendChild(el);
+      try {
+        const panel = await (await load())(el, ctx);
+        if (problems.length) note(`${problems.join(" ")} Using ${what} instead.`);
+        if (!panel) el.remove();
+        return { panel };
+      } catch (e) {
+        el.remove();
+        problems.push(`${what} failed: ${reason(e)}`);
+      }
     }
+    if (!problems.length) {
+      onMissing?.(name);
+      problems.push(`No UI for the plet "${name}" was found.`, sourceError || source?.note || "");
+    }
+    note(problems.filter(Boolean).join(" "));
+    return { failed: true };
+  }
+
+  // Elements first, so the order on the page does not depend on loading times.
+  const slots = pluginlets.map((name) => {
     const slot = doc.createElement("div");
     slot.className = "xi-plet";
     slot.dataset.pluginlet = name;
     host.appendChild(slot);
-    // A plet's mount may legitimately decline (e.g. the controls plet returns null
-    // when the instance declares no $schema) — keep the slot out of the way then.
-    const panel = await mount(slot, { client, instance });
-    if (panel) mounted.push({ name, panel });
-    else slot.remove();
-  }
+    return slot;
+  });
+  const results = await Promise.all(pluginlets.map((name, i) => mountOne(name, slots[i])));
+  const mounted = [], failed = [];
+  results.forEach((r, i) => {
+    if (r.panel) mounted.push({ name: pluginlets[i], panel: r.panel });
+    else if (r.failed) failed.push(pluginlets[i]);
+    else if (!slots[i].firstChild) slots[i].remove();   // declined, nothing to say
+  });
 
   return {
     mounted,
+    failed,
+    // One plet's error must not stop the others.
+    async refresh() {
+      for (const { name, panel } of mounted)
+        try { await panel.refresh?.(); } catch (e) { onWarning(`${name}.refresh(): ${reason(e)}`); }
+    },
     destroy() {
-      for (const m of mounted) m.panel?.destroy?.();
+      for (const { name, panel } of mounted)
+        try { panel.destroy?.(); } catch (e) { onWarning(`${name}.destroy(): ${reason(e)}`); }
       host.innerHTML = "";
     },
   };
+}
+
+const reason = (e) => sentence(e?.message ?? e);
+
+/** One line that tells the user what is wrong, in the host's theme colours. */
+export function pletNotice(doc, text) {
+  const el = doc.createElement("div");
+  el.className = "xi-plet-notice";
+  el.setAttribute("role", "status");
+  el.textContent = text;
+  el.style.cssText = "margin:0 0 10px;padding:6px 10px;border:1px solid var(--xi-border,#ccc);" +
+    "border-left:4px solid var(--xi-warn,#d97706);font:var(--xi-font,13px system-ui,sans-serif);overflow-wrap:anywhere";
+  return el;
 }
 
 // The generated registry is a build artifact (virtual:xi-pluginlet-registry). It

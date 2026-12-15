@@ -34,13 +34,17 @@ export interface LiveViewOptions {
   viewportThrottleMs?: number;
 }
 
-/** Mount a live-view widget into `el`, bound to `channel`. Returns a disposer. */
+/**
+ * Mount a live-view widget into `el`, bound to `channel`. Returns a disposer.
+ * The generic plet runtime (mount(el, ctx)) has no frame stream to give: it declines.
+ */
 export function mountLiveView(
   el: HTMLElement,
   channel: string,
-  transport: LiveViewTransport,
+  transport?: LiveViewTransport,
   opts: LiveViewOptions = {},
-): () => void {
+): (() => void) | null {
+  if (!transport) return null;
   const throttleMs = opts.viewportThrottleMs ?? 100;
 
   const canvas = document.createElement("canvas");
