@@ -11,7 +11,9 @@
 // P2b-1 scope: every triggered frame still runs `main`; other workflows are
 // declared, listed and tracked but not routed (P2b-2) or callable (P2b-3).
 //
+#include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,14 +73,29 @@ std::string io_json_(const std::vector<xi::wf::Io>& v, bool inputs) {
 
 std::string sig_(const Decl& d) { return io_json_(d.inputs, true) + io_json_(d.outputs, false); }
 
-// The instances in a workflow's trace (names).
-std::vector<std::string> used_names_(const WorkflowRt& rt) {
-    std::vector<std::string> out;
+// One workflow's control-plane snapshot: everything derive_ reads, taken once
+// (under g_mu) so a reply built from it cannot contradict itself.
+struct Used { std::string name; bool retired = false; };
+struct Snap {
+    std::string       name;
+    bool              error = false, overflow = false;
+    uint64_t          gen = 0, seq = 0;
+    std::vector<Used> used;
+};
+
+Snap snap_(WorkflowRt& rt) {
+    Snap s;
+    s.name = rt.name;
+    s.error = rt.error();
+    s.overflow = rt.trace.overflow();
+    s.gen = rt.gen.load(std::memory_order_relaxed);
+    s.seq = rt.seq.load(std::memory_order_relaxed);
     for (uint32_t i : rt.trace.members()) {
-        auto n = xi::wf::TraceIndex::instance().name_of(i);
-        if (!n.empty()) out.push_back(std::move(n));
+        Used u;
+        u.name = xi::wf::TraceIndex::instance().name_of(i, &u.retired);
+        if (!u.name.empty()) s.used.push_back(std::move(u));
     }
-    return out;
+    return s;
 }
 
 std::string names_json_(const std::vector<std::string>& v) {
@@ -86,31 +103,51 @@ std::string names_json_(const std::vector<std::string>& v) {
     for (size_t i = 0; i < v.size(); ++i) { if (i) o += ','; xi::json_escape_into(o, v[i]); }
     return o + "]";
 }
+std::string used_json_(const Snap& s) {
+    std::vector<std::string> v;
+    for (auto& u : s.used) v.push_back(u.name);
+    return names_json_(v);
+}
+
+// Row source for derive_: the live registry, or (get_health) the instance rows
+// that SAME reply lists, so the two projections agree.
+using RowLookup = std::function<bool(const std::string&, xi::HealthRegistry::RowView&)>;
+bool registry_row_(const std::string& n, xi::HealthRegistry::RowView& v) { return xi::health().row(n, v); }
 
 // Derived state + propagated health (§1.2 "State, health propagation").
-//   state:  error (last run failed with a system code) / running (lane dispatching:
-//           the engine is started; P2b-1 has only main's lanes) / ready.
+//   state:  error (the latest PUBLISHED result, in wf_seq order, was a system
+//           failure) / running (the workflow is routed to a dispatching lane:
+//           in P2b-1 only `main`, while the engine is started) / ready.
 //   health: unknown (empty or overflowed trace: not yet run) / degraded (an
-//           instance it used is not service ok + lifecycle ready) / ok.
-Published derive_(WorkflowRt& rt) {
+//           instance it used is not service ok + lifecycle ready, or was
+//           removed/renamed since it was used: dependency_missing, until the
+//           trace is rebuilt by the next script swap / project open) / ok.
+Published derive_(const Snap& s, const RowLookup& row) {
     Published p;
-    p.state = rt.error.load(std::memory_order_relaxed) ? "error"
-            : g_eng.continuous.load(std::memory_order_relaxed) ? "running" : "ready";
-    const auto used = used_names_(rt);
-    p.used = names_json_(used);
-    p.gen = rt.gen.load(std::memory_order_relaxed);
-    if (used.empty() || rt.trace.overflow()) { p.health = "unknown"; return p; }
+    p.state = s.error ? "error"
+            : (s.name == "main" && g_eng.continuous.load(std::memory_order_relaxed)) ? "running" : "ready";
+    p.used = used_json_(s);
+    p.gen = s.gen;
+    if (s.used.empty() || s.overflow) { p.health = "unknown"; return p; }
     p.health = "ok";
     int worst = -1;
-    for (auto& n : used) {
-        xi::HealthRegistry::RowView v;
-        if (!xi::health().row(n, v)) continue;
-        int rank = xi::service_rank(v.service);
-        if (rank == 0 && v.lc != xi::Lifecycle::Ready) rank = 1;
+    for (auto& u : s.used) {
+        int rank;
+        std::string why;
+        if (u.retired) {
+            rank = 1000;   // conservatively the worst: the dependency is gone
+            why = "dependency_missing";
+        } else {
+            xi::HealthRegistry::RowView v;
+            if (!row(u.name, v)) continue;
+            rank = xi::service_rank(v.service);
+            if (rank == 0 && v.lc != xi::Lifecycle::Ready) rank = 1;
+            why = v.reason.empty() ? std::string(xi::lifecycle_name(v.lc)) : v.reason;
+        }
         if (rank > 0 && rank > worst) {
             worst = rank;
             p.health = "degraded";
-            p.reason = n + ":" + (v.reason.empty() ? std::string(xi::lifecycle_name(v.lc)) : v.reason);
+            p.reason = u.name + ":" + why;
         }
     }
     return p;
@@ -126,17 +163,23 @@ std::string state_body_(const std::string& name, const Published& p) {
     return o + "}";
 }
 
+std::atomic<bool> g_down{false};   // wf_shutdown_ ran: no more reconciles / journal writes
+
 // The async reconcile worker (health row notifier / hot path edge): a dirty flag
-// + one leaked thread, like the health fan-out. Coalesces bursts.
+// + one worker thread. Coalesces bursts. Leaked object (never destroyed during
+// static destruction); the thread is stopped and JOINED by wf_shutdown_ before
+// the journal closes.
 struct Reconciler {
     std::mutex mu;
     std::condition_variable cv;
-    bool dirty = false, started = false;
+    bool dirty = false, stop = false;
+    std::thread th;
     void post() {
         {
             std::lock_guard<std::mutex> lk(mu);
+            if (stop) return;
             dirty = true;
-            if (!started) { started = true; std::thread([this] { run(); }).detach(); }
+            if (!th.joinable()) th = std::thread([this] { run(); });
         }
         cv.notify_one();
     }
@@ -144,11 +187,22 @@ struct Reconciler {
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return dirty; });
+                cv.wait(lk, [&] { return dirty || stop; });
+                if (stop) return;
                 dirty = false;
             }
             wf_reconcile_();
         }
+    }
+    void shutdown() {
+        std::thread t;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            t = std::move(th);
+        }
+        cv.notify_all();
+        if (t.joinable()) t.join();
     }
 };
 Reconciler& reconciler_() { static Reconciler* r = new Reconciler(); return *r; }
@@ -166,9 +220,10 @@ WorkflowRt* wf_main_rt_() {
 std::shared_ptr<const Decl> wf_main_decl_locked_() { return g_main_decl; }
 
 void workflows_swap_locked_(const xi::script::LoadedScript& s) {
+    // Activate EXACTLY the declarations validated at load (#17): the export is
+    // not called again.
     std::vector<Decl> decls;
-    std::string err;
-    if (s.workflows) xi::wf::parse_table(s.workflows(), decls, err);   // validated at load
+    if (s.wf_decls) decls = *s.wf_decls;
     std::shared_ptr<const Decl> main;
     bool has_main = false;
     for (auto& d : decls) if (d.name == "main") { has_main = true; main = std::make_shared<const Decl>(d); }
@@ -211,7 +266,7 @@ void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t 
                 WorkflowRt* rt = reg.get(old.name);
                 rt->present.store(false, std::memory_order_relaxed);
                 rt->trace.reset();
-                rt->error.store(false, std::memory_order_relaxed);
+                rt->clear_error();
                 g_pub.erase(old.name);
                 events.push_back(body(old, "removed", rt->gen.load(std::memory_order_relaxed)));
             }
@@ -224,26 +279,22 @@ void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t 
             rt->gen.store(g != gens.end() ? g->second : 0, std::memory_order_relaxed);   // 0 = no history
             rt->trace.reset();   // a script reload resets the trace (§1.2)
             rt->trace_grew.store(false, std::memory_order_relaxed);
-            rt->error.store(false, std::memory_order_relaxed);
+            rt->clear_error();
             rt->present.store(true, std::memory_order_relaxed);
             const char* change = !prev ? "added"
                                : (sig_(*prev) != sig_(d) || prev->legacy != d.legacy) ? "changed" : nullptr;
             if (change) events.push_back(body(d, change, rt->gen.load(std::memory_order_relaxed)));
         }
         g_decls = std::move(next);
-        if (auto* j = journal_())
+        if (auto* j = journal_(); j && !g_down.load())
             for (auto& e : events) j->append(xi::journal::kWorkflow, std::move(e));
     }
     wf_reconcile_();
 }
 
-void wf_after_run_(WorkflowRt* wf, bool sys_fail) {
-    if (!wf) return;
-    bool edge = false;
-    if (wf->error.load(std::memory_order_relaxed) != sys_fail) {
-        wf->error.store(sys_fail, std::memory_order_relaxed);
-        edge = true;
-    }
+void wf_after_run_(WorkflowRt* wf, uint64_t wf_seq, bool sys_fail) {
+    if (!wf || wf_seq == 0) return;   // no published result: the state does not move
+    bool edge = wf->publish_outcome(wf_seq, sys_fail);
     if (wf->trace_grew.load(std::memory_order_relaxed)) {
         wf->trace_grew.store(false, std::memory_order_relaxed);
         edge = true;
@@ -252,12 +303,12 @@ void wf_after_run_(WorkflowRt* wf, bool sys_fail) {
 }
 
 void wf_reconcile_() {
+    if (g_down.load()) return;
     std::lock_guard<std::mutex> lk(g_mu);
     auto* j = journal_();
     auto& reg = xi::wf::Registry::instance();
     for (auto& d : g_decls) {
-        WorkflowRt* rt = reg.get(d.name);
-        Published p = derive_(*rt);
+        Published p = derive_(snap_(*reg.get(d.name)), registry_row_);
         auto it = g_pub.find(d.name);
         if (it != g_pub.end() && it->second.state == p.state && it->second.health == p.health &&
             it->second.reason == p.reason && it->second.used == p.used && it->second.gen == p.gen)
@@ -271,27 +322,64 @@ void wf_reconcile_async_() { reconciler_().post(); }
 
 void wf_project_closed_() {
     {
+        // Quiescent project boundary: every trace is reset and the instance
+        // index is compacted (capacity is per project, not per process).
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& d : g_decls) xi::wf::Registry::instance().get(d.name)->trace.reset();
+        for (auto* rt : xi::wf::Registry::instance().all()) {
+            rt->trace.reset();
+            rt->trace_grew.store(false, std::memory_order_relaxed);
+        }
+        xi::wf::TraceIndex::instance().compact();
     }
     wf_reconcile_();
 }
 
-std::string wf_used_by_json_(const std::string& instance) {
-    std::vector<std::string> by;
+void wf_instance_gone_(const std::string& name) {
+    // Removed / renamed away: its index is retired, so a workflow that used it is
+    // degraded (dependency_missing) until its trace is rebuilt, and a new
+    // instance of the same name starts with no relations.
+    xi::wf::TraceIndex::instance().retire(name);
+    wf_reconcile_();
+}
+
+void wf_shutdown_() {
+    g_down.store(true);
+    reconciler_().shutdown();
+    std::lock_guard<std::mutex> lk(g_mu);   // a reconcile in flight on another thread has finished
+}
+
+std::vector<WfHealthSnap> wf_health_snapshot_() {
+    std::vector<WfHealthSnap> out;
     std::lock_guard<std::mutex> lk(g_mu);
+    auto& reg = xi::wf::Registry::instance();
     for (auto& d : g_decls) {
-        WorkflowRt* rt = xi::wf::Registry::instance().get(d.name);
-        for (auto& n : used_names_(*rt)) if (n == instance) { by.push_back(d.name); break; }
+        Snap s = snap_(*reg.get(d.name));
+        WfHealthSnap w;
+        w.name = d.name;
+        for (auto& u : s.used) w.used.push_back(u.name);
+        w.opaque = std::make_shared<Snap>(std::move(s));
+        out.push_back(std::move(w));
     }
+    return out;
+}
+
+std::string wf_used_by_json_(const std::vector<WfHealthSnap>& snap, const std::string& instance) {
+    std::vector<std::string> by;
+    for (auto& w : snap)
+        for (auto& n : w.used) if (n == instance) { by.push_back(w.name); break; }
     return names_json_(by);
 }
 
-void wf_append_health_components_(std::string& out, bool& first) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& d : g_decls) {
-        WorkflowRt* rt = xi::wf::Registry::instance().get(d.name);
-        Published p = derive_(*rt);
+void wf_append_health_components_(std::string& out, bool& first, const std::vector<WfHealthSnap>& snap,
+                                  const std::map<std::string, xi::HealthRegistry::RowView>& rows) {
+    RowLookup row = [&](const std::string& n, xi::HealthRegistry::RowView& v) {
+        auto it = rows.find(n);
+        if (it == rows.end()) return false;
+        v = it->second;
+        return true;
+    };
+    for (auto& w : snap) {
+        Published p = derive_(*std::static_pointer_cast<const Snap>(w.opaque), row);
         const xi::CompHealth h = p.state == "error" ? xi::CompHealth::Failed
                                : p.health == "degraded" ? xi::CompHealth::Degraded : xi::CompHealth::Ok;
         std::string extra = ",\"state\":";
@@ -301,7 +389,7 @@ void wf_append_health_components_(std::string& out, bool& first) {
         extra += ",\"used\":" + p.used;
         if (!first) out += ',';
         first = false;
-        xi::HealthRegistry::append_component(out, "workflow", d.name, h, p.reason, 0, extra);
+        xi::HealthRegistry::append_component(out, "workflow", w.name, h, p.reason, 0, extra);
     }
 }
 
@@ -315,8 +403,8 @@ void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) 
         std::lock_guard<std::mutex> lk(g_mu);
         bool first = true;
         for (auto& d : g_decls) {
-            WorkflowRt* rt = xi::wf::Registry::instance().get(d.name);
-            Published p = derive_(*rt);
+            const Snap sn = snap_(*xi::wf::Registry::instance().get(d.name));
+            Published p = derive_(sn, registry_row_);
             if (!first) out += ',';
             first = false;
             out += "{\"name\":"; xi::json_escape_into(out, d.name);
@@ -328,7 +416,7 @@ void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) 
             out += ",\"health\":";      xi::json_escape_into(out, p.health);
             out += ",\"reason_code\":"; xi::json_escape_into(out, p.reason);
             out += ",\"wf_gen\":" + std::to_string((unsigned long long)p.gen);
-            out += ",\"wf_seq\":" + std::to_string((unsigned long long)rt->seq.load(std::memory_order_relaxed));
+            out += ",\"wf_seq\":" + std::to_string((unsigned long long)sn.seq);
             out += ",\"used\":" + p.used + "}";
         }
     }

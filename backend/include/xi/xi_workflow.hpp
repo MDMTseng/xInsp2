@@ -12,7 +12,7 @@
 //               XI_IN(json,  cfg, "{}"),      // optional, with a default (JSON text)
 //               XI_OUT(json, report)) {
 //       auto img = wf.in.tag_of("img");       // the I/O-checked input pack (read the blob via xi_image_blob_io.hpp)
-//       wf.out.add_str("report", "{\"ok\":true}");
+//       wf.out.add_str("report", "{\"ok\":true}");   // the reply builder opens on first write
 //       xi::result(1, "ok");
 //   }
 //
@@ -21,7 +21,11 @@
 //
 // The body sees `wf` (xi::WorkflowCtx&):
 //   wf.in      ScriptPack  — the input pack (the trigger's pack on a triggered run)
-//   wf.out     ScriptPackBuilder — write the declared outputs here
+//   wf.out     WorkflowOut — write the declared outputs here (the ScriptPackBuilder
+//              API: add_i64/add_f64/add_str/add_bool/add_bin/add_mp/add_image/
+//              mint_image_blob/...; wf.out.builder() for the builder itself). It
+//              opens the host builder LAZILY on first use: a workflow that writes
+//              nothing costs no builder, no seal, no reply pack.
 //   wf.t       xi::Trigger — the same view XI_INSPECT_ENTRY gets
 //   wf.frame   int
 //   wf.default_of("cfg") — the declared default (JSON text) of an optional input,
@@ -48,7 +52,9 @@
 //
 
 #include <cstring>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xi_workflow_abi.h"
@@ -75,11 +81,43 @@ namespace xi {
 #define XI_IN(...)  XI_WF_EXPAND_(XI_WF_PICK_(__VA_ARGS__, XI_WF_IN_3_, XI_WF_IN_2_, _unused)(__VA_ARGS__))
 #define XI_OUT(type, key)            ::xi_wf_io{XI_WF_DIR_OUT, XI_WF_TYPE_##type, #key, nullptr}
 
+// The reply builder, opened on first use (see wf.out above).
+class WorkflowOut {
+public:
+    ScriptPackBuilder& builder() {
+        if (!b_) b_.emplace();
+        return *b_;
+    }
+    bool opened() const { return b_.has_value(); }
+#define XI_WF_OUT_FWD_(fn)                                                              \
+    template <class... A>                                                               \
+    auto fn(A&&... a) -> decltype(std::declval<ScriptPackBuilder&>().fn(std::forward<A>(a)...)) { \
+        return builder().fn(std::forward<A>(a)...);                                     \
+    }
+    XI_WF_OUT_FWD_(add_i64)
+    XI_WF_OUT_FWD_(add_f64)
+    XI_WF_OUT_FWD_(add_str)
+    XI_WF_OUT_FWD_(add_bin)
+    XI_WF_OUT_FWD_(add_bool)
+    XI_WF_OUT_FWD_(add_image)
+    XI_WF_OUT_FWD_(mint_image_blob)
+    XI_WF_OUT_FWD_(add_mp)
+    XI_WF_OUT_FWD_(fault)
+    XI_WF_OUT_FWD_(inherit_origin)
+    XI_WF_OUT_FWD_(src)
+#undef XI_WF_OUT_FWD_
+    // Trampoline: the sealed reply (caller owns one ref), or XI_PACK_NULL when
+    // nothing was written.
+    xi_pack_handle take_reply() { return b_ ? b_->seal_handle() : XI_PACK_NULL; }
+private:
+    std::optional<ScriptPackBuilder> b_;
+};
+
 struct WorkflowCtx {
     const Trigger&    t;
     int               frame;
     ScriptPack        in;
-    ScriptPackBuilder out;
+    WorkflowOut       out;
     const xi_wf_desc* desc;
 
     // Declared default (JSON text) of an optional input; nullptr if required/unknown.
@@ -98,37 +136,34 @@ struct Entry {
     xi_wf_desc   desc;
     WorkflowBody body;
 };
-// Static registry (one script DLL). Filled by static initializers; read after load.
-inline std::vector<Entry>& entries() { static std::vector<Entry> v; return v; }
+// Static registry (one script DLL): each XI_WORKFLOW owns its Entry (static
+// storage); registration records its address. Filled by static initializers.
+inline std::vector<const Entry*>& entries() { static std::vector<const Entry*> v; return v; }
 inline std::vector<xi_wf_desc>& descs() { static std::vector<xi_wf_desc> v; return v; }
 
-inline const Entry* find(const char* name) {
-    for (auto& e : entries()) if (std::strcmp(e.desc.name, name) == 0) return &e;
-    return nullptr;
-}
-
-// The trampoline every table row points at: builds the ctx, runs the body,
-// seals the reply and hands one ref to the host.
+// The trampoline every table row points at — bound DIRECTLY to its Entry (no
+// name search): builds the ctx, runs the body, and hands the reply (if the
+// body wrote any) to the host as one raw ref. No builder, seal or extra ref
+// when the workflow writes nothing.
 inline int32_t run_entry(const Entry& e, const ::xi_trigger_view* tv, int32_t frame,
                          xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
     ::xi::Trigger t(tv);
-    WorkflowCtx ctx{t, (int)frame, t.pack(), ScriptPackBuilder{}, &e.desc};
+    WorkflowCtx ctx{t, (int)frame, t.pack(), WorkflowOut{}, &e.desc};
     e.body(ctx);
-    ScriptPack sealed = ctx.out.seal();
-    if (out && sealed.valid() && sealed.iface() && sealed.iface()->retain) {
-        sealed.iface()->retain(sealed.handle());   // the host's ref
-        *out = sealed.handle();
-    }
+    xi_pack_handle h = ctx.out.take_reply();
+    if (out) *out = h;
+    else if (h != XI_PACK_NULL && ctx.in.iface() && ctx.in.iface()->release) ctx.in.iface()->release(h);
     return 0;
 }
 
 struct Reg {
-    Reg(const char* name, const xi_wf_io* io, int32_t n, WorkflowBody body, xi_wf_entry_fn fn) {
-        // A leading placeholder row keeps zero-I/O workflows legal C++; skip it.
-        entries().push_back(Entry{xi_wf_desc{name, io + 1, n - 1, 0, fn}, body});
-    }
+    explicit Reg(const Entry* e) { entries().push_back(e); }
 };
+// A leading placeholder row keeps zero-I/O workflows legal C++; skip it.
+constexpr xi_wf_desc make_desc(const char* name, const xi_wf_io* io, int32_t n, xi_wf_entry_fn fn) {
+    return xi_wf_desc{name, io + 1, n - 1, 0, fn};
+}
 } // namespace wf_detail
 
 // Discovery inside the script: the workflows this DLL declares (its own table).
@@ -138,10 +173,10 @@ struct WorkflowInfo {
 };
 inline std::vector<WorkflowInfo> workflows() {
     std::vector<WorkflowInfo> v;
-    for (auto& e : wf_detail::entries()) {
-        WorkflowInfo w{e.desc.name, {}, {}};
-        for (int32_t i = 0; i < e.desc.n_io; ++i)
-            (e.desc.io[i].dir == XI_WF_DIR_IN ? w.inputs : w.outputs).push_back(e.desc.io[i]);
+    for (const auto* e : wf_detail::entries()) {
+        WorkflowInfo w{e->desc.name, {}, {}};
+        for (int32_t i = 0; i < e->desc.n_io; ++i)
+            (e->desc.io[i].dir == XI_WF_DIR_IN ? w.inputs : w.outputs).push_back(e->desc.io[i]);
         v.push_back(std::move(w));
     }
     return v;
@@ -153,15 +188,17 @@ inline std::vector<WorkflowInfo> workflows() {
     static void xi_wf_body_##wname(::xi::WorkflowCtx& wf);                            \
     static const ::xi_wf_io xi_wf_io_##wname[] = {                                    \
         ::xi_wf_io{XI_WF_DIR_IN, 0, nullptr, nullptr}, ##__VA_ARGS__ };               \
+    static int32_t xi_wf_fn_##wname(const ::xi_trigger_view*, int32_t, xi_pack_handle*); \
+    static const ::xi::wf_detail::Entry xi_wf_entry_##wname{                          \
+        ::xi::wf_detail::make_desc(#wname, xi_wf_io_##wname,                          \
+            (int32_t)(sizeof(xi_wf_io_##wname) / sizeof(xi_wf_io_##wname[0])),       \
+            &xi_wf_fn_##wname),                                                       \
+        &xi_wf_body_##wname};                                                         \
     static int32_t xi_wf_fn_##wname(const ::xi_trigger_view* tv, int32_t f,           \
                                     xi_pack_handle* o) {                              \
-        const auto* e = ::xi::wf_detail::find(#wname);                                \
-        return e ? ::xi::wf_detail::run_entry(*e, tv, f, o) : -1;                     \
+        return ::xi::wf_detail::run_entry(xi_wf_entry_##wname, tv, f, o);             \
     }                                                                                 \
-    static ::xi::wf_detail::Reg xi_wf_reg_##wname(                                    \
-        #wname, xi_wf_io_##wname,                                                     \
-        (int32_t)(sizeof(xi_wf_io_##wname) / sizeof(xi_wf_io_##wname[0])),            \
-        &xi_wf_body_##wname, &xi_wf_fn_##wname);                                      \
+    static ::xi::wf_detail::Reg xi_wf_reg_##wname(&xi_wf_entry_##wname);              \
     static void xi_wf_body_##wname(::xi::WorkflowCtx& wf)
 
 // P2b-1 workflow table export (xi_workflow_abi.h); absent = single `main`.
@@ -169,7 +206,7 @@ XI_SCRIPT_EXPORT const xi_wf_table* xi_script_workflows(void) {
     static xi_wf_table table{XI_WF_TABLE_VERSION, 0, nullptr};
     auto& d = ::xi::wf_detail::descs();
     if (d.empty())
-        for (auto& e : ::xi::wf_detail::entries()) d.push_back(e.desc);
+        for (const auto* e : ::xi::wf_detail::entries()) d.push_back(e->desc);
     table.count = (int32_t)d.size();
     table.items = d.empty() ? nullptr : d.data();
     return &table;

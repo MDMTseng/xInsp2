@@ -186,15 +186,19 @@ static void warn_frame_drop_(uint64_t dropped, const std::string& group, const c
 // counter bumps (g_eng.dropped_lifetime, and lane->dropped for the lane path) also
 // stay at the call sites — the two paths bump different counter SETS and the lane
 // counter must be touched under the lane lock.
+// `wf_gen`: the workflow generation SNAPSHOTTED when the drop was decided (under
+// the lane lock where there is one), never re-read here — a script swap that
+// lands between the decision and this emit must not relabel the old frame.
 static void account_dropped_frame_(xi::TriggerEvent& ev, uint64_t warn_count,
-                                   int64_t aid, const char* policy, const char* reason) {
+                                   int64_t aid, const char* policy, const char* reason,
+                                   uint64_t wf_gen) {
     const auto origin = trigger_origin(ev);
     release_trigger_event_(ev);            // the dropped event's image + doc refs
     warn_frame_drop_(warn_count, ev.group, policy);
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, reason, aid, -1, ev.leader_source, ev.group,
                         trigger_id_hex(ev.id), "dropped", "queue_full", 0, origin,
-                        wf_main_rt_(), wf_main_rt_()->gen.load(std::memory_order_relaxed));   // P2b-1: drops carry wf_seq
+                        wf_main_rt_(), wf_gen);   // P2b-1: drops carry wf_seq + the decided wf_gen
 }
 
 // Per-lane enqueue with that lane's queue_depth/overflow policy.
@@ -220,7 +224,8 @@ static bool enqueue_to_lane_(xi::TriggerEvent ev) {
         // release_trigger_event_ is idempotent (nulls ev.pack), so the guard's
         // destructor release that follows is a harmless no-op — no double-free.
         account_dropped_frame_(ev, g_eng.dropped_lifetime.load(), -1, "no_lane",
-                               "dropped: no lane (start/resume window)");
+                               "dropped: no lane (start/resume window)",
+                               wf_main_rt_()->gen.load(std::memory_order_relaxed));   // decided here
         return false;
     }
     // depth 0 is now permitted (RENDEZVOUS lane — see the depth==0 branch below);
@@ -325,11 +330,12 @@ static bool enqueue_to_lane_(xi::TriggerEvent ev) {
         ++lane->dropped; ++g_eng.dropped_lifetime;   // P1-8: lifetime total survives cmd:start
         int64_t aid = ++g_eng.run_id;   // arrival slot of the dropped (new) frame
         uint64_t wc = lane->dropped.load();   // throttle reads the per-lane total (under lock)
+        const uint64_t dgen = wf_main_rt_()->gen.load(std::memory_order_relaxed);   // #8: decided now
         lk.unlock();
         guard.dismiss();   // account_dropped_frame_ releases the dropped (new) ev
         // Out-of-band NA marker (not gated — gating would stall the source); the
         // run_id lets a consumer order it against this lane's run results.
-        account_dropped_frame_(ev, wc, aid, "drop_newest", "dropped: queue full (drop_newest)");
+        account_dropped_frame_(ev, wc, aid, "drop_newest", "dropped: queue full (drop_newest)", dgen);
         return false;
     }
     auto& front = lane->q.front();   // drop_oldest (the default + fallback)
@@ -341,11 +347,12 @@ static bool enqueue_to_lane_(xi::TriggerEvent ev) {
     lane->q.pop_front(); ev.arrival_id = ++g_eng.run_id; lane->q.push_back(std::move(ev)); guard.dismiss();   // ev → queue
     lane->cv.notify_one(); ++lane->dropped; ++g_eng.dropped_lifetime;   // P1-8
     warn_frame_drop_(lane->dropped.load(), dg, "drop_oldest");
+    const uint64_t dgen = wf_main_rt_()->gen.load(std::memory_order_relaxed);   // #8: decided now
     lk.unlock();
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, "dropped: queue full (drop_oldest)", dropped_aid, -1, ds, dg,
                         dt, "dropped", "queue_full", 0, origin,
-                        wf_main_rt_(), wf_main_rt_()->gen.load(std::memory_order_relaxed));   // P2b-1: drops carry wf_seq
+                        wf_main_rt_(), dgen);   // P2b-1: drops carry wf_seq + the decided wf_gen
     return true;
 }
 
@@ -589,7 +596,8 @@ static void dispatch_one_shot_(xi::ws::Server* srv, xi::TriggerEvent ev) {
             int64_t aid = ++g_eng.run_id;              // arrival slot of the dropped (new) frame
             ++g_eng.dropped_lifetime;                  // P1-8: lifetime total survives cmd:start
             account_dropped_frame_(*evp, g_eng.dropped_lifetime.load(), aid, "max_inflight",
-                                   "dropped: max in-flight one-shots reached");
+                                   "dropped: max in-flight one-shots reached",
+                                   wf_main_rt_()->gen.load(std::memory_order_relaxed));   // decided here
         } else {
             // A bare shutdown/pause bail is not a drop (no marker) — just release.
             release_trigger_event_(*evp);

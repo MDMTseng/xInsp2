@@ -392,7 +392,8 @@ void health_project_replaced_(bool ok);
 // ---- per-run result --------------------------------------------------------
 void result_cb(int code, const char* msg);
 std::optional<std::string> trigger_origin(const xi::TriggerEvent& ev);
-void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
+// Returns the wf_seq it assigned (0 when `wf` is null).
+uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                      int64_t run_id, int64_t ms,
                      const std::string& source, const std::string& group,
                      const std::string& trigger_id = std::string(),

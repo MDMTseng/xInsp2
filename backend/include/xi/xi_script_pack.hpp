@@ -325,6 +325,16 @@ public:
         return ScriptPack(h, fi_, std::move(keep));
     }
 
+    // Seal and hand the seal ref to the CALLER as a raw handle (host refcount 1,
+    // caller owns it; XI_PACK_NULL on an invalid builder). The workflow
+    // trampoline uses this to pass its reply to the host without a keepalive.
+    xi_pack_handle seal_handle() {
+        if (!valid() || !fi_->builder_seal) return XI_PACK_NULL;
+        xi_pack_handle h = fi_->builder_seal(b_);
+        b_ = XI_PACK_BUILDER_NULL;
+        return h;
+    }
+
     // Drop a half-built pack explicitly (the destructor also does this): the
     // host releases anything the builder minted. Safe to call repeatedly.
     void abandon() {

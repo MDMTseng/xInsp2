@@ -829,19 +829,36 @@ in `get_health`). A script without the table is `main` (its
 (`XI_SYS_BAD_IO` = −999006, `reason_code` naming the key); both = load error. Every
 triggered frame still runs `main`. `run_result` (drops included) carries
 `workflow` + `prov {workflow, wf_seq, wf_gen, script_generation}`; `wf_seq` is
-assigned at emission so it is gapless per boot. `workflows.jsonl` gets one line per
+allocated at emission (unique + gapless per boot; not a publication order —
+consumers sort by it, no per-frame lock; ws-protocol.md "`wf_seq` contract"). `workflows.jsonl` gets one line per
 declared workflow per swap. Hot-path cost: `wf_gen` load + `wf_seq` `fetch_add`
 per run, one TLS read + relaxed load + branch per `use()`, two relaxed flag loads
 at run end; `bench_hotpath` carries the delta (gated p50 2 µs, 6/6 runs, same as
 before). **Deviations / deferred:** `wf_gen` bumps only on script swap (trace
 growth and a used instance's `def_gen` change do not bump it yet, because that
 needs a history write off the control plane; `used` in `workflows.jsonl` stays
-`[]`); `state: running` means "the engine is started" (P2b-1 has only `main`'s
-lanes); the top-level `xi.health/1` state is not driven by workflow health (an
+`[]`); `state: running` only for `main` while the engine is started (other declared
+workflows stay `ready` until P2b-2 routes frames to them); the top-level `xi.health/1` state is not driven by workflow health (an
 unhealthy used instance already drives it); `used_by` changes surface in
 `get_health` and `workflow_state`, not as `instance_state` records; a detached
 `spawn_worker`'s `use()` calls are not traced; the headless runner drives only the
-legacy `xi_inspect_entry(int)` and now refuses other scripts explicitly.
+legacy `xi_inspect_entry(int)` and refuses other scripts with
+`unsupported_in_runner`.
+
+**P2b-1 review fixes** (skeptical review of the merge): `wf_seq` contract made
+precise (above); workflow state follows the published result with the highest
+`wf_seq` (one lock-free CAS; stop-suppressed results move nothing; bad-I/O frames
+are not `frames_ok`); a removed / renamed used instance → `degraded`
+`dependency_missing` (its trace index is retired, a recreated name gets a new one;
+indices are compacted at project boundaries, so the 1024 trace capacity is per
+project); the pack plane is installed at backend init (plugin-free output
+workflows); the reconcile worker is joined before the journal closes; the I/O
+check uses the readers' exact rule (`f64` strict, `image` needs an `xi/image`
+descriptor) on one pack resolve per boundary; strict table validation and the
+validated snapshot is what activates; `wf_gen` reserved before the history
+appends; drop markers carry the `wf_gen` of the drop decision; `get_health`
+derives from one snapshot; workflow events follow the command reply; lazy
+`wf.out` + trampoline bound to its registration.
 
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`

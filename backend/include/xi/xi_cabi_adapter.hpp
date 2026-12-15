@@ -331,6 +331,7 @@ public:
     }
 
     ~CAbiInstanceAdapter() override {
+        xi::wf::TraceIndex::instance().release(trace_idx_);   // P2b-1: drop this holder of the name's index
         if (destroy_fn_ && inst_) {
             // OwnerGuard so the plugin dtor's own releases (image handles AND
             // pack refs — cache-style retaining plugins release their ring

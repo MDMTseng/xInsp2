@@ -118,6 +118,9 @@ struct LoadedScript {
     // declares `main` is an entry on its own (no xi_inspect_entry needed).
     xi_script_workflows_fn workflows = nullptr;
     bool has_main_workflow = false;   // the table declares `main` (set by load_script)
+    // The table as validated at load (null = no table export). Activation uses
+    // THIS snapshot, never a second call of the export.
+    std::shared_ptr<const std::vector<xi::wf::Decl>> wf_decls;
 
     bool ok() const { return handle && (inspect || inspect_tv || has_main_workflow); }
 };
@@ -171,15 +174,18 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
     out.kv_change            = reinterpret_cast<LoadedScript::KvChangeFn>(GetProcAddress(h, "xi_script_kv_change"));
     out.workflows = reinterpret_cast<xi_script_workflows_fn>(GetProcAddress(h, "xi_script_workflows"));
     if (out.workflows) {
-        std::vector<xi::wf::Decl> decls;
+        // Parse ONCE; the validated declarations are kept and are exactly what
+        // the host activates (the export is never called again).
+        auto decls = std::make_shared<std::vector<xi::wf::Decl>>();
         std::string perr;
-        if (!xi::wf::parse_table(out.workflows(), decls, perr)) {
+        if (!xi::wf::parse_table(out.workflows(), *decls, perr)) {
             err = "workflow table: " + perr;
             FreeLibrary(h);
             out.handle = nullptr;
             return false;
         }
-        for (auto& d : decls) if (d.name == "main") out.has_main_workflow = true;
+        for (auto& d : *decls) if (d.name == "main") out.has_main_workflow = true;
+        out.wf_decls = std::move(decls);
     }
     if (out.has_main_workflow && (out.inspect || out.inspect_tv)) {
         err = "script declares both XI_WORKFLOW(main) and an xi_inspect_entry: keep one";

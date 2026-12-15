@@ -77,6 +77,7 @@
 #include "xi/xi_metrics.hpp"
 #include "xi/xi_pack_abi.hpp"
 #include "xi/xi_trigger_bus.hpp"
+#include "xi/xi_use.hpp"              // xi_trigger_view (the workflow entry's view)
 #include "xi/xi_workflow_table.hpp"
 
 #include <algorithm>
@@ -128,7 +129,22 @@ struct Config {
     int  pace_us = 0;                               // open-loop inter-emit spacing (0 = burst)
     int  work = 256;                                // fixed inspect touch: sample this many pixels
     int  queue_depth = 1024;
+    // P2b-1: 0 = legacy `main` (the gated path); 1 = a DECLARED workflow
+    // XI_WORKFLOW(main, XI_IN(image, frame)) that writes nothing; 2 = the same
+    // plus XI_OUT(i64, n) written every run. Both run the host's real per-run
+    // workflow work: one pack resolve + I/O check on the borrowed view, the
+    // entry called through its table fn pointer (the trampoline is bound
+    // directly to its registration), the reply resolved + output-checked +
+    // released, and the published-state CAS.
+    int  workflow = 0;
 };
+
+// The bench's "script": the table entry fn the host calls (what the SDK
+// trampoline does, minus the body's script-side Trigger view). Writes nothing
+// (lazy reply: no builder) or one i64 output.
+static int g_bench_work = 256;
+static int32_t bench_wf_entry_(const xi_trigger_view* tv, int32_t, xi_pack_handle* out);
+static int32_t bench_wf_entry_out_(const xi_trigger_view* tv, int32_t, xi_pack_handle* out);
 
 struct Result {
     std::vector<int64_t> lat_us;   // per-completed-frame emit→ordered-result latency
@@ -208,6 +224,14 @@ static Result run_scenario(const Config& cfg) {
     xi::wf::WorkflowRt* wf_main = xi::wf::Registry::instance().get("main");
     const uint32_t wf_idx = xi::wf::TraceIndex::instance().index_of("bench_inst");
     wf_main->note_use(wf_idx);   // the trace is warm (steady state)
+    xi::wf::Decl wf_decl;
+    wf_decl.name = "main";
+    if (cfg.workflow) {
+        g_bench_work = cfg.work;
+        wf_decl.inputs = {{"frame", XI_WF_T_IMAGE, true, ""}};
+        if (cfg.workflow == 2) wf_decl.outputs = {{"n", XI_WF_T_I64, true, ""}};
+        wf_decl.fn = cfg.workflow == 2 ? &bench_wf_entry_out_ : &bench_wf_entry_;
+    }
     // ---- workers: the real dequeue→inspect→ordered-emit→release loop ----------
     for (int w = 0; w < cfg.parallel; ++w) {
         lane.workers.emplace_back([&] {
@@ -230,10 +254,28 @@ static Result run_scenario(const Config& cfg) {
 
                 // --- read the frame back off the pack (the real consume path), then
                 //     the fixed tiny inspect, timed exactly like run_inspection_compute_
-                xi::ImageBlobView iv{};
-                xi::read_u8_image(xi::pack_v4_iface(), ev.pack, "frame", iv);
                 auto t0 = clk::now();
-                tiny_inspect((const uint8_t*)iv.payload.data(), (size_t)iv.payload.size(), cfg.work);
+                if (cfg.workflow == 0) {
+                    xi::ImageBlobView iv{};
+                    xi::read_u8_image(xi::pack_v4_iface(), ev.pack, "frame", iv);
+                    t0 = clk::now();
+                    tiny_inspect((const uint8_t*)iv.payload.data(), (size_t)iv.payload.size(), cfg.work);
+                } else {
+                    // The host's per-run workflow work (service_inspect.cpp), timed
+                    // INSIDE the inspect span so it shows in the p50.
+                    auto& packs = xi::PackRegistry::instance();
+                    const xi::Pack* in_p = packs.pack(ev.pack);
+                    std::string bad = xi::wf::check_inputs(in_p, wf_decl);
+                    if (bad.empty()) {
+                        xi_trigger_view view{};
+                        view.pack = ev.pack;
+                        xi_pack_handle reply = XI_PACK_NULL;
+                        wf_decl.fn(&view, 0, &reply);
+                        if (reply == XI_PACK_NULL) bad = xi::wf::check_outputs(nullptr, wf_decl);
+                        else { bad = xi::wf::check_outputs(packs.pack(reply), wf_decl); packs.release(reply); }
+                    }
+                    if (!bad.empty()) std::abort();   // the bench declares what it sends
+                }
                 double dt_us = std::chrono::duration<double, std::micro>(clk::now() - t0).count();
                 xi::MetricsRegistry::instance().record_frame(dt_us / 1000.0, /*ok=*/true);
 
@@ -260,9 +302,11 @@ static Result run_scenario(const Config& cfg) {
                             "{\"name\":\"label\",\"kind\":\"string\",\"value\":\"part-OK-0001\"},"
                             "{\"name\":\"frame\",\"kind\":\"image\",\"gid\":7}]";
                     body += ",\"workflow\":\"main\",\"prov\":{\"workflow\":\"main\",\"wf_seq\":";
-                    body += std::to_string(wf_main->next_seq());
+                    const uint64_t ws = wf_main->next_seq();
+                    body += std::to_string(ws);
                     body += ",\"wf_gen\":" + std::to_string(wf_gen) + ",\"script_generation\":1}}";
                     journal.append(xi::journal::kRunResult, std::move(body));
+                    wf_main->publish_outcome(ws, false);   // the published-state CAS (wf_after_run_)
                 }
                 // "emit the result": stamp end-to-end latency for this frame.
                 int64_t now = xi::mono_us();
@@ -369,6 +413,22 @@ static int64_t pct(std::vector<int64_t>& v, double p) {
     return v[idx];   // v must be sorted
 }
 
+static int32_t bench_wf_entry_(const xi_trigger_view* tv, int32_t, xi_pack_handle* out) {
+    if (out) *out = XI_PACK_NULL;
+    xi::ImageBlobView iv{};
+    xi::read_u8_image(xi::pack_v4_iface(), tv->pack, "frame", iv);
+    tiny_inspect((const uint8_t*)iv.payload.data(), (size_t)iv.payload.size(), g_bench_work);
+    return 0;
+}
+static int32_t bench_wf_entry_out_(const xi_trigger_view* tv, int32_t f, xi_pack_handle* out) {
+    bench_wf_entry_(tv, f, out);
+    const xi_pack_v1* fi = xi::pack_v1_iface();
+    xi_pack_builder b = fi->builder_new();
+    fi->builder_add_i64(b, "n", 12);
+    *out = fi->builder_seal(b);
+    return 0;
+}
+
 static void print_dist(const char* label, Result& r) {
     std::sort(r.lat_us.begin(), r.lat_us.end());
     double mean = 0;
@@ -414,6 +474,22 @@ static int gate_main() {
                 "throughput=%.0f frames/s (informational, not gated)\n",
                 (long long)best_p95, (long long)best_p99,
                 keep.elapsed_s > 0 ? (double)keep.completed / keep.elapsed_s : 0.0);
+    // P2b-1 (#12/#13): the same gated scenario with a DECLARED workflow (I/O
+    // check + table entry + reply). Informational, best-of-7 like the gate.
+    for (int wf = 1; wf <= 2; ++wf) {
+        Config wc = cfg;
+        wc.workflow = wf;
+        run_scenario(wc);
+        int64_t wbest = (int64_t)1e18;
+        for (int rep = 0; rep < 7; ++rep) {
+            Result r = run_scenario(wc);
+            std::sort(r.lat_us.begin(), r.lat_us.end());
+            wbest = std::min(wbest, pct(r.lat_us, 50));
+        }
+        std::printf("# hotpath declared workflow (%s) best-of-7 p50=%lld us  (legacy main p50=%lld us; informational)\n",
+                    wf == 1 ? "XI_IN(image) no output" : "XI_IN(image) + XI_OUT(i64) written",
+                    (long long)wbest, (long long)best_p50);
+    }
     xi_perf::print_fingerprint();
     return 0;
 }

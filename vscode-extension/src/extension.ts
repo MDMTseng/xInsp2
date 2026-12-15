@@ -20,7 +20,7 @@ import { createStepMapHost, StepMapHost } from './stepMapHost';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 import { resolveBackendMode } from './backendMode.mjs';
 import { VerdictTally, parseRunOutcome, parseRunFinished,
-         CLASS_OK, CLASS_NG, CLASS_CRASHED, CLASS_DROPPED } from './runOutcome';
+         CLASS_OK, CLASS_NG, CLASS_CRASHED, CLASS_DROPPED, CLASS_BAD_IO } from './runOutcome';
 import { classifyHello, SkewResult } from './versionCompat';
 import { parseHealth, mergeHealthEvent, enteredProblem, failingComponents,
          componentSummary, summarizeFailing,
@@ -580,7 +580,7 @@ export function activate(context: vscode.ExtensionContext) {
     const updateVerdictStatus = () => {
         const t = verdictTally;
         if (t.total === 0) { verdictStatus.hide(); return; }
-        const cr = t.crashed + t.dropped;
+        const cr = t.crashed + t.dropped + t.bad_io;   // bad_io is a system error too
         verdictStatus.text = `$(pulse) ok ${t.ok} · ng ${t.ng} · na ${t.na}`
             + (cr > 0 ? ` · cr ${cr}` : '');
         const last = t.last;
@@ -590,12 +590,12 @@ export function activate(context: vscode.ExtensionContext) {
         if (last?.source || last?.group)
             lines.push(`  source: ${last?.source ?? '?'}${last?.group ? '  group: ' + last.group : ''}`);
         lines.push(`ok ${t.ok} · ng ${t.ng} · na ${t.na} · no_verdict ${t.no_verdict}`
-            + ` · crashed ${t.crashed} · dropped ${t.dropped}`
+            + ` · crashed ${t.crashed} · dropped ${t.dropped} · bad_io ${t.bad_io}`
             + (t.other ? ` · other ${t.other}` : '') + `  (${t.total} runs)`);
         lines.push('Click to reset counts.');
         verdictStatus.tooltip = lines.join('\n');
         verdictStatus.backgroundColor =
-            t.lastClass === CLASS_CRASHED || t.lastClass === CLASS_DROPPED
+            t.lastClass === CLASS_CRASHED || t.lastClass === CLASS_DROPPED || t.lastClass === CLASS_BAD_IO
                 ? new vscode.ThemeColor('statusBarItem.errorBackground')
                 : t.lastClass === CLASS_NG
                     ? new vscode.ThemeColor('statusBarItem.warningBackground')

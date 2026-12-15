@@ -427,10 +427,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!script.inspect) {
-        // The runner drives the legacy xi_inspect_entry(int) only; an
-        // XI_INSPECT_ENTRY / XI_WORKFLOW(main) script needs the backend.
-        std::fprintf(stderr, "[runner] script has no legacy xi_inspect_entry(int) export\n");
-        xi::health().set_script(xi::CompHealth::Failed, xi::kReasonCompileError, script_name);
+        // The runner drives the legacy xi_inspect_entry(int) only. A script that
+        // compiled and loaded fine but uses XI_INSPECT_ENTRY / XI_WORKFLOW(main)
+        // is VALID — it is just not runnable here: say so (reason
+        // unsupported_in_runner), not compile_error.
+        if (script.has_main_workflow)
+            std::fprintf(stderr, "[runner] XI_WORKFLOW(main) scripts are unsupported in the runner "
+                                 "(use the backend: xinsp-backend)\n");
+        else
+            std::fprintf(stderr, "[runner] XI_INSPECT_ENTRY (trigger-view) scripts are unsupported in the "
+                                 "runner (use the backend: xinsp-backend); the runner drives "
+                                 "xi_inspect_entry(int) only\n");
+        xi::health().set_script(xi::CompHealth::Failed, "unsupported_in_runner", script_name);
         return 1;
     }
     if (script.set_use_callbacks) {

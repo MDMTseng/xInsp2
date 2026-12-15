@@ -14,7 +14,9 @@
 //   * wf_gen   — one relaxed load at run start.
 //   * use-trace — one relaxed load + branch per use(); fetch_or only on the first
 //                 use of an instance by a workflow (TraceSet::note).
-//   * I/O check — key lookups for the declared keys, only for table workflows.
+//   * I/O check — one pack resolve + key lookups on the borrowed view, only for
+//                 table workflows.
+//   * state     — one CAS per published run (WorkflowRt::publish_outcome).
 //
 #include <atomic>
 #include <cstdint>
@@ -25,7 +27,12 @@
 #include <string_view>
 #include <vector>
 
+#include <cstring>
+
+#include <yyjson.h>
+
 #include "xi_abi.h"
+#include "xi_pack.hpp"
 #include "xi_workflow_abi.h"
 
 namespace xi::wf {
@@ -44,19 +51,53 @@ inline const char* type_name(int32_t t) {
     return nullptr;
 }
 
-// Does a pack entry tag satisfy a declared type?
-inline bool tag_matches(int32_t type, int32_t tag) {
+// Does a pack entry satisfy a declared type? The rule is EXACTLY the SDK
+// reader's (one rule, validator == reader): a declared type accepts only the
+// tag its typed reader returns a value for —
+//   i64 -> I64 (get_i64)      f64 -> F64 (get_f64; an I64 entry is NOT a f64)
+//   str -> STR (get_str)      bool -> BOOL (get_bool)      bytes -> BIN (get_bin)
+//   json -> MP or STR (get_mp for a nested value, get_str for JSON text)
+//   blob -> BLOB (get_blob)   image -> BLOB whose descriptor "t" is "xi/image"
+// The image check reads the descriptor's "t" only (no pixel decode).
+inline bool entry_matches(const xi::Pack& p, std::string_view key, int32_t type, int32_t tag) {
     switch (type) {
-        case XI_WF_T_IMAGE:
+        case XI_WF_T_IMAGE: {
+            if (tag != XI_PACK_TAG_BLOB) return false;
+            auto t = p.type_of(key);
+            return t && *t == std::string_view("xi/image");
+        }
         case XI_WF_T_BLOB:  return tag == XI_PACK_TAG_BLOB;
         case XI_WF_T_JSON:  return tag == XI_PACK_TAG_MP || tag == XI_PACK_TAG_STR;
         case XI_WF_T_STR:   return tag == XI_PACK_TAG_STR;
         case XI_WF_T_I64:   return tag == XI_PACK_TAG_I64;
-        case XI_WF_T_F64:   return tag == XI_PACK_TAG_F64 || tag == XI_PACK_TAG_I64;
+        case XI_WF_T_F64:   return tag == XI_PACK_TAG_F64;
         case XI_WF_T_BOOL:  return tag == XI_PACK_TAG_BOOL;
         case XI_WF_T_BYTES: return tag == XI_PACK_TAG_BIN;
     }
     return false;
+}
+
+// Is `json` (an input default) valid JSON whose kind fits the declared type?
+// image / blob / bytes take no default (there is no JSON spelling of them).
+inline bool default_ok(int32_t type, const char* json, std::string& why) {
+    if (type == XI_WF_T_IMAGE || type == XI_WF_T_BLOB || type == XI_WF_T_BYTES) {
+        why = "a default is not allowed for this type";
+        return false;
+    }
+    yyjson_doc* doc = yyjson_read(json, std::strlen(json), 0);
+    if (!doc) { why = "default is not valid JSON"; return false; }
+    yyjson_val* v = yyjson_doc_get_root(doc);
+    bool ok = true;
+    switch (type) {
+        case XI_WF_T_STR:  ok = yyjson_is_str(v); break;
+        case XI_WF_T_I64:  ok = yyjson_is_int(v); break;
+        case XI_WF_T_F64:  ok = yyjson_is_num(v); break;
+        case XI_WF_T_BOOL: ok = yyjson_is_bool(v); break;
+        default: break;   // json: any value
+    }
+    yyjson_doc_free(doc);
+    if (!ok) why = "default does not match the declared type";
+    return ok;
 }
 
 struct Io {
@@ -82,10 +123,14 @@ inline bool valid_name(std::string_view n) {
 }
 
 // Parse a script's exported table. Returns false + err on a malformed table
-// (bad version, bad/duplicate name, unknown type, duplicate key, null entry).
+// (null table, bad version, bad/duplicate name, unknown type or direction,
+// duplicate key, null entry, an output with a default, a default that is not
+// valid JSON of the declared kind). STRICT: nothing is guessed or ignored.
+// The caller decides what a missing EXPORT means (absent = legacy `main`);
+// an export that returns null is malformed.
 inline bool parse_table(const xi_wf_table* t, std::vector<Decl>& out, std::string& err) {
     out.clear();
-    if (!t) return true;
+    if (!t) { err = "xi_script_workflows returned null"; return false; }
     if (t->version != XI_WF_TABLE_VERSION) {
         err = "workflow table version " + std::to_string(t->version) + " unsupported";
         return false;
@@ -111,6 +156,21 @@ inline bool parse_table(const xi_wf_table* t, std::vector<Decl>& out, std::strin
                 err = "workflow '" + w.name + "': unknown type " + std::to_string(io.type) + " for '" + x.key + "'";
                 return false;
             }
+            if (io.dir != XI_WF_DIR_IN && io.dir != XI_WF_DIR_OUT) {
+                err = "workflow '" + w.name + "': bad direction " + std::to_string(io.dir) + " for '" + x.key + "'";
+                return false;
+            }
+            if (io.dir == XI_WF_DIR_OUT && io.default_json) {
+                err = "workflow '" + w.name + "': output '" + x.key + "' cannot have a default";
+                return false;
+            }
+            if (io.default_json) {
+                std::string why;
+                if (!default_ok(io.type, io.default_json, why)) {
+                    err = "workflow '" + w.name + "': input '" + x.key + "': " + why;
+                    return false;
+                }
+            }
             auto& list = io.dir == XI_WF_DIR_OUT ? w.outputs : w.inputs;
             for (auto& y : list)
                 if (y.key == x.key) { err = "workflow '" + w.name + "': duplicate key '" + x.key + "'"; return false; }
@@ -124,52 +184,104 @@ inline bool parse_table(const xi_wf_table* t, std::vector<Decl>& out, std::strin
 
 // The I/O check (once per run, at the boundary). Returns "" when the pack
 // satisfies the declaration, else the reason_code ("missing_input:<key>",
-// "bad_type:<key>", "missing_output:<key>"). A null pack has no keys.
-inline std::string check_inputs(const xi_pack_v1* fi, xi_pack_handle h, const Decl& d) {
+// "bad_type:<key>", "missing_output:<key>"). `p` is the pack resolved ONCE by
+// the caller (who holds a ref for the duration); every key is checked on that
+// borrowed view — no registry lock per key. Null = no pack = no keys.
+inline std::string check_inputs(const xi::Pack* p, const Decl& d) {
     for (auto& io : d.inputs) {
-        const int32_t tag = (fi && fi->tag_of && h != XI_PACK_NULL) ? fi->tag_of(h, io.key.c_str()) : -1;
-        if (tag < 0) {
+        auto t = p ? p->tag_of(io.key) : std::nullopt;
+        if (!t) {
             if (io.required) return "missing_input:" + io.key;
             continue;
         }
-        if (!tag_matches(io.type, tag)) return "bad_type:" + io.key;
+        if (!entry_matches(*p, io.key, io.type, (int32_t)*t)) return "bad_type:" + io.key;
     }
     return {};
 }
-inline std::string check_outputs(const xi_pack_v1* fi, xi_pack_handle h, const Decl& d) {
+inline std::string check_outputs(const xi::Pack* p, const Decl& d) {
     for (auto& io : d.outputs) {
-        const int32_t tag = (fi && fi->tag_of && h != XI_PACK_NULL) ? fi->tag_of(h, io.key.c_str()) : -1;
-        if (tag < 0) return "missing_output:" + io.key;
-        if (!tag_matches(io.type, tag)) return "bad_type:" + io.key;
+        auto t = p ? p->tag_of(io.key) : std::nullopt;
+        if (!t) return "missing_output:" + io.key;
+        if (!entry_matches(*p, io.key, io.type, (int32_t)*t)) return "bad_type:" + io.key;
     }
     return {};
 }
 
 // ---- use-trace ------------------------------------------------------------
-// Dense instance index: one small integer per instance NAME, assigned at adapter
-// construction (never per frame) and stable for the process (a recreated
-// instance of the same name reuses its index).
+// Dense instance index: one small integer per live instance NAME, taken at
+// adapter construction (never per frame) and dropped at adapter destruction.
+//   * retire(name)  — the instance was removed / renamed away: the name is
+//                     unmapped, so a later instance of the same name gets a NEW
+//                     index (it does not inherit the old one's relations), and
+//                     the old index reads as retired (dependency_missing) in any
+//                     trace that still holds it.
+//   * compact()     — at a QUIESCENT project boundary (traces reset at the same
+//                     time): every index no adapter holds becomes reusable, so
+//                     the capacity is lifecycle-scoped, not cumulative.
 class TraceIndex {
 public:
     static constexpr uint32_t kNone = 0xFFFFFFFFu;
     static TraceIndex& instance() { static TraceIndex* t = new TraceIndex(); return *t; }
+    // Adapter ctor: the name's index (+1 holder).
     uint32_t index_of(const std::string& name) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = idx_.find(name);
-        if (it != idx_.end()) return it->second;
-        const uint32_t i = (uint32_t)names_.size();
-        idx_.emplace(name, i);
-        names_.push_back(name);
+        uint32_t i;
+        if (it != idx_.end()) {
+            i = it->second;
+        } else if (!free_.empty()) {
+            i = free_.back();
+            free_.pop_back();
+            slots_[i] = Slot{name, 0, false};
+            idx_.emplace(name, i);
+        } else {
+            i = (uint32_t)slots_.size();
+            slots_.push_back(Slot{name, 0, false});
+            idx_.emplace(name, i);
+        }
+        ++slots_[i].holders;
         return i;
     }
-    std::string name_of(uint32_t i) const {
+    // Adapter dtor.
+    void release(uint32_t i) {
         std::lock_guard<std::mutex> lk(mu_);
-        return i < names_.size() ? names_[i] : std::string();
+        if (i < slots_.size() && slots_[i].holders > 0) --slots_[i].holders;
+    }
+    void retire(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = idx_.find(name);
+        if (it == idx_.end()) return;
+        slots_[it->second].retired = true;
+        idx_.erase(it);
+    }
+    void compact() {
+        std::lock_guard<std::mutex> lk(mu_);
+        free_.clear();
+        for (uint32_t i = 0; i < slots_.size(); ++i) {
+            auto& s = slots_[i];
+            if (s.holders > 0 && !s.retired) continue;
+            if (!s.retired) idx_.erase(s.name);
+            s = Slot{};
+            free_.push_back(i);
+        }
+    }
+    // name + whether it was retired; "" for an unknown/free index.
+    std::string name_of(uint32_t i, bool* retired = nullptr) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (i >= slots_.size()) return {};
+        if (retired) *retired = slots_[i].retired;
+        return slots_[i].name;
+    }
+    size_t capacity_used() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return slots_.size() - free_.size();
     }
 private:
+    struct Slot { std::string name; uint32_t holders = 0; bool retired = false; };
     mutable std::mutex mu_;
     std::map<std::string, uint32_t> idx_;
-    std::vector<std::string> names_;
+    std::vector<Slot> slots_;
+    std::vector<uint32_t> free_;
 };
 
 // Per-workflow set of instance indices it used. Fixed capacity; an index past it
@@ -220,10 +332,27 @@ struct WorkflowRt {
     std::atomic<uint64_t> seq{0};          // last assigned wf_seq
     std::atomic<uint64_t> gen{0};          // wf_gen (from the config history; 0 = none)
     std::atomic<bool>     present{false};
-    std::atomic<bool>     error{false};    // last run failed with a system code
+    // The PUBLISHED outcome state: (wf_seq << 1) | failed, of the result with the
+    // highest wf_seq that set it. One lock-free CAS per published run; a result
+    // that loses the race to a later wf_seq never overwrites it, so the state
+    // always follows the latest result in wf_seq order (#9/#10).
+    std::atomic<uint64_t> st{0};
     std::atomic<bool>     trace_grew{false};
     TraceSet              trace;
     uint64_t next_seq() { return seq.fetch_add(1, std::memory_order_relaxed) + 1; }
+    bool error() const { return st.load(std::memory_order_acquire) & 1u; }
+    // A run's result with wf_seq `s` was PUBLISHED; it failed iff `failed`.
+    // Returns true on an error-flag edge.
+    bool publish_outcome(uint64_t s, bool failed) {
+        const uint64_t nv = (s << 1) | (failed ? 1u : 0u);
+        uint64_t cur = st.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((cur >> 1) >= s) return false;   // a later result already published
+            if (st.compare_exchange_weak(cur, nv, std::memory_order_acq_rel, std::memory_order_relaxed))
+                return (cur & 1u) != (failed ? 1u : 0u);
+        }
+    }
+    void clear_error() { st.fetch_and(~uint64_t(1), std::memory_order_acq_rel); }
     // Hot path (use()): one relaxed load + branch in steady state.
     void note_use(uint32_t idx) {
         if (idx != TraceIndex::kNone && trace.note(idx)) trace_grew.store(true, std::memory_order_relaxed);

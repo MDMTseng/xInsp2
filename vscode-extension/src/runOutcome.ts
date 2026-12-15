@@ -141,6 +141,7 @@ export class VerdictTally {
     no_verdict = 0;
     crashed = 0;
     dropped = 0;
+    bad_io = 0;
     other = 0;
     total = 0;
     last?: RunOutcome;
@@ -148,7 +149,7 @@ export class VerdictTally {
 
     reset(): void {
         this.ok = this.ng = this.na = this.no_verdict = 0;
-        this.crashed = this.dropped = this.other = this.total = 0;
+        this.crashed = this.dropped = this.bad_io = this.other = this.total = 0;
         this.last = undefined;
         this.lastClass = undefined;
     }
@@ -165,6 +166,7 @@ export class VerdictTally {
             case CLASS_NO_VERDICT: this.no_verdict += 1; break;
             case CLASS_CRASHED: this.crashed += 1; break;
             case CLASS_DROPPED: this.dropped += 1; break;
+            case CLASS_BAD_IO: this.bad_io += 1; break;
             default: this.other += 1; break;
         }
         return cls;

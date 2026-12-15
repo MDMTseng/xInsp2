@@ -244,7 +244,7 @@ std::optional<std::string> trigger_origin(const xi::TriggerEvent& ev) {
 // `cls`: if non-empty, overrides the code-derived class (the crash path passes
 // XI_SYS_CRASHED + "crashed", so class and code agree either way).
 // `reason_code`: optional, omitted if empty.
-void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
+uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                             int64_t run_id, int64_t ms,
                             const std::string& source, const std::string& group,
                             const std::string& trigger_id,
@@ -278,13 +278,20 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     // drop path where no run ran). Unchanged across a failed compile.
     if (script_generation > 0) data += ",\"script_generation\":" + std::to_string((long long)script_generation);
     // P2b-1 result tags (production-ready-core.md §1.3): the workflow that ran and
-    // its provenance by reference. wf_seq is assigned HERE, where the result is
-    // actually emitted (drops included), so it is gapless per workflow per boot:
-    // one relaxed fetch_add. wf_gen was read at run start (0 = no history: omitted).
+    // its provenance by reference. wf_seq is ALLOCATED here, where the result is
+    // actually emitted (drops included): one relaxed fetch_add, so allocation is
+    // unique + gapless per workflow per boot. It is NOT a publication order:
+    // concurrent emitters (lanes, completion mode, out-of-band drop markers) may
+    // publish (journal seq / WS) out of wf_seq order — consumers that need order
+    // sort by wf_seq (ws-protocol.md "wf_seq contract"). No per-frame lock.
+    // wf_gen was snapshotted when the run started / the drop was decided
+    // (0 = no history: omitted).
+    uint64_t wf_seq = 0;
     if (wf) {
+        wf_seq = wf->next_seq();
         data += ",\"workflow\":"; xp::json_escape_into(data, wf->name);
         data += ",\"prov\":{\"workflow\":"; xp::json_escape_into(data, wf->name);
-        data += ",\"wf_seq\":" + std::to_string((unsigned long long)wf->next_seq());
+        data += ",\"wf_seq\":" + std::to_string((unsigned long long)wf_seq);
         if (wf_gen > 0) data += ",\"wf_gen\":" + std::to_string((unsigned long long)wf_gen);
         if (script_generation > 0) data += ",\"script_generation\":" + std::to_string((long long)script_generation);
         data += "}";
@@ -302,5 +309,6 @@ void emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     }
     wire += '}';
     srv.send_text(wire);
+    return wf_seq;
 }
 
