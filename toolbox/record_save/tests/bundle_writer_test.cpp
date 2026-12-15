@@ -221,6 +221,58 @@ int main() {
         CHECK(configs <= 2 && fs::exists(b.dir / "scripts" / std::string(64, 'a') / "inspect.cpp"));   // the first one is gone
         CHECK(live() == base);
     }
+    {   // The assets a config names: copied once by their hash, gone with the last config
+        // that needs them. One that cannot be copied leaves the frame without a config.
+        const auto sha = [](const std::string& s) { return xi::sha256::sha256_bytes(s.data(), s.size()); };
+        const std::string m1(3000000, 'm'), m2(50000, 'n');
+        const auto row = [&](const char* name, const std::string& hash, const char* path) {
+            return std::string("{\"name\":\"") + name + "\",\"sha256\":\"" + hash + "\",\"size\":1,\"path\":\"" + path + "\"}";
+        };
+        std::ofstream("bwt_m1", std::ios::binary) << m1;
+        std::ofstream("bwt_m2", std::ios::binary) << m2;
+        const auto set = [&](const std::string& rows) { host().settle(); std::lock_guard<std::mutex> g(host().mu); host_assets() = rows; };
+        BundleOptions o;
+        o.max_bytes = 3600000;
+        Bundle b("assets", o);
+        const auto names = [&] {
+            std::set<std::string> n;
+            std::error_code ec;
+            for (auto& f : fs::directory_iterator(b.dir / "assets", ec)) n.insert(f.path().filename().string());
+            return n;
+        };
+        set(row("a", sha(m1), "bwt_m1") + "," + row("b", sha(m2), "bwt_m2"));
+        b.result(true);
+        b.settle();
+        CHECK(names() == (std::set<std::string>{sha(m1), sha(m2)}));
+        CHECK(fs::file_size(b.dir / "assets" / sha(m1)) == m1.size());
+        const auto first = read(b.text()).configs.at(0);
+        std::ifstream in(b.dir / "configs" / (first + ".json"));
+        const std::string cfg{std::istreambuf_iterator<char>(in), {}};
+        CHECK(cfg.find("\"assets\":[{\"name\":\"a\",\"sha256\":\"" + sha(m1) + "\"") != std::string::npos && cfg.find("bwt_m1") == std::string::npos);
+        // The file is not what its hash says; then it is not there.
+        for (auto* path : {"bwt_m2", "bwt_none"}) {
+            set(row("a", sha("other"), path));
+            ++b.gen;
+            b.result(true);
+            b.settle();
+        }
+        auto s = read(b.text());
+        CHECK(s.skips.at("config_pending") == 2 && names().size() == 2 && s.frames == 3);
+        // Retention: the first config goes, and with it the file only that one names.
+        set(row("b", sha(m2), "bwt_m2"));
+        ++b.gen;
+        for (int i = 0; i < 40; ++i) b.result(true, "live", 20000);
+        b.settle();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        CHECK(names() == std::set<std::string>{sha(m2)});
+        b.stop();
+        s = read(b.text());
+        CHECK(s.pruned > 0 && s.frames > 0 && !s.lost);
+        set("");
+        fs::remove("bwt_m1");
+        fs::remove("bwt_m2");
+        CHECK(live() == base);
+    }
     {   // The default limit: a tenth of the disk, at most 50 GB. An unknown disk: 50 GB.
         for (auto [size, want] : {std::pair{400ull, 40ull}, {4000ull, 50ull}}) {
             disk_size = size << 30;

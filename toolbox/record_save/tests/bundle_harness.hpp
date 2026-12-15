@@ -15,6 +15,9 @@ static int g_failures = 0;
 
 inline const xi_pack_v1* fi;
 
+// The "assets" rows of get_config_gen: "" = the defs name none.
+static std::string& host_assets() { static std::string s; return s; }
+
 // The host's control plane: one thread answers in order, never inside submit(). A closing
 // instance gets ESTALE and no more answers. Its history is bwt_machine/history.
 struct Host {
@@ -30,7 +33,8 @@ struct Host {
         if (c.find("get_config_gen") != std::string::npos) {
             const auto gen = std::stoi(c.substr(c.find("\"gen\":") + 6));
             return "{\"script\":{\"source_hash\":\"" + std::string(64, 'a') + "\",\"main\":\"inspect.cpp\",\"archive\":\"bwt_src\"},"
-                   "\"targets\":[{\"name\":\"det\",\"plugin\":\"p\",\"dll_sha256\":\"d1\",\"def\":{\"t\":" + std::to_string(gen) + "}}]}";
+                   "\"targets\":[{\"name\":\"det\",\"plugin\":\"p\",\"dll_sha256\":\"d1\",\"def\":{\"t\":" + std::to_string(gen) + "}}]" +
+                   (host_assets().empty() ? "" : ",\"assets\":[" + host_assets() + "]") + "}";
         }
         if (c.find("list_workflows") != std::string::npos)
             return "{\"script_generation\":1,\"workflows\":[{\"name\":\"w\",\"used\":[\"det\"],\"used_complete\":true}]}";
