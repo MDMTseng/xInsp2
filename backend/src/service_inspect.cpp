@@ -472,7 +472,9 @@ void run_one_inspection(xi::ws::Server& srv, int frame_hint,
     // EVERY exit below (early-return / a future throw) so an orphaned seq can't deadlock
     // the lane. No-op for emit_seq < 0. Kept in the driver: its lifetime spans compute
     // AND emit, so it must not be split across the two halves.
-    EmitTurn turn(gate, emit_seq, &g_eng.continuous);
+    // No stop flag: a stop or a hold lets every taken frame finish (join_workers_), so each
+    // turn comes and no finished result is thrown away.
+    EmitTurn turn(gate, emit_seq);
 
     // INVARIANT 2: drains any sink calls this inspect staged but didn't flush (no script,
     // crash, STOP-wake skip). The success path flushes (empties g_staged) so this no-ops.

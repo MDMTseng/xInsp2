@@ -721,12 +721,15 @@ const xi_host_api* script_host_api_() {
 // cmd_create_project_ (which also replaces the project) — one primitive, three
 // callers, no third copy to drift.
 PluginClientsSwitch reset_project_boundary_state_() {   // decl in header (cross-TU)
+    config_fault_clear_();
     xi::TriggerBus::instance().clear_sink();
     xi::TriggerBus::instance().reset();
     journal_drop_packs_();   // the event window must not keep the old project's packs alive
     {
     std::lock_guard<std::mutex> lk(g_eng.script_mu);
     g_eng.param_cache.clear();
+    g_eng.saved_param_types.clear();
+    g_eng.saved_param_warned.clear();
     g_eng.instance_def_cache.clear();
     g_eng.persistent_kv_bytes.clear();
     g_eng.persistent_kv_schema = 0;

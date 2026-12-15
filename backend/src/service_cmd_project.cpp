@@ -59,29 +59,74 @@ std::optional<std::string> snapshot_def_(const std::string& name) {
 // The effective value of a script param as the DLL reports it (list_params), as a
 // raw JSON token; nullopt when unknown. Takes script_mu — call without it held.
 std::optional<std::string> param_value_(const std::string& name) {
+    auto all = live_params_();
+    auto it = all.find(name);
+    return it == all.end() ? std::nullopt : std::optional<std::string>(it->second.value);
+}
+
+std::map<std::string, LiveParam> parse_params_(const std::string& json) {
+    std::map<std::string, LiveParam> out;
+    yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
+    if (!d) return out;
+    size_t i, n; yyjson_val* it;
+    if (yyjson_is_arr(yyjson_doc_get_root(d))) yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, it) {
+        const char* nm = yyjson_get_str(yyjson_obj_get(it, "name"));
+        const char* ty = yyjson_get_str(yyjson_obj_get(it, "type"));
+        yyjson_val* v = yyjson_obj_get(it, "value");
+        if (!nm || !v) continue;
+        if (char* w = yyjson_val_write(v, 0, nullptr)) { out[nm] = {ty ? ty : "", w}; std::free(w); }
+    }
+    yyjson_doc_free(d);
+    return out;
+}
+
+std::map<std::string, LiveParam> live_params_() {
     std::string json;
     {
         std::lock_guard<std::mutex> lk(g_eng.script_mu);
-        if (!g_eng.script().ok() || !g_eng.script().list_params) return std::nullopt;
+        if (!g_eng.script().ok() || !g_eng.script().list_params) return {};
         std::vector<char> buf(64 * 1024);
         int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
             [&](char* b, int len) { return g_eng.script().list_params(b, len); });
-        if (n <= 0) return std::nullopt;
+        if (n <= 0) return {};
         json.assign(buf.data(), (size_t)n);
     }
-    std::optional<std::string> out;
-    if (yyjson_doc* d = yyjson_read(json.data(), json.size(), 0)) {
-        size_t i, n; yyjson_val* it;
-        if (yyjson_is_arr(yyjson_doc_get_root(d))) yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, it) {
-            const char* nm = yyjson_get_str(yyjson_obj_get(it, "name"));
-            yyjson_val* v = yyjson_obj_get(it, "value");
-            if (!nm || name != nm || !v) continue;
-            if (char* w = yyjson_val_write(v, 0, nullptr)) { out = std::string(w); std::free(w); }
-            break;
+    return parse_params_(json);
+}
+
+// "params": save_project's array [{name, type, value}] or a plain {name: value} object.
+// "instances": entries with a def whose name is not a plugin instance are script
+// instances (plugin instances load from their instance.json).
+void seed_saved_script_values_(const std::string& project_json) {
+    yyjson_doc* d = yyjson_read(project_json.data(), project_json.size(), 0);
+    if (!d) return;
+    yyjson_val* root = yyjson_doc_get_root(d);
+    auto text = [](yyjson_val* v) {
+        std::string s;
+        if (char* w = yyjson_val_write(v, 0, nullptr)) { s = w; std::free(w); }
+        return s;
+    };
+    {
+        std::lock_guard<std::mutex> lk(g_eng.script_mu);
+        auto add = [&](const char* name, const char* type, yyjson_val* v) {
+            if (!name || !(yyjson_is_num(v) || yyjson_is_bool(v) || yyjson_is_str(v))) return;
+            g_eng.param_cache[name] = text(v);
+            g_eng.saved_param_types[name] = type ? type : "";
+        };
+        size_t i, n; yyjson_val *k, *it;
+        yyjson_val* params = yyjson_obj_get(root, "params");
+        if (yyjson_is_arr(params)) yyjson_arr_foreach(params, i, n, it)
+            add(yyjson_get_str(yyjson_obj_get(it, "name")), yyjson_get_str(yyjson_obj_get(it, "type")), yyjson_obj_get(it, "value"));
+        if (yyjson_is_obj(params)) yyjson_obj_foreach(params, i, n, k, it) add(yyjson_get_str(k), nullptr, it);
+        yyjson_val* insts = yyjson_obj_get(root, "instances");
+        if (yyjson_is_arr(insts)) yyjson_arr_foreach(insts, i, n, it) {
+            const char* name = yyjson_get_str(yyjson_obj_get(it, "name"));
+            yyjson_val* def = yyjson_obj_get(it, "def");
+            if (name && yyjson_is_obj(def) && !g_eng.plugin_mgr().project().instances.count(name))
+                g_eng.instance_def_cache[name] = text(def);
         }
-        yyjson_doc_free(d);
     }
-    return out;
+    yyjson_doc_free(d);
 }
 
 static std::string param_def_(const std::optional<std::string>& raw) {
@@ -152,7 +197,10 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
                 rc = g_eng.script().set_param(pname->c_str(), val.c_str());
                 // Cache an accepted value so compile_and_load replays it into the next
                 // DLL load (else the new DLL's file-scope default silently overwrites it).
-                if (rc == 0) g_eng.param_cache[*pname] = val;
+                if (rc == 0) {
+                    g_eng.param_cache[*pname] = val;
+                    g_eng.saved_param_types.erase(*pname);   // the operator's value now, not the file's
+                }
             }
         }
         if (!called) { send_rsp_err(srv, id, "set_param: no script loaded"); return; }
@@ -284,6 +332,7 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 if (ok) {
+                    staged_def_superseded_(*iname);
                     set_inst_state(*iname, InstState::Active);
                     send_rsp_ok(srv, id, with_def_gen_("{}", record(true, "")));
                 } else {
@@ -328,7 +377,7 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                     // Cache an accepted def so compile_and_load replays it into the next
                     // DLL load (else the new DLL's file-scope ctor silently reverts it).
                     if (rc == 0) g_eng.instance_def_cache[*iname] = def_str;
-                    if (rc == 0) { set_inst_state(*iname, InstState::Active); outcome = Applied; }
+                    if (rc == 0) { staged_def_superseded_(*iname); set_inst_state(*iname, InstState::Active); outcome = Applied; }
                     else { set_inst_state(*iname, InstState::Faulted, "set_instance_def failed");
                            outcome = Failed; em = "set_instance_def failed"; }
                 } catch (const seh_exception& e) {
@@ -451,7 +500,9 @@ void cmd_create_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // instance add) — no separate set_inst_state needed. create_instance
             // also writes it to disk, so a non-working-copy create is persisted.
             override_apply_on_create_(*iname, *plugin);   // P4a: adopt a waiting machine override
-            xi::health().set_lifecycle(*iname, xi::Lifecycle::Starting);   // P2a: until its first set_def
+            // P2a: constructed = ready, with or without a def command (like after a project
+            // open). get_state keeps saying `created` until the first one.
+            xi::health().set_lifecycle(*iname, xi::Lifecycle::Ready);
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "create_instance",
                                                 std::nullopt, snapshot_def_(*iname), extra);
@@ -486,6 +537,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // drop any runtime-fault overlay for the removed instance so it no
             // longer holds the top-level state `degraded`.
             xi::health().remove_row(*iname);   // P2a: final record, removed:true
+            config_fault_resolved_(*iname);
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             extra.plugin = old_plugin;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
@@ -523,13 +575,13 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // P2a: the old row ends (its adapter was destroyed, its tokens are
             // stale); the new name starts a fresh row from the migrated base state.
             xi::health().remove_row(*old_name);
+            config_fault_renamed_(*old_name, *new_name);
             {
                 InstState base = InstState::Created; std::string e;
                 g_eng.plugin_mgr().get_instance_state(*new_name, base, e);
                 xi::health().set_lifecycle(*new_name, xi::Lifecycle::Starting);
-                if (base == InstState::Active) xi::health().set_lifecycle(*new_name, xi::Lifecycle::Ready);
-                else if (base == InstState::Faulted)
-                    xi::health().set_core_service(*new_name, xi::Service::Fault, xi::kReasonPrepareFailed);
+                if (base != InstState::Faulted) xi::health().set_lifecycle(*new_name, xi::Lifecycle::Ready);
+                else xi::health().set_core_service(*new_name, xi::Service::Fault, xi::kReasonPrepareFailed);
             }
             ConfigExtra extra;
             extra.from = *old_name;

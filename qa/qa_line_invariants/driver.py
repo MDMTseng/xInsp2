@@ -136,8 +136,10 @@ def checks(c, proj: Path, fails: list[str]) -> None:
             c.call("start", {"fps": 0})
             time.sleep(0.5)
 
-    n, _, dis = stream(restart)
-    print(f"stop/start x4: {n} frames, {dis} out of order")
+    n, lost, dis = stream(restart)
+    print(f"stop/start x4: {n} frames, {lost} without sink delivery or drop, {dis} out of order")
+    if lost:
+        fails.append(f"stop/start x4: {lost} of {n} frames vanished (no result, no drop marker)")
     if dis:
         fails.append(f"stop/start x4: {dis} sink deliveries out of order")
 

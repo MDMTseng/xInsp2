@@ -570,7 +570,17 @@ Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plu
 ### Issuing commands and following events — `xi.control@1`, `xi.events@1` (optional)
 
 A gateway that switches recipes, or an image saver that follows every result, does not
-need a WebSocket client inside the plugin. `<xi/xi_control.hpp>` has a helper for each:
+need a WebSocket client inside the plugin. `<xi/xi_control.hpp>` has a helper for each.
+
+**What a recipe switch does to the line.** Every `set_instance_def` holds the whole
+line once, and frames run with a mix of old and new defs between two of them. For more
+than one instance use `prepare_instance` for each and one `commit_group`: one short
+hold, and no frame sees half a recipe. Frames that arrive meanwhile queue under the
+lanes' `queue_depth`; what does not fit comes out as a `dropped` `run_result`, so size
+the queue for the hold times the frame rate. If the `commit_group` reply is
+`"status":"partial"` the line is **stopped** and `start` is refused: send the recipe
+again (or roll back the instances that took it), then `start`. Wait for the reply before
+you tell the PLC that the recipe is active.
 
 ```cpp
 #include <xi/xi_control.hpp>

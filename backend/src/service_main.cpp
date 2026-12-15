@@ -437,25 +437,34 @@ void config_batch_write_(ConfigBatch& b) {
 // Record the effective def of `name` when it differs from its history head (after
 // a restore/rebuild that may have changed it). Returns the new gen, or 0 when
 // nothing was recorded.
-uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
-                           const std::string& warning) {
-    auto now = canonical_or_raw_(snapshot_def_(name));
+uint64_t config_reconcile_def_(const std::string& principal, const std::string& target, const std::string& op,
+                               std::optional<std::string> def, const ConfigExtra& extra) {
+    auto now = canonical_or_raw_(std::move(def));
     if (!now) return 0;
     const auto project = config_project_();
     std::optional<std::string> old;
     std::string old_hash;
     if (config_history_open.load()) {
-        if (auto h = config_history.head(project, name)) {
+        if (auto h = config_history.head(project, target)) {
             old_hash = h->hash;
             std::string err;
             old = config_history.def_of(*h, err);
         }
     }
     const auto hash = xi::sha256::sha256_bytes(now->data(), now->size());
-    if (hash == old_hash && warning.empty()) return 0;
+    if (hash == old_hash && extra.warning.empty()) return 0;
+    return apply_config_change_(principal, target, op, std::move(old), std::move(now), extra);
+}
+
+uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
+                           const std::string& warning) {
     ConfigExtra extra;
     extra.warning = warning;
-    return apply_config_change_(principal, name, op, std::move(old), std::move(now), extra);
+    return config_reconcile_def_(principal, name, op, snapshot_def_(name), extra);
+}
+
+bool config_has_head_(const std::string& target) {
+    return config_history_open.load() && config_history.head(config_project_(), target).has_value();
 }
 
 void config_mark_persisted_(const std::set<std::string>& targets, bool removed) {

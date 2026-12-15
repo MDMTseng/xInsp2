@@ -136,8 +136,8 @@ replaces the template's masks, `[]` clears them), so a group IS a lane config.
 **Routing snapshot.** Every emit routes against ONE immutable `RoutingSnap`
 (`service_state.hpp`), published with an atomic `shared_ptr` swap by
 `publish_routing_()` at the quiescent points only: `install_trigger_sink_`
-(compile, start, stop, a lifecycle guard's resume), `spawn_group_pool_` (binds the
-new lanes) and `stop_group_pool_` (drops them). It holds:
+(compile, start, stop), `spawn_lanes_` / `resume_lanes_` (bind the
+lanes) and `stop_dispatch_pool_` (drops them). It holds:
 
 - workflows mode: source name (and the generic timer source `$timer`) →
   `[{lane, workflow, decl, tags}]` + `any_filter`, for DECLARED workflows only. A
@@ -147,9 +147,8 @@ new lanes) and `stop_group_pool_` (drops them). It holds:
 - legacy: source instance → `{lane, group}` (its `group`, else `default_group`),
   plus the default route for unknown sources and timer ticks — the exact old
   `instance_group()` + `lane_for_` result, resolved once.
-- `has_lanes`: whether a lane set is bound. `continuous` with no lanes is the
-  start/resume window: the frame is dropped with a counted `XI_SYS_DROPPED`
-  `no_lane` marker naming the workflow it was routed to (legacy: `main`).
+- `has_lanes`: whether a lane set is bound. Lanes are bound before `continuous` becomes
+  true, so an emit never finds `continuous` without them.
 
 The sink does one atomic load, then (continuous) `route_continuous_`: one hash
 lookup; the `$tag` probe (`xi::wf::frame_tag`) only when a subscription of that
@@ -165,12 +164,29 @@ marker carries that lane's workflow); `block` on one lane parks the shared sourc
 thread, so it back-pressures every subscriber of that source. Workers call
 `run_one_inspection(..., lane->wf, &lane->decl)`.
 
-**One-shot (not started).** The same matching collects the subscribers and runs
-them as ONE detached launch (one in-flight slot, one lifecycle admission) on the
-same event, in turn: `max_inflight` can never starve one subscriber of an
-isolated frame, and a reload's drain waits for the whole fan-out, so one frame
-never gets verdicts from two script generations. Over the cap the whole frame
-drops (one marker per subscriber).
+**One-shot (not started).** The same matching collects the subscribers; the frame goes
+into ONE FIFO (`g_eng.oneshot_q`, at most `max_inflight`), which one detached thread at a
+time empties: each entry runs all its subscribers in turn on the same event. So
+one-shots run, and reach ordered sinks, in arrival order; a full queue can never starve
+one subscriber of an isolated frame (the whole frame drops, one marker per subscriber);
+and a lifecycle op, which pauses the thread only between entries, never splits a frame
+over two script generations.
+
+**Hand-over.** `continuous` changes from false to true only under `oneshot_mu`, after
+`start_dispatch_pool_` moved the one-shot backlog into the new lanes (past `queue_depth`
+if need be). A producer that saw `continuous` false takes the same mutex, looks again and
+routes to the lanes. On `stop` the launches are paused until the lanes' workers are
+joined, so one-shots follow everything the lanes delivered.
+
+**Hold (every lifecycle op).** `quiesce_dispatch_for_lifecycle_op_` parks the lanes:
+workers finish the frame they have and are joined (a thread that outlived a DLL would
+strand its thread_locals); `continuous`, the lane objects, their queues and counters stay,
+and producers keep enqueueing under the lane's policy. `resume_lanes_` binds each lane to
+the active script's declaration and starts new workers. Since every taken frame runs to
+its end, each `EmitTurn` in an ordered lane comes; nothing finished is thrown away. The
+only lossy step is a full queue, which marks what it drops. Ops that replace the project
+(open / create / close / discard) stop the pool instead and drop its queue with
+`project_closed` markers. A dead lane (`GroupLane::stopped`) marks a straggler's frame.
 
 **Timer ticks** are the generic source `$timer`: with a block, every workflow
 subscribing `$timer` gets them (none = discarded, not counted unrouted); without

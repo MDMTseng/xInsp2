@@ -211,6 +211,9 @@ XI_WORKFLOW(top_insp,
   every triggered frame runs the workflow `main`; with one, frames go to the
   workflows that subscribe to their source. A workflow can also be
   [called from another one](#calling-a-workflow--call--call_async).
+  **Every script needs a `main`** (an entry or `XI_WORKFLOW(main)`), also when the
+  project routes no source to it: a script with only other named workflows is refused
+  at load. Add an empty `XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }`.
   A script without `XI_WORKFLOW(main)` keeps its `XI_INSPECT_ENTRY` /
   `xi_inspect_entry` as `main`, so existing scripts are unchanged. `XI_WORKFLOW(main, …)` replaces
   the entry (its input pack is the trigger's; `cmd:run` has none). Declaring both
@@ -1346,11 +1349,11 @@ Any other value warns to stderr and falls back to `drop_oldest`
 0–10000 and `dispatch_threads` to ≤ 32.
 
 `max_inflight` (default 64) bounds the **trigger-driven one-shot** path — the
-non-continuous dispatch a source drives before `cmd:start`, where each emit
-launches a detached inspect that serializes on the run lock. `queue_depth` bounds
-the *continuous* lane; `max_inflight` bounds this *other* path so a source that
-out-runs the serialized drain can't accumulate unbounded in-flight inspects (each
-pinning image + meta refs). At the cap a new one-shot is **dropped-newest**, its
+non-continuous dispatch a source drives before `cmd:start` and after `cmd:stop`: its
+frames wait in one queue and run one at a time, in arrival order. `queue_depth` bounds
+the *continuous* lane; `max_inflight` bounds this *other* path (waiting + running) so a
+source that out-runs it can't accumulate unbounded frames (each pinning image + meta
+refs). `start` moves what still waits into the lanes, ahead of every new frame. At the cap a new one-shot is **dropped-newest**, its
 frame refs released, and an `XI_SYS_DROPPED` marker emitted — same bounded
 semantics as the lane overflow above. `< 1`/absent → the default (**not**
 unlimited); capped at 10000.

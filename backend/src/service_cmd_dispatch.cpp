@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -251,26 +252,42 @@ void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
             else trigger_only = true;
         }
 
-        // Stop any existing pool before starting a new one. (A-P1-2: any events
-        // that arrived since the last stop are drained + their handles released
-        // inside stop_group_pool_, so the new run never fires on stale images.)
-        if (g_eng.timer_thread.joinable()) {
-            stop_dispatch_pool_();
+        // A partial commit left a group half applied: no production on it unless the
+        // caller says so.
+        if (config_fault_()) {
+            if (!xp::get_bool_field(parsed->args_json, "force")) {
+                send_rsp_err(srv, id, "start refused: a commit failed on instance(s) " + config_fault_text_() +
+                             " and the group is only partly applied; commit it again, roll back or set the "
+                             "instances' defs, or pass \"force\":true");
+                return;
+            }
+            std::fprintf(stderr, "[xinsp2] WARNING: start forced on a partly committed group (failed: %s)\n",
+                         config_fault_text_().c_str());
+            set_status_internal("@commit", "forced: running on a partly committed group");
+            config_fault_clear_();
+        }
+
+        // Frames that came before `start` run first: let the one in progress end, hold the
+        // rest, and hand them to the lanes ahead of every new frame.
+        g_eng.inflight.pause();
+        struct Unpause { ~Unpause() { g_eng.inflight.unpause(); oneshot_kick_(); } } unpause;
+        if (!g_eng.inflight.drain_while_progressing()) {
+            send_rsp_err(srv, id, "start: " + std::to_string(g_eng.inflight.inflight()) +
+                         " inspection(s) are stuck (none finished in 50 s); not started");
+            return;
         }
 
         g_eng.continuous_fps = trigger_only ? 0 : fps;
-        g_eng.continuous = true;
 
         // Seed the live timer rate (0 = trigger-only). Only when fps was explicit;
         // otherwise keep the existing g_eng.timer_interval_ms (runtime/prior/default).
         if (fps_explicit) g_eng.timer_interval_ms.store(trigger_only ? 0 : std::max(1, 1000 / std::max(fps, 1)));
-        int interval_ms = g_eng.timer_interval_ms.load();
 
-        // Bus-driven dispatch: with g_eng.continuous now true the sink enqueues to
+        // Bus-driven dispatch: once g_eng.continuous is true the sink enqueues to
         // the worker pool (single-shot otherwise). Timer thread emits synthetic
         // events on schedule for scripts without trigger sources.
         install_trigger_sink_(&srv);
-        spawn_group_pool_(&srv, interval_ms);
+        start_dispatch_pool_(&srv);
 
         // The watchdog now tracks a per-inspect slot, so it protects every
         // worker under N>1 (no longer bypassed). An overrunning inspect gets a
@@ -295,18 +312,14 @@ void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // Health contract: draining the pool → `draining`, then `project_loaded`
         // once the lanes are joined and their queues drained.
         xi::health().set_state(xi::SysState::Draining);
-        g_eng.continuous = false;
-        xi::TriggerBus::instance().clear_sink();
-        stop_dispatch_pool_();   // joins lanes + drains their queues (handles released)
-        // Re-install the trigger sink now that the pool is stopped. clear_sink above
-        // only exists to stop the lanes being fed WHILE they drain; leaving the bus
-        // sink-less would kill the trigger-driven one-shot model (issue/replay works
-        // WITHOUT cmd:start — see install_trigger_sink_) until the next
-        // compile_and_load: every subsequent source emit would take the silent
-        // no-sink drop path. With g_eng.continuous now false the re-installed sink
-        // routes each emit through dispatch_one_shot_, exactly like the post-
-        // compile_and_load state and the lifecycle guard's restore_sink_ resume.
-        install_trigger_sink_(&srv);
+        // Runs in progress finish (in order for an ordered lane); queued frames get a drop
+        // marker. A source that keeps streaming is not cut off: from here its frames are
+        // one-shots (see dispatch_one_shot_). They wait until the lanes are done, so the
+        // sinks see them after everything the lanes delivered.
+        g_eng.inflight.pause();
+        struct Unpause { ~Unpause() { g_eng.inflight.unpause(); oneshot_kick_(); } } unpause;
+        stop_dispatch_pool_();
+        install_trigger_sink_(&srv);   // also when none was installed yet (start before a compile)
         xi::health().set_state(xi::SysState::ProjectLoaded);
         journal_lifecycle_("stop");
         send_rsp_ok(srv, id, R"({"stopped":true})");
@@ -515,9 +528,22 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
 // Script instances: the def last staged by prepare_one_, verified at commit.
 // Command thread only.
 static std::unordered_map<std::string, std::string> g_script_prepared;
+static std::set<std::string> g_script_superseded;   // see StagedDef::superseded
 // Staged plugin instances: the same, with the instance it was staged on (a removed
-// and recreated one has nothing staged).
-static std::unordered_map<std::string, std::pair<std::weak_ptr<xi::InstanceBase>, std::string>> g_staged_defs;
+// and recreated one has nothing staged). `superseded`: another def went live after the
+// prepare; the plugin's staging slot still holds the old one, so it must not be swapped in.
+struct StagedDef {
+    std::weak_ptr<xi::InstanceBase> inst;
+    std::string                     def;
+    bool                            superseded = false;
+};
+static std::unordered_map<std::string, StagedDef> g_staged_defs;
+static constexpr const char* kSupersededWarning =
+    "nothing was committed: the prepared def was replaced by a later change; prepare it again";
+void staged_def_superseded_(const std::string& instance) {
+    if (auto it = g_staged_defs.find(instance); it != g_staged_defs.end()) it->second.superseded = true;
+    if (g_script_prepared.erase(instance)) g_script_superseded.insert(instance);
+}
 
 // Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
 // success `data` is the reply payload, on failure `err` the error text.
@@ -565,7 +591,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 xi::health().set_lifecycle(*iname, prior);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str};
+                if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str, false};
                 if (ok) return true;
                 set_inst_state(*iname, InstState::Faulted, "prepare returned false");
                 err = "prepare returned false";
@@ -607,6 +633,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                         // against it (a script instance without a prepare/commit
                         // handler answers {} to both and changes nothing — review #2).
                         g_script_prepared[name] = def_str;
+                        g_script_superseded.erase(name);
                         data.assign(buf.data(), (size_t)n);
                         return true;
                     }
@@ -718,9 +745,13 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 // quarantine error message itself names commit_group) — gating
                 // it would make quarantine unrecoverable via its own remedy.
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+                auto st = g_staged_defs.find(targets[i]);
+                if (st != g_staged_defs.end() && st->second.inst.lock() != inst) { g_staged_defs.erase(st); st = g_staged_defs.end(); }
+                const bool superseded = st != g_staged_defs.end() && st->second.superseded;
                 auto gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
                                               "commit()", /*gate_quarantined=*/false, [&] {
-                    inst->commit(); r = inst->get_def(); ok = true;
+                    if (!superseded) inst->commit();
+                    r = inst->get_def(); ok = true;
                 });
                 if (gr.kind == PluginCallResult::Kind::Crashed) {
                     char em[256];
@@ -729,10 +760,11 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 } else if (gr.kind == PluginCallResult::Kind::Threw) {
                     r = "{\"error\":\"" + gr.what + "\"}"; ok = false;
                 }
-                auto st = g_staged_defs.find(targets[i]);
-                if (st != g_staged_defs.end()) {
-                    if (ok && st->second.first.lock() == inst) {
-                        const auto chk = check_commit_(st->second.second, before[i], r);
+                if (superseded) {   // stays marked: the stale def is in the slot until the next prepare
+                    if (ok) out[i].warning = kSupersededWarning;
+                } else if (st != g_staged_defs.end()) {
+                    if (ok) {
+                        const auto chk = check_commit_(st->second.def, before[i], r);
                         if (chk == CommitCheck::NotApplied) {
                             ok = false;
                             r = "{\"error\":\"commit did not apply the prepared def (the effective def is unchanged and "
@@ -746,7 +778,10 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             } else {
                 // Script-side instances keep the exchange convention.
                 bool found = false;
-                {
+                if (g_script_superseded.count(targets[i])) {
+                    if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
+                    out[i].warning = kSupersededWarning;
+                } else {
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                     // Script-side commit enters plugin code — guard like the backend
@@ -827,8 +862,20 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             if (!outs[i].ok) any_fail = true;
         }
         results += "]";
-        if (any_fail) guard.skip_resume();   // see PARTIAL COMMIT below
+        const bool was_running = guard.was_continuous;
+        if (any_fail) {   // see PARTIAL COMMIT below
+            std::vector<std::string> bad, good;
+            for (size_t i = 0; i < targets.size(); ++i) (outs[i].ok ? good : bad).push_back(targets[i]);
+            config_fault_set_(bad, good);
+            guard.skip_resume("config_fault", "dropped: partial commit, dispatch stopped");
+        }
         guard.resume();
+        if (any_fail && was_running) {   // get_health and the event stream say what happened
+            xi::health().set_state(xi::SysState::Draining);
+            xi::health().set_state(xi::SysState::ProjectLoaded);
+            journal_lifecycle_("stop", "{\"reason\":\"partial_commit\"}");
+            wf_reconcile_async_();
+        }
         if (batch) config_batch_write_(*batch);
         std::string status = any_fail ? "partial" : "committed";
         std::string data = "{\"status\":\"" + status + "\"" + extra_fields + ",\"results\":" + results + "}";
@@ -840,12 +887,11 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             // group and the line silently ran a mix of new+old config. That is the
             // dishonest auto-resume: on a partial commit we must NOT resume.
             //
-            // skip_resume() makes the guard leave dispatch STOPPED at scope end (it does
-            // not re-install the trigger sink or respawn continuous mode; one-shot
-            // launches are re-enabled when the guard's destructor releases the launch
-            // pause) — so continuous production stays halted and an operator must
-            // intervene. We also latch a sticky config-fault status under "@commit" so a
-            // status poll / the FE sees the degraded state after this rsp returns.
+            // skip_resume() makes the guard leave dispatch STOPPED. config_fault_set_
+            // keeps it so: frames (queued, or still arriving) are dropped with markers
+            // and `start` is refused until the group is consistent. We also latch a
+            // sticky config-fault status under "@commit" so a status poll / the FE sees
+            // the degraded state after this rsp returns.
             // NOTE: this fixes the dishonest resume + result status only; the all-or-none
             // commit SEMANTICS (targets still commit sequentially, no rollback of the
             // ones that took) are the deferred atomic-recipe rework and are unchanged.
@@ -857,7 +903,8 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
         } else {
             // All committed — clear any prior latched commit fault; dispatch already
             // resumed at the prior fps (config switch must not halt streaming).
-            set_status_internal("@commit", "ok");
+            // (another group's partial commit keeps its fault).
+            if (!config_fault_()) set_status_internal("@commit", "ok");
             send_rsp_ok(srv, id, data);
         }
 }
@@ -1049,6 +1096,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                                 current_plugin + "'");
         auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
         const bool staged = adapter && adapter->staged();
+        staged_def_superseded_(*iname);   // an earlier prepare never goes live after a rollback
         const std::string principal = config_principal_(srv);
         const uint64_t from_gen = config_gen_(*iname);
         std::vector<std::string> targets{*iname};

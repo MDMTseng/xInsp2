@@ -265,8 +265,7 @@ test('scoped commit: first use, first call and target growth during the commit; 
         await s.until(() => s.journal.slice(mark).some((e) => e.data.workflow === 'helper' && e.data.used.includes('a')), 10000, 'helper state published');
         p.clear('helper');
 
-        // A commit() that throws: XI_PLUGIN_STAGED swallows it, the host sees that the
-        // def did not move. A run waiting at the gate is turned away: it never gets
+        // A commit() that throws fails its target. A run waiting at the gate is turned away: it never gets
         // the half-applied pair, and dispatch can stop.
         from = await reload();
         await prepare('a', { value: 6 });
@@ -282,13 +281,14 @@ test('scoped commit: first use, first call and target growth during the commit; 
         assert.equal(r.ok, false);
         const d = parse(r.data);
         assert.equal(d.status, 'partial');
-        assert.match(JSON.stringify(d.results.find((x) => x.name === 'b')), /did not apply the prepared def/);
+        assert.match(JSON.stringify(d.results.find((x) => x.name === 'b')), /"error":"no"/);
         await s.pump(300);
         for (const m of msgs(s, 'w2', from).filter((x) => x.startsWith('pair:'))) assert.equal(m, 'pair:-1,-1', 'refused, never mixed');
         const n = s.results.length;
         await s.pump(400);
-        assert.equal(s.results.length, n, 'dispatch stopped');
-        await s.cmd('start', { fps: 0 });
+        assert.ok(s.results.slice(n).every((x) => x.class === 'dropped' && x.reason_code === 'config_fault'), 'dispatch stopped, frames marked');
+        assert.equal((await s.raw('start', { fps: 0 })).ok, false, 'refused on a half-applied group');
+        await s.cmd('start', { fps: 0, force: true });
         await s.until(() => msgs(s, 'w2', n).includes('pair:6,5'), 10000, 'the operator restarted on what is live');
     }, { args: [`--machine-dir=${machine}`, '--watchdog=1500'] });
 });
