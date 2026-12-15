@@ -211,6 +211,31 @@ void result_cb(int code, const char* msg) {
     rr.set = true;
 }
 
+void AttachedPack::set(xi_pack_handle owned) {
+    if (owned == XI_PACK_NULL && empty()) return;
+    const xi_pack_handle old = h_.exchange(owned);
+    if (old != XI_PACK_NULL) xi::PackRegistry::instance().release_as(old, 0);
+}
+
+// Installed into the script DLL (xi_script_set_result_attach_callback). Routed like
+// result_cb. 1 = attached (a null pack detaches), 0 = refused.
+int32_t result_attach_cb(xi_pack_handle pack) {
+    if (!g_run_ctx) { run_context_fail_loud_("xi::result_attach()"); return 0; }
+    if (!g_run_ctx->result_slot) return 0;   // detached spawn_worker: no run to attach to
+    if (pack != XI_PACK_NULL && !xi::PackRegistry::instance().retain_n(pack, 1)) return 0;
+    g_run_ctx->result_slot->pack.set(pack);
+    return 1;
+}
+
+// What a pack pins (its slab + every pooled entry), for the journal's pack budget.
+static uint64_t pack_pinned_bytes_(xi_pack_handle h) {
+    const xi::Pack* p = xi::PackRegistry::instance().pack(h);   // borrowed: we hold a ref
+    if (!p) return 0;
+    uint64_t n = p->slab_bytes();
+    if (p->handle_count()) p->for_each_entry([&](const xi::Pack::EntryView& e) { n += e.ext_len; });
+    return n;
+}
+
 // kRunResultSchema (the stable wire schema tag) lives in xi_result_class.hpp,
 // shared with the headless runner's report envelope.
 
@@ -255,7 +280,8 @@ uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                             int64_t script_generation,
                             const std::optional<std::string>& origin,
                             xi::wf::WorkflowRt* wf,
-                            uint64_t wf_gen) {
+                            uint64_t wf_gen,
+                            AttachedPack* attached) {
     std::string data = "{\"code\":" + std::to_string(code) + ",\"msg\":";
     xp::json_escape_into(data, msg);
     if (run_id >= 0) data += ",\"run_id\":" + std::to_string((long long)run_id);
@@ -307,7 +333,11 @@ uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     wire += data;
     if (auto* j = journal_()) {
         wire += ",\"seq\":";
-        wire += std::to_string(j->append(xi::journal::kRunResult, std::move(data)));
+        // §4.2c: an attached pack moves into the event (no attach = this one branch).
+        const xi_pack_handle pack = attached ? attached->take() : XI_PACK_NULL;
+        wire += std::to_string(pack == XI_PACK_NULL
+            ? j->append(xi::journal::kRunResult, std::move(data))
+            : j->append(xi::journal::kRunResult, std::move(data), pack, pack_pinned_bytes_(pack)));
     }
     wire += '}';
     srv.send_text(wire);

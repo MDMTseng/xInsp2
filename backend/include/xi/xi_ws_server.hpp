@@ -324,6 +324,7 @@ public:
     Identity current_identity() const {
         auto id = current_conn();
         if (!id) return {"host", "control"};
+        if (auto* v = tl_virtual_(); v && v->id == id) return v->who;
         for (const auto& c : conns_) if (c->id == id) return c->identity;
         return {};
     }
@@ -412,6 +413,7 @@ public:
         } else {
             local_port_ = port;
         }
+        open_wake_();
         running_ = true;
         return true;
     }
@@ -432,6 +434,10 @@ public:
         if (listen_ != INVALID_SOCK) {
             CLOSESOCK(listen_);
             listen_ = INVALID_SOCK;
+        }
+        {
+            std::lock_guard<std::mutex> g(wake_mu_);
+            if (wake_ != INVALID_SOCK) { CLOSESOCK(wake_); wake_ = INVALID_SOCK; }
         }
         local_port_ = 0;
     }
@@ -516,12 +522,25 @@ public:
             maxfd = std::max(maxfd, c->fd);
         }
 
+        if (wake_ != INVALID_SOCK) {
+            FD_SET(wake_, &rfds);
+            maxfd = std::max(maxfd, wake_);
+        }
+
         timeval tv;
         tv.tv_sec  = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
 
         int n = ::select((int)(maxfd + 1), &rfds, nullptr, nullptr, &tv);
         if (n <= 0) return;
+
+        if (wake_ != INVALID_SOCK && FD_ISSET(wake_, &rfds)) {
+            // Clear the flag first: whoever wakes from here on sends again, and the
+            // caller looks at its queue after poll() returns anyway.
+            wake_pending_.store(false);
+            char b[8];
+            (void)::recv(wake_, b, sizeof(b), 0);
+        }
 
         if (listen_ != INVALID_SOCK && FD_ISSET(listen_, &rfds)) {
             sockaddr_in peer{};
@@ -564,7 +583,30 @@ public:
     // reply has exactly one legitimate recipient; never guess one.
     bool reply_text(std::string_view s) {
         ConnId id = tl_conn_();
+        if (auto* v = tl_virtual_(); v && v->id == id) { v->reply(s); return true; }
         return id != 0 && send_text_to(id, s);
+    }
+
+    // Run `fn` as if it were handling a message of connection `id` with identity
+    // `who`, its replies going to `reply` instead of a socket. `id` is a pseudo id
+    // that no real connection can have (xi.control@1 plugin callers). Poll thread.
+    void dispatch_as(ConnId id, Identity who, std::function<void(std::string_view)> reply,
+                     const std::function<void()>& fn) {
+        Virtual v{id, std::move(who), std::move(reply), tl_virtual_()};
+        struct Restore { Virtual* prev; ~Restore() { tl_virtual_() = prev; } } restore{v.prev};
+        tl_virtual_() = &v;
+        ConnScope scope(id);
+        fn();
+    }
+
+    // Make a blocked (or the next) poll() return early. Any thread. A no-op when the
+    // wake socket could not be made: poll() then returns on its timeout.
+    void wake() {
+        if (wake_pending_.exchange(true)) return;
+        std::lock_guard<std::mutex> g(wake_mu_);
+        if (wake_ == INVALID_SOCK) { wake_pending_.store(false); return; }
+        const char b = 0;
+        if (::send(wake_, &b, 1, 0) != 1) wake_pending_.store(false);
     }
 
     // Zero-copy binary send (xi.emit@2 / perf/ws-lean). Enqueue ONE binary WS
@@ -825,6 +867,33 @@ private:
             buf_pool_.push_back(std::move(v));
     }
 
+    // A UDP socket on loopback connected to itself: a byte sent is readable in poll().
+    void open_wake_() {
+        std::lock_guard<std::mutex> g(wake_mu_);
+        wake_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (wake_ == INVALID_SOCK) return;
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        if (::bind(wake_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 ||
+            ::getsockname(wake_, reinterpret_cast<sockaddr*>(&a), &len) != 0 ||
+            ::connect(wake_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+            CLOSESOCK(wake_);
+            wake_ = INVALID_SOCK;
+        }
+    }
+    socket_t          wake_ = INVALID_SOCK;
+    std::mutex        wake_mu_;
+    std::atomic<bool> wake_pending_{false};
+
+    struct Virtual {
+        ConnId id;
+        Identity who;
+        std::function<void(std::string_view)> reply;
+        Virtual* prev;
+    };
+    static Virtual*& tl_virtual_() { static thread_local Virtual* v = nullptr; return v; }
     static ConnId& tl_conn_() { static thread_local ConnId v = 0; return v; }
     // Scopes tl_conn_() around an inbound callback (restores the previous value, so a
     // callback that re-enters poll()/handle_command on the same thread nests cleanly).

@@ -103,6 +103,7 @@ extern void* g_use_exchange_fn_;
 // host callback that drives a plugin's xi.pack@1 pack door. Null on an older
 // host (no pack chaining): the ScriptPack overload then returns an empty pack.
 extern void* g_use_pack_process_fn_;
+extern void* g_result_attach_fn_;
 extern void* g_use_host_api_;   // xi_host_api* into BACKEND's ImagePool
 extern void* g_trigger_info_fn_;
 extern void* g_trigger_image_fn_;
@@ -384,6 +385,18 @@ private:
     const xi_pack_v1*          fi_   = nullptr;
     std::shared_ptr<const void> keep_;   // holds the Trigger's pack ref alive
 };
+
+// Attach a sealed pack to this run's result event, so an in-process subscriber
+// (xi.events@1, e.g. an image saver) gets it together with the run_result. The host
+// keeps it for a bounded window only (production-ready-core.md §4.2c): a subscriber
+// that wants to keep it retains it while handling the event. The last attach of a run
+// wins; an empty pack detaches. Not calling it costs nothing. False = not attached
+// (off a run, a detached spawn_worker, or a host without the feature). In a workflow
+// that was called (xi::workflow().call) it has no effect: return the pack instead.
+inline bool result_attach(const ScriptPack& pack) {
+    auto fn = reinterpret_cast<int32_t (*)(xi_pack_handle)>(g_result_attach_fn_);
+    return fn && fn(pack.handle()) == 1;
+}
 
 // ScriptTypedPack<Schema> — a schema-keyed convenience over ScriptPack. Reads
 // are STILL by key string through the door (the cross-DLL reality); the schema

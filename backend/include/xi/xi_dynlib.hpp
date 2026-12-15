@@ -173,6 +173,21 @@ inline DWORD GetModuleFileNameA(HMODULE mod, char* buf, DWORD size) {
 
 #include <string>
 
+// Keep a loaded module mapped for the rest of the process, whatever FreeLibrary
+// calls follow (code in it is still running on a thread that will not return).
+// `addr` = any address inside the module.
+inline void pin_module(HMODULE h, const void* addr) {
+#if defined(_WIN32)
+    HMODULE out = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                       static_cast<LPCSTR>(addr ? addr : static_cast<const void*>(h)), &out);
+#else
+    (void)h;
+    Dl_info info;   // one extra dlopen reference, never closed
+    if (addr && ::dladdr(addr, &info) && info.dli_fname) (void)::dlopen(info.dli_fname, RTLD_NOW);
+#endif
+}
+
 // Map a plugin manifest's Windows-convention module name ("xi-<name>.dll") to the
 // platform's actual shared-object file. Plugin manifests (plugin.json "dll") and
 // the toolbox/ CMake share the SAME "xi-" prefix on every platform

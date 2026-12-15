@@ -337,6 +337,20 @@ public:
 
     ~CAbiInstanceAdapter() override {
         xi::wf::TraceIndex::instance().release(trace_idx_);   // P2b-1: drop this holder of the name's index
+        // xi.control@1 / xi.events@1: no host callback may run in (or reach) the
+        // plugin object from here on. A callback wedged past the bound is still
+        // executing in it: leak the object and pin the DLL rather than unmap
+        // running code.
+        if (!ImagePool::close_client(owner_id_)) {
+            std::fprintf(stderr,
+                "[xinsp2] ERROR: '%s' destroyed while one of its host callbacks is wedged; "
+                "leaking the instance and keeping the '%s' DLL loaded\n",
+                name_.c_str(), plugin_name_.c_str());
+            pin_module(dll_, reinterpret_cast<const void*>(destroy_fn_));
+            ImagePool::forget_health_token(owner_id_);
+            ImagePool::sweep_caps_for(owner_id_);
+            return;
+        }
         if (destroy_fn_ && inst_) {
             // OwnerGuard so the plugin dtor's own releases (image handles AND
             // pack refs — cache-style retaining plugins release their ring
@@ -400,6 +414,7 @@ public:
         if (owner_id_ != id) ImagePool::forget_health_token(owner_id_);
         owner_id_ = id;
         ImagePool::bind_health_token(id, name_.c_str());
+        ImagePool::bind_client(id, name_.c_str());   // xi.control@1 / xi.events@1
     }
 
     const std::string& name() const override { return name_; }
@@ -649,6 +664,15 @@ public:
         reinit_pending_.store(false, std::memory_order_release);
         if (!reinit_factory_ || !reinit_host_) return false;   // not armed → reuse
         CallScope cs(this);                 // serialize vs process/exchange/set_def
+        // xi.control@1 / xi.events@1: the old object's token goes stale and its
+        // callbacks end before it is replaced; a wedged callback = no rebuild. The
+        // instance gets a fresh token (also when the factory fails) on return.
+        struct Rebind {
+            const CAbiInstanceAdapter* a;
+            ~Rebind() { if (a) ImagePool::bind_client(a->owner_id_, a->name_.c_str()); }
+            void now() { ImagePool::bind_client(a->owner_id_, a->name_.c_str()); a = nullptr; }
+        } rebind{this};
+        if (!ImagePool::close_client(owner_id_)) return false;
         // Capability plane (doc 14 pilot): the registry's handler/self pointers
         // belong to the CORRUPTED instance this rebuild replaces — sweep them
         // BEFORE the factory runs so nothing dangles, and so the fresh ctor's
@@ -692,6 +716,7 @@ public:
             ImagePool::OwnerGuard g(owner_id_);
             if (destroy_fn_ && old) { try { destroy_fn_(old); } catch (...) {} }
         }
+        rebind.now();
         // Restore the last committed config onto the fresh instance. (We do NOT
         // sweep the old instance's leaked pool images here — both share owner_id_,
         // so a sweep would also free the fresh ctor's images; the rare residual is

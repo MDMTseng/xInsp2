@@ -821,7 +821,7 @@ private:
                 if (rit == rows_.end()) { it = pending_.erase(it); continue; }
                 Row& r = rit->second;
                 const int64_t due = r.pub_ms + window_ms_;
-                if (mono < due) { next = std::min(next, due); ++it; continue; }
+                if (mono < due) { next = (std::min)(next, due); ++it; continue; }
                 const std::string name = *it;
                 ++it;   // publish_locked_ erases `name` from pending_
                 std::string ev = publish_locked_(name, r, mono);

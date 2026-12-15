@@ -19,6 +19,8 @@
 //
 // Envelope (one JSON line on disk, the `data` of a WS `journal` event):
 //   {"seq":N,"boot_id":"<hex>","ts_ms":T,"kind":"<kind>","data":{...}}
+// with `"pack":{"id":N}` before "data" when a pack was attached (§4.2c); a reader that
+// can no longer get the pack sees `"pack":{"id":N,"expired":true}`.
 // Segment file name: <family>-<boot_ord>-<boot_id>-<first_seq>.jsonl, boot_ord from
 // <dir>/boot_counter (monotonic per machine dir, not the wall clock).
 //
@@ -45,6 +47,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace xi::journal {
@@ -82,6 +85,113 @@ struct Event {
     const char* kind = kLifecycle;   // static literal
     Family      family = Family::Main;
     std::string data;                // one JSON object
+    uint64_t    pack = 0;            // attached pack id (= its handle); 0 = none
+};
+
+// The pack plane, seen from here as two function pointers (the journal stays free of
+// the registry). retain: false = the handle is dead.
+struct PackOps {
+    bool (*retain)(uint64_t) = nullptr;
+    void (*release)(uint64_t) = nullptr;
+};
+
+// One owned pack ref (move-only).
+class PackHold {
+    uint64_t h_ = 0;
+    void (*rel_)(uint64_t) = nullptr;
+public:
+    PackHold() = default;
+    PackHold(uint64_t h, void (*rel)(uint64_t)) : h_(h), rel_(rel) {}
+    PackHold(PackHold&& o) noexcept : h_(std::exchange(o.h_, 0)), rel_(o.rel_) {}
+    PackHold& operator=(PackHold&& o) noexcept {
+        if (this != &o) { reset(); h_ = std::exchange(o.h_, 0); rel_ = o.rel_; }
+        return *this;
+    }
+    ~PackHold() { reset(); }
+    void reset() { if (h_ && rel_) rel_(h_); h_ = 0; }
+    uint64_t get() const { return h_; }
+};
+
+// §4.2c: the pack refs of the in-memory window, a side table keyed by seq. Touched only
+// by events that carry a pack, so an event without one costs nothing. Holds one ref per
+// entry; released when the entry leaves the ring window, when the byte budget is
+// exceeded (oldest first; the event stays), or on clear(). Releases run outside the lock.
+class PackRefs {
+    struct Ref { uint64_t pack, bytes; };
+    mutable std::mutex mu_;
+    std::map<uint64_t, Ref> refs_;
+    uint64_t bytes_ = 0, evicted_ = 0;
+    std::atomic<size_t> n_{0};
+    PackOps  ops_;
+    uint64_t budget_ = 0;
+
+    using Dropped = std::vector<uint64_t>;
+    void pop_front_(Dropped& out) {   // under mu_
+        auto it = refs_.begin();
+        out.push_back(it->second.pack);
+        bytes_ -= it->second.bytes;
+        refs_.erase(it);
+    }
+    void release_(const Dropped& d) const { if (ops_.release) for (auto h : d) ops_.release(h); }
+public:
+    void configure(PackOps ops, uint64_t budget) { ops_ = ops; budget_ = budget; }
+    const PackOps& ops() const { return ops_; }
+
+    // Takes over the caller's ref. `low` = the oldest seq still in the window.
+    void add(uint64_t seq, uint64_t pack, uint64_t bytes, uint64_t low) {
+        Dropped out;
+        try {
+            std::lock_guard lk(mu_);
+            refs_.emplace(seq, Ref{pack, bytes});
+            bytes_ += bytes;
+            while (!refs_.empty() && refs_.begin()->first < low) pop_front_(out);
+            while (!refs_.empty() && bytes_ > budget_) { pop_front_(out); ++evicted_; }
+            n_.store(refs_.size(), std::memory_order_release);
+        } catch (...) {   // no memory: the event stays, its pack reads as expired
+            if (ops_.release) ops_.release(pack);
+            return;
+        }
+        release_(out);
+    }
+    void expire(uint64_t low) {
+        if (!n_.load(std::memory_order_acquire)) return;
+        Dropped out;
+        {
+            std::lock_guard lk(mu_);
+            while (!refs_.empty() && refs_.begin()->first < low) pop_front_(out);
+            n_.store(refs_.size(), std::memory_order_release);
+        }
+        release_(out);
+    }
+    void drop(uint64_t seq) {
+        Dropped out;
+        {
+            std::lock_guard lk(mu_);
+            auto it = refs_.find(seq);
+            if (it == refs_.end()) return;
+            out.push_back(it->second.pack);
+            bytes_ -= it->second.bytes;
+            refs_.erase(it);
+            n_.store(refs_.size(), std::memory_order_release);
+        }
+        release_(out);
+    }
+    void clear() { expire(UINT64_MAX); }
+    // The pack of `seq`, with a ref of its own for the caller; empty = expired.
+    PackHold acquire(uint64_t seq) const {
+        std::lock_guard lk(mu_);
+        auto it = refs_.find(seq);
+        if (it == refs_.end() || !ops_.retain || !ops_.retain(it->second.pack)) return {};
+        return PackHold(it->second.pack, ops_.release);
+    }
+    bool held(uint64_t seq) const {
+        std::lock_guard lk(mu_);
+        return refs_.count(seq) != 0;
+    }
+    void stats(uint64_t& n, uint64_t& bytes, uint64_t& evicted) const {
+        std::lock_guard lk(mu_);
+        n = refs_.size(); bytes = bytes_; evicted = evicted_;
+    }
 };
 
 // ---- configuration (<machine-dir>/events.json overrides) ------------------------
@@ -104,13 +214,15 @@ struct Config {
     int         sub_stall_ms   = 2000;
     int         writer_interval_ms = 10;
     int         retention_interval_ms = 60000;   // age retention timer (writer thread)
+    uint64_t    pack_ref_bytes = 256ull << 20;   // §4.2c budget of attached packs held in the window (0 = hold none)
+    PackOps     packs;                           // set by the host; not configurable
 };
 
 // Apply <machine-dir>/events.json. Missing file = defaults (true). Unknown keys are
 // ignored; a malformed file or a bad value returns false with `err` (defaults kept).
 //   {"segment_bytes":N, "ring_size":N,
 //    "main":{"max_bytes":N,"max_age_days":N}, "audit":{...},
-//    "subscriber":{"max_events":N,"max_bytes":N,"stall_ms":N}}
+//    "subscriber":{"max_events":N,"max_bytes":N,"stall_ms":N}, "pack_ref_bytes":N}
 inline bool load_config(const fs::path& file, Config& cfg, std::string& err) {
     std::error_code ec;
     if (!fs::exists(file, ec)) return true;
@@ -137,6 +249,7 @@ inline bool load_config(const fs::path& file, Config& cfg, std::string& err) {
     yyjson_val* root = yyjson_doc_get_root(doc);
     num(root, "segment_bytes", c.segment_bytes, 4096);
     num(root, "ring_size", c.ring_size, 16);
+    num(root, "pack_ref_bytes", c.pack_ref_bytes, 0);
     yyjson_val* m = yyjson_obj_get(root, "main");
     num(m, "max_bytes", c.main.max_bytes, 0);
     num(m, "max_age_days", c.main.max_age_days, 0);
@@ -164,7 +277,11 @@ inline std::string envelope(const std::string& boot_id, const Event& e) {
     out += std::to_string(e.ts_ms);
     out += ",\"kind\":\"";
     out += e.kind;    // fixed identifier
-    out += "\",\"data\":";
+    if (e.pack) {
+        out += "\",\"pack\":{\"id\":";
+        out += std::to_string(e.pack);
+        out += "},\"data\":";
+    } else out += "\",\"data\":";
     out += e.data.empty() ? std::string_view("{}") : std::string_view(e.data);
     out += '}';
     return out;
@@ -201,6 +318,25 @@ inline std::string_view data_of(std::string_view line) {
     auto at = line.find(",\"data\":");
     if (at == std::string_view::npos || line.size() < at + 9) return "{}";
     return line.substr(at + 8, line.size() - (at + 8) - 1);
+}
+
+// The attached pack id of an envelope line (0 = none). Only the prefix we wrote
+// ourselves (before "data") is searched.
+inline constexpr std::string_view kPackKey = ",\"pack\":{\"id\":";
+inline uint64_t pack_of(std::string_view line) {
+    const auto head = line.substr(0, line.find(",\"data\":"));
+    const auto at = head.find(kPackKey);
+    if (at == std::string_view::npos) return 0;
+    uint64_t id = 0;
+    for (size_t i = at + kPackKey.size(); i < head.size() && head[i] >= '0' && head[i] <= '9'; ++i)
+        id = id * 10 + uint64_t(head[i] - '0');
+    return id;
+}
+inline void mark_pack_expired(std::string& line) {
+    const auto at = line.find(kPackKey);
+    if (at == std::string::npos) return;
+    const auto end = line.find('}', at);
+    if (end != std::string::npos) line.insert(end, ",\"expired\":true");
 }
 
 // ---- segments ------------------------------------------------------------------
@@ -442,6 +578,7 @@ public:
         uint64_t head_seq = 0, persisted_seq = 0;
         uint64_t gap_events = 0, lost_events = 0, write_errors = 0, append_failures = 0;
         uint64_t subscriber_drops = 0;
+        uint64_t pack_refs = 0, pack_ref_bytes = 0, pack_refs_evicted = 0;
     };
 
     explicit Journal(Config cfg) : cfg_(std::move(cfg)) {
@@ -449,6 +586,7 @@ public:
         while (n < cfg_.ring_size) n <<= 1;
         cfg_.ring_size = n;
         mask_ = n - 1;
+        refs_.configure(cfg_.packs, cfg_.pack_ref_bytes);
         ring_ = std::make_unique<Slot[]>(n);
         // Previous boot on disk -> this boot's seq 1 is the boot_boundary. Only the
         // tail of each family's newest segment of that boot is read.
@@ -483,6 +621,7 @@ public:
     // wedged (a dead disk) for longer than `timeout`, it is detached and false is
     // returned; the caller must then keep the Journal alive (leak it) until exit.
     bool close(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+        refs_.clear();
         {
             std::unique_lock lk(mu_);
             if (!closing_) { closing_ = true; cv_.notify_all(); }
@@ -504,11 +643,18 @@ public:
     // Producer (any thread). `kind` must be one of the k* literals; `data` one JSON
     // object (moved into the ring slot: no allocation). Returns the event's seq.
     uint64_t append(const char* kind, std::string data) noexcept {
-        return publish_(kind, family_of(kind), std::move(data));
+        return publish_(kind, family_of(kind), std::move(data), 0, 0);
     }
+    // Same, with an attached pack (§4.2c): takes over the caller's ref of `pack`
+    // (`bytes` = what it pins, for the budget). The ref is registered before the event
+    // becomes visible, so a live reader never sees a fresh pack as expired.
+    uint64_t append(const char* kind, std::string data, uint64_t pack, uint64_t bytes) noexcept {
+        return publish_(kind, family_of(kind), std::move(data), pack, bytes);
+    }
+    PackRefs& pack_refs() { return refs_; }
     // Same, into an explicit family (the audit_truncated lifecycle record).
     uint64_t append_to(Family fam, const char* kind, std::string data) noexcept {
-        return publish_(kind, fam, std::move(data));
+        return publish_(kind, fam, std::move(data), 0, 0);
     }
 
     // Next seq to be assigned (so head = next_seq() - 1).
@@ -562,6 +708,7 @@ public:
         s.write_errors = write_errors_.load();
         s.append_failures = append_failures_.load();
         s.subscriber_drops = subscriber_drops_.load();
+        refs_.stats(s.pack_refs, s.pack_ref_bytes, s.pack_refs_evicted);
         return s;
     }
     void note_subscriber_drop() { subscriber_drops_.fetch_add(1, std::memory_order_relaxed); }
@@ -589,14 +736,16 @@ private:
     // The producer never waits: if the slot is held (a reader a full ring lap behind
     // is copying it, or a lapped producer is writing it) the event is dropped and
     // marked `lost` in the slot; the writer then records it as a journal_gap.
-    uint64_t publish_(const char* kind, Family fam, std::string&& data) noexcept {
+    uint64_t publish_(const char* kind, Family fam, std::string&& data, uint64_t pack, uint64_t bytes) noexcept {
         const uint64_t seq = next_.fetch_add(1, std::memory_order_acq_rel);
+        if (pack) refs_.add(seq, pack, bytes, seq >= cfg_.ring_size ? seq - cfg_.ring_size + 1 : 0);
         const int64_t ts = wall_ms();
         std::string old;
         Slot& s = ring_[seq & mask_];
         if (s.lock.test_and_set(std::memory_order_acquire)) {
             s.lost.store(seq, std::memory_order_release);
             append_failures_.fetch_add(1, std::memory_order_relaxed);
+            if (pack) refs_.drop(seq);
             return seq;
         }
         // A lapped (slow) producer never overwrites a newer event, nor publishes past a
@@ -607,12 +756,16 @@ private:
             s.ev.ts_ms = ts;
             s.ev.kind = kind;
             s.ev.family = fam;
+            s.ev.pack = pack;
             old.swap(s.ev.data);
             s.ev.data.swap(data);
             s.seq = seq;
         }
         unlock_(s);
-        if (!fresh) append_failures_.fetch_add(1, std::memory_order_relaxed);
+        if (!fresh) {
+            append_failures_.fetch_add(1, std::memory_order_relaxed);
+            if (pack) refs_.drop(seq);
+        }
         return seq;   // the evicted body is freed here, outside the slot flag
     }
 
@@ -645,6 +798,7 @@ private:
                 closing = closing_;
                 flush_req_ = false;
             }
+            refs_.expire(ring_low());   // §4.2c window count (one load when none is held)
             if (!paused_.load() || closing) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= next_retention) {   // startup, then on a timer (age bound)
@@ -879,6 +1033,7 @@ private:
     Config cfg_;
     size_t mask_ = 0;
     std::unique_ptr<Slot[]> ring_;
+    PackRefs refs_;
     int64_t boot_ord_ = 0;
     std::atomic<uint64_t> next_{1};
     std::atomic<uint64_t> persisted_{0}, written_{0};
@@ -945,14 +1100,44 @@ public:
     // history stays cancellable.
     size_t next_batch(std::vector<std::string>& out, size_t max_events, size_t max_bytes,
                       size_t max_scan = 4096, const std::atomic<bool>* stop = nullptr) {
+        return scan_([&](std::string&& line, uint64_t, PackHold&&) { out.push_back(std::move(line)); },
+                     false, max_events, max_bytes, max_scan, stop);
+    }
+    // One event with a ref of its attached pack (empty = none or expired). False = none
+    // now (see more()).
+    bool next_event(std::string& line, uint64_t& seq, PackHold& pack, const std::atomic<bool>* stop = nullptr) {
+        return scan_([&](std::string&& l, uint64_t s, PackHold&& p) { line = std::move(l); seq = s; pack = std::move(p); },
+                     true, 1, SIZE_MAX, 4096, stop) != 0;
+    }
+    // Journal events between this cursor and the head of the running boot (UINT64_MAX
+    // while it is still replaying an older boot).
+    uint64_t lag() const {
+        if (old_) return UINT64_MAX;
+        const uint64_t head = j_.next_seq();
+        return head > next_ ? head - next_ : 0;
+    }
+
+private:
+    template <class Sink>
+    size_t scan_(Sink&& sink, bool want_pack, size_t max_events, size_t max_bytes, size_t max_scan,
+                 const std::atomic<bool>* stop) {
         size_t n = 0, bytes = 0, scanned = 0;
         more_ = false;
-        auto take = [&](const std::string& kind, std::string line) {
-            if (kinds_.empty() || kinds_.count(kind)) {
-                bytes += line.size();
-                out.push_back(std::move(line));
-                ++n;
+        // `pack`: the id in the envelope. Only the running boot's window can hold it.
+        auto take = [&](const std::string& kind, std::string line, uint64_t seq, uint64_t pack) {
+            if (!kinds_.empty() && !kinds_.count(kind)) return;
+            PackHold hold;
+            if (pack) {
+                bool have = false;
+                if (!old_) {
+                    if (want_pack) { hold = j_.pack_refs().acquire(seq); have = hold.get() != 0; }
+                    else have = j_.pack_refs().held(seq);
+                }
+                if (!have) mark_pack_expired(line);
             }
+            bytes += line.size();
+            ++n;
+            sink(std::move(line), seq, std::move(hold));
         };
         while (n < max_events && bytes < max_bytes) {
             if (scanned++ >= max_scan || (stop && stop->load(std::memory_order_relaxed))) { more_ = true; break; }
@@ -970,7 +1155,7 @@ public:
                     next_ = 1;
                     continue;
                 }
-                if (r->seq >= next_) { next_ = r->seq + 1; take(r->kind, r->line); }
+                if (r->seq >= next_) { next_ = r->seq + 1; take(r->kind, r->line, r->seq, pack_of(r->line)); }
                 reader_->pop();
                 continue;
             }
@@ -980,7 +1165,7 @@ public:
                 if (r && r->seq == next_) {
                     next_ = r->seq + 1;
                     refreshed_ = false;
-                    take(r->kind, r->line);
+                    take(r->kind, r->line, r->seq, pack_of(r->line));
                     reader_->pop();
                     continue;
                 }
@@ -1025,12 +1210,11 @@ public:
                 continue;
             }
             ++next_;
-            take(ev.kind, envelope(j_.boot_id(), ev));
+            take(ev.kind, envelope(j_.boot_id(), ev), ev.seq, ev.pack);
         }
         return n;
     }
 
-private:
     Journal& j_;
     std::set<std::string> kinds_;
     std::vector<std::string> boots_;

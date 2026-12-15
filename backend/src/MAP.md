@@ -27,6 +27,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_health.cpp` | the core-owned health/state contract's service surface (adoption-map item 10 / triage Bucket E). |
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
 | `service_main.cpp` | xinsp-backend.exe entry point (M2 skeleton). |
+| `service_plugin_clients.cpp` | plugins as control clients (xi.control@1) and in-process event subscribers (xi.events@1); production-ready-core.md §5. |
 | `service_result.cpp` | the status registry (set_status_internal / status_cb) and the per-run Result surface (result_cb, trigger_id_hex, outcome_class_for_code, emit_run_result). |
 | `service_seat.cpp` | multi-client WS seat POLICY (the transport, xi::ws::Server, only tracks WHICH connection holds the Control seat; this TU decides what each seat may do). |
 | `service_sinks.cpp` | the script host_api callback surface: ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks, watchdog-slot arm/disarm, and… |
@@ -65,6 +66,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_compress_sink.hpp` | indirection so a plugin's xi.preview@1 call can reach the backend's JPEG encoder without xi_core depending on the codec layer. |
 | `xi_config_validate.hpp` | validate an instance's `config` JSON against the plugin's manifest.params declarations (-> OpenWarning diagnostics). |
 | `xi_contract.hpp` | the shared data-contract VOCABULARY (reason codes, declared types, and the string-channel fault shape) a plugin's typed-io headers reuse. |
+| `xi_control.hpp` | plugin-side helpers over xi.control@1 (issue backend commands) and xi.events@1 (subscribe to the host event journal). |
 | `xi_crash_dump.hpp` | minidump + crash-report forensics for the compute core. |
 | `xi_cv.hpp` | OpenCV convenience helpers with xInsp2's RGB convention baked in. |
 | `xi_dynlib.hpp` | cross-platform dynamic-module loader shim. |
@@ -104,6 +106,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_packages.hpp` | Package discovery, ABI ranges and contract diagnostics at load time. |
 | `xi_parallel.hpp` | the blessed parallel-pixel-loop wrapper for inspection routines. |
 | `xi_param.hpp` | tunable values for xInsp2 inspection routines. |
+| `xi_plugin_clients.hpp` | the host side of xi.control@1 and xi.events@1 (production-ready-core.md §5). |
 | `xi_plugin_export.hpp` | package a project plugin as a standalone deployable. |
 | `xi_plugin_manager.hpp` | discovers, loads, and manages plugins. |
 | `xi_plugin_support.hpp` | convenience header force-included by the project-plugin compile path (CompileMode::PluginDev / PluginExport). |
@@ -220,6 +223,7 @@ Flags: `lib` = capability provider (no data plane); `autoload` = boot-time eligi
 | `blob_pose` (toolbox/blob_pose/plugin.json) | — | `teach` | — |
 | `cache` (toolbox/cache/plugin.json) | — | — | — |
 | `config_swap_probe` (toolbox/config_swap_probe/plugin.json) | — | — | — |
+| `control_probe` (toolbox/control_probe/plugin.json) | — | — | — |
 | `controls_demo` (toolbox/controls_demo/plugin.json) | `has_ui` | — | — |
 | `data_output` (toolbox/data_output/plugin.json) | `has_ui` | — | — |
 | `expose` (toolbox/expose/plugin.json) | `has_ui`, `sink` | `$conn_closed`, `controls`, `gate`, `gate_stats`, `get`, `list_channels`, `publish_diag`, `subscribe`, `subscribed`, `unsubscribe` | — |

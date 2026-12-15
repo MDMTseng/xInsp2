@@ -27,6 +27,7 @@
 #include <yyjson.h>
 
 #include "service_guard.hpp"
+#include <xi/xi_plugin_clients.hpp>
 #include <xi/xi_plugin_manager.hpp>
 #include <xi/xi_ws_server.hpp>
 
@@ -84,6 +85,14 @@ bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn,
                   const xp::ParsedCmd& cmd, bool& readonly, std::string& why) {
     readonly = kObserverCmds.count(cmd.name) != 0;
     if (conn == 0) return true;
+    // A plugin (xi.control@1) has no seat: the seat check is waived, the role check
+    // and the audit are not. Connection-scoped commands make no sense for it.
+    const bool plugin = xi::clients::Registry::is_plugin_conn(conn);
+    if (plugin && (cmd.name == "claim_control" || cmd.name == "subscribe_events" || cmd.name == "unsubscribe_events")) {
+        why = cmd.name == "claim_control" ? "a plugin needs no control seat"
+                                          : "a plugin subscribes through xi.events@1";
+        return false;
+    }
     // Host-internal exchange commands ("$conn_closed", ...) are the core's to send: a
     // client (either seat) must never be able to forge one — e.g. to drop another
     // connection's subscriptions.
@@ -95,13 +104,13 @@ bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn,
         }
         auto inst = xp::get_string_field(cmd.args_json, "name");
         readonly = inst && plugin_marks_readonly_(*inst, command);
-        if (readonly || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
+        if (readonly || plugin || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
         why = "observer seat: exchange_instance '" + command
             + "' is not marked readonly by the plugin (plugin.json readonly_commands); "
               "requires the control seat (claim_control)";
         return false;
     }
-    if (readonly || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
+    if (readonly || plugin || srv.seat_of(conn) == xi::ws::Seat::Control) return true;
     why = "observer seat: command '" + cmd.name + "' requires the control seat "
           + (srv.control_conn() == 0 ? "(the seat is free — send claim_control)"
                                     : "(held by another connection — send claim_control, force:true to take it)");
@@ -223,7 +232,9 @@ std::string seat_tag_exchange_(xi::ws::Server& srv, std::string cmd_json) {
         yyjson_mut_doc* m = yyjson_mut_doc_new(nullptr);
         yyjson_mut_val* mr = yyjson_val_mut_copy(m, root);
         while (yyjson_mut_obj_remove_key(mr, "$conn")) {}    // every duplicate
-        yyjson_mut_obj_add_uint(m, mr, "$conn", conn);
+        // A plugin caller is not a connection: nothing could be sent back to it and
+        // no $conn_closed would follow.
+        if (!xi::clients::Registry::is_plugin_conn(conn)) yyjson_mut_obj_add_uint(m, mr, "$conn", conn);
         yyjson_mut_doc_set_root(m, mr);
         size_t len = 0;
         if (char* s = yyjson_mut_write(m, 0, &len)) { out.assign(s, len); free(s); }

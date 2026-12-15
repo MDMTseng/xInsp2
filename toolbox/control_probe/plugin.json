@@ -1,0 +1,13 @@
+{
+  "name": "control_probe",
+  "description": "Verification plugin for xi.control@1 (a plugin issuing backend commands) and xi.events@1 (in-process event subscription with attached packs); driven by exchange commands from the ws tests",
+  "dll": "xi-control_probe.dll",
+  "factory": "xi_plugin_create",
+  "readonly_commands": ["get_status"],
+  "optional": [ { "iface": "xi.pack", "min": 1 }, { "iface": "xi.control", "min": 1 }, { "iface": "xi.events", "min": 1 } ],
+  "has_ui": false,
+  "manifest": {
+    "inputs": [],
+    "outputs": []
+  }
+}

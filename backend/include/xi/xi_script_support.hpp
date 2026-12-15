@@ -241,6 +241,7 @@ static void* g_status_fn_           = nullptr;
 // Result callback. Host sets this so xi::result(code,msg) records the one per-run
 // verdict. Signature: void(int code, const char* msg).
 static void* g_result_fn_           = nullptr;
+static void* g_result_attach_fn_    = nullptr;   // xi::result_attach (xi_use.hpp)
 
 // polaris2 gate P2 (expose-from-script): xi::use(sink).push(pack) host thunk.
 // Signature (cast in xi_use.hpp): int(const char* name, xi_pack_handle pack).
@@ -343,6 +344,11 @@ XI_SCRIPT_EXPORT void xi_script_set_run_ctx_callbacks(void* get_fn, void* set_fn
 // don't include xi_result.hpp leave this null.
 XI_SCRIPT_EXPORT void xi_script_set_result_callback(void* fn) {
     g_result_fn_ = fn;
+}
+
+// Optional: xi::result_attach(pack) (xi_use.hpp). int32_t(xi_pack_handle).
+XI_SCRIPT_EXPORT void xi_script_set_result_attach_callback(void* fn) {
+    g_result_attach_fn_ = fn;
 }
 
 // polaris2 gate P2 (expose-from-script): install the use-pack push thunk for

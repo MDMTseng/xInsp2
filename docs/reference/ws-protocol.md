@@ -748,7 +748,7 @@ health since the most recent `cmd:start`:
 | `workflows` | per-workflow blocks (P2b-2): `[{ workflow, lanes, workers, queue_now, running, high_watermark, dropped }]` aggregated over the lanes that run it — a slow subscriber's drops are charged to it alone. Per-run like `groups` |
 | `unrouted_lifetime` | frames a `workflows`-block project accepted on no subscription (source not subscribed, no `tag` matched, or only subscriptions of workflows the script does not declare) and released at once — process-uptime cumulative, not a drop |
 | `unrouted_workflows` | workflows the `workflows` block subscribes but the active script does not declare (not routed; `[]` otherwise) |
-| `journal` | event journal health: `{boot_id, head_seq, persisted_seq, gap_events, lost_events, write_errors, append_failures, subscribers, subscriber_drops}` (process cumulatives; see `subscribe_events`) |
+| `journal` | event journal health: `{boot_id, head_seq, persisted_seq, gap_events, lost_events, write_errors, append_failures, subscribers, subscriber_drops, pack_refs, pack_ref_bytes, pack_refs_evicted, events_lost, plugin_commands_queued, plugin_subscribers}` (process cumulatives; see `subscribe_events`). `pack_refs` / `pack_ref_bytes` = attached packs held now; `events_lost` = `xi.events@1` subscriptions ended for falling behind; `plugin_subscribers` = `[{instance, id, lag, delivered}]` (`lag` `null` while replaying an older boot) |
 | `sources` | `[{ source, last_emit_age_ms }]` — per-source emit age, to spot WHICH of N cameras stalled. Scoped to the current project: the per-source list is pruned on a project/script-reload boundary (so source names from a closed project don't linger), then repopulates as the new project's sources emit |
 
 A monitor/FE applies a source-rate-appropriate staleness threshold to
@@ -1235,6 +1235,13 @@ Each event arrives as
 ```json
 {"seq":42,"boot_id":"00112233445566778899aabbccddeeff","ts_ms":1797292800000,"kind":"run_result","data":{"code":1,"msg":"","run_id":7}}
 ```
+
+A `run_result` whose script called `xi::result_attach` also has
+`"pack":{"id":N}` before `data` (the disk stores only this id). `"expired":true` is
+added when the backend no longer holds the pack: it left the in-memory window
+(`ring_size` events), was evicted by the `pack_ref_bytes` budget, or the project was
+switched. The bytes are only available in process
+([`xi.events@1`](./c-abi.md#66-xievents1--in-process-event-subscription)).
 
 `seq` is a u64, gapless per boot; `(boot_id, seq)` is the global key. A new
 backend process is a new `boot_id` and its `seq` restarts at 1.
@@ -1724,6 +1731,12 @@ and holds one of two seats:
   A plugin can address connections with `xi.emit@3 emit_binary_owned_to` (see
   `reference/c-abi.md`). Exchanges with no WS origin (script-side `use().exchange`,
   headless) carry no `$conn` (= connection 0).
+- **Plugins as control clients.** A plugin can run any command through
+  [`xi.control@1`](./c-abi.md#65-xicontrol1--a-plugin-as-a-control-client), serialized
+  with client commands on the same thread. It holds no seat and needs none; its role is
+  `control` and its principal `plugin:<instance>`, in the audit and in config records.
+  The audit's `conn` is then a pseudo id above 2^52. An `exchange_instance` it sends
+  carries no `$conn`.
 - **Backpressure is per connection.** Every connection has its own outbound queue
   and writer thread with the same drop-not-queue policy as before: a client that
   stops draining is cut off alone once its backlog passes the byte cap (256 MiB) or
@@ -1990,9 +2003,14 @@ a malformed file logs a warning and the defaults apply):
 {"segment_bytes":67108864,"ring_size":4096,
  "main":{"max_bytes":1073741824,"max_age_days":30},
  "audit":{"max_bytes":268435456,"max_age_days":365},
- "subscriber":{"max_events":4096,"max_bytes":67108864,"stall_ms":2000}}
+ "subscriber":{"max_events":4096,"max_bytes":67108864,"stall_ms":2000},
+ "pack_ref_bytes":268435456}
 ```
 
+`subscriber.max_events` also bounds how far an in-process `xi.events@1` subscriber may
+lag; `max_bytes` / `stall_ms` apply to WS only. `pack_ref_bytes` is the budget for
+packs attached to events and still held in memory (0 = hold none): over it the oldest
+packs are released, the events stay.
 `ring_size` is the in-memory window (rounded up to a power of two) that live
 subscribers and the writer read from.
 

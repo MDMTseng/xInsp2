@@ -1005,6 +1005,44 @@ public:
     static void bind_health_token(ImagePoolOwnerId owner, const char* name) {
         if (auto fn = health_bind_slot().load(std::memory_order_acquire)) fn(owner, name);
     }
+    // xi.control@1 / xi.events@1 (P3) — published by the service; NULL on a host
+    // that did not install them. Same slot bridge. The adapter binds its owner id
+    // when it adopts it and CLOSES it before the plugin object is destroyed: after
+    // a close() that returned true no host callback runs or will run in that
+    // object. false = a callback is wedged in plugin code past the bound; the
+    // caller must then leak the object and keep the DLL mapped.
+    static std::atomic<const void*>& control_iface_slot() {
+        static std::atomic<const void*> slot{nullptr};
+        return slot;
+    }
+    static std::atomic<const void*>& events_iface_slot() {
+        static std::atomic<const void*> slot{nullptr};
+        return slot;
+    }
+    using ClientBindFn  = void (*)(ImagePoolOwnerId owner, const char* name);
+    using ClientCloseFn = bool (*)(ImagePoolOwnerId owner);
+    static std::atomic<ClientBindFn>& client_bind_slot() {
+        static std::atomic<ClientBindFn> slot{nullptr};
+        return slot;
+    }
+    static std::atomic<ClientCloseFn>& client_close_slot() {
+        static std::atomic<ClientCloseFn> slot{nullptr};
+        return slot;
+    }
+    static void publish_client_plane(const void* control, const void* events,
+                                     ClientBindFn bind, ClientCloseFn close) {
+        client_bind_slot().store(bind, std::memory_order_release);
+        client_close_slot().store(close, std::memory_order_release);
+        control_iface_slot().store(control, std::memory_order_release);
+        events_iface_slot().store(events, std::memory_order_release);
+    }
+    static void bind_client(ImagePoolOwnerId owner, const char* name) {
+        if (auto fn = client_bind_slot().load(std::memory_order_acquire)) fn(owner, name);
+    }
+    static bool close_client(ImagePoolOwnerId owner) {
+        auto fn = client_close_slot().load(std::memory_order_acquire);
+        return !fn || fn(owner);
+    }
     // [ABI v12 — the xi.emit@1 emit_record forwarder was DELETED at THE CUT.]
     // xi.emit@1 now carries only emit_binary (the WS binary push); the Record
     // source-emit verb is replaced by xi.pack@1 emit_pack.
@@ -1154,6 +1192,10 @@ public:
             return cap_provider_iface_slot().load(std::memory_order_acquire);
         if (std::strcmp(id, "xi.health") == 0 && version == 1)
             return health_iface_slot().load(std::memory_order_acquire);
+        if (std::strcmp(id, "xi.control") == 0 && version == 1)
+            return control_iface_slot().load(std::memory_order_acquire);
+        if (std::strcmp(id, "xi.events") == 0 && version == 1)
+            return events_iface_slot().load(std::memory_order_acquire);
         return nullptr;
     }
 

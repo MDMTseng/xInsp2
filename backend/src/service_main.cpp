@@ -869,6 +869,10 @@ int main(int argc, char** argv) {
                  g_eng.turbojpeg_root.empty() ? "no" : g_eng.turbojpeg_root.c_str(),
                  g_eng.ipp_root.empty()       ? "no" : g_eng.ipp_root.c_str());
 
+    // xi.control@1 / xi.events@1: published before any plugin loads, so every
+    // instance (machine providers too) is bound. Usable once plugin_clients_open_.
+    plugin_clients_install_();
+
     // Find and scan plugins directory (sibling of backend/)
     //
     // TWO names, deliberately. "plugins" is the RUNTIME name: a shipped bundle
@@ -1067,6 +1071,7 @@ int main(int argc, char** argv) {
                      policy.source().c_str());
     }
     journal_open_(machine_dir, g_eng.boot_id);
+    plugin_clients_open_(srv);   // xi.control@1 / xi.events@1
     // The pack plane (xi.pack@1/@4/@5 + the bus pack releaser) is core: install
     // it unconditionally, so a plugin-free script (XI_WORKFLOW outputs, script-
     // built packs) works without a plugin factory or an injected cmd:run having
@@ -1471,8 +1476,11 @@ int main(int argc, char** argv) {
 #endif
 
     int64_t hb_last_ms = 0;
+    bool plugin_cmds_left = false;
     while (!g_eng.should_exit.load() && srv.is_running()) {
-        srv.poll(100);
+        srv.poll(plugin_cmds_left ? 0 : 100);
+        // xi.control@1: plugin commands run here, serialized with client commands.
+        plugin_cmds_left = plugin_clients_poll_(srv, handle_command);
         seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

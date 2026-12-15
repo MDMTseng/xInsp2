@@ -214,6 +214,19 @@ set_target_properties(health_probe PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/health_probe
 )
 
+# control_probe — verification plugin for xi.control@1 / xi.events@1; driven by
+# vscode-extension/test/ws_plugin_control.test.mjs. /EHsc for the same reason as
+# health_probe (its event callback can be told to crash).
+add_library(control_probe SHARED control_probe/control_probe.cpp)
+target_include_directories(control_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+if(MSVC)
+    target_compile_options(control_probe PRIVATE /EHsc)
+endif()
+set_target_properties(control_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/control_probe
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/control_probe
+)
+
 # synced_stereo — emits left+right frames under one trigger ID
 add_library(synced_stereo SHARED synced_stereo/synced_stereo.cpp)
 target_include_directories(synced_stereo PRIVATE ${XI_INCLUDE} ${XI_VENDOR})

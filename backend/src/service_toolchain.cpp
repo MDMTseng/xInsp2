@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <yyjson.h>
+#include <xi/xi_plugin_clients.hpp>
 #include <xi/xi_toolchain.hpp>
 #include <xi/xi_project.hpp>
 
@@ -170,7 +171,9 @@ void stamp_culprit_(const char* instance, const std::string& plugin) {
         t_plugin = plugin;
         t_folder.clear();
         t_dll.clear();
-        if (!plugin.empty())
+        // Not on a plugin callback thread: a destroy holds the manager lock while it
+        // waits for the callback (the dump then lacks the folder/dll only).
+        if (!plugin.empty() && !xi::clients::Registry::on_delivery_thread())
             g_eng.plugin_mgr().plugin_location(plugin, t_folder, t_dll);  // lock only on change
     }
     xi::crash::set_culprit(instance ? instance : "", plugin.c_str(),
