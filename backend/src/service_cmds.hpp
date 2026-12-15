@@ -27,6 +27,7 @@
 #include <set>
 #include <xi/xi_health.hpp>
 
+#include <xi/xi_workflow_abi.h>
 #include <xi/xi_cabi_adapter.hpp>   // CAbiInstanceAdapter — apply_*_policy_ hook args + direct use in handler TUs
 
 // ---- script host_api + use()/trigger/owner callbacks -----------------------
@@ -228,6 +229,10 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
                                const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen,
                                const std::vector<std::string>& workflows = {"main"},
                                std::map<std::string, uint64_t>* wf_gens = nullptr);
+// New wf_gen for each workflow in `workflows` (name -> instances it uses) because
+// `cause` reached def generation `cause_gen`. Empty when history is unavailable.
+std::map<std::string, uint64_t> config_bump_workflows_(
+    const std::map<std::string, std::vector<std::string>>& workflows, const std::string& cause, uint64_t cause_gen);
 // Splice "def_gen":N first into a JSON object reply.
 std::string with_def_gen_(std::string json_obj, uint64_t gen);
 
@@ -326,6 +331,14 @@ void wf_set_lanes_(const std::vector<std::string>& names);
 // (empty when no script is loaded) + whether `main` is runnable (legacy entry or
 // XI_WORKFLOW(main)). Takes g_eng.script_mu — call outside it.
 std::map<std::string, std::shared_ptr<const xi::wf::Decl>> wf_bind_decls_(bool* main_declared);
+// P2b-3 xi::workflow(..).call / call_async (service_wf_call.cpp). The table the
+// script gets at load; the pool its async calls run on; the callable workflows
+// (swapped with the script, dispatch quiesced); thread teardown (every lifecycle
+// quiesce + shutdown: no pool thread survives into a DLL unload).
+namespace xi::wf { class CallPool; }
+const xi_wf_calls* wf_calls_iface_();
+xi::wf::CallPool&  wf_call_pool_();
+void wf_calls_set_table_(const std::map<std::string, std::shared_ptr<const xi::wf::Decl>>& decls);
 // Rebuild + publish the immutable routing snapshot (RoutingSnap) from the
 // current lane set, project config and script decls. Control plane only.
 void publish_routing_();
@@ -360,6 +373,43 @@ void wf_reconcile_async_();
 void wf_project_closed_();
 // An instance was removed / renamed away (its old name): retire its trace index.
 void wf_instance_gone_(const std::string& name);
+// P2b-3: `name` (renamed from `from` when set) reached def generation `def_gen`:
+// bump wf_gen of every workflow whose trace contains it. Config choke point only.
+void wf_instance_def_changed_(const std::string& name, const std::string& from, uint64_t def_gen);
+// P2b-3 workflow-scoped commit (service_workflows.cpp). The active script's
+// workflows a change of `targets` touches: the trace contains one of them, or it
+// is empty / overflowed (unknown = touches everything).
+std::set<std::string> wf_touching_(const std::vector<std::string>& targets);
+// The live instances in `name`'s trace. false + err: not declared, or the trace
+// is unknown (it has not run) or incomplete.
+bool wf_trace_instances_(const std::string& name, std::vector<std::string>& out, std::string& err);
+bool wf_declared_(const std::string& name);
+// Set the `switching` flag of exactly `names` (empty = none) and publish
+// workflow_state for the changes now.
+void wf_set_switching_(const std::set<std::string>& names);
+
+// Workflow-scoped drain barrier (service_dispatch.cpp): only the lanes of the
+// workflows a commit of `targets` touches stop taking frames (their triggers queue
+// under their own queue_depth/overflow) and are drained; every other lane keeps
+// running. Holds from a successful hold() to release()/destruction. Dispatch must
+// be continuous. Control thread only.
+class WorkflowBarrier {
+public:
+    WorkflowBarrier() = default;
+    ~WorkflowBarrier() { release(); }
+    WorkflowBarrier(const WorkflowBarrier&) = delete;
+    WorkflowBarrier& operator=(const WorkflowBarrier&) = delete;
+    // `also`: a workflow held regardless of its trace. false + err = a run did not
+    // finish in time; nothing stays held.
+    bool hold(const std::vector<std::string>& targets, const std::string& also, std::string& err);
+    void release();
+    const std::set<std::string>& held() const { return names_; }
+private:
+    std::set<std::string> names_;
+    std::vector<std::shared_ptr<GroupLane>> lanes_;
+    bool active_ = false;
+};
+
 // Shutdown: stop + join the reconcile worker; no workflow journal writes after.
 // Call before the journal closes.
 void wf_shutdown_();

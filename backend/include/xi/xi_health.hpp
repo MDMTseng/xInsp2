@@ -215,9 +215,22 @@ public:
     }
 
     // --- script component ----------------------------------------------------
-    // Swap-only: the component is replaced on the next compile_and_load; never
-    // removed (close_project deliberately keeps it — round-3 W2 #8 deleted the
-    // never-called clear_script() that suggested otherwise).
+    // Replaced on every compile_and_load; cleared when the script is unloaded at
+    // a project boundary (clear_script).
+
+    // No script any more (project open / create / close): drop the component so
+    // get_health never shows the previous project's script status.
+    void clear_script() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!script_present_) return;
+        script_present_ = false;
+        script_health_ = CompHealth::Ok;
+        script_reason_.clear();
+        script_name_.clear();
+        script_since_ = 0;
+        recompute_locked_();
+        emit_(lk, nullptr);
+    }
 
     // Record the script component's health (ok on a good compile+load, failed +
     // compile_error otherwise). Re-derives running/degraded when applicable.

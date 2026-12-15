@@ -41,7 +41,7 @@ enum {
     XI_WF_T_JSON  = 2,   /* nested canonical value or JSON text       -> MP or STR        */
     XI_WF_T_STR   = 3,   /*                                           -> STR              */
     XI_WF_T_I64   = 4,   /*                                           -> I64              */
-    XI_WF_T_F64   = 5,   /* a number: F64 or I64                      -> F64 | I64        */
+    XI_WF_T_F64   = 5,   /* (an I64 entry is NOT an f64)              -> F64              */
     XI_WF_T_BOOL  = 6,   /*                                           -> BOOL             */
     XI_WF_T_BYTES = 7,   /*                                           -> BIN              */
     XI_WF_T_BLOB  = 8    /* any self-describing blob                  -> BLOB             */
@@ -78,6 +78,57 @@ typedef struct xi_wf_table {
 } xi_wf_table;
 
 typedef const xi_wf_table* (*xi_script_workflows_fn)(void);
+
+/* ---- xi::workflow(name).call / call_async (P2b-3) --------------------------
+ * The host table behind the script-side API in xi_workflow.hpp, handed to the
+ * script once per load through the OPTIONAL export
+ * xi_script_set_workflow_calls(const xi_wf_calls*). */
+
+/* Outcome codes of ONE CALL. 0 = ok. The first two reuse the run-result system
+ * codes; the rest exist only on a call result, never on a run_result. */
+enum {
+    XI_WF_CALL_OK           = 0,
+    XI_WF_CALL_CRASHED      = -999002,   /* the callee crashed or threw (= XI_SYS_CRASHED) */
+    XI_WF_CALL_BAD_IO       = -999006,   /* declared I/O violated (= XI_SYS_BAD_IO)        */
+    XI_WF_CALL_NOT_DECLARED = -999101,   /* no such XI_WORKFLOW in the active script       */
+    XI_WF_CALL_CYCLE        = -999102,   /* the callee is already on this call chain       */
+    XI_WF_CALL_CANCELLED    = -999103,   /* cancelled before it produced its outputs       */
+    XI_WF_CALL_NO_RUN       = -999104    /* called outside a live run (or an older host)   */
+};
+
+/* Result of one call. Strings are BORROWED for the sink call; `out` (the sealed
+ * reply, XI_PACK_NULL on failure or when nothing was written) passes to the sink,
+ * which owns that one ref. */
+typedef struct xi_wf_call_result {
+    int32_t        code;           /* XI_WF_CALL_* */
+    int32_t        has_verdict;    /* the callee called xi::result() */
+    int32_t        verdict;        /* ... with this code */
+    int32_t        _pad;
+    const char*    reason;         /* "" when ok; e.g. "missing_input:img" */
+    const char*    verdict_msg;
+    xi_pack_handle out;
+} xi_wf_call_result;
+typedef void (*xi_wf_result_sink)(void* user, const xi_wf_call_result* r);
+
+/* Async entry shim, implemented by the script: install `cancel_token` (a
+ * xi::CancelToken*) as this thread's token, run body(arg), restore. */
+typedef void (*xi_wf_task_enter)(void* cancel_token, void (*body)(void*), void* arg);
+
+typedef struct xi_wf_calls {
+    int32_t version;               /* 1; later members are appended */
+    int32_t _pad;
+    /* Synchronous: runs on the calling thread; `sink` is called once before it returns. */
+    void  (*call)(const char* name, xi_pack_handle in, xi_wf_result_sink sink, void* user);
+    /* Asynchronous: returns a task (never NULL; a refused call is a finished task). */
+    void* (*start)(const char* name, xi_pack_handle in, xi_wf_task_enter enter);
+    /* Wait for the task and take its result (call once per task). A task no pool
+     * worker has started yet runs on THIS thread. */
+    void  (*get)(void* task, xi_wf_result_sink sink, void* user);
+    int32_t (*ready)(void* task);
+    void  (*cancel)(void* task);   /* this call (and what it called) only; never blocks */
+    void  (*release)(void* task);  /* drops the handle; cancels an unfinished task */
+} xi_wf_calls;
+typedef void (*xi_script_set_workflow_calls_fn)(const xi_wf_calls* calls);
 
 #ifdef __cplusplus
 }

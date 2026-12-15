@@ -177,6 +177,40 @@ subscribing `$timer` gets them (none = discarded, not counted unrouted); without
 one, the default group's lane (legacy). With no block, routing is by source group
 exactly as below.
 
+### 3b. Calls between workflows (P2b-3)
+
+`backend/src/service_wf_call.cpp` + `xi_wf_call.hpp`. A script that includes
+`xi_workflow.hpp` gets the host's `xi_wf_calls` table at load. A call runs the
+callee's table entry with the once-per-boundary I/O check under its own
+`RunContext` (the caller's run id, trigger identity and `owner_tid`; its own
+verdict slot).
+
+- **Chain.** `RunContext::wf_node` links each call to its caller. The use-trace walks
+  it (`note_use_chain`: every workflow on the chain is credited at once) and so does
+  the recursion guard (`call_cycle`). Outside a call the walk is one extra branch.
+- **Resolution.** One atomic load of the callable table (swapped with the script,
+  dispatch quiesced), no `script_mu`.
+- **Async.** `CallPool`: one mutex, 2–8 lazily started threads, a bounded queue. A
+  waiter runs an unstarted call itself, so waiters only ever wait for RUNNING calls.
+  `CallDrain` ends every call before the scope (run or call) that started it: on the
+  crash path it runs while the script unwinds, still under the run's watchdog. This
+  is why a task may borrow the caller's `RunContext` and why no task can outlive a
+  script generation. When no async call is live it costs the run one relaxed load.
+- **Teardown.** Every lifecycle quiesce and shutdown joins the pool threads after the
+  runs are drained, so none survives into a DLL unload.
+
+### 3c. Workflow-scoped barrier (P2b-3)
+
+`WorkflowBarrier` (`service_dispatch.cpp`), used by `commit_group {workflow}`; wire
+contract: [ws-protocol](../reference/ws-protocol.md#commit_group). It sets
+`GroupLane::held` (under the lane's `mu`) on the lanes of the affected workflows:
+workers stop taking frames, producers keep queueing under the lane's policy. It
+then waits for `running == 0`; `running` is raised under the same lock as the pop,
+so a taken frame is never missed. It recomputes the affected set until it is
+stable, because a trace can grow while runs drain. Lanes, workers, routing and
+every other workflow stay untouched. The global lifecycle quiesce
+(`quiesce_dispatch_for_lifecycle_op_`) is unchanged and remains the fallback.
+
 ## 4. Ordered output — `result_order` + staged sinks
 
 Under a parallel pool (`parallelism.dispatch_threads > 1`, or a group's

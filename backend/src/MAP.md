@@ -31,6 +31,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_seat.cpp` | multi-client WS seat POLICY (the transport, xi::ws::Server, only tracks WHICH connection holds the Control seat; this TU decides what each seat may do). |
 | `service_sinks.cpp` | the script host_api callback surface: ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks, watchdog-slot arm/disarm, and… |
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
+| `service_wf_call.cpp` | xi::workflow("name").call / call_async (P2b-3, production-ready-core.md §1.2 "Two ways in" (b)): run a declared workflow from inside another one and hand its reply to the caller. |
 | `service_workflows.cpp` | script workflows, P2b-1 (production-ready-core.md §1.2, §1.3): the declared table of the active script, list_workflows, the `workflow` and `workflow_state` journal kinds, use-trace health propagation… |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
 | `xi_image_io.cpp` | Out-of-line installer of the backend's internal image-decode function. |
@@ -136,6 +137,8 @@ First sentence of each file's top comment (its responsibility).
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |
 | `xi_trigger_bus.hpp` | the host-side dispatch funnel for emit_pack. |
 | `xi_use.hpp` | script-side proxy to access backend-managed instances. |
+| `xi_wf_call.hpp` | HOST side primitives of xi::workflow(..).call / call_async (production-ready-core.md §1.2 "Two ways in" (b), P2b-3): the call chain and the bounded pool that runs async calls. |
+| `xi_wf_node.hpp` | one frame of the workflow call chain (P2b-3): a triggered run (parent == nullptr) or a xi::workflow(..).call made from it. |
 | `xi_wf_subscribe.hpp` | HOST side of workflow subscriptions (P2b-2, production-ready-core.md §1.2 "Two ways in"): the `$tag` filter and the zero-copy fan-out of one source emit to every subscribing workflow. |
 | `xi_workflow.hpp` |  |
 | `xi_workflow_table.hpp` | HOST side of script workflows (production-ready-core.md §1.2 / §1.3, P2b-1): the parsed workflow table, the once-per-run I/O check, the per-workflow runtime record (wf_seq, wf_gen, use-trace, error… |

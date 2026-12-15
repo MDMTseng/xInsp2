@@ -10,8 +10,10 @@
 //
 // P2b-2: a project `workflows` block routes triggered frames to each
 // subscribing workflow's own lane (service_dispatch.cpp); without one, every
-// triggered frame runs `main` (legacy). Calls between workflows are P2b-3.
+// triggered frame runs `main` (legacy). P2b-3: calls between workflows live in
+// service_wf_call.cpp; the workflow-scoped commit barrier in service_dispatch.cpp.
 //
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -48,7 +50,7 @@ std::shared_ptr<const Decl> g_main_decl;
 // g_eng.script_mu, like g_main_decl) — a non-main lane snapshots its own.
 std::map<std::string, std::shared_ptr<const Decl>> g_run_decls;
 
-struct Published { std::string state, health, reason, used; uint64_t gen = 0; };
+struct Published { std::string state, health, reason, used; uint64_t gen = 0; bool switching = false; };
 
 std::mutex                       g_mu;
 std::vector<Decl>                g_decls;       // the active script's workflows (incl. legacy main)
@@ -86,8 +88,9 @@ struct Used { std::string name; bool retired = false; };
 struct Snap {
     std::string       name;
     bool              error = false, overflow = false;
+    bool              switching = false;   // P2b-3: held by a workflow-scoped commit
     bool              laned = false;   // P2b-2: a lane runs it (captured under g_mu)
-    uint64_t          gen = 0, seq = 0;
+    uint64_t          gen = 0, seq = 0, calls = 0;
     std::vector<Used> used;
 };
 
@@ -96,8 +99,10 @@ Snap snap_(WorkflowRt& rt) {
     s.name = rt.name;
     s.error = rt.error();
     s.overflow = rt.trace.overflow();
+    s.switching = rt.switching.load(std::memory_order_relaxed);
     s.gen = rt.gen.load(std::memory_order_relaxed);
     s.seq = rt.seq.load(std::memory_order_relaxed);
+    s.calls = rt.calls.load(std::memory_order_relaxed);
     s.laned = g_lanes.count(rt.name) != 0;
     for (uint32_t i : rt.trace.members()) {
         Used u;
@@ -146,6 +151,7 @@ Published derive_(const Snap& s, const RowLookup& row) {
             : (s.laned && g_eng.continuous.load(std::memory_order_relaxed)) ? "running" : "ready";
     p.used = used_json_(s);
     p.gen = s.gen;
+    p.switching = s.switching;
     if (s.used.empty() || s.overflow) { p.health = "unknown"; return p; }
     p.health = "ok";
     int worst = -1;
@@ -176,6 +182,7 @@ std::string state_body_(const std::string& name, const Published& p) {
     o += ",\"state\":";       xi::json_escape_into(o, p.state);
     o += ",\"health\":";      xi::json_escape_into(o, p.health);
     o += ",\"reason_code\":"; xi::json_escape_into(o, p.reason);
+    o += ",\"switching\":"; o += p.switching ? "true" : "false";
     o += ",\"wf_gen\":" + std::to_string((unsigned long long)p.gen);
     o += ",\"used\":" + p.used;
     return o + "}";
@@ -304,6 +311,7 @@ void workflows_swap_locked_(const xi::script::LoadedScript& s) {
     }
     if (!has_main) decls.insert(decls.begin(), legacy_main_());
     g_main_decl = std::move(main);
+    wf_calls_set_table_(run);   // P2b-3: what xi::workflow(..) can call
     g_run_decls = std::move(run);
     std::lock_guard<std::mutex> lk(g_mu);
     g_pending = std::move(decls);
@@ -392,7 +400,8 @@ void wf_reconcile_() {
         Published p = derive_(snap_(*reg.get(d.name)), registry_row_);
         auto it = g_pub.find(d.name);
         if (it != g_pub.end() && it->second.state == p.state && it->second.health == p.health &&
-            it->second.reason == p.reason && it->second.used == p.used && it->second.gen == p.gen)
+            it->second.reason == p.reason && it->second.used == p.used && it->second.gen == p.gen &&
+            it->second.switching == p.switching)
             continue;
         if (j) j->append(xi::journal::kWorkflowState, state_body_(d.name, p));
         g_pub[d.name] = std::move(p);
@@ -420,6 +429,73 @@ void wf_instance_gone_(const std::string& name) {
     // degraded (dependency_missing) until its trace is rebuilt, and a new
     // instance of the same name starts with no relations.
     xi::wf::TraceIndex::instance().retire(name);
+    wf_reconcile_();
+}
+
+void wf_instance_def_changed_(const std::string& name, const std::string& from, uint64_t def_gen) {
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);   // serializes concurrent bumps: gen only moves forward
+        auto& reg = xi::wf::Registry::instance();
+        std::map<std::string, std::vector<std::string>> hit;
+        for (auto& d : g_decls) {
+            const Snap s = snap_(*reg.get(d.name));
+            std::vector<std::string> used;
+            bool uses = s.overflow;   // incomplete trace: conservatively a user
+            for (auto& u : s.used) {
+                used.push_back(u.name);
+                if (u.name == name || (!from.empty() && u.name == from)) uses = true;
+            }
+            if (uses) hit.emplace(d.name, std::move(used));
+        }
+        if (!hit.empty())
+            for (auto& [w, g] : config_bump_workflows_(hit, name, def_gen)) {
+                reg.get(w)->gen.store(g, std::memory_order_relaxed);
+                any = true;
+            }
+    }
+    if (any) wf_reconcile_async_();   // workflow_state carries the new wf_gen
+}
+
+bool wf_declared_(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& d : g_decls) if (d.name == name) return true;
+    return false;
+}
+
+std::set<std::string> wf_touching_(const std::vector<std::string>& targets) {
+    std::set<std::string> out;
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& d : g_decls) {
+        const Snap s = snap_(*xi::wf::Registry::instance().get(d.name));
+        bool hit = s.used.empty() || s.overflow;
+        for (auto& u : s.used)
+            if (std::find(targets.begin(), targets.end(), u.name) != targets.end()) hit = true;
+        if (hit) out.insert(d.name);
+    }
+    return out;
+}
+
+bool wf_trace_instances_(const std::string& name, std::vector<std::string>& out, std::string& err) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& d : g_decls) {
+        if (d.name != name) continue;
+        const Snap s = snap_(*xi::wf::Registry::instance().get(name));
+        if (s.overflow) { err = "workflow '" + name + "' has an incomplete use-trace; name the instances"; return false; }
+        for (auto& u : s.used) if (!u.retired) out.push_back(u.name);
+        if (out.empty()) {
+            err = "workflow '" + name + "' has used no instance yet (its use-trace fills when it runs); name the instances";
+            return false;
+        }
+        return true;
+    }
+    err = "unknown workflow '" + name + "'";
+    return false;
+}
+
+void wf_set_switching_(const std::set<std::string>& names) {
+    for (auto* rt : xi::wf::Registry::instance().all())
+        rt->switching.store(names.count(rt->name) != 0, std::memory_order_relaxed);
     wf_reconcile_();
 }
 
@@ -543,6 +619,8 @@ void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) 
             out += ",\"state\":";       xi::json_escape_into(out, p.state);
             out += ",\"health\":";      xi::json_escape_into(out, p.health);
             out += ",\"reason_code\":"; xi::json_escape_into(out, p.reason);
+            out += ",\"switching\":"; out += p.switching ? "true" : "false";
+            out += ",\"calls\":" + std::to_string((unsigned long long)sn.calls);
             out += ",\"wf_gen\":" + std::to_string((unsigned long long)p.gen);
             out += ",\"wf_seq\":" + std::to_string((unsigned long long)sn.seq);
             out += ",\"used\":" + p.used + "}";

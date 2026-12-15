@@ -384,7 +384,23 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
         rec.def_gen = config_history_open.load() ? config_history.gen(rec.project, target) : 0;   // unchanged
     }
     if (auto* j = journal_()) j->append(xi::journal::kConfig, rec.line());
+    // P2b-3: a new def generation of an instance moves wf_gen of every workflow
+    // that uses it (§1.3). "$param:..." / "$script" are in no use-trace.
+    if (rec.ok && rec.def_gen && !target.empty() && target.front() != '$')
+        wf_instance_def_changed_(target, extra.from, rec.def_gen);
     return rec.ok ? rec.def_gen : 0;
+}
+
+std::map<std::string, uint64_t> config_bump_workflows_(
+        const std::map<std::string, std::vector<std::string>>& workflows, const std::string& cause, uint64_t cause_gen) {
+    if (!config_history_open.load()) return {};
+    std::string err;
+    auto gens = config_history.bump_workflows(config_project_(),
+        g_eng.script_generation.load(std::memory_order_relaxed), workflows, cause, cause_gen, err);
+    if (!err.empty())
+        std::fprintf(stderr, "[xinsp2] ERROR: workflow generations after a change of '%s' are live but were NOT "
+                     "written to the history: %s\n", cause.c_str(), err.c_str());
+    return gens;
 }
 
 // Record the effective def of `name` when it differs from its history head (after

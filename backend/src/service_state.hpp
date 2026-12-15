@@ -60,6 +60,7 @@
 #include <xi/xi_trigger_bus.hpp>
 #include <xi/xi_emit_gate.hpp>
 #include <xi/xi_crash_dump.hpp>
+#include <xi/xi_wf_node.hpp>
 
 #include "xi_result_class.hpp"   // XI_SYS_* band + outcome_class_for_code (shared with runner_main)
 
@@ -255,11 +256,14 @@ struct GroupLane {
     // forever on) a dead, worker-less lane (lane-ABA; frame loss / pack-ref leak /
     // teardown deadlock). Fresh lanes start unstopped; the flag is never cleared.
     bool                           stopped = false;
+    // P2b-3 workflow-scoped commit: while true the workers take nothing; frames
+    // queue under this lane's own depth/overflow (guarded by `mu`, WorkflowBarrier).
+    bool                           held = false;
     std::vector<std::thread>       workers;
     // P2b-2: the workflow's declaration resolved when the lane set was bound to
     // the active script (null = legacy `main` entry). No per-run lookup.
     std::shared_ptr<const xi::wf::Decl> decl;
-    std::atomic<uint64_t>          running{0};
+    std::atomic<uint64_t>          running{0};   // raised under `mu` with the pop: !held-drain sees every taken frame
     std::atomic<uint64_t>          dropped{0};
     std::atomic<uint64_t>          high_watermark{0};
     bool                           ordered{false};
@@ -315,9 +319,12 @@ struct RunContext {
     RunResult*       result_slot = nullptr;   // the RUN's verdict slot; nullptr ⇒ detached snapshot (no routing)
     std::thread::id  owner_tid;               // the dispatch thread that owns g_staged
     bool             had_trigger = false;     // a triggered frame (g_current_trigger != null)
-    // P2b-1: the workflow this run executes (use-trace target). Immortal record
-    // (xi::wf::Registry), so a raw pointer; null on a detached spawn_worker snapshot.
-    xi::wf::WorkflowRt* wf = nullptr;
+    // P2b-1/P2b-3: the workflow this run (or this xi::workflow call) executes and
+    // its caller chain: use-trace targets + the recursion guard. Empty on a
+    // detached spawn_worker snapshot.
+    xi::wf::CallNode wf_node;
+    // P2b-3: the run's trigger (identity for a call's view); null = no trigger.
+    const xi::TriggerEvent* trig = nullptr;
 };
 extern thread_local const RunContext* g_run_ctx;   // null ⇒ no live run on this thread
 

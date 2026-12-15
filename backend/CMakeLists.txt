@@ -1102,6 +1102,7 @@ add_executable(xinsp_backend
     src/service_events.cpp
     src/service_health.cpp
     src/service_workflows.cpp
+    src/service_wf_call.cpp
     src/service_seat.cpp
     src/stb_impl.cpp
     src/xi_image_io.cpp

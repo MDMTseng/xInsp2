@@ -338,6 +338,10 @@ struct WorkflowRt {
     // always follows the latest result in wf_seq order (#9/#10).
     std::atomic<uint64_t> st{0};
     std::atomic<bool>     trace_grew{false};
+    // P2b-3: calls executed through xi::workflow(..).call/call_async (they take
+    // no wf_seq), and "a workflow-scoped commit barrier holds it".
+    std::atomic<uint64_t> calls{0};
+    std::atomic<bool>     switching{false};
     TraceSet              trace;
     uint64_t next_seq() { return seq.fetch_add(1, std::memory_order_relaxed) + 1; }
     bool error() const { return st.load(std::memory_order_acquire) & 1u; }

@@ -261,7 +261,9 @@ subscribing workflow runs and reports its own `run_result` for the same frame
 workflow whose declared I/O is violated (missing required input, wrong entry
 type, unset declared output) emits `code: -999006` `XI_SYS_BAD_IO`,
 `class: "bad_io"`, `reason_code` `missing_input:<key>` / `bad_type:<key>` /
-`missing_output:<key>`, followed by `run_error`.
+`missing_output:<key>`, followed by `run_error`. A workflow **called** by another
+one (`xi::workflow(..).call` / `call_async`) emits no `run_result` and takes no
+`wf_seq`; only the triggered run reports.
 
 `data.$origin` copies the trigger pack's [origin](../contracts/origin.md)
 (`live`, `replay`, `inject` or `trial`), including on crashes and queue drops.
@@ -865,7 +867,7 @@ authoring guide (`docs/guides/write-a-plugin.md`) and
 `docs/new_gen/04-health-contract.md`.
 
 ### `list_workflows`
-`args: {}` → the active script's workflows (production-ready-core.md §1.2, P2b-1/P2b-2).
+`args: {}` → the active script's workflows (production-ready-core.md §1.2, P2b-1..P2b-3).
 Read-only (observers may call it).
 
 ```json
@@ -873,7 +875,7 @@ Read-only (observers may call it).
   { "name": "main", "legacy": true, "inputs": [], "outputs": [],
     "subscriptions": [ {"source":"*","tags":[]} ], "lanes": [],
     "state": "ready", "health": "degraded", "reason_code": "hp:link_down",
-    "wf_gen": 41, "wf_seq": 1207, "used": ["hp"] },
+    "switching": false, "calls": 0, "wf_gen": 41, "wf_seq": 1207, "used": ["hp"] },
   { "name": "top_insp", "legacy": false,
     "inputs":  [ {"key":"img","type":"image","required":true},
                  {"key":"cfg","type":"json","required":false,"default":"{}"} ],
@@ -881,7 +883,8 @@ Read-only (observers may call it).
     "subscriptions": [ {"source":"cam0","tags":["top"]} ],
     "lanes": [ {"group":"","max_parallel":2,"queue_depth":8,"overflow":"drop_oldest",
                 "result_order":"arrival","queue_now":0,"running":1,"high_watermark":3,"dropped":0} ],
-    "state": "running", "health": "unknown", "reason_code": "", "wf_gen": 42, "wf_seq": 0, "used": [] } ] }
+    "state": "running", "health": "unknown", "reason_code": "",
+    "switching": false, "calls": 12, "wf_gen": 42, "wf_seq": 0, "used": [] } ] }
 ```
 
 | Field | Meaning |
@@ -892,8 +895,10 @@ Read-only (observers may call it).
 | `lanes` | its active dispatch lanes (`[]` when not started or not routed): `[{group, max_parallel, queue_depth, overflow, result_order, queue_now, running, high_watermark, dropped}]` — one per workflow with a block; a legacy `main` has one per `parallelism.groups` lane (or the default lane). Counters are per run (reset on `start`) |
 | `state` | `error` (its latest PUBLISHED `run_result`, in `wf_seq` order, was a system failure: crash, `XI_SYS_BAD_IO`; until a later clean result — a result suppressed by `stop` changes nothing) \| `running` (its own lane is active: listed in the `workflows` block — or `main` without a block — and `start` is active) \| `ready` |
 | `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`, `reason_code` = `<instance>:<reason>`; or it was removed / renamed since it was used, `reason_code` = `<instance>:dependency_missing`, until the trace is rebuilt by the next script swap or project open), `ok` |
-| `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result` |
-| `used` | its runtime use-trace (instances `use()`d by its runs; reset on script swap and project open/close) |
+| `switching` | a workflow-scoped [`commit_group`](#commit_group) is holding its lane. Commands run one at a time, so a WS client sees `true` in the `workflow_state` events around the barrier rather than in this reply |
+| `calls` | how many times it ran through `xi::workflow(..).call` / `call_async` since boot. Calls take no `wf_seq` and do not move `state` |
+| `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result`. `wf_gen` advances on every script swap and whenever an instance in `used` gets a new `def_gen` (any command that records a config change; a commit that changes several used instances advances it once per instance) |
+| `used` | its runtime use-trace (instances `use()`d by its runs, including through workflows it called; reset on script swap and project open/close) |
 
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
@@ -905,7 +910,9 @@ events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
 one coalesced reconcile after it; a hold also waits out a reconcile that was
 already in progress, so no reconcile admitted before the command can publish the
 command's intermediate state ahead of its reply), so a client that maps
-generations from the reply never sees them before it. `used` lists each instance name once: after an
+generations from the reply never sees them before it. Config commands
+(`set_instance_def`, `commit_group`, …) do not hold: their `workflow_state` events
+(new `wf_gen`, `switching`) may precede the reply. `used` lists each instance name once: after an
 instance is removed and recreated under the same name, the name appears once
 (the live instance wins; a name whose only entry is the removed one stays
 `<name>:dependency_missing`). Workflow `health` is
@@ -1239,8 +1246,8 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
 | `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
 | `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
-| `workflow` | a script swap added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
-| `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled) |
+| `workflow` | a script swap (or a project switch / close, which unloads the script) added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
+| `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, switching, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge, a new `wf_gen`, `switching` on / off and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled) |
 
 Delivery order: without `from` the subscription is live only (from `head_seq + 1`).
 With `from` it replays from that point: older boots from their segment files (each
@@ -1315,7 +1322,7 @@ in-flight runs so no `process()` is mid-flight, commits every target in that one
 no-process window (no run ever sees a half-committed group), then resumes dispatch
 at the prior fps — a config switch must not stop the stream.
 `args: { "instances"?: ["a","b"], "group"?: "line1", "plugin"?: "binarize",
-"cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
+"workflow"?: "top_insp", "cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
 Each target whose live def changed gets one config record (`op:"commit_group"`)
 and a new `def_gen`. A failed target gets an `ok:false` record.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
@@ -1338,6 +1345,33 @@ group) and `plugin` (its plugin type). Reusing `group`+`plugin` is the zero-sche
 choice covering the common cohorts ("all of line1", "all binarize"); a dedicated
 per-instance tag would only be needed if a config-switch cohort must cut ACROSS
 dispatch groups.
+
+**Workflow-scoped barrier (`"workflow"`, P2b-3).** With a `workflow`, the barrier
+holds only the workflows the targets touch; every other workflow keeps running and
+loses no frame.
+
+- **Targets.** `instances` / `group` / `plugin` select them as above. `workflow`
+  alone targets every instance in that workflow's use-trace; an empty or incomplete
+  trace is an error (name the instances).
+- **Held:** the named workflow, plus every workflow whose use-trace contains a
+  target (so a **shared** instance holds all its users), plus every workflow whose
+  trace is empty or incomplete (unknown = touches everything). Use through called
+  workflows counts. The trace only knows branches that have executed: a workflow
+  whose never-yet-taken branch uses a target is not held; its call is then ordered
+  against `commit()` by the instance gate only.
+- **While held** its triggers queue under its own `queue_depth` / `overflow` (an
+  overflow emits the usual `XI_SYS_DROPPED`); a held `block` / depth-0 lane parks
+  its source, and so that source's other subscribers. Runs after the barrier carry
+  the new `wf_gen`.
+- **Fallback.** The global barrier above is used when dispatch is not continuous
+  (one-shots and `cmd:run` are not separable by workflow) or when a target is not a
+  live backend instance (a script instance is in no use-trace). One-shots left over
+  from before `start` are waited out in either case.
+- **Reply** adds `"barrier": "workflow"|"global"` and `"held_workflows": ["top_insp",
+  ...]` (`"*"` with the global barrier). `workflow_state` events carry `switching:
+  true` for the held workflows during the barrier.
+- If a held run does not finish within 50 s nothing is committed and the lanes are
+  released (`ok:false`). A **partial** commit stops ALL dispatch, as above.
 
 This pairs with the **double-slot `prepare`/`commit`** a heavy-resource plugin
 implements (ABI v7 `XI_PLUGIN_STAGED`): `prepare_instance` loads the new assets
@@ -1389,9 +1423,10 @@ not schema-stamped.)
 `load_project` / `open_project` reattach instances and restore Param
 values, but **do NOT recompile the inspection script** — call
 `compile_and_load` separately afterwards. A successful `open_project` /
-`create_project` **unloads** the previous project's script (P2b-2 review: the new
-project must never run the old project's inspection logic or workflow table);
-until the next `compile_and_load` a run reports "no script loaded" and
+`create_project` / `close_project` **unloads** the previous project's script (the new
+project must never run the old project's inspection logic or workflow table) and
+clears its status: no `script` component in `get_health`, no `@compile` / `@script`
+entry in `status`; until the next `compile_and_load` a run reports "no script loaded" and
 subscription frames are unrouted. A failed open keeps the current project and
 script. Cold opens of a project with
 N project-local plugins compile each plugin under `cl.exe` and can
@@ -2028,7 +2063,7 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 | `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"` or `"machine"` (older lines without it read as `"project"`); `hash:null` = no def (removed) |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
-| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (P2b-1: one line each, generations from one counter; `used` stays `[]` — a swap resets every trace, and trace growth / used-instance def changes do not bump `wf_gen` yet) |
+| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`. Trace growth alone does not advance `wf_gen` |
 
 On open the backend truncates an unterminated (torn) last line of each `.jsonl`
 file, so the next append starts a clean line.

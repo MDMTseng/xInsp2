@@ -231,15 +231,15 @@ filter:
 
 ```cpp
 xi::ScriptPack out = xi::workflow("top_insp").call(in);        // sync, caller's thread
-auto fut           = xi::workflow("top_insp").call_async(in);  // xi::Future
+auto fut           = xi::workflow("top_insp").call_async(in);  // xi::CallFuture
 fut.cancel();                                                  // cancels THIS call only
 ```
 
 - `call` runs the callee on the caller's thread and returns its output pack, or
   an error (bad I/O, unknown workflow).
-- `call_async` rides the existing `xi::async` pool with the `RunContext`
-  propagated, and returns a `Future`. Cancellation uses the existing per-task
-  `CancelToken`/`Future::cancel()` and affects only that call. There is no
+- `call_async` runs on a bounded host pool with the `RunContext` propagated and
+  returns a future-like `CallFuture`. Cancellation uses the per-task `CancelToken`
+  (`xi::cancellation_requested()`) and affects only that call. There is no
   cancel-all.
 - A called workflow emits **no** `run_result` of its own. Its output goes back
   to the caller, and the caller's triggered run carries the verdict.
@@ -299,9 +299,10 @@ one workflow's instances change. `commit_group` gains a `"workflow"` selector:
 - The barrier closes and drains only the lanes of the workflows whose trace
   contains a target instance. Workflows without a trace yet count as touching
   every instance (see the caveat).
-- Detached one-shot runs (`g_eng.inflight`, `cmd:run`) are drained if they carry
-  an affected workflow. Until that is built, a workflow-scoped commit falls
-  back to today's global barrier, which is correct, only coarser.
+- Detached one-shot runs (`g_eng.inflight`, `cmd:run`) are not separable by
+  workflow: leftovers are always drained, and while dispatch is not continuous a
+  workflow-scoped commit falls back to the global barrier, which is correct, only
+  coarser.
 - The reply lists the workflows that were held.
 
 #### Not core
@@ -332,10 +333,11 @@ optional and omitted when unknown:
 every result would cost a string build per frame. Instead:
 
 - Every successful def change bumps that instance's `def_gen` (§2.3).
-- A workflow's `wf_gen` bumps when an instance in its trace changes `def_gen`,
-  when the trace gains an instance, or when the script generation changes.
+- A workflow's `wf_gen` bumps when an instance in its trace changes `def_gen` or
+  when the script generation changes. (Not yet when only the trace grows: see the
+  P2b-3 note.)
 - The config history (§2.3) maps each `wf_gen` to the full tuple
-  `{script_generation, used: {name: def_hash}}`.
+  `{script_generation, used: [{instance, def_gen, hash}]}`.
 
 On the wire this is one object, **`prov: {workflow, wf_seq, wf_gen}`**,
 expanded by `get_config_gen {workflow, gen}` or from the history files.
@@ -717,7 +719,9 @@ handling follows §4.2b.
 | `wf_gen` read | one relaxed atomic load | per triggered workflow run |
 | fan-out | one retain + one enqueue per extra subscriber | per emit |
 | `$tag` filter | one key probe | per emit, only if a subscription filters |
-| use-trace | one relaxed load + branch (`fetch_or` only on first use) | per `use()` |
+| use-trace | one relaxed load + branch (`fetch_or` only on first use), plus one branch for the caller chain | per `use()` |
+| async-call drain | one relaxed load when no async call is live | per workflow run / call |
+| `call` / `call_async` | one atomic table load, the I/O check, one run context; async adds the pool mutex | per call, only when a script calls |
 | I/O check | key lookups for declared inputs/outputs | per workflow run / call |
 | journal append | one `fetch_add` + one ring slot write (replaces the direct WS send) | always |
 | `fault_streak` inference | one `$fault` key probe + counter per `process()` | only with the opt-in `health.fault_streak` |
@@ -917,6 +921,26 @@ template's; a source rename updates subscriptions (memory + saved block); legacy
 group entries keep ignoring `dispatch_threads`; `fan_out` is exception-safe; the
 multi-subscriber bench no longer hangs and gains a `--fanout` core matrix.
 
+**P2b-3 done** (calls, workflow-scoped barrier, `wf_gen` on def change).
+`xi::workflow(name).call` / `call_async` (`xi_workflow.hpp`,
+`service_wf_call.cpp`, `xi_wf_call.hpp`; mechanics in
+[`../internals/dispatch.md`](../internals/dispatch.md) §3b): same I/O check as a
+triggered run, errors returned to the caller, cycles refused, uses attributed to the
+whole chain. **Decisions:** calls get **no sequence** (no `wf_seq`, no `run_result`,
+no `state` change; `list_workflows` counts `calls`), so a `wf_seq` gap keeps meaning
+lost delivery; the callee's `xi::result()` is returned to the caller, not adopted;
+a callee crash is contained as the call's `code`; an async call ends with the scope
+that started it. `commit_group {workflow}` holds only the touched workflows
+(`WorkflowBarrier`, §3c there), replies `barrier` + `held_workflows` and publishes
+`switching`. A used instance's new `def_gen` advances `wf_gen` at the config choke
+point and is written to `workflows.jsonl` with `used` + `cause`. Also: `close_project`
+unloads the script like open/create; a project switch clears the script's health
+component and `@compile` / `@script` status. **Deviations / deferred:** trace growth
+does not advance `wf_gen` (so a line's `used` can miss an instance first used later;
+the next bump lists it); the scoped barrier falls back to the global one while not
+continuous or for script instances; a partial scoped commit stops all dispatch; the
+trace knows only executed branches; subscription `map` stays deferred.
+
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
 quoting, wide exe path, refused `run` reported, audit writer loss reporting /
@@ -952,7 +976,7 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 | **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `workflows.jsonl` + script archive; `rollback` | — |
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
 | **P2a** — **shipped** | instance state rows + `xi.health@1` + core fill-ins + `fault_streak` + `instance_state` journal kind | P0, P1 |
-| **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); **P2b-2 shipped** (subscriptions + `$tag` + zero-copy fan-out + per-workflow lanes); pending: P2b-3 `call`/`call_async` + workflow-scoped barrier. Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
+| **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); **P2b-2 shipped** (subscriptions + `$tag` + zero-copy fan-out + per-workflow lanes); **P2b-3 shipped** (`call`/`call_async`, workflow-scoped barrier, `wf_gen` on def change). Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |

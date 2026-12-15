@@ -6,11 +6,13 @@
 #include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_pack_abi.hpp>
 #include <xi/xi_workflow_table.hpp>
+#include <xi/xi_wf_call.hpp>
 #include <xi/xi_wf_subscribe.hpp>
 
 #include <atomic>
 #include <deque>
 #include <cstdio>
+#include <functional>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -430,7 +432,133 @@ static void test_fan_out_exception_safety() {
     CHECK(reg.pack(h) == nullptr);
 }
 
+// ---- P2b-3: call chain + call pool ------------------------------------------
+namespace {
+struct FnTask : xi::wf::CallTask {
+    std::function<void(FnTask&)> fn;
+    bool ran = false, skipped = false;
+    std::atomic<bool> started{false};
+    void execute() override { ran = true; started = true; if (fn) fn(*this); }
+    void never_ran() override { skipped = true; }
+};
+std::shared_ptr<FnTask> call_task(const xi::wf::CallNode* owner, xi::wf::WorkflowRt* rt, std::function<void(FnTask&)> fn) {
+    auto t = std::make_shared<FnTask>();
+    t->owner = owner;
+    t->node = {rt, owner};
+    t->fn = std::move(fn);
+    return t;
+}
+void until(const std::function<bool()>& f) {
+    for (int i = 0; i < 5000 && !f(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+} // namespace
+
+static void test_call_chain() {
+    SECTION("call chain: cycle paths, trace attributed to every caller");
+    xi::wf::WorkflowRt a("a"), b("b"), c("c");
+    xi::wf::CallNode na{&a, nullptr}, link{nullptr, &na}, nb{&b, &link};
+    CHECK(xi::wf::call_cycle(nb, &c).empty());
+    CHECK(xi::wf::call_cycle(nb, &a) == "a>b>a");
+    CHECK(xi::wf::call_cycle(nb, &b) == "b>b");
+    xi::wf::note_use_chain(nb, 7);
+    CHECK(a.trace.members() == std::vector<uint32_t>{7} && b.trace.members() == std::vector<uint32_t>{7});
+    CHECK(c.trace.members().empty());
+}
+
+static void test_call_pool() {
+    SECTION("call pool: nested waits on a full pool do not deadlock");
+    xi::wf::WorkflowRt a("a"), b("b");
+    {
+        xi::wf::CallPool pool(2, 8);
+        xi::wf::CallNode run{&a, nullptr};
+        std::atomic<int> done{0};
+        std::vector<std::shared_ptr<FnTask>> ts;
+        // 40 > 2 threads + 8 queued: the overflow runs on the caller; each call
+        // starts and waits for one more.
+        for (int i = 0; i < 40; ++i) {
+            ts.push_back(call_task(&run, &b, [&](FnTask& t) {
+                auto in = call_task(&t.node, &a, [&](FnTask&) { ++done; });
+                pool.start(in);
+                pool.wait(in);
+                pool.drain(&t.node);
+                ++done;
+            }));
+            pool.start(ts.back());
+        }
+        for (auto& t : ts) { pool.wait(t); CHECK(pool.ready(*t)); }
+        CHECK(done == 80 && pool.live() == 0);
+    }
+    SECTION("call pool: cancel reaches one call and what it started, nothing else");
+    {
+        xi::wf::CallPool pool(3, 64);
+        xi::wf::CallNode run{&a, nullptr}, other{&b, nullptr};
+        auto spin = [](FnTask& t) { until([&] { return t.token.cancelled.load(); }); };
+        std::atomic<bool> release{false};
+        std::shared_ptr<FnTask> inner;
+        auto outer = call_task(&run, &a, [&](FnTask& t) {
+            inner = call_task(&t.node, &b, spin);
+            pool.start(inner);
+            until([&] { return inner->started.load(); });
+            t.started = true;
+            pool.wait(inner);
+        });
+        auto bystander = call_task(&run, &a, [&](FnTask&) { until([&] { return release.load(); }); });
+        pool.start(bystander);
+        until([&] { return bystander->started.load(); });
+        pool.start(outer);
+        until([&] { return pool.live() == 3; });
+        until([&] { return inner && inner->started.load(); });
+        pool.cancel(outer);
+        pool.wait(outer);
+        CHECK(inner->token.cancelled && outer->token.cancelled);
+        CHECK(!bystander->token.cancelled && !pool.ready(*bystander));
+        // Queued + cancelled: never runs. (All three threads are kept busy.)
+        std::vector<std::shared_ptr<FnTask>> busy;
+        for (int i = 0; i < 2; ++i) {
+            busy.push_back(call_task(&other, &b, [&](FnTask&) { until([&] { return release.load(); }); }));
+            pool.start(busy.back());
+            until([&] { return busy.back()->started.load(); });
+        }
+        auto queued = call_task(&run, &b, nullptr);
+        pool.start(queued);
+        pool.cancel(queued);
+        CHECK(pool.ready(*queued) && queued->skipped && !queued->ran);
+        // drain(run) cancels run's calls only and returns once they ended.
+        auto mine = call_task(&run, &b, nullptr);
+        pool.start(mine);
+        std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); release = true; });
+        pool.drain(&run);
+        CHECK(pool.ready(*bystander) && bystander->token.cancelled && mine->skipped);
+        CHECK(!busy[0]->token.cancelled && !busy[1]->token.cancelled);
+        t.join();
+        pool.drain(&other);
+        CHECK(pool.live() == 0);
+    }
+    SECTION("call pool: drain on unwind; threads restart after stop_threads");
+    {
+        xi::wf::CallPool pool(2, 8);
+        std::shared_ptr<FnTask> t;
+        bool ended = false;
+        try {
+            xi::wf::CallNode run{&a, nullptr};
+            xi::wf::CallDrain d(pool, &run);
+            t = call_task(&run, &b, [&](FnTask& x) { until([&] { return x.token.cancelled.load(); }); ended = true; });
+            pool.start(t);
+            until([&] { return t->started.load(); });
+            throw std::runtime_error("the caller crashed");
+        } catch (const std::exception&) { CHECK(ended && pool.live() == 0); }
+        pool.stop_threads();
+        xi::wf::CallNode run{&a, nullptr};
+        auto again = call_task(&run, &b, nullptr);
+        pool.start(again);
+        pool.wait(again);
+        CHECK(again->ran);
+    }
+}
+
 int main() {
+    test_call_chain();
+    test_call_pool();
     test_parse();
     test_io_check();
     test_seq_gapless();
