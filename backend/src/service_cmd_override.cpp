@@ -6,6 +6,8 @@
 // the WS surface that writes the MACHINE layer:
 //   - override_plan_set_def_   (set_instance_def {layer} planning, used by
 //                               cmd_set_instance_def_ in service_cmd_project.cpp)
+//   - override_plan_rollback_  split a stored effective def over both layers
+//                               (cmd_rollback_ in service_cmd_dispatch.cpp)
 //   - cmd_clear_override_      clear_override {instance, keys?}
 //   - override_layers_json_    get_instance_def {layers:true}
 //   - override_apply_on_create_ create_instance adopts a waiting override
@@ -110,6 +112,23 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
     plan.next = *plan.old;
     plan.next.base = *project;
     plan.project = *project;
+    return true;
+}
+
+bool override_plan_rollback_(const std::string& name, const std::string& plugin, const std::string& target,
+                             OverridePlan& plan, std::string& err) {
+    auto& store = machine_overrides_();
+    plan = OverridePlan{};
+    plan.apply = target;
+    plan.old = store.get(name);
+    if (!plan.old || plan.old->plugin != plugin) return true;   // no override applies
+    auto eff_now = snapshot_def_(name);
+    if (!eff_now) { err = "cannot read the current def of '" + name + "'"; return false; }
+    auto l = ov::split_layers(target, plan.old->patch, store.project_layer(name, plugin, *eff_now));
+    if (!l) { err = "the stored def cannot be split over the project and the machine override; clear_override it first"; return false; }
+    plan.write = true;
+    plan.next = ov::Override{plugin, l->patch, l->project};
+    plan.project = l->project;
     return true;
 }
 

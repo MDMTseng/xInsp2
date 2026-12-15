@@ -317,7 +317,7 @@ inline std::string project_id(const std::string& folder) {
 struct Entry {
     uint64_t def_gen = 0;
     std::string project, instance, plugin, op, hash, principal, boot_id, from;
-    std::string layer = "project";   // P4a: "project" | "machine" (which layer the change wrote)
+    std::string layer = "project";   // P4a: "project" | "machine" | "both" (which layer the change wrote)
     int64_t ts = 0;
     bool persisted = false;
 };

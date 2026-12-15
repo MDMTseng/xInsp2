@@ -58,6 +58,36 @@ int main() {
     // a key the machine deleted comes back from the project layer
     CHECK(C(ov::unmerge(R"({"thr":5})", R"({"name":null})", R"({"thr":5,"name":"x"})")) == C(R"({"thr":5,"name":"x"})"));
 
+    // ---- split_layers: an effective def back into project + machine (rollback) ----
+    {
+        struct { const char *want, *patch, *project, *new_project, *new_patch; } cases[] = {
+            // overridden keys -> patch (project value kept), the rest -> project
+            {R"({"thr":1,"cam":{"exp":8,"gain":9},"roi":[1]})", R"({"thr":7,"cam":{"gain":3}})",
+             R"({"thr":5,"cam":{"exp":10,"gain":2},"roi":[0]})",
+             R"({"thr":5,"cam":{"exp":8,"gain":2},"roi":[1]})", R"({"thr":1,"cam":{"gain":9}})"},
+            // same value as the project: still this machine's own
+            {R"({"thr":5})", R"({"thr":7})", R"({"thr":5})", R"({"thr":5})", R"({"thr":5})"},
+            // absent in the generation: null over a project value, nothing otherwise
+            {R"({"a":1})", R"({"thr":7,"x":1})", R"({"a":2,"thr":5})", R"({"a":1,"thr":5})", R"({"thr":null})"},
+            // a key the machine had deleted comes back
+            {R"({"name":"y"})", R"({"name":null})", R"({"name":"x"})", R"({"name":"x"})", R"({"name":"y"})"},
+            // shapes that differ between the layers
+            {R"({"o":{"a":1,"b":2}})", R"({"o":{"a":3}})", R"({})", R"({})", R"({"o":{"a":1,"b":2}})"},
+            {R"({"o":{"a":1}})", R"({"o":4})", R"({"o":{"a":1,"b":2}})", R"({"o":{"a":1,"b":2}})", R"({"o":{"b":null}})"},
+            {R"({"o":7})", R"({"o":{"a":3}})", R"({"o":{"a":1}})", R"({"o":{"a":1}})", R"({"o":7})"},
+            // a null value cannot live in a merge patch: that key moves to the project
+            {R"({"n":null,"t":1})", R"({"n":3,"t":2})", R"({"n":5,"t":0})", R"({"n":null,"t":0})", R"({"t":1})"},
+        };
+        for (auto& c : cases) {
+            auto l = ov::split_layers(c.want, c.patch, c.project);
+            CHECK(l && C(l->project) == C(c.new_project) && C(l->patch) == C(c.new_patch));
+            CHECK(C(ov::merge_patch(l->project, l->patch)) == C(c.want));
+            // the next save writes exactly that project layer
+            CHECK(C(ov::unmerge(c.want, l->patch, l->project)) == C(c.new_project));
+        }
+        CHECK(!ov::split_layers("[1]", "{}", "{}") && !ov::split_layers("{bad", "{}", "{}"));
+    }
+
     // ---- collisions: a program update changed an overridden key ----
     auto col = ov::collisions(R"({"thr":5,"cam":{"exp":10,"gain":2},"x":1})",
                               R"({"thr":6,"cam":{"exp":11,"gain":2},"x":2})",

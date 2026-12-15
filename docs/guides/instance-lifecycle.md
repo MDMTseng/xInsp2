@@ -115,7 +115,8 @@ auto out  = det.process(t.pack());     // ScriptPack in → ScriptPack out (the 
   **Project** or for **This machine** only
   ([machine override](../reference/ws-protocol.md#machine-base-overrides)), clears
   an override, and compares or rolls back an earlier generation. A rollback goes
-  live at once; **Write to Disk** keeps it. It does not change a machine override.
+  live at once; **Write to Disk** keeps it. Settings with a machine override go back in
+  the override, the others in the project.
 - **Warnings** lists what the last open reported, including overrides that clash
   with a changed project value, fit another plugin, or have no instance.
 - **Save Project** (or `save_project`) walks every instance: `get_def()` →

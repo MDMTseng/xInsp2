@@ -203,7 +203,7 @@ struct ConfigExtra {
     bool keep_hash = false;  // no def snapshot: reuse the target's current hash
     std::string warning;     // live, with a caveat (e.g. a restore the plugin rejected)
     std::optional<std::string> plugin;   // plugin name; default: looked up from the live instance
-    std::string layer = "project";       // P4a: "machine" for override writes (set/clear)
+    std::string layer = "project";       // P4a: "machine" for override writes (set/clear), "both" = a rollback that wrote both
 };
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,

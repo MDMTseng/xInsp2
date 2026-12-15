@@ -491,7 +491,8 @@ survives crashes ([`../reference/ws-protocol.md`](../reference/ws-protocol.md)
 > `set_instance_def` keep their override); `base` is rewritten only by
 > override/def writes, not on open, so a collision warning repeats until
 > re-confirmed; machine layer covers plugin instances (script-declared
-> instances: deferred); `rollback` restores the stored effective def as-is.
+> instances: deferred); `rollback` writes both layers (overridden keys to the
+> machine patch, the rest to the project), so it holds after a save and reopen.
 
 **CT:** the core merges a per-machine override of **any** instance def, and
 a program update does not overwrite the machine values.
