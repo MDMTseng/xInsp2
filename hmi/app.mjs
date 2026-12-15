@@ -321,7 +321,7 @@ function reRender() {
 }
 
 // Apply a dashboard object ({title, layout}) — used by both the static fetch
-// (fallback) and the BE's get_dashboard reply (the project's own dashboard).
+// (fallback) and the project's own dashboard (requestProjectDash).
 function applyDash(dash) {
   if (!dash || !dash.layout) return;
   document.title = (dash.title || "xInsp2 HMI");
@@ -416,14 +416,33 @@ client.onInstances(m => {
   catalog = next;
   reRender();
 });
+// The project's dashboard is its asset dashboard[.<board>].json. `offset` asks for the
+// bytes, also when the backend runs on this machine. A project that still has the file
+// beside project.json, and an older backend: get_dashboard.
+async function requestProjectDash() {
+  const name = BOARD ? `dashboard.${BOARD}.json` : "dashboard.json";
+  const parts = [];
+  try {
+    for (let offset = 0, sha256; offset != null;) {
+      const a = await client.cmd("get_asset", { name, offset, ...(sha256 && { sha256 }) });
+      if (typeof a?.bytes !== "string") throw new Error("no bytes");
+      parts.push(Uint8Array.from(atob(a.bytes), c => c.charCodeAt(0)));
+      sha256 = a.sha256;   // the rest of this version, whatever is written meanwhile
+      offset = a.next_offset;
+    }
+    return JSON.parse(await new Blob(parts).text());
+  } catch (e) { dlog(`asset ${name}: ${e.message}`); }
+  const old = await client.cmd("get_dashboard", BOARD ? { name: BOARD } : {});
+  return old?.found ? old.dashboard : null;
+}
 async function requestDashboard() {
   const ws = client.ws;
   const safely = (name, args) => client.cmd(name, args).catch(e => dlog(name + ": " + e.message));
   const [project, list] = await Promise.all([
-    safely("get_dashboard", BOARD ? { name: BOARD } : {}),
+    requestProjectDash().catch(e => dlog("get_dashboard: " + e.message)),
     safely("list_plugins"), safely("list_instances")
   ]);
-  const dash = project?.found && project.dashboard?.layout ? project.dashboard : await fallback;
+  const dash = project?.layout ? project : await fallback;
   if (client.ws !== ws || ws.readyState !== 1) return;
   plugins = Array.isArray(list) ? list : [];
   catalog = projectCards(instances, plugins);

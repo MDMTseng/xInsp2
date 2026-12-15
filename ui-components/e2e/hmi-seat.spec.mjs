@@ -4,7 +4,7 @@
 import { test, expect } from "@playwright/test";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
-import { serveStatic, REPO } from "./_serve.mjs";
+import { serveStatic, asset, REPO } from "./_serve.mjs";
 
 const SHOTS = process.env.XI_SHOT_DIR || join(REPO, ".fl_progress", "screens", "hmi-seat");
 mkdirSync(SHOTS, { recursive: true });
@@ -22,7 +22,7 @@ async function mock(page, hello) {
     ws.onMessage(raw => {
       const { id, name, args } = JSON.parse(raw);
       if (name === "claim_control") claims.push(args);
-      const data = { get_dashboard: { found: true, dashboard }, get_health: { state: "running" },
+      const data = { get_asset: asset(args, dashboard), get_health: { state: "running" },
                      claim_control: { conn: hello.conn, role: "control", previous: hello.controller } }[name] || {};
       ws.send(JSON.stringify({ type: "rsp", id, ok: true, data }));
     });

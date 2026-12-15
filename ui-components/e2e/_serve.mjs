@@ -64,3 +64,10 @@ export async function startBackend(opts = {}) {
   }
   return { port, proc, stop: () => { try { proc.kill(); } catch {} } };
 }
+
+// get_asset of a mocked backend, in two pieces: `value` as the JSON file that was asked for.
+export function asset(args, value) {
+  const all = Buffer.from(JSON.stringify(value)), half = all.length >> 1, at = args?.offset || 0;
+  const part = at ? all.subarray(at) : all.subarray(0, half);
+  return { name: args?.name, offset: at, bytes: part.toString("base64"), next_offset: at ? null : half, sha256: "0".repeat(64) };
+}
