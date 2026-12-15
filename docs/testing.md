@@ -134,8 +134,8 @@ ui-components/test/    ← component + WS-shim suites (`cd ui-components && npm 
                          namespace, no XI_TRACE_RUN), CRLF = LF, qa_steps, 20k
                          lines in budget. Regenerate scan-* goldens after a
                          reviewed change: UPDATE_SCAN_FIXTURES=1
-                         plet-host.mjs / plet-files.mjs / pluginlet-mount.dom.mjs:
-                         xi.plet-host/1 — version ranges, plets of packages on disk,
+                         plet-host.mjs / plet-source.mjs / pluginlet-mount.dom.mjs:
+                         xi.plet-host/1 — version ranges, plets of packages (cached by hash),
                          artifact → bundled → automatic panel, errors kept apart;
                          fails when the example package's artifact is not rebuilt
 ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
@@ -144,7 +144,9 @@ ui-components/e2e/     ← Playwright, real Chromium + a live Release backend
                          Steps map coloured from xi.steps (ok / NG / not run),
                          click → xi-step-select. plets.spec.mjs: the settings card
                          with a package's plet and every fallback, no backend
-                         (PLETS_SCREENS=<dir> saves a PNG per state)
+                         (PLETS_SCREENS=<dir> saves a PNG per state).
+                         hmi-plets.spec.mjs: the same plet in the HMI over a live
+                         backend: edited, updated while open, file gone, read error
 ```
 
 ---
@@ -304,7 +306,7 @@ that state or needs it across a restart.
 | `ws_openmp.test.mjs` | `"openmp_max_threads": 4` script: `compile_and_load` must reply (regression for the OpenMP warmup deadlocking `LoadLibraryExA` under the loader lock), then `_OPENMP` / cap / `xi::parallel_for` reduction reported via `xi::status` |
 | `ws_crash.test.mjs` | null deref / div0 / array overrun → backend survives |
 | `ws_plugins.test.mjs` | plugin scan + create_instance |
-| `ws_packages.test.mjs` | Concurrent source builds sharing a working directory (no stray PDB), package ABI refusal, source and prebuilt loading (requires Release `golden_plugin`), contract logs, duplicate precedence and project switching |
+| `ws_packages.test.mjs` | Concurrent source builds sharing a working directory (no stray PDB), package ABI refusal, source and prebuilt loading (requires Release `golden_plugin`), contract logs, duplicate precedence, project switching, package files through `get_asset` (what is listed, pieces of one version, refusals) and the `pluginlets` of a compiled plugin |
 | `ws_plugin_dirs.test.mjs` / `ws_plugin_dirs_compile.test.mjs` | `project.json` `plugin_dirs` + `plugins` coordinates, per-plugin `compile` flag |
 | `ws_rebuild_plugins.test.mjs` | `build: cmake` plugins + `cmd:rebuild_plugins` |
 | `ws_plugin_log_channel.test.mjs` | plugin WARN/ERROR logs forwarded to the WS `log` channel + recent-errors ring |

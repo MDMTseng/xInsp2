@@ -75,8 +75,8 @@ The `settings` card shows one instance's settings with the [plets](plet-host.md)
 plugin declares, else with the automatic panel:
 `{"card":{"type":"settings","bind":{"instance":"blobs"},"config":{"title":"Blobs"}}}`.
 It is never added by itself. While the HMI observes, the settings are visible but cannot
-be changed; a refused change is said on the card. Plets that a package brings are not
-loaded in the HMI yet, and the card says so.
+be changed; a refused change is said on the card. Plets that a package brings are loaded
+through the backend, and drawn again [when the package changes](plet-host.md#where-clients-get-the-files).
 
 ## Project dashboard
 

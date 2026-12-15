@@ -3,7 +3,7 @@ import { exposeSink, projectCards, appendedCards, CARDS, XiClient,
          isLeaf, isSplit, isTabs, weightsOf, validate,
          getNode, addSibling, setCard, setWeights, removePane,
          wrapInTabs, addTab, removeTab, renameTab, setActive,
-         SeatModel, xiT, langOf } from "./lib/xi-components.esm.js";
+         SeatModel, xiT, langOf, readAsset } from "./lib/xi-components.esm.js";
 
 const qs = new URLSearchParams(location.search);
 // Default to a same-origin /ws (served by serve.mjs's proxy) so one HTTP tunnel
@@ -416,22 +416,12 @@ client.onInstances(m => {
   catalog = next;
   reRender();
 });
-// The project's dashboard is its asset dashboard[.<board>].json. `offset` asks for the
-// bytes, also when the backend runs on this machine. A project that still has the file
-// beside project.json, and an older backend: get_dashboard.
+// The project's dashboard is its asset dashboard[.<board>].json. A project that still has the
+// file beside project.json, and an older backend: get_dashboard.
 async function requestProjectDash() {
   const name = BOARD ? `dashboard.${BOARD}.json` : "dashboard.json";
-  const parts = [];
-  try {
-    for (let offset = 0, sha256; offset != null;) {
-      const a = await client.cmd("get_asset", { name, offset, ...(sha256 && { sha256 }) });
-      if (typeof a?.bytes !== "string") throw new Error("no bytes");
-      parts.push(Uint8Array.from(atob(a.bytes), c => c.charCodeAt(0)));
-      sha256 = a.sha256;   // the rest of this version, whatever is written meanwhile
-      offset = a.next_offset;
-    }
-    return JSON.parse(await new Blob(parts).text());
-  } catch (e) { dlog(`asset ${name}: ${e.message}`); }
+  try { return JSON.parse(await (await readAsset(client, { name })).blob.text()); }
+  catch (e) { dlog(`asset ${name}: ${e.message}`); }
   const old = await client.cmd("get_dashboard", BOARD ? { name: BOARD } : {});
   return old?.found ? old.dashboard : null;
 }

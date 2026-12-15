@@ -48,7 +48,7 @@ export { renderDescriptor, pickRenderer, RENDERERS, COLORMAPS,
 // docs/reference/plet-host.md), else the copy in this bundle.
 export { mountPluginlets } from "./pluginlet-mount.mjs";
 export { PLET_HOST_VERSION } from "./plet-host.mjs";
-export { listPletSource, backendPletSource } from "./plet-source.mjs";
+export { listPletSource, backendPletSource, readAsset } from "./plet-source.mjs";
 
 // Teach tools (task #77): pluggable draw tools for xi-image-editor.
 export { TOOLS, registerTool, makeTool } from "../../toolbox/pluginlets/live-view/ui/lib/tools.mjs";
