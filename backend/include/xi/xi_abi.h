@@ -1147,6 +1147,18 @@ typedef int   (*xi_plugin_set_def_fn)(void* inst, const char* json);
 typedef int   (*xi_plugin_prepare_fn)(void* inst, const char* def_json, const char* folder);
 typedef void  (*xi_plugin_commit_fn)(void* inst);
 
+/* OPTIONAL (additive at v12): the fault behind the calling thread's last failed
+ * export call. XI_PLUGIN_IMPL and friends catch everything inside the plugin, so a
+ * crash or a throw reaches the host only as the export's failure value ("" / -1 /
+ * XI_PACK_NULL). When it sees one, the host calls this on the same thread.
+ * Returns XI_PLUGIN_FAULT_* and clears the record. `what` (NUL-terminated, cut to
+ * `len`) is the exception text, `code` the hardware fault code (0xC0000005 ...).
+ * A plugin without this export keeps the old behaviour: the failure value only. */
+#define XI_PLUGIN_FAULT_NONE     0   /* the export returned normally */
+#define XI_PLUGIN_FAULT_THREW    1   /* a C++ exception */
+#define XI_PLUGIN_FAULT_HARDWARE 2   /* access violation, divide by zero, stack overflow ... */
+typedef int   (*xi_plugin_take_fault_fn)(uint32_t* code, char* what, int len);
+
 /* [ABI v12 — the OPTIONAL xi_plugin_record_schema export (OQ-7b: a static
  * produces/consumes Record-field declaration, validated at wire/load time) was
  * DELETED at THE CUT together with xi_record_schema.hpp and the whole Record

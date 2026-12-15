@@ -203,9 +203,9 @@ set_target_properties(config_swap_probe PROPERTIES
 # driven by vscode-extension/test/ws_instance_state.test.mjs
 add_library(health_probe SHARED health_probe/health_probe.cpp)
 target_include_directories(health_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
-# /EHsc on purpose (overrides the project /EHa): the probe's "crash" command must
-# reach the HOST's fault boundary. Under /EHa the SDK export trampolines'
-# catch(...) would swallow the access violation inside the plugin.
+# /EHsc on purpose (overrides the project /EHa): its "crash" command covers the faults
+# that pass through the SDK export trampolines to the host's own handler. Under /EHa
+# they are caught in the plugin and reported through xi_plugin_take_fault.
 if(MSVC)
     target_compile_options(health_probe PRIVATE /EHsc)
 endif()

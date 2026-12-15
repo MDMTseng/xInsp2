@@ -53,6 +53,25 @@ Image sources are ordinary plugins too — they seal a frame pack and emit it vi
 thread (see the `mock_camera` plugin); there is no separate source interface or
 pull/`grab` model.
 
+**Optional — why a call failed.** The exports above never let an exception or a crash
+out of the plugin: they return their failure value (`""`, `-1`, `XI_PACK_NULL`, a null
+instance). So that the host can tell a crash from a refusal, `XI_PLUGIN_IMPL` also
+exports
+
+```c
+int xi_plugin_take_fault(uint32_t* code, char* what, int len);
+/* 0 = the export returned normally, 1 = C++ exception (`what`), 2 = hardware fault (`code`) */
+```
+
+The host asks on the calling thread after a failure value (and after `commit`, which has
+none) and handles the fault exactly like one it caught itself: error reply, health row,
+`crash_count`, `on_fault`. This works for `/EHa` and `/EHsc` builds alike. The export is
+additive (no ABI bump); a plugin built with an older SDK lacks it and, if built `/EHa`,
+still hides a crash behind the failure value until it is rebuilt. A `catch (...)` in your
+own code under `/EHa` also swallows hardware faults; catch `std::exception` subclasses
+you expect instead. A plugin with a private C runtime (`/MT`) reports a hardware fault as
+"non-std exception".
+
 **Optional (ABI v7) — frame-perfect config swap.** A heavy-resource plugin (one
 that loads big assets — model weights, templates, calibration — on a config
 change) can opt into a two-phase swap so the load never stalls the pipeline:
@@ -68,7 +87,8 @@ Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlug
 `process()`), so it must touch **only** the staging slot — never live state.
 `commit()` then **atomically swaps** staging → live; the host calls it **gated**
 (serialized vs `process()`, and under `commit_group` after draining dispatch).
-`commit()` has no return value and `XI_PLUGIN_STAGED` only logs an exception, so the
+`commit()` has no return value: an exception or crash in it fails the commit through
+`xi_plugin_take_fault`. For plugins without that export, and as a second check, the
 host compares `get_def()` with the prepared def afterwards: unchanged and different =
 the commit failed. Report in `get_def()` what `commit()` made live.
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const

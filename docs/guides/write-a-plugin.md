@@ -498,8 +498,8 @@ complete example and [`../reference/c-abi.md`](../reference/c-abi.md) §1.
 
 ### After a caught crash — `on_fault` policy (optional)
 
-The host **catches** a `process()`/`exchange()` fault (an access violation, a
-throw) so one bad frame can't take the backend down: the fault is logged, the
+The host **catches** a fault (an access violation, a throw) in any entry point —
+`process()`, `exchange()`, `set_def()`, `get_def()`, `prepare()`, `commit()` — so one bad frame can't take the backend down: the fault is logged, the
 instance is marked `degraded` in the health contract (`get_health`), the frame is
 dropped, and — by default — **the same instance is reused for the next frame**.
 That is exactly right for a **stateless** operator. But if your plugin faults

@@ -63,6 +63,67 @@ static int jint(const std::string& s, const char* key) {
     return std::atoi(s.c_str() + p + 1);
 }
 
+// One call of an SDK-trampoline plugin: "ok", "seh:<code>" or "threw:<what>".
+template <class Fn>
+static std::string outcome(Fn&& fn) {
+    unsigned code = 0;
+    try { fn(); return "ok"; }
+    catch (const xi::seh_exception& e) { code = e.code; }
+    catch (const std::exception& e) { return std::string("threw:") + e.what(); }
+    xi::recover_seh_stack_or_die(code, "test");
+    char b[32]; std::snprintf(b, sizeof(b), "seh:%08X", code);
+    return b;
+}
+
+// The same failures must reach the host from a plugin built /EHa (the trampoline's
+// catch sees the hardware fault) and /EHsc (it does not).
+static void trampoline_faults(const char* dll_path) {
+    HMODULE dll = LoadLibraryA(dll_path);
+    CHECK(dll != nullptr);
+    if (!dll) return;
+    auto create = reinterpret_cast<void* (*)(const xi_host_api*, const char*)>(GetProcAddress(dll, "xi_plugin_create"));
+    static xi_host_api host = xi::ImagePool::make_host_api();
+    {
+        xi::CAbiInstanceAdapter ad("t", "trampoline", dll, create(&host, "t"));
+        auto arm = [&](const std::string& a) { CHECK(ad.exchange("{\"arm\":\"" + a + "\"}") == "{}"); };
+        auto call = [&](const std::string& where) {
+            return outcome([&] {
+                if (where == "process") {
+                    const xi_pack_handle h = ad.run_pack_door(XI_PACK_NULL);
+                    if (h != XI_PACK_NULL) xi::pack_v1_iface()->release(h);
+                } else if (where == "exchange") (void)ad.exchange("{}");
+                else if (where == "set_def") CHECK(ad.set_def("{\"v\":5}"));
+                else if (where == "get_def") CHECK(ad.get_def().find("\"v\"") != std::string::npos);
+                else if (where == "prepare") CHECK(ad.prepare("{\"v\":6}", ""));
+                else ad.commit();
+            });
+        };
+        for (const char* w : {"process", "exchange", "set_def", "get_def", "prepare", "commit"}) {
+            const std::string where = w;
+            arm(where + ":crash");
+            CHECK(call(where) == "seh:C0000005");
+            CHECK(call(where) == "ok");               // one shot; nothing stale is reported
+            arm(where + ":throw");
+            CHECK(call(where) == "threw:deliberate " + where);
+            arm(where + ":odd");
+            CHECK(call(where) == "threw:non-std exception");
+            CHECK(call(where) == "ok");
+        }
+        // The stack guard page is usable again after each overflow.
+        for (int i = 0; i < 2; ++i) { arm("process:overflow"); CHECK(call("process") == "seh:C00000FD"); }
+        // A plain failure value is no fault.
+        CHECK(!ad.set_def("{\"v\":-1}"));
+        CHECK(ad.exchange("{\"empty\":true}") == "{}");
+        // The load / reload paths go on: false + the last accepted def.
+        CHECK(ad.set_def("{\"v\":9}"));
+        arm("set_def:crash");
+        CHECK(!xi::set_def_quiet(ad, "{\"v\":10}"));
+        arm("get_def:throw");
+        CHECK(xi::def_to_carry(ad) == "{\"v\":9}");
+    }
+    FreeLibrary(dll);
+}
+
 // Run one pack-door call; returns true if it faulted (caught at the SEH boundary,
 // exactly as use_process_inline_ does). THE CUT (v12): the data plane is the
 // xi.pack@1 door — an armed fault fires inside run_pack_door under the host's SEH
@@ -118,6 +179,11 @@ int main() {
         ad->arm_reinit(create, &host);
         return ad;
     };
+
+    xi::crash::reserve_fault_stack();   // as every backend thread that enters plugins does
+    SECTION("SDK trampolines: faults reach the host from /EHa and /EHsc plugins");
+    trampoline_faults(TRAMPOLINE_EHA_DLL);
+    trampoline_faults(TRAMPOLINE_EHSC_DLL);
 
     // -----------------------------------------------------------------------
     SECTION("policy vocabulary parses + names round-trip");

@@ -331,9 +331,9 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             !override_commit_plan_(iname, plan, perr)) {
                             instance_warnings.push_back(std::string(iname) + ": " + perr);
                         } else {
-                            const bool ok = inst->set_def(plan.apply);
+                            const bool ok = xi::set_def_quiet(*inst, plan.apply);
                             override_finish_plan_(iname, plan, ok);
-                            if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def returned false");
+                            if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def failed");
                             else applied = true;
                         }
                     } else {
