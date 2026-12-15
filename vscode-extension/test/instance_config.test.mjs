@@ -73,3 +73,12 @@ test('diff: changed, added and removed keys', () => {
         { label: 'n.x', then: 1, now: 2 }, { label: 'old', then: 'z', now: undefined }, { label: 'fresh', then: undefined, now: true }]);
     assert.deepEqual(C.diffDefs({ a: { x: 1, y: 2 } }, { a: { y: 2, x: 1 } }), []);
 });
+
+test('rollback texts: both layers, or an older backend that leaves the override', () => {
+    assert.doesNotMatch(C.rollbackDetail(false, true), /override/);
+    assert.match(C.rollbackDetail(true, true), /go back in the override of this machine, all others in the project/);
+    assert.match(C.rollbackDetail(true, false), /is not rolled back/);
+    assert.match(C.rollbackDone(7, 'both'), /generation 7\. .*override is on disk, the project settings are not/);
+    assert.match(C.rollbackDone(7, 'project'), /not on disk yet/);
+    assert.equal(C.rollbackDone(7, undefined), C.rollbackDone(7, 'project'));
+});

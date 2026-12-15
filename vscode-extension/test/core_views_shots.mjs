@@ -274,13 +274,22 @@ const SCENARIOS = {
             await v.size(1280, 860);
             await page.getByRole('button', { name: /^Roll Back to Generation/ }).click();
             await sleep(500);
-            await v.shot('rollback_confirm_dark');
+            check(await v.win.locator('.monaco-dialog-box', { hasText: 'go back in the override of this machine' }).count() === 1,
+                'the question names both layers');
+            await v.themes('rollback_confirm', ['light', 'dark']);
             await dialog(v, 'Roll Back');
             await page.locator('#notice', { hasText: 'Rolled back to generation' }).waitFor();
             await page.locator('.entry', { hasText: 'Rolled back' }).waitFor();
             check(true, 'rollback adds a generation');
             await page.locator('.entry', { hasText: 'Rolled back' }).scrollIntoViewIfNeeded();
-            await v.shot('history_after_rollback_dark');
+            check(await page.locator('.entry', { hasText: 'Rolled back' }).getByText('Project + Machine').count() === 1, 'the new entry shows both layers');
+            await v.themes('history_after_rollback', ['light', 'dark']);
+            await page.locator('h1').scrollIntoViewIfNeeded();
+            await page.getByLabel('This machine').check();
+            check(await page.getByLabel('threshold', { exact: true }).inputValue() === '128', 'the override holds the old value');
+            check(await page.getByText('is not live now').count() === 0, 'the override and the live value agree');
+            await v.themes('settings_after_rollback', ['light', 'dark']);
+            await page.getByLabel('Project', { exact: false }).first().check();
             await page.getByRole('button', { name: 'Write to Disk' }).click();
             await page.locator('#notice', { hasText: 'Written to disk.' }).waitFor();
             check(await page.getByRole('button', { name: 'Write to Disk' }).count() === 0, 'the rolled back settings are on disk');
@@ -299,6 +308,9 @@ const SCENARIOS = {
             await v.row('main,', 'Degraded: link:link_down').waitFor({ timeout: 10000 });
             await v.row('top_side, Running', 'dropped').waitFor({ timeout: 15000 });
             check(true, 'workflow state, health and drops follow without a click');
+            const tally = v.win.locator('.part.statusbar .statusbar-item', { hasText: /ok \d+ · ng/ });
+            await tally.filter({ hasText: /· dropped \d+/ }).waitFor();
+            check(!/crashed|\bcr\b/.test(await tally.innerText()), 'drops are not counted as crashes');
             await page.getByText('Read-only: another client controls').waitFor();
             await v.quiet();
             check(await page.locator('input[type=text], select, textarea').count() === 0, 'read-only page has no inputs');

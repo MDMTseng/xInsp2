@@ -139,10 +139,21 @@ test('view models on a live backend', { timeout: 300000 }, async () => {
         assert.deepEqual(diff.map((d) => [d.label, d.then, d.now]).sort(), [['fps', 10, 12], ['gain', 1, 2]]);
         const rec = (await s.ok('audit_tail', { n: 2000 })).records.find((r) => r.type === 'config' && r.def_gen === first.gen && r.target === 'cam0');
         assert.deepEqual(C.diffDefs(rec.new, JSON.parse(blob)), [], 'the audit fallback holds the same def');
-        await s.ok('rollback', { instance: 'cam0', to_gen: first.gen });
-        assert.equal((await layers()).effective.fps, 10);
+        assert.deepEqual((await s.ok('get_history_def', { instance: 'cam0', gen: first.gen })).def, JSON.parse(blob));
+        // Rollback with an override in place: fps goes back in the override, gain in the
+        // project, and it holds after a save and reopen.
+        await edit('machine', 'fps', 33);
+        const done = await s.ok('rollback', { instance: 'cam0', to_gen: first.gen });
+        assert.match(C.rollbackDone(first.gen, done.layer), /machine override is on disk/);
+        await s.ok('save_instance_config', { name: 'cam0' });
+        await open();
+        fps = await row('fps');
+        assert.deepEqual([fps.project, fps.machine, fps.effective], [12, 10, 10]);
+        assert.equal((await row('gain')).project, 1);
+        assert.deepEqual(C.diffDefs(JSON.parse(blob), (await layers()).effective), []);
         hist = C.historyRows(await s.ok('history', { instance: 'cam0', limit: 50 }), 'mock_camera');
-        assert.equal(hist[0].action, 'Rolled back');
+        const back = hist.find((h) => h.action === 'Rolled back');
+        assert.deepEqual([back.layer, back.persisted], ['both', true]);
         assert.match(hist.at(-1).blocked, /Same settings/);
         await s.until(() => s.journal.some((e) => e.kind === 'config' && e.data.op === 'rollback' && e.data.target === 'cam0'), 'config event');
 
@@ -151,7 +162,7 @@ test('view models on a live backend', { timeout: 300000 }, async () => {
         for (const [n, a] of [['get_health'], ['list_workflows'], ['open_project_warnings'], ['list_instances'],
             ['get_instance_def', { name: 'cam0', layers: true }],
             ['subscribe_events', { kinds: ['instance_state', 'workflow', 'workflow_state', 'lifecycle', 'config'] }]]) await ob.ok(n, a);
-        for (const n of ['history', 'rollback', 'clear_override', 'set_instance_def']) {
+        for (const n of ['history', 'get_history_def', 'rollback', 'clear_override', 'set_instance_def']) {
             const r = await ob.cmd(n, { instance: 'cam0', name: 'cam0' });
             assert.equal(r.ok, false, n);
             assert.equal(M.isUnknownCommand(r), false, `${n}: refused, not missing`);

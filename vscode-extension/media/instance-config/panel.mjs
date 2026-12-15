@@ -182,7 +182,7 @@ function history() {
                 h('span.what', {}, r.action),
                 h('span.tags', {},
                     r.current ? h('span.tag', {}, 'Current') : null,
-                    h('span.tag', {}, r.layer === 'machine' ? 'Machine' : 'Project'),
+                    h('span.tag', {}, r.layer === 'machine' ? 'Machine' : r.layer === 'both' ? 'Project + Machine' : 'Project'),
                     r.persisted || r.layer === 'machine' ? null :   // an override is on disk at once
                          h('span.tag', { title: 'This generation was not written to the project on disk' }, 'Not saved'))),
             openGen === r.gen ? historyDetail(r) : null))));

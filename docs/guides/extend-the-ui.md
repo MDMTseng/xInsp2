@@ -494,10 +494,10 @@ instance settings page. Texts and icons come from the `vscode`-free
 - **Settings and history page** (`instanceConfigPanel.ts` +
   `media/instance-config/`, opened by `xinsp2.openInstanceConfig`). The host sends
   plain state, the webview draws it; every confirm is a VS Code modal. `history`
-  returns hashes only, so a generation's def is read from
-  `<machine_dir>/history/defs/<hash>.json` (hash checked) or, when that folder is
-  not reachable, from the `config` records of `audit_tail` (defs above 2048 bytes
-  are truncated there and cannot be compared).
+  returns hashes only; a generation's def comes from `get_history_def`. On a backend
+  without that command it is read from `<machine_dir>/history/defs/<hash>.json` (hash
+  checked) or, when that folder is not reachable, from the `config` records of
+  `audit_tail` (defs above 2048 bytes are truncated there and cannot be compared).
 - **Open warnings** stay in `open_project_warnings` until the next open. A
   warning the user resolved is hidden here until then.
 - **Read-only.** `xinsp2.readOnly` is true while another client holds the control

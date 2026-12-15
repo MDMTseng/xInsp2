@@ -6,7 +6,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { isUnknownCommand, type ProjectWarning } from './coreState';
-import { buildDef, diffDefs, historyRows, parseLayers,
+import { buildDef, diffDefs, historyRows, parseLayers, rollbackDetail, rollbackDone,
          type Change, type HistoryRow, type JsonObject, type Layer, type Layers } from './instanceConfig';
 
 type Rsp = { ok: boolean; data?: any; error?: string };
@@ -68,6 +68,7 @@ class InstanceConfigPanel {
     private limit = 50;
     private history: PanelState['history'] = { state: 'ok', error: '', rows: [], more: false };
     private loaded = false;
+    private historyDef = true;    // false: no get_history_def (older backend)
     private seq = 0;
     private busy = false;
 
@@ -207,28 +208,30 @@ class InstanceConfigPanel {
         if (!row || row.blocked) return;
         const pick = await vscode.window.showWarningMessage(`Roll back "${this.name}" to generation ${gen}?`, {
             modal: true,
-            detail: 'The settings of that generation go live now and become a new generation.'
-                + (this.layers.machine ? '\n\nThe machine override of this instance is not rolled back: it applies again the next time the project opens or the settings are saved.' : ''),
+            // The button is in the opened entry, so its diff has already asked the backend.
+            detail: rollbackDetail(!!this.layers.machine, this.historyDef),
         }, 'Roll Back');
         if (!pick) return;
         const r = await this.cmd('rollback', { instance: this.name, to_gen: gen });
-        this.notice(r.ok, r.ok ? `Rolled back to generation ${gen}. It is live, but not on disk yet.`
-            : `Rollback failed: ${r.error}`);
+        this.notice(r.ok, r.ok ? rollbackDone(gen, r.data?.layer) : `Rollback failed: ${r.error}`);
         await this.reload();
     }
 
     private async diff(gen: number): Promise<void> {
         const row = this.history.rows.find((h) => h.gen === gen);
-        const then = row ? await this.storedDef(row) : undefined;
+        const r = row?.hash ? await this.cmd('get_history_def', { instance: this.name, gen }) : undefined;
+        if (r) this.historyDef = !isUnknownCommand(r);
+        const then = r?.ok ? r.data?.def : row && !this.historyDef ? await this.legacyDef(row) : undefined;
         void this.panel.webview.postMessage(then
             ? { type: 'diff', gen, rows: diffDefs(then, this.layers.effective) }
-            : { type: 'diff', gen, error: 'The stored settings of this generation are not readable from here.' });
+            : { type: 'diff', gen, error: r && this.historyDef ? `The stored settings could not be read: ${r.error}`
+                : 'The stored settings of this generation are not readable from here.' });
     }
 
-    /** `history` lists hashes. The def itself comes from the history store when the
+    /** A backend without get_history_def: the def comes from the history store when the
      *  machine directory is reachable from here (verified by its hash), else from the
      *  config records of the audit journal. */
-    private async storedDef(row: HistoryRow): Promise<JsonObject | undefined> {
+    private async legacyDef(row: HistoryRow): Promise<JsonObject | undefined> {
         if (row.hash && /^[0-9a-f]{64}$/.test(row.hash)) {
             const dir = (await this.cmd('machine_info')).data?.machine_dir;
             if (typeof dir === 'string' && dir) {
