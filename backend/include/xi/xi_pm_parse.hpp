@@ -35,7 +35,7 @@ namespace xi {
 inline constexpr const char* kManifestKeys[] = {
     "name", "version", "description", "dll", "factory", "abi_version",
     "build", "prebuilt", "native_deps", "pluginlets",
-    "reentrant", "thread_safe", "sink", "role", "lib", "autoload", "on_fault",
+    "reentrant", "thread_safe", "sink", "role", "external", "lib", "autoload", "on_fault",
     "readonly_commands", "conn_events", "json_fallback",
     "has_ui", "contributes", "provides", "requires", "optional", "contracts", "manifest",
 };

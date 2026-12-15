@@ -331,6 +331,110 @@ static int resolve_generation(const fs::path& dir) {
     return 0;
 }
 
+// config_at gives the complete config or an error, whatever went missing.
+static int incomplete_history(const fs::path& root) {
+    using namespace xi::config;
+    std::string err;
+    auto refused = [&](History& h, uint64_t gen, const char* why) {
+        err.clear();
+        auto c = h.config_at(P, "main", gen, err);
+        if (c || err.find(why) == std::string::npos) std::fprintf(stderr, "got: %s\n", c ? "a config" : err.c_str());
+        return !c && err.find(why) != std::string::npos;
+    };
+    auto set = [&](History& h, const char* name, int n) {
+        return h.commit(P, name, "probe", "set_instance_def", "a", def_n(n), false).gen;
+    };
+    // `file` cannot be appended to while this lives: a directory has its name.
+    struct Block {
+        fs::path f, keep;
+        explicit Block(const fs::path& p) : f(p), keep(p) { keep += ".keep"; fs::rename(f, keep); fs::create_directory(f); }
+        ~Block() { fs::remove(f); fs::rename(keep, f); }
+    };
+    {
+        // An index write fails and a LATER change of the same target works.
+        History h;
+        h.open(root / "index", "b1");
+        h.begin_session();
+        set(h, "cam", 1);
+        const auto g1 = h.record_script(P, 1, source("one"), {}, "a").wf_gens["main"];
+        uint64_t lost;
+        { Block b(root / "index" / "index.jsonl"); lost = set(h, "cam", 2); CHECK(refused(h, g1, "write failed")); }
+        auto b2 = h.reserve_workflows(P, 1, {{"main", {{"cam"}}}}, {{"cam", lost}});
+        h.append_workflows(b2);
+        const auto c3 = set(h, "cam", 3);
+        auto b3 = h.reserve_workflows(P, 1, {{"main", {{"cam"}}}}, {{"cam", c3}});
+        h.append_workflows(b3);
+        CHECK(h.config_at(P, "main", g1, err) && refused(h, b2.gens["main"], "write failed"));
+        CHECK(h.config_at(P, "main", b3.gens["main"], err));
+        h.close();
+        History again;   // and it is still known after a restart
+        again.open(root / "index", "b2");
+        CHECK(again.config_at(P, "main", g1, err) && refused(again, b2.gens["main"], "write failed"));
+        CHECK(again.config_at(P, "main", b3.gens["main"], err));
+        again.close();
+        // Without the note, the generation's own line says what it needs.
+        auto text = *detail::read_file(root / "index" / "index.jsonl");
+        const auto at = text.find("{\"unwritten\"");
+        CHECK(at != std::string::npos);
+        text.erase(at, text.find('\n', at) + 1 - at);
+        std::ofstream(root / "index" / "index.jsonl", std::ios::binary | std::ios::trunc) << text;
+        History bare;
+        bare.open(root / "index", "b3");
+        CHECK(refused(bare, b2.gens["main"], "is not in the history"));
+        bare.close();
+    }
+    {
+        // The line of the NEXT workflow generation is missing: where this one ended is unknown.
+        History h;
+        h.open(root / "wf", "b1");
+        h.begin_session();
+        set(h, "cam", 1);
+        const auto g1 = h.record_script(P, 1, source("one"), {}, "a").wf_gens["main"];
+        {
+            Block b(root / "wf" / "workflows.jsonl");
+            CHECK(!h.append_workflows(h.reserve_workflows(P, 1, {{"main", {{"cam"}}}}, {{"cam", set(h, "cam", 2)}})).empty());
+        }
+        CHECK(refused(h, g1, "the generation after it"));
+        auto b3 = h.reserve_workflows(P, 1, {{"main", {{"cam"}}}}, {{"cam", set(h, "cam", 3)}});
+        CHECK(h.append_workflows(b3).empty());
+        CHECK(refused(h, g1, "the generation after it") && h.config_at(P, "main", b3.gens["main"], err));
+        h.close();
+    }
+    {
+        // Retention removed a needed def AND a newer one beyond this generation.
+        History h;
+        h.open(root / "ret", "b1");
+        h.begin_session();
+        set(h, "cam", 1);
+        const auto g1 = h.record_script(P, 1, source("one"), {}, "a").wf_gens["main"];
+        for (int n = 2; n < 5; ++n) {
+            auto b = h.reserve_workflows(P, 1, {{"main", {{"cam"}}}}, {{"cam", set(h, "cam", n)}});
+            h.append_workflows(b);
+        }
+        h.close();
+        age(root / "ret", 400, {"index.jsonl"});
+        h.open(root / "ret", "b2");
+        CHECK(h.prune({}).entries == 3 && refused(h, g1, "removed by the history retention"));
+        h.close();
+    }
+    {
+        // A renamed instance: nothing is left under the old name.
+        History h;
+        h.open(root / "ren", "b1");
+        h.begin_session();
+        set(h, "det", 1);
+        h.record_script(P, 1, source("one"), {}, "a");
+        const auto gone = h.commit(P, "det", "probe", "rename_instance", "a", std::nullopt, false).gen;
+        const auto made = h.commit(P, "det2", "probe", "rename_instance", "a", def_n(1), false, "det").gen;
+        auto b = h.reserve_workflows(P, 1, {{"main", {{"det"}}}}, {{"det", gone}, {"det2", made}});
+        h.append_workflows(b);
+        auto c = h.config_at(P, "main", b.gens["main"], err);
+        CHECK(c && c->targets.size() == 1 && c->targets[0].instance == "det2");
+        h.close();
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     using namespace xi::config;
     if (argc == 4 && std::string(argv[1]) == "--crash") {
@@ -587,6 +691,7 @@ int main(int argc, char** argv) {
         r.old_def.reset();
         CHECK(r.line().find("\"old\":null") != std::string::npos);
         if (int rc = resolve_generation(root / "resolve")) return rc;
+        if (int rc = incomplete_history(root / "incomplete")) return rc;
         return retention(root, fs::absolute(argv[0]).string());
     }();
     std::error_code ec;

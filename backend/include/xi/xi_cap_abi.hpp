@@ -169,6 +169,15 @@ public:
         return n;
     }
 
+    // Does `owner` provide a capability (or wait to, as a shadow)?
+    bool provides(ImagePoolOwnerId owner) {
+        if (owner == 0) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [n, e] : entries_) if (e.owner == owner) return true;
+        for (auto& [n, v] : shadows_) for (auto& e : v) if (e.owner == owner) return true;
+        return false;
+    }
+
     size_t size() {
         std::lock_guard<std::mutex> lk(mu_);
         return entries_.size();

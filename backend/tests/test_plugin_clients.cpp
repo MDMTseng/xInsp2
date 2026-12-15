@@ -743,6 +743,32 @@ static int test_events(const fs::path& root) {
         CHECK(reg.stats().live_threads == 0 && reg.stats().subs.empty());
     }
     if (int rc = test_interleavings(j)) return rc;
+    // The instance goes right after a burst: what is journaled is still delivered. What the
+    // bound cuts is said, in the last callback.
+    {
+        reg.set_close_timeout(Ms(2000));
+        xi::ImagePool::bind_client(310, "quick");
+        xi::ImagePool::bind_client(311, "slow");
+        Consumer quick, slow;
+        quick.token = token_of(310);
+        slow.token = token_of(311);
+        slow.delay_ms = 150;
+        for (auto* c : {&quick, &slow})
+            CHECK(evs()->subscribe(c->token, nullptr, 0, kRunResult, &Consumer::on, c, &c->sub) == 0);
+        const auto first = j.next_seq();
+        for (int i = 0; i < 12; ++i) j.append(kRunResult, "{}");
+        CHECK(xi::ImagePool::close_client(310));
+        quick.dead = true;
+        CHECK(quick.seqs.size() == 12 && quick.seqs.front() == first && quick.seqs.back() == first + 11 && !quick.lost);
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(xi::ImagePool::close_client(311));
+        slow.dead = true;
+        CHECK(std::chrono::steady_clock::now() - t0 < Ms(1800));
+        CHECK(!slow.seqs.empty() && slow.seqs.size() < 12 && slow.lost == 1);
+        std::this_thread::sleep_for(Ms(50));
+        CHECK(!quick.after_death && !slow.after_death);
+        reg.set_close_timeout(Ms(5000));
+    }
     // Teardown begins in the middle of a batch: the rest of it never runs, it is
     // cancelled; later submissions are refused.
     {

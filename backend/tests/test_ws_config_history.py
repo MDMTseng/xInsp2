@@ -278,7 +278,9 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         t.n_idx += 1
 
         g6 = ok(ws, "rename_instance", name="sw", new_name="sw2")["def_gen"]
-        rec = t.step("sw2", "rename_instance", g6)
+        rec = t.step("sw2", "rename_instance", g6, changes=2)   # the old name ends, the new one starts
+        gone = configs(ws)[-2], index(machine)[-2]
+        assert gone[0]["target"] == "sw" and gone[0]["new"] is None and gone[1]["hash"] is None, gone
         assert rec["from"] == "sw" and index(machine)[-1]["from"] == "sw"
         g7 = ok(ws, "remove_instance", name="sw2")["def_gen"]
         t.step("sw2", "remove_instance", g7)
@@ -331,7 +333,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     with backend(machine) as ws:
         t = Tracker(ws, machine)
         c1 = ok(ws, "compile_and_load", path=str(script))
-        rec = t.step("$script", "compile_and_load", c1["def_gen"])
+        rec = t.step("$script", "compile_and_load", c1["def_gen"], changes=2)   # and the value `thr` has
         assert c1["wf_gen"] >= 1 and c1["script_generation"] >= 1
         src_hash = rec["new"]["source_hash"]
         assert len(src_hash) == 64 and len(rec["new"]["dll_hash"]) == 64
@@ -356,7 +358,9 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         now = {w["name"]: w["wf_gen"] for w in ok(ws, "list_workflows")["workflows"]}["main"]
         assert now == c2["wf_gen"] + 1
         old, new = (ok(ws, "get_config_gen", workflow="main", gen=g) for g in (c2["wf_gen"], now))
-        assert (old["current"], new["current"]) == (False, True) and old["targets"] == []
+        assert (old["current"], new["current"]) == (False, True)
+        # Never set, but declared: the value the script really started with.
+        assert [(x["name"], x["def"]) for x in old["targets"]] == [("$param:thr", {"value": 5})], old
         assert [(x["name"], x["plugin"], x["def_gen"], x["def"]) for x in new["targets"]] == \
                [("$param:thr", "", gp, {"value": 7})], new
         assert new["script"]["source_hash"] == src_hash and new["script"]["main"] == "inspect.cpp"
@@ -377,6 +381,22 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         ok(ws, "save_project", path=str(proj / "project.json"))
         assert index(machine)[-1]["instance"] == "$param:thr" and index(machine)[-1]["persisted"] is True
 
+        # Review P4b #10: a reload whose range clamps the replayed value, and one that does
+        # not declare the param any more: the generation has what the new DLL really has.
+        source = script.read_text()
+        def reloaded(text):
+            script.write_text(text)
+            ok(ws, "compile_and_load", path=str(script))
+            w = {w["name"]: w["wf_gen"] for w in ok(ws, "list_workflows")["workflows"]}["main"]
+            return {x["name"]: x["def"] for x in ok(ws, "get_config_gen", workflow="main", gen=w)["targets"]}
+        assert "0, 100" in source
+        assert reloaded(source.replace("0, 100", "0, 50")) == {"$param:thr": {"value": 50}}
+        assert reloaded("\n".join(l for l in source.splitlines() if "thr" not in l)) == {}
+        assert reloaded(source) == {"$param:thr": {"value": 100}}
+        # A change says which generations it ended, and from which journal seq on.
+        rec = [r for r in configs(ws) if r["target"] == "$script"][-1]
+        assert set(rec["wf_gens"]) == {"main"} and rec["began_seq"] > 0, rec
+
     # ---- review fixes (P0b-fix): a tier-1 (non-staged) source plugin + a script
     # instance with the default exchange, in a second project.
     proj2 = base / "proj2"
@@ -396,7 +416,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         ok(ws, "open_project", folder=str(proj2))
         t = Tracker(ws, machine)
         c = ok(ws, "compile_and_load", path=str(proj2 / "inspect.cpp"))
-        t.step("$script", "compile_and_load", c["def_gen"])
+        t.step("$script", "compile_and_load", c["def_gen"], changes=2)   # and knob's own def
 
         # Exchange routing (#15): only a non-readonly command that changed the def records.
         g = ok(ws, "set_instance_def", name="t1", **{"def": {"value": 1}})["def_gen"]

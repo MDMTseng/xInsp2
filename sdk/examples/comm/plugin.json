@@ -5,6 +5,7 @@
   "factory": "xi_plugin_create",
   "has_ui": false,
   "sink": true,
+  "external": true,
   "manifest": {
     "params": [],
     "inputs": [{"key": "$seq", "type": "int", "doc": "Frame arrival ID, stamped before sealing the pack"}],

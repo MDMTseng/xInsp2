@@ -342,6 +342,42 @@ static std::optional<std::string> canonical_or_raw_(std::optional<std::string> d
     return def;   // not JSON: kept verbatim (still hashed and stored)
 }
 
+// SHA-256 of the DLL `target` runs; "" for a script instance / $target / gone. Hashed once
+// per loaded image: Windows locks the file while it is mapped, so the file still is what
+// was loaded when the first change is recorded.
+static std::string config_plugin_dll_(const xi::CAbiInstanceAdapter* a) {
+    if (!a) return {};
+#ifdef _WIN32
+    const HMODULE m = a->module();
+    if (!m) return {};
+    std::wstring path(32768, L'\0');
+    path.resize(GetModuleFileNameW(m, path.data(), (DWORD)path.size()));
+    const auto* base = reinterpret_cast<const char*>(m);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    std::error_code ec;
+    const auto when = std::filesystem::last_write_time(path, ec).time_since_epoch().count();
+    // The link stamp and size of the MAPPED image: a later build loaded at this address differs.
+    const std::string key = std::to_string((uintptr_t)m) + "/" + std::to_string(nt->FileHeader.TimeDateStamp) + "/" +
+                            std::to_string(nt->OptionalHeader.SizeOfImage) + "/" + std::to_string(when) + "/" +
+                            xi::config::detail::u8(path);
+    static std::mutex mu;
+    static std::map<std::string, std::string> known;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& h = known[key];
+    if (h.empty()) h = xi::sha256::sha256_file(xi::config::detail::u8(path));
+    return h;
+#else
+    // TODO(linux): dlinfo(RTLD_DI_LINKMAP) for the path; until then the build is unknown.
+    return {};
+#endif
+}
+
+static thread_local uint64_t t_config_began = 0;
+static uint64_t config_now_() { auto* j = journal_(); return j ? j->next_seq() : 0; }
+ConfigBegan::ConfigBegan() : outer(t_config_began) { if (!outer) t_config_began = config_now_(); }
+ConfigBegan::~ConfigBegan() { t_config_began = outer; }
+void ConfigBegan::drained() { if (t_config_began) t_config_began = config_now_(); }
+
 std::string config_plugin_of_(const std::string& target) {
     if (target.empty() || target.front() == '$') return {};
     if (auto inst = xi::InstanceRegistry::instance().find(target)) return inst->plugin_name();
@@ -373,10 +409,27 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     rec.ok = extra.ok;
     rec.error = extra.error;
     rec.warning = extra.warning;
+    rec.began_seq = t_config_began;
+    rec.wf_gens = extra.wf_gens;
+    const auto live = target.empty() || target.front() == '$' ? nullptr : xi::InstanceRegistry::instance().find(target);
+    const auto* adapter = dynamic_cast<const xi::CAbiInstanceAdapter*>(live.get());
+    // A capability provider is reached through a plugin or the script by capability name,
+    // so no use-trace shows who depends on it: like a param, it moves every workflow. One
+    // that is gone now was one before.
+    bool provider = target.rfind("@auto:", 0) == 0;
+    {
+        static std::mutex mu;
+        static std::set<std::string> known;
+        std::lock_guard<std::mutex> lk(mu);
+        const auto key = rec.project + '\x1f' + target;
+        if (adapter && xi::CapRegistry::instance().provides(adapter->owner_id())) known.insert(key);
+        provider = provider || known.count(key) != 0;
+        if (!adapter) known.erase(key);
+    }
     std::optional<xi::config::History::Reserved> res;
     if (rec.ok && config_history_open.load()) {
         res = config_history.reserve(rec.project, target, rec.plugin, op, principal, rec.new_def,
-                                     extra.persisted, extra.from, extra.keep_hash, extra.layer);
+                                     extra.persisted, extra.from, extra.keep_hash, extra.layer, config_plugin_dll_(adapter));
         rec.def_gen = res->e.def_gen;
     } else if (rec.ok) {
         rec.def_gen = 0;
@@ -389,9 +442,10 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     // are read by script code without a use-trace, so they move every workflow's.
     // "$script" has its own generations (record_script).
     const bool used = rec.ok && rec.def_gen && !target.empty() && target != "$script";
-    const bool script_wide = target.rfind("$param:", 0) == 0 || rec.plugin.empty();
+    const bool script_wide = target.rfind("$param:", 0) == 0 || rec.plugin.empty() || provider;
     const uint64_t gen = rec.ok ? rec.def_gen : 0;
-    auto record = [rec = std::move(rec), res = std::move(res)]() mutable {
+    auto record = [rec = std::move(rec), res = std::move(res)](const std::map<std::string, uint64_t>& wf_gens) mutable {
+        if (rec.ok && rec.wf_gens.empty()) rec.wf_gens = wf_gens;
         if (res) rec.history_error = config_history.write(*res);
         if (res && !rec.history_error.empty())
             std::fprintf(stderr, "[xinsp2] ERROR: config change '%s' on '%s' is LIVE as def_gen %llu but its "
@@ -406,7 +460,7 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     }
     xi::config::History::WfBump bump;
     if (used) bump = wf_defs_changed_({{target, gen, script_wide}}, extra.from);
-    record();
+    record(bump.gens);
     config_write_workflows_(bump);
     return gen;
 }
@@ -433,7 +487,7 @@ void config_batch_publish_(ConfigBatch& b) {
     b.causes.clear();
 }
 void config_batch_write_(ConfigBatch& b) {
-    for (auto& w : b.writes) w();
+    for (auto& w : b.writes) w(b.bump.gens);
     b.writes.clear();
     config_write_workflows_(b.bump);
     b.bump = {};
@@ -449,18 +503,63 @@ uint64_t config_reconcile_(const std::string& principal, const std::string& name
     const auto project = config_project_();
     std::optional<std::string> old;
     std::string old_hash;
+    bool same_build = true;
     if (config_history_open.load()) {
         if (auto h = config_history.head(project, name)) {
             old_hash = h->hash;
             std::string err;
             old = config_history.def_of(*h, err);
+            const auto inst = xi::InstanceRegistry::instance().find(name);
+            same_build = h->session == config_history.session() &&
+                         h->dll == config_plugin_dll_(dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get()));
         }
     }
     const auto hash = xi::sha256::sha256_bytes(now->data(), now->size());
-    if (hash == old_hash && warning.empty()) return 0;
+    if (hash == old_hash && same_build && warning.empty()) return 0;
     ConfigExtra extra;
     extra.warning = warning;
     return apply_config_change_(principal, name, op, std::move(old), std::move(now), extra);
+}
+
+void config_sync_providers_(const std::string& principal) {
+    if (!config_history_open.load()) return;
+    std::set<std::string> live;
+    for (auto& p : g_eng.plugin_mgr().machine_provider_plugins()) live.insert("@auto:" + p);
+    for (auto& t : live) config_reconcile_(principal, t, "machine_provider");
+    for (auto& [t, plugin] : config_history.live_targets(config_project_())) {
+        if (t.rfind("@auto:", 0) != 0 || live.count(t)) continue;
+        ConfigExtra extra;
+        extra.plugin = plugin;
+        extra.persisted = true;
+        apply_config_change_(principal, t, "machine_provider", std::nullopt, std::nullopt, extra);
+    }
+}
+
+void config_sync_script_(const std::string& principal) {
+    if (!config_history_open.load()) return;
+    const auto project = config_project_();
+    ConfigBatch batch;   // written, but not published: the swap already moved every workflow
+    std::map<std::string, std::optional<std::string>> now;
+    for (auto& [t, plugin] : config_history.live_targets(project))
+        if (t.rfind("$param:", 0) == 0 || (t != "$script" && plugin.empty())) now[t] = std::nullopt;
+    for (auto& [n, v] : script_params_()) now["$param:" + n] = "{\"value\":" + v + "}";
+    for (auto& n : script_instances_())
+        if (!xi::InstanceRegistry::instance().find(n)) now[n] = snapshot_def_(n);
+    for (auto& [t, def] : now) {
+        def = canonical_or_raw_(std::move(def));
+        const auto h = config_history.head(project, t);
+        const bool known = h && h->session == config_history.session();
+        if (known && h->hash == (def ? xi::sha256::sha256_bytes(def->data(), def->size()) : std::string())) continue;
+        ConfigExtra extra;
+        extra.batch = &batch;
+        extra.plugin = std::string();
+        extra.persisted = !h;   // the script's own value
+        std::string err;
+        apply_config_change_(principal, t, "compile_and_load",
+                             known && !h->hash.empty() ? config_history.def_of(*h, err) : std::nullopt, std::move(def), extra);
+    }
+    batch.causes.clear();
+    config_batch_write_(batch);
 }
 
 void config_mark_persisted_(const std::set<std::string>& targets, bool removed) {
@@ -515,10 +614,12 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
     }
     if (wf_gen) *wf_gen = s.wf_gen;
     if (wf_gens) *wf_gens = s.wf_gens;
+    extra.wf_gens = s.wf_gens;
     auto def = xi::Json::object();
     def.set("script_generation", (int64_t)script_generation);
     if (s.source_hash.empty()) def.set_null("source_hash"); else def.set("source_hash", s.source_hash);
     if (s.dll_hash.empty()) def.set_null("dll_hash"); else def.set("dll_hash", s.dll_hash);
+    config_sync_script_(principal);   // after the marks of the new generations: these entries are theirs
     return apply_config_change_(principal, "$script", "compile_and_load", std::move(old_def), def.dump(), extra);
 }
 
@@ -599,7 +700,9 @@ static void cmd_get_config_gen_(xi::ws::Server& srv, int64_t id, const xp::Parse
         xp::json_escape_into(out, e.instance);
         out += ",\"plugin\":";
         xp::json_escape_into(out, e.plugin);
-        out += ",\"def_gen\":" + std::to_string(e.def_gen) + ",\"hash\":\"" + e.hash + "\",\"def\":" + *def + "}";
+        out += ",\"def_gen\":" + std::to_string(e.def_gen);
+        text(out, "dll_sha256", e.dll);
+        out += ",\"hash\":\"" + e.hash + "\",\"def\":" + *def + "}";
     }
     send_rsp_ok(srv, id, out + "]}");
 }
@@ -725,7 +828,10 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
                 return true;
             }
             const auto seat_before = srv.control_conn();
-            it->second(srv, id, parsed);
+            {
+                ConfigBegan began;
+                it->second(srv, id, parsed);
+            }
             seat_changed = srv.control_conn() != seat_before;
             return true;
         });

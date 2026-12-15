@@ -1128,6 +1128,7 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name,
     // P2b-3: no run is live, so no call is. Join the (lazily restarted) call pool:
     // a thread that outlived the script DLL would strand its thread_locals.
     wf_call_pool_().stop_threads();
+    ConfigBegan::drained();
     return g;
 }
 
