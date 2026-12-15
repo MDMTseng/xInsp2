@@ -1899,7 +1899,7 @@ extension, or `xinsp-fe.exe` on a line — see
 | `--aot` | off | prebuilt bundle: load existing plugin/script DLLs, **never invoke the compiler** (a `.dll` `script` path loads directly; plugins load the newest `build/*.dll`). See [`guides/deploy.md`](../guides/deploy.md) export bundle |
 
 Performance notes: on Windows the backend raises the OS timer resolution to **1 ms**
-(`timeBeginPeriod(1)`) at startup so sleeps / timer-tick fps / CV waits are tight,
+(`timeBeginPeriod(1)`, plus the Windows 11 opt-out that keeps it in force for a process without a window) at startup so sleeps / timer-tick fps / CV waits are tight,
 and **logs a warning** if the total dispatch worker count (Σ per-group
 `max_parallel`, or `dispatch_threads`) exceeds the core count (oversubscription →
 context-switch thrash). See [`internals/dispatch.md`](../internals/dispatch.md)
