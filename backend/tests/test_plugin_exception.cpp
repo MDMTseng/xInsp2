@@ -5,7 +5,9 @@
 //     throw IN-PLUGIN and return a safe sentinel — it must NOT unwind across those
 //     extern "C" exports. Proven both (A) calling the raw C-ABI exports directly
 //     and (B) through the real host adapter (CAbiInstanceAdapter). Reaching the
-//     line AFTER each call is itself the assertion that nothing terminated.
+//     line AFTER each call is itself the assertion that nothing terminated. The
+//     adapter then reads the caught fault (xi_plugin_take_fault) and raises it as a
+//     HOST exception, so the host's fault handling sees it instead of a sentinel.
 //   * THE CUT (v12) DATA-PLANE door is the RAW xi.pack@1 door. It does NOT catch
 //     in-plugin; the throw escapes across the boundary and the HOST contains it —
 //     proven by driving run_pack_door under the test's own try/catch (C).
@@ -27,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #ifndef THROWING_DLL
 #define THROWING_DLL "throwing_plugin.dll"
@@ -80,19 +83,20 @@ int main() {
     destroy(inst);
 
     // ---- (B) Same throws survive through the REAL host adapter ----
-    // CAbiInstanceAdapter wraps calls in CallScope + an ImagePool OwnerGuard; the
-    // export's in-plugin catch means the adapter (and thus the host) never unwinds.
+    // CAbiInstanceAdapter wraps calls in CallScope + an ImagePool OwnerGuard. Nothing
+    // unwinds through the plugin; the adapter raises the recorded fault on its own side.
     void* inst2 = create(&host, "boom1");
     CHECK(inst2 != nullptr);
     {
         xi::CAbiInstanceAdapter ad("boom1", "throwing_plugin", dll, inst2,
                                    /*reentrant=*/false, /*max_concurrency=*/0);
-        // The export's in-plugin catch returns a sentinel; the adapter normalises
-        // an empty/failed def or response to its neutral "{}". The point is that
-        // the throw never unwinds the adapter (no terminate) and yields a safe value.
-        CHECK(ad.set_def("{}") == false);            // export -1 -> adapter false, no throw
-        CHECK(ad.get_def() == "{}");                 // export 0 -> adapter neutral "{}"
-        CHECK(ad.exchange("{\"command\":\"x\"}") == "{}");  // ditto, no throw
+        auto what = [](auto&& call) -> std::string {
+            try { call(); } catch (const std::exception& e) { return e.what(); }
+            return "(no exception)";
+        };
+        CHECK(what([&] { ad.set_def("{}"); }).find("set_def boom") != std::string::npos);
+        CHECK(what([&] { ad.get_def(); }).find("get_def boom") != std::string::npos);
+        CHECK(what([&] { ad.exchange("{\"command\":\"x\"}"); }).find("exchange boom") != std::string::npos);
 
         // ---- (C) The RAW data-plane door throw escapes across the boundary; the
         // HOST contains it. run_pack_door calls the plugin's xi.pack@1 door

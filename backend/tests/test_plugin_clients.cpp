@@ -64,11 +64,18 @@ static int test_refs(const fs::path& root) {
         j.append(kRunResult, "{}", make_pack(9), 1);
         j.pack_refs().clear();
         CHECK(packs().live_frames() == base);
-        // A dropped event (its slot is held by a reader) gives its pack back.
+        // An event whose slot is held by a reader is kept aside, and its pack with it.
         const auto next = j.next_seq();
         j.test_hold_slot(next);
         j.append(kRunResult, "{}", make_pack(3), 1);
         j.test_release_slot(next);
+        {
+            Cursor aside(j, "b", next, {});
+            CHECK(aside.next_event(line, seq, hold) && seq == next && hold.get());
+            CHECK(packs().pack(hold.get())->get_i64("n").value_or(-1) == 3);
+            hold.reset();
+        }
+        j.pack_refs().clear();
         CHECK(packs().live_frames() == base);
         j.append(kRunResult, "{}", make_pack(4), 1);   // left for close()
     }
