@@ -369,6 +369,8 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
         //     health from the use-trace; `health` is the legacy projection.
         wf_append_health_components_(out, first, wf_snap, listed_rows);
 
+        mode_health_components_(out, first);   // an exported bundle, its licence
+
         out += "]}";
         send_rsp_ok(srv, id, out);
 }

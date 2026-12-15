@@ -233,14 +233,21 @@ static bool runs_on_(const GroupLane& lane) {
     return g_run_ctx && xi::wf::root_of(g_run_ctx->wf_node).lane == &lane.gate;
 }
 
-// A frame of a workflow without a lane while a partial commit holds dispatch: counted +
+// Why dispatch is held: the words of a dropped frame's result.
+struct HoldText { const char* reason_code; const char* msg; };
+static HoldText hold_text_() {
+    if (config_fault_() || !license_hold_()) return {"config_fault", "dropped: partial commit, dispatch held"};
+    return {"license_refused", "dropped: the licence was refused"};
+}
+
+// A frame of a workflow without a lane while a partial commit or the licence holds dispatch: counted +
 // marked, like every other drop. account_dropped_frame_ releases ev (idempotent: a
 // fan-out emits one marker per subscriber).
 static void drop_held_(xi::TriggerEvent& ev, xi::wf::WorkflowRt* wf) {
     const uint64_t wc = ++g_eng.dropped_lifetime;   // P1-8: lifetime total (no lane to bump here)
-    account_dropped_frame_(ev, wc, ++g_eng.run_id, "config_fault",
-                           "dropped: partial commit, dispatch held", wf,
-                           wf->gen.load(std::memory_order_relaxed), "config_fault");
+    const HoldText t = hold_text_();
+    account_dropped_frame_(ev, wc, ++g_eng.run_id, t.reason_code, t.msg, wf,
+                           wf->gen.load(std::memory_order_relaxed), t.reason_code);
 }
 
 // The lane died between the producer's routing lookup and now (dispatch went down, or the
@@ -567,9 +574,10 @@ static void start_lane_workers_(xi::ws::Server* srv_ptr, const std::shared_ptr<G
                 // A commit failed half way while this frame was queued or taken (the lanes stay
                 // up when some other run is stuck): it must not run on the half-applied group.
                 // The fault is set before any lane is let go.
-                if (config_fault_()) {
+                if (dispatch_hold_()) {   // or the licence was refused
                     { EmitTurn turn(&lane->gate, eseq); }   // the others keep their order
-                    drop_admitted_(*lane, ev, "config_fault", "config_fault", "dropped: partial commit, dispatch held");
+                    const HoldText t = hold_text_();
+                    drop_admitted_(*lane, ev, t.reason_code, t.reason_code, t.msg);
                     lane->running.fetch_sub(1);
                     continue;
                 }
@@ -679,7 +687,8 @@ static void drop_lane_queue_(GroupLane& lane, const char* reason_code, const cha
 
 void dispatch_held_(const char* reason) {
     // Nothing is queued unless a stuck run kept the lanes up.
-    for (auto& l : lanes_now_()) drop_lane_queue_(*l, "config_fault", "dropped: partial commit, dispatch held");
+    const HoldText t = hold_text_();
+    for (auto& l : lanes_now_()) drop_lane_queue_(*l, t.reason_code, t.msg);
     xi::health().set_state(xi::SysState::Draining);
     xi::health().set_state(xi::SysState::ProjectLoaded);
     journal_lifecycle_("dispatch_held", xi::Json::object().set("reason", reason).dump());
@@ -689,8 +698,8 @@ void dispatch_held_(const char* reason) {
 void dispatch_up_(xi::ws::Server* srv) {
     config_fault_settle_();
     const bool was_up = dispatch_is_up_();
-    if (config_fault_() || !g_eng.script().ok()) {
-        if (was_up && config_fault_()) stop_dispatch_pool_("config_fault", "dropped: partial commit, dispatch held");
+    if (dispatch_hold_() || !g_eng.script().ok()) {
+        if (was_up && dispatch_hold_()) stop_dispatch_pool_(hold_text_().reason_code, hold_text_().msg);
         else if (was_up) stop_dispatch_pool_("dispatch_stopped", "dropped: no script is loaded");
         else publish_routing_();
         return;
@@ -881,18 +890,27 @@ void stop_dispatch_pool_(const char* reason_code, const char* msg) {
 }
 
 // ---- partial commit ------------------------------------------------------------
-static std::atomic<bool>     g_config_fault{false};
+// Read per frame, so one word says whether anything holds dispatch.
+constexpr unsigned kHoldFault = 1, kHoldLicense = 2;
+static std::atomic<unsigned> g_hold{0};
+static void hold_set_(unsigned bit, bool on) {
+    if (on) g_hold.fetch_or(bit, std::memory_order_acq_rel);
+    else    g_hold.fetch_and(~bit, std::memory_order_acq_rel);
+}
+bool dispatch_hold_() { return g_hold.load(std::memory_order_acquire) != 0; }
+bool license_hold_() { return (g_hold.load(std::memory_order_acquire) & kHoldLicense) != 0; }
+void license_hold_set_(bool on) { hold_set_(kHoldLicense, on); }
 static ConfigFault           g_fault;   // control thread only
 
-bool config_fault_() { return g_config_fault.load(std::memory_order_acquire); }
+bool config_fault_() { return (g_hold.load(std::memory_order_acquire) & kHoldFault) != 0; }
 void config_fault_put_(const ConfigFault& f) {
     g_fault = f;
-    g_config_fault.store(!g_fault.groups.empty(), std::memory_order_release);
+    hold_set_(kHoldFault, !g_fault.groups.empty());
 }
 ConfigFault config_fault_get_() { return g_fault; }
 void config_fault_add_(FaultGroup g) {
     g_fault.groups.push_back(std::move(g));
-    g_config_fault.store(true, std::memory_order_release);
+    hold_set_(kHoldFault, true);
 }
 void config_fault_clear_() { config_fault_put_({}); }
 void config_fault_project_gone_() {
@@ -1121,7 +1139,7 @@ void publish_routing_() {
         dgs = g_eng.default_group_snapshot;
         rs->has_lanes = g_eng.lanes_spawned;
     }
-    rs->held = !rs->has_lanes && config_fault_();
+    rs->held = !rs->has_lanes && dispatch_hold_();
     const auto& pj = g_eng.plugin_mgr().project();
     rs->wf_mode = pj.has_workflows;
     for (auto& l : lanes) if (l->wf == wf_main_rt_()) { rs->manual_lane = l; break; }
@@ -1172,7 +1190,7 @@ static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::strin
     TriggerEventReleaser guard(ev);   // every exit below that does not hand it off
     // The snapshot remembers the hold: when it ends, the flag falls before the lanes are
     // published, and a frame that comes in between must still get its marker.
-    const bool held = rs.held || config_fault_();
+    const bool held = rs.held || dispatch_hold_();
     if (!rs.has_lanes && !held) {   // no script yet, or the project is being replaced
         if (count_unrouted) ++g_eng.not_ready_lifetime;
         return;

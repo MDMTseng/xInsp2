@@ -250,6 +250,14 @@ public:
         emit_(lk, &c);
     }
 
+    // A component whose state is kept elsewhere (kind "host": the bundle, the licence)
+    // changed: tell the clients and the FE mirror.
+    void note_component(const char* kind, const std::string& name, CompHealth h, const std::string& reason) {
+        std::unique_lock<std::mutex> lk(mu_);
+        Comp c{ kind, name, h, reason, xi::wall_ms() };
+        emit_(lk, &c);
+    }
+
     // Read the script component for a get_health snapshot. Returns false when no
     // script is loaded.
     bool script_snapshot(std::string& name, CompHealth& health,
