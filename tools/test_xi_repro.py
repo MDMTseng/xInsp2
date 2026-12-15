@@ -91,6 +91,15 @@ class Reading(Folder):
         with self.assertRaises(xr.BundleError):
             loose.blob("frames", "../../x", ".xex1")
 
+    def test_frame_files(self):
+        b = self.bundle()
+        h = self.put("frames", ".xex1z", b"z")
+        (self.root / "frames" / (h + ".xex1j")).write_bytes(b"j")
+        self.assertEqual([p.suffix for p in b.frame_files(h)], [".xex1z", ".xex1j"])
+        for bad in ("0" * 64, "../../x", None):
+            with self.assertRaises(xr.Cannot):
+                b.frame_files(bad)
+
     def test_config_and_kv(self):
         c = self.bundle().config(self.config())
         self.assertEqual((c["targets"][0]["def"], c["uses_kv"], c["bad"]), ({"t": 1}, False, []))

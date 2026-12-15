@@ -9,7 +9,8 @@ one by one, and reports each frame as
 
   reproduced            everything the result depends on was checked, and the code is the same
   same_code_unverified  the same code, but under conditions that are not the recorded ones
-                        or could not be checked: not a reproduction, the reason says why
+                        (an image kept as JPEG is one) or could not be checked: not a
+                        reproduction, the reason says why
   differs               it ran and gave another code
   cannot_reproduce      with the reason
 
@@ -57,6 +58,7 @@ REPLAY_PLUGIN = "record_replay"
 SAVER_PLUGIN = "record_save"
 DEFAULT_SOURCE = "xi_replay"          # for a run whose trigger had no named source
 PROVIDER = "@auto:"                   # a machine capability provider in a config's targets
+FRAME_EXT = (".xex1", ".xex1z", ".xex1j")
 SHOWN = 50                            # frames printed one by one; the report file has all
 SKIP_TEXT = {
     "overload": "frame skipped: the saver could not keep up",
@@ -367,6 +369,16 @@ class Bundle:
             self.mismatch(f"{kind}/{name[:12]}{ext} does not match its hash (torn or changed)", bad)
         return data
 
+    def frame_files(self, name) -> list[Path]:
+        """A frame as it is stored: raw, compressed, or kept as JPEG; the best first. Two of
+        them = the saver was stopped between two steps; each is whole."""
+        if not re.fullmatch(r"[0-9a-f]{64}", str(name)):
+            raise Cannot(f"bad frame reference {name!r}")
+        found = [p for ext in FRAME_EXT if (p := (self.root / "frames" / (name + ext)).resolve()).is_file()]
+        if not found:
+            raise Cannot(f"frames/{name[:12]} is missing from the bundle")
+        return found
+
     def mismatch(self, what: str, bad: list[str] | None = None) -> None:
         if self.check:
             raise BundleError(what)
@@ -654,7 +666,8 @@ class Session:
                 continue
             keys = same_def(want, got)
             if have.get((plan.create.get(name) or {}).get("plugin"), {}).get("name") == SAVER_PLUGIN:
-                keys = [k for k in keys if k != "count"]
+                # Not its counter, nor how it keeps a bundle: here it has none, and an older one has no such setting.
+                keys = [k for k in keys if k != "count" and not k.startswith("bundle_")]
             if keys:
                 wrong.append(f"{name} runs with another {', '.join(keys[:5])}")
         real = self.params()
@@ -680,9 +693,10 @@ class Session:
         r = self.c.call("list_params")
         return {p["name"]: p["value"] for p in (r or {}).get("params") or [] if "value" in p}
 
-    def run(self, source: str, frame: Path, digest: str, workflow: str) -> dict:
+    def run(self, source: str, frame: Path, digest: str, workflow: str) -> tuple[dict, int]:
         """Emit one dump under its own trigger id and wait for the result with that id:
-        whatever else runs or arrives late cannot be taken for this frame's."""
+        whatever else runs or arrives late cannot be taken for this frame's. Returns the
+        result and the JPEG quality of the image, 0 = the recorded one."""
         c = self.c
         while True:
             try:
@@ -706,7 +720,7 @@ class Session:
             data = ev.get("data") or {}
             if ev.get("name") == "run_result" and data.get("trigger_id") == r["trigger_id"] \
                     and (data.get("workflow") or "main") == workflow:
-                return data
+                return data, int(r.get("lossy") or 0)
         raise TimeoutError(f"no result within {self.a.timeout:g} s")
 
     def reached(self, workflow: str, plan: Plan) -> str:
@@ -818,18 +832,19 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                         relaxed.append("--backend-arg")
                     while rec is not None:
                         item, t = item_of(rec), b.boots[rec.get("boot_id") or ""]
-                        path = (b.root / "frames" / (item["frame"] + ".xex1")).resolve()
-                        changed = []
+                        changed, lossy = [], 0
                         try:
-                            try:
-                                if not re.fullmatch(r"[0-9a-f]{64}", str(item["frame"])):
-                                    raise Cannot(f"bad frame reference {item['frame']!r}")
-                                res = s.run(item["source"], path, item["frame"], workflow)
-                            except Cannot as e:
-                                if b.check or "does not match its hash" not in str(e):
-                                    raise
-                                b.mismatch(f"frames/{item['frame'][:12]}.xex1 does not match its hash (torn or changed)", changed)
-                                res = s.run(item["source"], path, "", workflow)
+                            for path in (paths := b.frame_files(item["frame"])):
+                                try:
+                                    res, lossy = s.run(item["source"], path, item["frame"], workflow)
+                                    break
+                                except Cannot as e:
+                                    if path != paths[-1]:
+                                        continue
+                                    if b.check or "does not match its hash" not in str(e):
+                                        raise
+                                    b.mismatch(f"frames/{path.name[:12]}{path.suffix} does not match its hash (torn or changed)", changed)
+                                    res, lossy = s.run(item["source"], path, "", workflow)
                             if res.get("class") == "dropped":
                                 raise Cannot("the replay dropped this frame")
                         except Cannot as e:
@@ -842,6 +857,7 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                             break
                         item["got"], item["got_msg"] = res.get("code"), res.get("msg")
                         invalid = [x for x in (
+                            f"the image was kept as JPEG (quality {lossy}), its pixels are not the recorded ones" if lossy else "",
                             t.overlap(workflow, item["wf_gen"] or 0, item["seq"] or 0),
                             "the script uses xi::kv state, which the bundle does not hold" if cfg["uses_kv"] else "",
                             s.reached(workflow, plan)) if x]

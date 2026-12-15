@@ -276,9 +276,13 @@ set_target_properties(json_source PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/json_source
 )
 
-# record_save (v12: the .xex1 pack dump is the sink; the .json/.bmp Record door
-# was deleted, so stb_image_write is no longer linked)
-add_library(record_save SHARED record_save/record_save.cpp)
+# record_save: the .xex1 pack dump is the sink.
+# Zstandard for its save bundle (compressed frames), vendored with the plugin; record_replay
+# reads them. stb: the optional JPEG frames.
+add_library(bundle_zstd OBJECT record_save/vendor/zstd/zstd.c)
+set_target_properties(bundle_zstd PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_compile_definitions(bundle_zstd PRIVATE ZSTDLIB_VISIBLE= ZSTDERRORLIB_VISIBLE=)
+add_library(record_save SHARED record_save/record_save.cpp ../backend/src/stb_impl.cpp $<TARGET_OBJECTS:bundle_zstd>)
 # expose/src is on the include path for xex1_pack_dump.hpp + xex1_encode.hpp — the
 # ONE shared pack->XEX1-v3 encoder record_save and expose both dump through (P3).
 target_include_directories(record_save PRIVATE ${XI_INCLUDE} ${XI_VENDOR}
@@ -354,8 +358,8 @@ set_target_properties(lut_owner PROPERTIES
 # canonical .xex1 (XEX1-v3) dumps and emits each as a sealed Pack via the host
 # xi.pack@1 door. expose/src is on the include path for xex1_pack_parse.hpp — the
 # ONE untrusted-disk parse shared with the host-side loader (xex1_pack_load.hpp).
-add_library(record_replay SHARED record_replay/record_replay.cpp)
-target_include_directories(record_replay PRIVATE ${XI_INCLUDE} ${XI_VENDOR}
+add_library(record_replay SHARED record_replay/record_replay.cpp ../backend/src/stb_impl.cpp $<TARGET_OBJECTS:bundle_zstd>)
+target_include_directories(record_replay PRIVATE ${XI_INCLUDE} ${XI_VENDOR} ${CMAKE_CURRENT_SOURCE_DIR}/record_save
     ${CMAKE_CURRENT_SOURCE_DIR}/expose/src)
 set_target_properties(record_replay PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/record_replay
@@ -595,13 +599,16 @@ add_test(NAME record_save_pack_test COMMAND record_save_pack_test)
 
 # The save bundle's writer under trouble: full queue, torn append, folder that cannot be
 # opened, stalled disk at close, retention. Compiles bundle_writer.hpp itself (its test seam).
-add_executable(bundle_writer_test record_save/tests/bundle_writer_test.cpp)
-target_include_directories(bundle_writer_test PRIVATE
-    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${CMAKE_CURRENT_SOURCE_DIR}/expose/src)
-if(WIN32)
-    target_link_libraries(bundle_writer_test PRIVATE Ws2_32)
-endif()
-add_test(NAME bundle_writer_test COMMAND bundle_writer_test)
+# bundle_compress_test: compressed frames, cut off at each step.
+foreach(_t bundle_writer_test bundle_compress_test)
+    add_executable(${_t} record_save/tests/${_t}.cpp ../backend/src/stb_impl.cpp $<TARGET_OBJECTS:bundle_zstd>)
+    target_include_directories(${_t} PRIVATE
+        ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${CMAKE_CURRENT_SOURCE_DIR}/expose/src)
+    if(WIN32)
+        target_link_libraries(${_t} PRIVATE Ws2_32)
+    endif()
+    add_test(NAME ${_t} COMMAND ${_t})
+endforeach()
 
 # polaris2 P3 — THE CLOSED LOOP (docs/new_gen/10 "persistence parity"): drives
 # BOTH real DLLs — record_save persists a multi-entry pack as cap_000001.xex1,
@@ -609,8 +616,10 @@ add_test(NAME bundle_writer_test COMMAND bundle_writer_test)
 # payload parity, replacement of $origin, default suppression and tagged opt-in.
 # Also the fail-loud edge:
 # a corrupt file emits a sealed $fault pack and the cursor advances past it.
-add_executable(record_replay_pack_test record_replay/tests/record_replay_pack_test.cpp)
+add_executable(record_replay_pack_test record_replay/tests/record_replay_pack_test.cpp
+    ../backend/src/stb_impl.cpp $<TARGET_OBJECTS:bundle_zstd>)
 target_include_directories(record_replay_pack_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/record_save
     ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson
     ${CMAKE_CURRENT_SOURCE_DIR}/expose/src)
 target_compile_definitions(record_replay_pack_test PRIVATE

@@ -222,7 +222,7 @@ def main() -> int:
         of_first = [r for r in mains if r.get("config") == first][:4]
 
         def bad_file(rs_):
-            raw = (bundle / "frames" / (of_first[1]["frame"] + ".xex1")).read_bytes()
+            raw = next((bundle / "frames").glob(of_first[1]["frame"] + ".xex1*")).read_bytes()   # raw or compressed
             h = put(tmp / "bad", "frames", ".xex1", raw[:len(raw) // 2])   # its name fits its bytes
             return [{**r, "frame": h} if r.get("seq") == of_first[1]["seq"] else r for r in rs_]
 

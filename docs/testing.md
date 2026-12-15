@@ -22,13 +22,16 @@ proof that injected runs never reach `record_save`. The save bundle's live leg i
 def change under load and a param change; `tools/xi_repro.py` must give the same code for
 every frame and leave the live project and machine directory untouched. A tampered def or
 image, a torn record and another plugin DLL must not pass, and an overloaded saver must
-skip, count and report frames without holding up the line; below the free-space floor it saves
+skip, count and report frames without holding up the line; a frame kept as JPEG is never
+reproduced; below the free-space floor it saves
 nothing and says so. `qa/qa_save_bundle_hard` has the
 conditions a replay cannot restore: a param tuned while frames flow, a changed capability
 provider, a plugin rebuilt with the same def, a renamed instance, a gateway declared
 `external`, a plugin that does not declare it, a def the plugin does not take, an unreadable frame, and a close in the middle of
-the stream. No such frame may count as reproduced. `bundle_writer_test` (toolbox ctest)
-covers the writer's losses, retention and a full disk (with a made-up disk). See
+the stream; configs that never came are taken from the history on the next open. No such frame may count as reproduced. `bundle_writer_test` (toolbox ctest)
+covers the writer's losses, a close while frames still wait for their config, retention and a
+full disk (with a made-up disk); `bundle_compress_test` the compressed frames, cut off at each
+step. See
 [plugin conventions](guides/plugin-conventions.md) for strict mode.
 
 This is the live picture of test surface, organisation, and how to run.

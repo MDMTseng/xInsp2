@@ -13,6 +13,8 @@ so the bundle spans several generations of both workflows. Then tools/xi_repro.p
      recorded as skipped; the inspection itself drops nothing
   5. less free disk than the floor: nothing is saved, health and counter say so, and the
      bundle does not claim to be complete
+  6. frames are compressed afterwards and still reproduce; OK frames kept as JPEG never count
+     as reproduced, NG frames of the same recording do
 
 Run:  python qa/qa_save_bundle/driver.py   (needs build/Release + toolbox)
 """
@@ -78,6 +80,25 @@ def settle(c) -> dict:
     raise AssertionError(f"the saver does not finish: {st}")
 
 
+def compressed(c) -> dict:
+    """Until the compressor has nothing left. It waits for a quiet machine, so on a busy one
+    some frames stay raw: the checks below hold for any mix."""
+    for _ in range(100):
+        st = c.exchange_instance("rec", {"command": "bundle_status"})["bundle"]
+        if not st["compress_waiting"]:
+            break
+        time.sleep(0.2)
+    if st["compress_waiting"]:
+        print(f"  the machine is busy: {st['compress_waiting']} frames stay raw")
+        assert st["compress_paused"] or st["compressed"], st
+    return st
+
+
+def kinds(bundle: Path) -> dict[str, str]:
+    """frame -> how it is stored"""
+    return {p.name[:64]: p.suffix for p in sorted((bundle / "frames").iterdir(), reverse=True)}
+
+
 def repro(bundle: Path, out: Path, *args: str) -> tuple[int, dict]:
     shutil.rmtree(out, ignore_errors=True)
     p = subprocess.run([sys.executable, str(REPO / "tools" / "xi_repro.py"), str(bundle), "--out", str(out),
@@ -138,6 +159,8 @@ def main() -> int:
         st = settle(c)
         print(f"recorded: {st}")
         assert st["active"] and not st["error"] and not st["skipped"], st
+        st = compressed(c)
+        assert not st["compress_error"], st
 
         # --- overload: big frames, room for one ---------------------------------------
         c.call("set_instance_def", {"name": "rec", "def": {"enabled": True, "bundle_dir": str(flood), "bundle_queue": 1}})
@@ -161,6 +184,21 @@ def main() -> int:
         take(c, many, 4.5)
         row = next(x for x in c.call("get_health")["components"] if x.get("name") == "rec")
         assert row.get("reason_code", "") == "", row   # caught up again
+
+        # --- OK as JPEG, NG lossless -----------------------------------------------------
+        jpeg, some = tmp / "jpeg", []
+        c.call("exchange_instance", {"name": "cam", "cmd": {"command": "set_resolution", "width": 400, "height": 300}})
+        c.call("exchange_instance", {"name": "cam", "cmd": {"command": "set_fps", "value": 10}})
+        c.call("set_instance_def", {"name": "rec", "def": {"enabled": True, "bundle_dir": str(jpeg), "bundle_queue": 1000,
+                                                           "bundle_compress_ok": "jpeg:80"}})
+        cam("start")
+        take(c, some, 2.5)
+        cam("stop")
+        idle(c, some)
+        settle(c)
+        print(f"jpeg: {compressed(c)}")
+        kept = c.call("get_instance_def", {"name": "rec"})
+        assert (kept.get("def", kept))["bundle_compress_ok"] == "jpeg:80", kept
 
         # --- less free than the floor ---------------------------------------------------
         full, some = tmp / "full", []
@@ -194,7 +232,8 @@ def main() -> int:
             codes = [r["code"] for r in of]
             assert any(x > 0 for x in codes) and any(x < 0 for x in codes), f"{wf}: needs OK and NG, got {codes}"
             assert len({r["prov"]["wf_gen"] for r in of}) >= gens, f"{wf}: one generation only"
-        files = list((bundle / "frames").glob("*.xex1"))
+        files = kinds(bundle)
+        assert all(x in (".xex1", ".xex1z") for x in files.values()), files
         assert len(files) < len(recs), "workflows that share a frame store it once"
         configs = {r["config"] for r in recs}
         first = json.loads((bundle / "configs" / (recs[0]["config"] + ".json")).read_text(encoding="utf-8"))
@@ -224,14 +263,31 @@ def main() -> int:
 
         bad = tmp / "bad_image"
         shutil.copytree(bundle, bad)
-        rewrite(bad, "frames", area[2]["frame"], ".xex1", lambda d: d[:-3000] + bytes(2000) + d[-1000:])
+        how = files[area[2]["frame"]]
+        rewrite(bad, "frames", area[2]["frame"], how, lambda d: d[:-3000] + bytes(2000) + d[-1000:])
         code, rep = repro(bad, tmp / "out", "--workflow", "area", "--limit", str(n), "--ignore-hashes")
         st2 = {f["wf_seq"]: f["status"] for f in rep["frames"]}
         seq = area[2]["result"]["prov"]["wf_seq"]
-        assert code == 1 and st2.pop(seq) == "differs" and set(st2.values()) == {"reproduced"}, (seq, rep["summary"])
+        # Compressed, a changed file does not even open.
+        want = (1, "differs") if how == ".xex1" else (3, "cannot_reproduce")
+        assert (code, st2.pop(seq)) == want and set(st2.values()) == {"reproduced"}, (seq, how, rep["summary"])
 
         code, rep = repro(flood, tmp / "out", "--workflow", "main", "--limit", "3")
         assert code == 3 and "could not keep up" in str(rep["summary"]["reasons"]), rep["summary"]
+
+        # --- 6. lossy frames --------------------------------------------------------------
+        how, jrecs = kinds(jpeg), records(jpeg)
+        code, rep = repro(jpeg, tmp / "out")
+        wrong = [(f["status"], how[f["frame"]]) for f in rep["frames"]
+                 if (how[f["frame"]] == ".xex1j") == (f["status"] == "reproduced") or f["status"] == "differs"]
+        assert not wrong and len(rep["frames"]) == len(jrecs), (wrong, rep["summary"])
+        ng = {r["frame"] for r in jrecs if r["result"]["class"] != "ok"}
+        said = {r["frame"] for r in map(json.loads, (jpeg / "records.jsonl").read_text(encoding="utf-8").splitlines())
+                if r["type"] == "lossy"}
+        lossy = {h for h, x in how.items() if x == ".xex1j"}
+        assert not ng & lossy and lossy <= said, "an NG frame kept as JPEG, or a JPEG frame without its record"
+        assert code == (3 if lossy else 0) and (not lossy or "JPEG" in str(rep["summary"])), rep["summary"]
+        print(f"  {len(lossy)} of {len(how)} frames are JPEG")
 
         # --- 3. a torn record, another DLL -----------------------------------------------
         bad = tmp / "torn"

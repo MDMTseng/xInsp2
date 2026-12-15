@@ -36,11 +36,16 @@
 // tool drives the replay frame by frame and finds the result that belongs to it. It emits
 // the whole dump or nothing.
 //
+// A save bundle's frame may be compressed (.xex1z) or kept as JPEG (.xex1j): both are read
+// like an .xex1. The hash is the one of the .xex1 file. A JPEG frame cannot have it, so the
+// reply says "lossy":<quality> instead.
+//
 
 #include <xi/xi_abi.hpp>
 #include <xi/xi_pack_contract.hpp>  // reserved keys: xi::pack_contract::kChannel/kSeq
 #include "yyjson.h"                // def/command parsing, like record_save
-#include "xex1_pack_parse.hpp"     // xi::xex1::parse_frame_v3_file — the shared parse
+#include "xex1_pack_parse.hpp"     // xi::xex1::parse_frame_v3 — the shared parse
+#include "bundle_codec.hpp"        // compressed frames of a save bundle
 
 #include <algorithm>
 #include <cstdint>
@@ -87,8 +92,8 @@ public:
     }
 
     // Emit one dump, whole. Returns "" or why nothing was emitted.
-    std::string emit_file_(const std::filesystem::path& path, const std::string& sha256, xi_trigger_id id) {
-        xi::xex1::ParsedFrame pf = xi::xex1::parse_frame_v3_file(path, sha256);
+    std::string emit_file_(const std::filesystem::path& path, const std::string& sha256, xi_trigger_id id, int* lossy = nullptr) {
+        xi::xex1::ParsedFrame pf = read_frame_(path, sha256, lossy);
         if (!pf.ok) return pf.error.empty() ? "bad_replay_file" : pf.error;
 
         xi::PackOut f = new_pack();
@@ -166,6 +171,29 @@ public:
         return {};
     }
 
+    static xi::xex1::ParsedFrame read_frame_(const std::filesystem::path& path, const std::string& sha256, int* lossy) {
+        const auto ext = path.extension();
+        if (ext != ".xex1z" && ext != ".xex1j") return xi::xex1::parse_frame_v3_file(path, sha256);
+        xi::xex1::ParsedFrame pf;
+        try {
+            std::ifstream in(path, std::ios::binary | std::ios::ate);
+            const std::streamoff size = in ? (std::streamoff)in.tellg() : -1;
+            if (size < 0 || (uint64_t)size > xi::xex1::parse_detail::kPoolMaxBytes * 4) { pf.error = "cannot read the file"; return pf; }
+            xi::bundle_codec::Bytes file((size_t)size);
+            in.seekg(0);
+            if (!in.read(reinterpret_cast<char*>(file.data()), size)) { pf.error = "cannot read the file"; return pf; }
+            auto d = xi::bundle_codec::decode(file.data(), file.size());
+            if (!d.error.empty()) { pf.error = d.error; return pf; }
+            if (lossy) *lossy = d.quality;
+            if (!d.quality && !sha256.empty() && xi::sha256::sha256_bytes(d.raw.data(), d.raw.size()) != sha256) {
+                pf.error = "the file does not match its hash";
+                return pf;
+            }
+            return xi::xex1::parse_frame_v3(d.raw.data(), d.raw.size());
+        } catch (const std::exception& e) { pf.error = e.what(); }
+        return pf;
+    }
+
     std::string exchange(const std::string& cmd) override {
         yyjson_doc* doc = yyjson_read(cmd.c_str(), cmd.size(), 0);
         yyjson_val* p = doc ? yyjson_doc_get_root(doc) : nullptr;
@@ -184,10 +212,12 @@ public:
                 const xi_trigger_id id{u64() | 1, u64()};
                 char hex[33];   // as run_result writes it
                 std::snprintf(hex, sizeof hex, "%016llx%016llx", (unsigned long long)id.hi, (unsigned long long)id.lo);
+                int lossy = 0;
                 const std::string err = file.empty() ? "value: the path of an .xex1 file"
                                       : !pack_iface() ? "no pack plane"
-                                      : emit_file_(std::u8string(file.begin(), file.end()), sha256, id);
-                return err.empty() ? "{\"emitted\":true,\"trigger_id\":\"" + std::string(hex) + "\"}"
+                                      : emit_file_(std::u8string(file.begin(), file.end()), sha256, id, &lossy);
+                return err.empty() ? "{\"emitted\":true,\"trigger_id\":\"" + std::string(hex) + "\"" +
+                                         (lossy ? ",\"lossy\":" + std::to_string(lossy) : "") + "}"
                                    : "{\"emitted\":false,\"error\":\"" + escape_for_json(err) + "\"}";
             }
             if (command == "rewind") {
@@ -233,7 +263,8 @@ public:
     }
 
 private:
-    // Scan dir_ for *.xex1 (non-recursive), lexicographic order, cursor to 0.
+    // Scan dir_ for *.xex1, *.xex1z and *.xex1j (non-recursive), lexicographic order, cursor
+    // to 0. A frame that is there twice (a bundle between two steps) counts once, the best one.
     void rescan_() {
         files_.clear();
         position_ = 0;
@@ -241,10 +272,16 @@ private:
         std::error_code ec;
         for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
             if (!de.is_regular_file(ec)) continue;
-            if (de.path().extension() == ".xex1")
+            if (const auto ext = de.path().extension(); ext == ".xex1" || ext == ".xex1z" || ext == ".xex1j")
                 files_.push_back(de.path().generic_string());
         }
         std::sort(files_.begin(), files_.end());
+        const auto stem = [](const std::string& f) { return std::string_view(f).substr(0, f.rfind(".xex1")); };
+        for (size_t i = 1; i < files_.size();) {   // sorted: x.xex1, x.xex1j, x.xex1z
+            if (stem(files_[i]) != stem(files_[i - 1])) { ++i; continue; }
+            if (files_[i].ends_with('z') && files_[i - 1].ends_with('j')) std::swap(files_[i], files_[i - 1]);
+            files_.erase(files_.begin() + (std::ptrdiff_t)i);
+        }
     }
 
     static std::string escape_for_json(const std::string& s) {

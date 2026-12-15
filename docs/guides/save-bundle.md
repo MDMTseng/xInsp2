@@ -38,6 +38,8 @@ many frames may wait in memory. Results that could not even be recorded are coun
 | `bundle_max_age_days` | age limit. `0` (default) = none |
 | `bundle_min_free_mb` | free disk space below which nothing is saved. Default `5120` (5 GB). `0` = no floor |
 
+| `bundle_compress_ok`, `bundle_compress_ng` | how saved frames are kept: `lossless` (default), `off` or `jpeg:<1..100>`. `ng` is everything that is not OK |
+
 A config snapshot, its defs and the script stay as long as a kept frame needs them, and the
 newest frame always stays. Only files the saver wrote are counted and removed; others in the
 folder stay. **Copy a bundle you want to keep**: in the folder itself the limit removes it
@@ -54,7 +56,32 @@ bundle says which are missing. Saving goes on by itself once a tenth more than t
 The floor is for the bundle; packs the script saves itself (`output_dir`) have no limit and
 no floor.
 
-On a change of the folder or the filter, and when the project closes, the recording ends
+**Compression.** A frame is first saved as it is, at the speed of the disk. A background
+thread of the lowest priority then makes it smaller, oldest first, checks the result against
+the original and removes that. It stops while frames wait to be saved and while the rest of
+the machine uses more than 70 % of the CPU, so it costs the inspection nothing; on a machine that is
+always busy the frames stay raw. `compress_waiting` in `bundle_status` is the backlog,
+`compress_paused` says that the machine is busy. Closing does not wait for the backlog: the
+next start goes on with it. `bundle_max_mb` and `bundle_status` count the real size of the files, also the
+second copy while one is being made.
+
+| 2448 x 2048, with sensor noise | `lossless` | compress / read |
+|---|---|---|
+| mono, 8 bit | 1.9 to 2.7 times smaller | 150 / 180 MB/s |
+| mono, 12 bit in 16 | 2.2 to 2.4 times | 220 / 220 MB/s |
+| RGB, 8 bit | 2.7 to 2.9 times | 150 / 210 MB/s |
+
+More noise (gain) costs the most. With the thread's low priority and the check it was about 11
+frames of 5 MB per second.
+
+`jpeg:80` is 20 to 100 times smaller, but the pixels are no longer those the script saw:
+**such a frame is never `reproduced`**. The same code is `same_code_unverified`, another one
+`cannot_reproduce`. Common is `bundle_compress_ok: "jpeg:80"` with `bundle_compress_ng:
+"lossless"`: a long history to look at, and every NG exact. A frame that an OK and an NG result
+share is kept as the NG one needs it. 16 bit images are never made lossy. A change
+of these settings counts for new frames; what was saved before stays as it was meant to be.
+
+On a change of the folder, the filter or the compression, and when the project closes, the recording ends
 with a record that says whether it is complete. Closing takes at most about 5 s, also when
 the disk does not answer; what was cut is recorded.
 
@@ -84,7 +111,7 @@ backend or the machine directory, and does not pass `XINSP*` environment variabl
 | `differs` | it ran and gave another code |
 | `cannot_reproduce` | with the reason |
 
-Checked before a frame counts as `reproduced`: the hashes of the image, script, defs and
+Checked before a frame counts as `reproduced`: the hashes of the image (unpacked, if it is compressed), script, defs and
 plugin DLLs; every def and param, read back from the running backend; that no setting was
 changed while the recorded frame ran; that the script calls no instance that is missing
 here; that the result belongs to this very frame (its trigger id). A script that uses
