@@ -602,6 +602,10 @@ void stop_group_pool_() {
         g_eng.lanes.clear();
         g_eng.wf_routes.clear();       // P2b-2: drop the route table's lane refs too
         g_eng.wf_timer_lane.reset();
+        // Until the next spawn routes by subscription again, an emit in the
+        // start/resume window takes the legacy no-lane path (counted drop marker),
+        // not a silent "unrouted" against an empty route table.
+        g_eng.wf_mode = false;
     }
     wf_set_lanes_({});                 // no lane is active: no workflow is `running`
 }
