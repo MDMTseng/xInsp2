@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,7 +42,7 @@ constexpr size_t kMaxUploads = 16;
 constexpr auto   kUploadIdle = std::chrono::minutes(10);
 
 fs::path g_machine_assets;                    // <machine-dir>/assets
-bool g_sync = false;                          // a def or an asset changed: look at .pinned again
+bool g_sync = false;                          // a def or an asset changed: look at .pinned again (control thread only, like all here)
 
 // One assets folder: the open project's, or this machine's (layer "machine": no project
 // carries it; a machine override may name it).
@@ -242,6 +243,25 @@ void assets_open_(const fs::path& machine_dir, bool history) {
     };
 }
 
+// What names an asset in this machine's folder and is in no history entry: an override. It
+// outlives its instance (a later one of that name gets it again), so also without one.
+void assets_machine_refs_(const fs::path& machine_dir, std::unordered_set<std::string>& out) {
+    const auto dir = machine_dir / "overrides";
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) {
+        if (ec) throw std::runtime_error("cannot look into " + u8(dir) + ": " + ec.message());
+        return;
+    }
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".json") continue;
+        bool busy = false;
+        const auto text = read_text_(it->path(), busy);
+        if (busy) throw std::runtime_error("cannot read " + u8(it->path()));
+        for (auto& r : xi::assets::refs_of(text)) out.insert(r.sha256);
+    }
+    if (ec) throw std::runtime_error("cannot list " + u8(dir) + ": " + ec.message());
+}
+
 void assets_conn_closed_(xi::ws::ConnId conn) {
     std::erase_if(g_uploads, [&](auto& u) { return u.second.conn == conn; });
 }
@@ -294,6 +314,15 @@ void assets_project_loaded_(const std::string& principal, const char* op) {
 }
 
 void assets_note_change_() { g_sync = true; }
+std::string assets_complete_() {
+    g_sync = false;
+    std::string err;
+    const auto r = root_("project", err);
+    if (!r) return {};
+    auto bad = sync_pinned_(*r);
+    if (bad.empty() && g_sync) bad = "a file of the project cannot be read now (in use?)";
+    return bad;
+}
 void assets_sync_() {
     if (!std::exchange(g_sync, false)) return;
     std::string err;

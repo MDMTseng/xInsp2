@@ -80,6 +80,12 @@ public:
 
     bool set_def(const std::string& text) override {
         auto j = xi::Json::parse(text);
+        if (!j["roi"].valid()) return true;      // nothing new about it
+        if (j["roi"].is_null()) {                // taken out: process() says missing_roi
+            std::lock_guard lock(config_mu_);
+            settings_ = nullptr;
+            return true;
+        }
         auto roi = xi::pose::parse_roi(j["roi"]);
         if (!roi) return false;
         auto s = std::make_shared<Settings>(Settings{std::move(*roi),j["roi"].dump()});

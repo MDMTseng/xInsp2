@@ -501,6 +501,33 @@ by name and hash, the host checks that it is there, and `xi::AssetClient::open` 
 bytes that do not change. Do not put a model or an image into the def itself, and do not store an
 absolute path in it.
 
+### Parts of a def
+
+`set_def()` and `prepare()` may get a part of a def. These rules hold for each **top-level** key:
+
+| In the def | Means |
+|---|---|
+| the key is not there | keep the value you have |
+| the key has a value | that is the whole new value. What a nested object does not have is at its default, not at what it was |
+| the key is `null` | it was taken out of the configuration: back to your default |
+
+```cpp
+exposure_ = xi::def_value(d["exposure"], exposure_, 10.0);   // <xi/xi_json.hpp>: live value, default
+```
+
+- **`get_def()` reports every key, also one at its default.** The host asks a new object once, before
+  its first def. When somebody takes a key out later (a machine override, a rollback), you get that
+  default as a normal value, so a plugin that reports all its keys rarely sees a `null`.
+- **What `get_def()` says after a def is what counts.** The host reads it back, and restores
+  exactly that after a fault. A key you do not report is lost there.
+- **Return false for a def you cannot use** (wrong values, a file you cannot read), and keep what
+  you have. If it is the first def of a new object (a project opens, a plugin is rebuilt, a
+  `reinit`), the host takes the instance out of service: no `process()`, no `exchange()`,
+  `failed` in `get_health`. The def is kept, also in a save, until somebody sets one that you take.
+  It never runs with your defaults instead. So do not return false for a key you do not know, nor
+  for a missing one: an instance that nobody configured is saved with your defaults, and has to
+  load again.
+
 ### After a caught crash — `on_fault` policy (optional)
 
 The host **catches** a fault (an access violation, a throw) in any entry point —
@@ -515,7 +542,7 @@ and can produce a silently-wrong result. `on_fault` lets you choose what happens
 | `on_fault` | After a caught fault | Use it when |
 |---|---|---|
 | `reuse` *(default)* | logged + `degraded`; instance stays in service | your `process()` holds no cross-frame state that a mid-fault could corrupt (stateless operators — most plugins) |
-| `reinit` | the instance is **torn down and re-created + re-prepared from its last committed config** before its next use, dropping in-flight state; after 3 consecutive rebuild failures it escalates to `refuse` | you keep mutable state across frames (accumulators, trackers, a loaded model) whose invariants a mid-fault could break |
+| `reinit` | the instance is **torn down and re-created + re-prepared from its last committed config**, dropping in-flight state; after 3 consecutive rebuild failures it escalates to `refuse` | you keep mutable state across frames (accumulators, trackers, a loaded model) whose invariants a mid-fault could break |
 | `refuse` | the instance is **pulled from service**: subsequent `process()` calls fail fast (never entering your code) and it shows `failed`/`quarantined` in `get_health`, until an operator re-enables it | a wrong-but-not-crashing result is worse than no result — better to stop the station than pass a bad part |
 
 Declare it as a **per-plugin default** in `plugin.json`:
@@ -528,6 +555,12 @@ and override it **per instance** in `instance.json` (`"on_fault": "refuse"`) whe
 one deployment of the plugin needs a different posture. Absent/unknown ⇒ `reuse`,
 so existing plugins are unaffected. Like the other dispatch flags it is honoured
 **only as a top-level key** and is re-read on reload.
+
+The rebuild runs on the host's control thread, because your `set_def()` may load a model. The
+lines do not wait for it. A frame that comes meanwhile is not given to the instance: `process()`
+returns a fault pack with `$fault: "instance_recovering"`, `push()` returns false, a capability
+call returns `XI_CAP_EQUARANTINED`. They are counted as `skipped_recovering` in `get_health`. In a
+script, check `is_fault()` before you read a result.
 
 A `reinit` rebuild rides the same lifecycle as a plugin reload — it re-runs your
 `xi_plugin_create` + restores the last committed config, so **anything your

@@ -852,9 +852,9 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
 | `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
-| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
+| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` (a def was refused; at an open or a rebuild the instance then does not run) \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
-| instance extras | `crash_count` — process()-crash count (also on `get_state`); the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
+| instance extras | `crash_count` — process()-crash count (also on `get_state`); `skipped_recovering` — calls of frames that came while the instance was being rebuilt after a fault ([`on_fault: "reinit"`](../guides/write-a-plugin.md#after-a-caught-crash--on_fault-policy-optional)) and were not given to it; the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
 | instance `used_by` | the workflows whose runtime use-trace contains this instance (P2b-1; more than one = shared). Empty until a workflow has run and `use()`d it |
 | workflow rows (P2b-1) | one per declared workflow: `state` (`ready` \| `running` \| `error`), `service_health` (`ok` \| `degraded` \| `unknown`), `wf_gen`, `used`; `health` is the projection (`error` → `failed`, `degraded` → `degraded`), `reason_code` names the worst used instance (`<instance>:<reason>`, `<instance>:dependency_missing` for a removed/renamed one). `used_by` and these rows come from ONE workflow snapshot and derive against the instance rows of the same reply. See [`list_workflows`](#list_workflows) |
 | group extras | `queue_now` / `running` / `dropped` — as on `dispatch_stats` |
@@ -1153,7 +1153,7 @@ the **effective** def (project layer merged with the machine patch):
   **present** in `def` whose value differs from the project layer goes into the
   patch (nested objects key by key, arrays and scalars whole); a key equal to the
   project value leaves the patch; an explicit `null` removes the key from the
-  effective def. Keys absent from `def` keep their current override. Refused when
+  effective def, which sets it back to the plugin's default. Keys absent from `def` keep their current override. Refused when
   an override for this name exists for a different plugin (`clear_override` it
   first). The override file is written (atomic, read back) before `set_def` and
   restored if `set_def` fails. A `machine_only` key is always stored, also with the
@@ -1602,31 +1602,23 @@ later crash-resume from adopting it. The reply data then carries `"working_copy"
 `"canonical_path"`, and `"working_dir"`. Two paired commands:
 - `commit_working_copy` `args: {}` → mirror the scratch back onto the canonical
   project (add + overwrite + delete-removed). Reply `{ "committed": true, "canonical": "<dir>" }`.
-  The commit is journaled with a `.xinsp_commit_pending` marker written (durably)
-  before the mirror and cleared after it, so an interruption (crash / power loss
-  mid-mirror) leaves a torn canonical that is detectable and recoverable.
-  When a file of the project cannot be written the reply is an error that says so (not `no working
-  copy active`); the working copy has everything, and the next commit or open finishes it.
+  The whole working copy is first copied to `<project>/.xinsp_committed`, then the project is
+  written from that copy, then the copy goes. So a commit is done as a whole, or, when it was cut
+  short (a crash, a file in use), finished by the next commit, discard or open, exactly as it was
+  committed. The reply is an error in three cases: the project would not have an
+  [asset version](assets.md) that its defs name, the working copy cannot be copied (both: nothing
+  was committed), or a file of the project cannot be written (the commit is pending). It is never
+  `no working copy active`.
 - `discard_working_copy` `args: {}` → delete the scratch, re-seed from canonical,
   reopen. Reply is the project JSON (same shape as `open_project`). When a file in the scratch
   is in use, so that it cannot go as a whole, the reply is an error: nothing was discarded, and
   the project is open again with what had been saved in the working copy.
 
-**Crash recovery + Discard.** A surviving `.xinsp_commit_pending` marker means a
-prior commit was interrupted: the canonical tree may be torn, and the intact
-scratch (never modified by the mirror) is the **only** source that can heal it.
-`open_project` rolls such a commit *forward* on open — it re-runs the idempotent
-mirror (scratch → canonical) to complete the commit, then clears the marker.
-**`discard_working_copy` honours this first.** Discard's contract is "throw away
-my *uncommitted* edits", but a pending commit is **not** uncommitted edits — it
-is a half-applied commit the user already requested. So Discard **completes the
-interrupted commit from the scratch before dropping it**, never leaving the
-canonical torn (rolling the commit *back* is impossible — the pre-commit
-canonical bytes are already partially overwritten). Only once the canonical is
-healed (or there was no pending commit) does Discard remove the scratch and
-re-seed a fresh working copy. If the heal mirror itself fails (persistent disk
-error), the scratch + marker are kept so a later open retries — the only recovery
-source is never discarded.
+**A pending commit.** While `.xinsp_committed` is there, the project folder may be a mixture of old
+and new files. `open_project` finishes the commit before it reads anything. If it cannot, it
+refuses to open the project, unless there is a working copy to resume. `discard_working_copy`
+throws away uncommitted edits, so it finishes a pending commit first; if it cannot, nothing is
+discarded. Edits made after the commit, in the working copy or by an editor, are never a part of it.
 
 See [`guides/deploy.md`](../guides/deploy.md). The
 headless `--working-copy` flag opts autostart into the same mode (so an FE
@@ -2156,7 +2148,7 @@ name of the instance (`""` for script instances and `$` targets).
 | `recompile_project_plugin` / `rebuild_plugins` | same name | each reloaded instance whose effective def or DLL differs from its history head |
 | `put_asset` | `put_asset` | `$asset:<name>`; the def is `{$asset, sha256, size, media_type}`. Advances no `wf_gen` |
 | `open_project` / `discard_working_copy` | same name | also each `$asset:<name>` whose file in the folder is gone or is not the recorded one |
-| on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host`; the effective def after the restore |
+| on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host`; the effective def after the restore (with a warning when the plugin did not take it back: the instance then does not run) |
 
 **`def_gen`** comes from one global, monotonically increasing counter that
 resumes from the index after a restart. A target's generation is the counter
@@ -2247,16 +2239,24 @@ tuning). Layout:
   'auto_enable' ...` until somebody sets the key there too (`set_instance_def
   {layer:"machine"}`, to any value). A `machine_only` key in `patch` itself (written by hand or
   by an older backend) belongs to no project and is ignored in the same way.
-- **What somebody switched off stays off**, until somebody enables it or the backend
-  restarts. The host keeps the plugin's [sticky keys](c-abi.md#7-plugin-manifest--pluginjson)
+- **What somebody switched off stays off**, until somebody enables it. The host keeps the
+  plugin's [sticky keys](c-abi.md#7-plugin-manifest--pluginjson)
   (`switched_off` of an [output](../guides/plugin-conventions.md#output-enabled--disabled)) by
   project and instance, also under another name, and gives them to every new object: after a
-  plugin rebuild, `on_fault: "reinit"`, `discard_working_copy`, remove + create, and closing and
-  opening the project. If the old object could not be asked, or had another plugin, the new one
-  gets the mark. A sticky key is not configuration: it is never stored in this file, and
-  ignored there.
+  plugin rebuild, `on_fault: "reinit"`, `discard_working_copy`, remove + create, closing and
+  opening the project, and a restart of the backend. If the old object could not be asked, or
+  had another plugin, the new one gets the mark. A sticky key is not configuration: it is never
+  stored in this file, and ignored there. It is kept in `<machine-dir>/switched_off/<hash>.json`
+  (`{"schema":"xi.sticky/1", "project", "instance", "plugin", "keys"}`). The file is there = it is
+  off; one that cannot be read counts as off. `exchange_instance` replies to the command that
+  switched it off after that file is written, and with an error when it could not be. When a
+  script sends the command, the file follows within about 0.1 s.
+- **Taking a key out** (`null` in a machine-layer def, `clear_override` of a key the project does
+  not have, `rollback` to a def without it) sets it back to the plugin's default. The plugin gets
+  the default it reported when it was made, or `null` if it reported none. So what runs is what
+  the next open of the project makes. See [parts of a def](../guides/write-a-plugin.md#parts-of-a-def).
 - **Effective def = merge(project def, patch)**, computed on `open_project` /
-  `discard_working_copy`, `set_instance_def`, `load_project` recipe defs,
+  `discard_working_copy`, `set_instance_def`, `prepare_instance`, `load_project` recipe defs,
   `create_instance` (a waiting override of the same plugin is adopted),
   `rollback` (writes both layers) and `clear_override`. The plugin only sees the effective def; history and the
   `config` records store the effective def.

@@ -2,7 +2,9 @@
 list/get/put (names, pieces, local path or bytes, seats), `$asset` references (pinned by
 hash, refused when the bytes are missing, rollback across versions, get_config_gen, machine
 override, working copy, a copy of the project on another machine), an instance whose asset is
-gone (it does not run and its def survives a save), what an open finds changed in the folder,
+gone, or whose def the plugin refuses (it does not run and its def survives a save), what an open
+finds changed in the folder, what retention must keep for a waiting override, frames while a
+faulted instance is rebuilt,
 a plugin writing an asset, a kill during puts, and a large template switched under a running
 line (how long the lane is held)."""
 import base64
@@ -516,6 +518,156 @@ def test_missing_and_renamed(root):
         assert result(ws) == "sum=128"
 
 
+def test_refused(root):
+    """An asset that is there and sound, but not what the plugin can use: like one that is gone."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    v1, cut = pgm(1), pgm(1)[:-5]
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "create_instance", name="tp", plugin="template_probe")
+        put(ws, "a.pgm", v1)
+        put(ws, "cut.pgm", cut)
+        ok(ws, "set_instance_def", name="tp", **{"def": {"label": "x", "template": tpl("a.pgm", v1)}})
+        ok(ws, "save_instance_config", name="tp")
+        ok(ws, "close_project")
+        f = proj / "instances" / "tp" / "instance.json"
+        j = json.loads(f.read_text("utf8"))
+        j["config"]["template"] = tpl("cut.pgm", cut)
+        f.write_text(json.dumps(j), "utf8")
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
+        row = next(x for x in ok(ws, "get_health")["components"] if x.get("name") == "tp")
+        assert (row["health"], row["reason_code"]) == ("failed", "prepare_failed"), row
+        assert any("does not run" in w["reason"] for w in ok(ws, "open_project_warnings")["warnings"] if w["instance"] == "tp")
+        assert result(ws) == "no answer from tp"
+        no(ws, "does not run", "exchange_instance", name="tp", cmd={"command": "get_status"})
+        ok(ws, "save_instance_config", name="tp")
+        assert disk(proj) == j["config"]
+        ok(ws, "set_instance_def", name="tp", **{"def": {"template": tpl("a.pgm", v1)}})
+        assert result(ws) == "sum=64" and get_def(ws)["label"] == "x"
+        # A part of a def, then the machine takes the template out: it is out, also after an open.
+        ok(ws, "set_instance_def", name="tp", **{"def": {"label": "y"}})
+        assert result(ws) == "sum=64"
+        ok(ws, "set_instance_def", name="tp", layer="machine", **{"def": {"template": None}})
+        live = get_def(ws)
+        assert result(ws) == "sum=0" and live == {"label": "y", "template": None}, live
+        ok(ws, "save_instance_config", name="tp")
+        ok(ws, "open_project", path=str(proj))
+        assert get_def(ws) == live and disk(proj)["template"] == tpl("a.pgm", v1)
+        ok(ws, "clear_override", instance="tp")
+        assert ok(ws, "exchange_instance", name="tp", cmd={"command": "get_status"})["sum"] == 64
+
+
+def test_defaults(root):
+    """An instance nobody configured is saved with the defaults of its plugin, and the plugin takes
+    them back: else it would be out of service after the next open. Every plugin of the toolbox."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        for p in ok(ws, "list_plugins"):
+            ok(ws, "create_instance", name="i_" + p["name"], plugin=p["name"])
+            ok(ws, "save_instance_config", name="i_" + p["name"])
+        ok(ws, "open_project", path=str(proj))
+        bad = [x["name"] for x in ok(ws, "get_health")["components"] if x["kind"] == "instance" and x["health"] != "ok"]
+        assert not bad, (bad, ok(ws, "open_project_warnings"))
+
+
+def test_override_keeps_its_asset(root):
+    """The instance is gone and the machine's file of that name has other content: an override
+    that waits for the instance still has its version, whatever the history forgot."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    v1, v2 = pgm(1), pgm(2)
+    (machine / "events.json").write_text(json.dumps({"history": {"max_age_days": 1}}))
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "create_instance", name="tp", plugin="template_probe")
+        put(ws, "m.pgm", v1, layer="machine")
+        put(ws, "stray.pgm", pgm(7), layer="machine")
+        ok(ws, "set_instance_def", name="tp", layer="machine", **{"def": {"template": tpl("m.pgm", v1)}})
+        put(ws, "m.pgm", v2, layer="machine")
+        put(ws, "stray.pgm", pgm(8), layer="machine")
+        ok(ws, "remove_instance", name="tp", delete_folder=True)
+        ok(ws, "close_project")
+    f = machine / "history" / "index.jsonl"
+    lines = [json.loads(l) for l in f.read_text("utf8").splitlines()]
+    f.write_text("".join(json.dumps({**l, "ts": l["ts"] - 3 * 86400000}, separators=(",", ":")) + "\n" for l in lines), "utf8")
+    with backend(machine) as ws:
+        for _ in range(100):
+            if sha(pgm(7)) not in blobs(machine):
+                break
+            time.sleep(.05)
+        assert sha(pgm(7)) not in blobs(machine) and sha(v1) in blobs(machine)
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "create_instance", name="tp", plugin="template_probe")
+        assert ok(ws, "exchange_instance", name="tp", cmd={"command": "get_status"})["sum"] == 64
+
+
+SLOW = r"""#include <xi/xi_abi.hpp>
+#include <chrono>
+#include <thread>
+class Slow : public xi::Plugin {
+public:
+    using xi::Plugin::Plugin;
+    bool set_def(const std::string&) override { std::this_thread::sleep_for(std::chrono::milliseconds(700)); return true; }
+    std::string get_def() const override { return "{\"big\":1}"; }
+    void process(xi::PackIn& in, xi::PackOut& out) override {
+        if (in.i64("crash").value_or(0)) { volatile int* p = nullptr; *p = 1; }
+        out.i64("sum", 1);
+    }
+};
+XI_PLUGIN_IMPL(Slow)
+XI_PLUGIN_PACK_DOOR(Slow)
+"""
+
+
+def test_rebuild_beside_the_line(root):
+    """A fault: the instance is rebuilt by the control thread, which takes long (it loads what the
+    def names). The frames meanwhile do not wait for it; each has a marker and is counted."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    (proj / "plugins" / "slow" / "src").mkdir(parents=True)
+    (proj / "plugins" / "slow" / "plugin.json").write_text(json.dumps(dict(
+        name="slow", description="slow", dll="slow.dll", factory="xi_plugin_create", has_ui=False, on_fault="reinit")))
+    (proj / "plugins" / "slow" / "src" / "plugin.cpp").write_text(SLOW)
+    (proj / "project.json").write_text(json.dumps({"name": "proj", "script": "inspect.cpp", "plugins": {"slow": {"path": "slow", "compile": True}}}))
+    for n, p, c in (("s", "slow", {"big": 1}), ("cam", "mock_camera", {"fps": 100})):
+        (proj / "instances" / n).mkdir(parents=True)
+        (proj / "instances" / n / "instance.json").write_text(json.dumps({"plugin": p, "config": c}), "utf8")
+    (proj / "inspect.cpp").write_text(SCRIPT.replace('use("tp")', 'use("s")').replace("from tp", "from s").replace('b.add_i64("n", 1);',
+        'static std::atomic<int> k{0}; b.add_i64("crash", ++k == 30);')
+        .replace("    xi::ok(1,", "    if (out.is_fault()) return xi::ng(2, std::string(*out.fault_reason()));\n    xi::ok(1,")
+        .replace("#include <xi/xi.hpp>", "#include <xi/xi.hpp>\n#include <atomic>"), "utf8")
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
+        ws.events.clear()
+        ok(ws, "exchange_instance", name="cam", cmd={"command": "start"})
+        seen, end = [], time.time() + 3
+        ws.settimeout(.5)
+        while time.time() < end:
+            try:
+                m = json.loads(ws.recv())
+            except websocket.WebSocketTimeoutException:
+                continue
+            if m.get("name") == "run_result":
+                seen.append((time.perf_counter(), m["data"]["msg"]))
+        ws.settimeout(180)
+        ok(ws, "exchange_instance", name="cam", cmd={"command": "stop"})
+        time.sleep(.3)
+        msgs = [m for _, m in seen]
+        marked = msgs.count("instance_recovering")
+        row = next(x for x in ok(ws, "get_health")["components"] if x.get("name") == "s")
+        gap = max(b[0] - a[0] for a, b in zip(seen, seen[1:]))
+        print(f"  {len(msgs)} results, {marked} with the marker, longest gap {gap * 1e3:.0f} ms")
+        assert set(msgs) == {"sum=1", "no answer from s", "instance_recovering"} and msgs.count("no answer from s") == 1, set(msgs)
+        assert marked > 20 and row["skipped_recovering"] >= marked and msgs[-1] == "sum=1", (marked, row)
+        assert gap < .5, gap                                                 # less than the rebuild
+        assert row["health"] == "ok", row
+
+
 def test_commit_fails(root):
     """A commit that cannot write says so, and the next one or the next open finishes it."""
     if os.name != "nt":
@@ -536,10 +688,24 @@ def test_commit_fails(root):
         assert "no working copy" not in e, e
         assert files(proj)["a.pgm"] == v1 and not index(machine)[-1]["persisted"]
         k.CloseHandle(ctypes.c_void_p(held))
+        put(ws, "a.pgm", pgm(5))                                             # edited since: not a part of that commit
     with backend(machine) as ws:
         ok(ws, "open_project", path=str(proj))
         assert files(proj)["a.pgm"] == v2
         assert [e["persisted"] for e in index(machine) if e["instance"] == "$asset:a.pgm"][-1]
+        # A version that a def names cannot be stored in the project: nothing is committed.
+        ok(ws, "open_project", path=str(proj), working_copy=True)
+        ok(ws, "discard_working_copy")
+        ok(ws, "create_instance", name="tp", plugin="template_probe")
+        ok(ws, "set_instance_def", name="tp", **{"def": {"template": tpl("a.pgm", v2)}})
+        put(ws, "a.pgm", v1)
+        pinned = proj / ".xinsp_work" / "assets" / ".pinned" / sha(v2)
+        held = k.CreateFileW(str(pinned), 0x80000000, 0, None, 3, 0, None)
+        no(ws, "nothing was committed", "commit_working_copy")
+        assert files(proj)["a.pgm"] == v2 and not (proj / "instances" / "tp").exists()
+        k.CloseHandle(ctypes.c_void_p(held))
+        ok(ws, "commit_working_copy")
+        assert files(proj) == {"a.pgm": v1, ".pinned/" + sha(v2): v2} and (proj / "instances" / "tp").exists()
 
 
 def test_folder_edits(root):

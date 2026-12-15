@@ -109,10 +109,10 @@ private:
 // plugin.json: "machine_only": ["auto_enable"], "manifest": {"switch": "output", "sticky": ["switched_off"]}.
 //
 // `switched_off` is how "an operator switched this off" survives whatever replaces the
-// instance while this process runs (rebuild, fault reinit, discarded working copy, project
-// closed and opened): the host keeps it (xi_machine_override.hpp "sticky keys") and puts it
-// in the first def of the new one. This process' id = switched off; "" = it was, and then
-// somebody enabled it; id + ":idle" = off, but not because somebody said so (auto_enable was
+// instance (rebuild, fault reinit, discarded working copy, project closed and opened, a new
+// backend): the host keeps it (xi_machine_override.hpp "sticky keys") and puts it in the
+// first def of the new one, always with the id of the process that runs then. This process' id
+// = switched off; "" = somebody enabled it after that; id + ":idle" = off, but not because somebody said so (auto_enable was
 // set after the open): off in each new object until the project is opened again.
 template <class T>
 class OutputSwitch {
@@ -156,7 +156,7 @@ public:
         first_ = false;                        // said by an operator: no def turns it on after this
         enabled_ = on;
         off_ = !on;
-        told_ = told_ || off_;
+        told_ = true;                          // also an enable: the host may know it as ":idle"
     }
 
     // `send(const T&) -> bool`; false = the device did not take it: the output counts as

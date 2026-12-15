@@ -162,31 +162,10 @@ inline void PluginManager::close_project(const QuiesceToken& /*quiesced: proof t
 inline bool PluginManager::commit_working_copy(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/) {
     std::lock_guard<std::mutex> lk(mu_);
     if (canonical_path_.empty()) return false;
-    // Journal the commit so an interruption (crash/power loss mid-mirror) is
-    // detectable + recoverable. The scratch is never modified by the mirror,
-    // so it stays a complete snapshot; mirror_tree_ is idempotent, so the
-    // next open_project can roll a partial commit forward from it.
-    std::error_code ec;
-    std::filesystem::path marker = std::filesystem::path(canonical_path_) / kCommitMarker;
-    // F4: the marker MUST be durable on disk before the mirror starts — a bare
-    // ofstream leaves it in the OS cache, so a power loss mid-mirror could tear
-    // the canonical with no marker to drive roll-forward. atomic_write flushes
-    // (FlushFileBuffers + atomic rename). If even the marker can't be written,
-    // abort rather than mirror without a journal.
-    if (!xi::atomic_write(marker, std::string("commit in progress\n"))) {
-        std::fprintf(stderr, "[xinsp2] working copy: commit-marker write failed — aborting commit\n");
+    if (!xi::wc::commit_tree(project_.folder_path, canonical_path_)) {
+        std::fprintf(stderr, "[xinsp2] working copy: commit FAILED (disk full, a file in use?)\n");
         return false;
     }
-    // If the mirror hit a disk error (full disk, read-only canonical, a locked
-    // destination file), the canonical tree is torn. Do NOT remove the marker:
-    // leaving it makes the next open_project roll the (intact) scratch forward
-    // and heal the canonical. Report failure rather than a false "committed".
-    if (!xi::wc::mirror_tree(project_.folder_path, canonical_path_)) {
-        std::fprintf(stderr, "[xinsp2] working copy: commit mirror FAILED (disk error?) "
-                     "— marker kept for roll-forward on next open\n");
-        return false;
-    }
-    std::filesystem::remove(marker, ec);   // commit complete -> clear journal
     std::fprintf(stderr, "[xinsp2] working copy: committed to %s\n",
                  canonical_path_.c_str());
     return true;
@@ -205,24 +184,9 @@ inline PluginManager::Discard PluginManager::reopen_fresh_working_copy(const Qui
     // close_project()/open_project() each take mu_ — don't hold it here.
     // (Both are destructive; the caller's quiesce proof threads through.)
     close_project(quiesced);
-    // CRASH-RECOVERY GUARD (bug #14). Discard's contract is "throw away my
-    // UNCOMMITTED working-copy edits". A *pending commit* (kCommitMarker
-    // present) is NOT uncommitted edits — it is a half-applied commit the user
-    // already asked for, with the canonical possibly torn and the intact scratch
-    // its ONLY heal source. Blindly remove_all(scratch) here (the old behaviour)
-    // destroys that snapshot before open_project's roll-forward can heal the
-    // canonical → the torn canonical becomes permanently unrecoverable.
-    //
-    // So COMPLETE the interrupted commit from the scratch FIRST, via the same
-    // heal used on open. (Rolling the commit BACK isn't possible — the
-    // pre-commit canonical bytes are already partially overwritten — so
-    // completing the commit the user requested is the correct, least-surprising
-    // behaviour.) Only once the canonical is healed (or there was no pending
-    // commit) is it safe to drop the scratch and re-seed a fresh working copy.
-    // If the heal mirror itself fails (persistent disk error), KEEP the scratch
-    // + marker so the reopen below (and future opens) can retry the
-    // roll-forward — never discard the only recovery source.
-    const bool gone = xi::wc::roll_forward_pending_commit(canon) && xi::wc::drop_working_copy(canon);
+    // Discard throws away UNCOMMITTED edits. A commit that was cut short is none of them: it is
+    // finished first, from its own snapshot (bug #14), and only then the working copy goes.
+    const bool gone = xi::wc::finish_commit(canon) && xi::wc::drop_working_copy(canon);
     if (!gone)
         std::fprintf(stderr, "[xinsp2] working copy: discard KEPT the working copy (a pending commit "
                      "could not be finished, or its files are in use)\n");
@@ -234,15 +198,15 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                         const std::string& folder_arg, bool working_copy) {
     std::lock_guard<std::mutex> lk(mu_);
 
-    // Roll forward an interrupted working-copy commit before touching
-    // anything: if the canonical carries the commit-pending marker, a prior
-    // commit was cut short (crash/power loss) and the canonical tree may be
-    // torn. The scratch is a complete, untouched snapshot, so re-running the
-    // (idempotent) mirror finishes the commit and heals the canonical. The
-    // heal step is factored into xi::wc::roll_forward_pending_commit so the
-    // Discard path (reopen_fresh_working_copy) heals via the SAME logic
-    // before it drops the scratch.
-    xi::wc::roll_forward_pending_commit(folder_arg);
+    // A commit that was cut short is finished before anything reads the project. When that is
+    // not possible the project is a mixture: only a working copy that is there already can be
+    // opened.
+    if (!xi::wc::finish_commit(folder_arg) &&
+        !(working_copy && std::filesystem::exists(std::filesystem::path(folder_arg) / kWorkingCopyDir / "project.json"))) {
+        last_open_error_ = "an interrupted commit of this project cannot be finished (a file is in use, or the disk is full "
+                           "or read-only): free it and open the project again";
+        return false;
+    }
 
     // Working-copy mode: operate on a scratch copy at <project>/.xinsp_work
     // so edits never touch the canonical project until an explicit commit
@@ -278,7 +242,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             std::fprintf(stderr, "[xinsp2] working copy: resuming existing %s\n",
                          scratch.string().c_str());
         }
-        xi::wc::ensure_gitignore(canon, std::string(kWorkingCopyDir) + "/");
+        xi::wc::ensure_gitignore(canon, ".xinsp_*/");
         canonical = canon.string();
         folder = scratch.string();
     }
@@ -1023,12 +987,12 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                     "<machine-dir>/overrides/" + ii.key() + ".json only)"});
                             cfg_val = override_::with_keys_of(cfg_val, def_to_carry(*ii.instance), pi.machine_only);
                         }
-                        load_def_locked_(*ii.instance, inst_name, *plugin, effective(cfg_val), pi.sticky);
+                        load_def_locked_(*ii.instance, inst_name, *plugin, effective(cfg_val));
                     } else if (live_state || (overrides_ && overrides_->get(inst_name))) {
                         // No project config: the project layer is the plugin's default def.
                         std::string dflt = def_to_carry(*ii.instance);
                         auto eff = effective(dflt.empty() ? "{}" : dflt);
-                        if (eff != dflt || live_state) load_def_locked_(*ii.instance, inst_name, *plugin, eff, pi.sticky);
+                        if (eff != dflt || live_state) load_def_locked_(*ii.instance, inst_name, *plugin, eff);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -1127,23 +1091,23 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     return true;
 }
 
-// The first set_def of a new object. An `$asset` reference in it that cannot be resolved is a
-// load failure of this instance, not a default config: faulted, quarantined, and the def
-// stays its def (CAbiInstanceAdapter::refuse_until_set), so its sticky
-// marks are in the def that brings it back.
+// The first set_def of a new object. When it does not take the def, because an asset of it is
+// not there or the plugin refuses it, the instance is out of service: faulted, quarantined,
+// and the def stays its def (CAbiInstanceAdapter::refuse_until_set), sticky marks included.
+// Never the plugin's defaults instead.
 inline bool PluginManager::load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin,
-                                            const std::string& def, const std::vector<std::string>& sticky) {
-    const bool ok = set_first_def(inst, def, sticky);
-    auto* a = dynamic_cast<CAbiInstanceAdapter*>(&inst);
-    const std::string why = a && !ok ? a->asset_error() : std::string();
-    if (!why.empty()) {
-        a->refuse_until_set(def);
+                                            const std::string& def) {
+    const bool ok = set_def_quiet(inst, def);
+    if (auto* a = dynamic_cast<CAbiInstanceAdapter*>(&inst); a && !ok) {
+        std::string why = a->asset_error();
+        if (why.empty()) why = "the plugin refused its def (the backend log has what it said)";
+        a->refuse_until_set(def, why);
         set_state_locked_(name, InstState::Faulted, why);
-        inst_state_[name].asset = true;
+        inst_state_[name].refused = true;
         last_open_warnings_.push_back({name, plugin, why + "; the instance does not run"});
         std::fprintf(stderr, "[xinsp2] ERROR: instance '%s' does not run: %s\n", name.c_str(), why.c_str());
-    } else if (auto it = inst_state_.find(name); ok && it != inst_state_.end() && it->second.asset) {
-        set_state_locked_(name, InstState::Created, "");   // its asset is there now
+    } else if (auto it = inst_state_.find(name); ok && it != inst_state_.end() && it->second.refused) {
+        set_state_locked_(name, InstState::Created, "");   // it takes it now
     }
     return ok;
 }
@@ -1170,24 +1134,57 @@ inline void PluginManager::bind_override_keys_locked_(const InstanceInfo* extra)
     overrides_->set_keys(std::move(keys));
 }
 
-inline void PluginManager::remember_switch_locked_(const InstanceInfo& ii) {
+// What is known of an instance of this project: in memory, else from its file.
+inline PluginManager::Remembered* PluginManager::recall_locked_(const std::string& key, bool make) {
+    const auto id = identity_(key);
+    if (auto it = remembered_.find(id); it != remembered_.end()) return &it->second;
+    auto m = overrides_ ? overrides_->marks(project_id_, key) : std::nullopt;
+    if (!m && !make) return nullptr;
+    auto& r = remembered_[id];
+    if (!m) return &r;
+    r.plugin = m->plugin;
+    r.known = r.file_ok = m->known;
+    r.saved = m->keys;
+    for (auto& k : m->keys) r.sticky[k] = override_::sticky_mark();
+    return &r;
+}
+
+inline bool PluginManager::keep_switch_locked_(const InstanceInfo& ii, const std::optional<std::string>& def, std::string* err) {
     auto pit = plugins_.find(ii.plugin_name);
-    if (pit == plugins_.end() || pit->second.machine_only.empty() || !ii.instance) return;
-    const auto& mo = pit->second.machine_only;
-    auto& r = remembered_[identity_(ii.key())];
+    if (pit == plugins_.end() || pit->second.machine_only.empty()) return true;
+    auto& r = *recall_locked_(ii.key(), /*make=*/true);
     r.plugin = ii.plugin_name;
-    std::string def;
-    auto* a = dynamic_cast<const CAbiInstanceAdapter*>(ii.instance.get());
-    r.known = quiet_plugin_call(*ii.instance, "get_def()", [&] {
-        auto d = a ? a->read_def() : std::optional<std::string>(ii.instance->get_def());
-        if (d) def = *d;
-        return d.has_value();
-    });
+    r.known = def.has_value();
     const auto& sticky = pit->second.sticky;
     std::erase_if(r.sticky, [&](auto& e) { return std::find(sticky.begin(), sticky.end(), e.first) == sticky.end(); });
     for (auto& k : sticky)
         if (!r.known) r.sticky[k] = override_::sticky_mark();
-        else if (auto v = override_::sticky_value(def, k)) r.sticky[k] = *v;   // it says nothing: what was known before holds
+        else if (auto v = override_::sticky_value(*def, k)) r.sticky[k] = *v;   // it says nothing: what was known before holds
+    if (!overrides_) return true;
+    override_::Store::Marks m{r.plugin, {}, true};
+    for (auto& [k, v] : r.sticky) if (v == override_::sticky_mark()) m.keys.push_back(k);
+    if (r.file_ok && m.keys == r.saved) return true;
+    std::string why;
+    if (!overrides_->put_marks(project_id_, ii.key(), m, why)) {
+        std::fprintf(stderr, "[xinsp2] ERROR: '%s': what was switched off is not recorded for the next start: %s\n", ii.name.c_str(), why.c_str());
+        if (err) *err = why;
+        return false;
+    }
+    r.saved = m.keys;
+    r.file_ok = true;
+    return true;
+}
+
+inline void PluginManager::remember_switch_locked_(const InstanceInfo& ii) {
+    if (!ii.instance) return;
+    std::optional<std::string> def;
+    auto* a = dynamic_cast<const CAbiInstanceAdapter*>(ii.instance.get());
+    if (auto pit = plugins_.find(ii.plugin_name); pit == plugins_.end() || pit->second.machine_only.empty()) return;
+    quiet_plugin_call(*ii.instance, "get_def()", [&] {
+        def = a ? a->read_def() : std::optional<std::string>(ii.instance->get_def());
+        return true;
+    });
+    (void)keep_switch_locked_(ii, def, nullptr);
 }
 
 inline void PluginManager::remember_all_locked_() {
@@ -1199,10 +1196,11 @@ inline void PluginManager::remember_all_locked_() {
 
 inline std::string PluginManager::with_remembered_locked_(const std::string& name, const std::string& plugin,
                                                           const std::string& def) {
-    auto it = remembered_.find(identity_(overrides_ ? overrides_->key(name) : name));
     auto pit = plugins_.find(plugin);
-    if (it == remembered_.end() || pit == plugins_.end()) return def;
-    const auto& r = it->second;
+    if (pit == plugins_.end() || pit->second.machine_only.empty()) return def;
+    const auto* known = recall_locked_(overrides_ ? overrides_->key(name) : name, /*make=*/false);
+    if (!known) return def;
+    const auto& r = *known;
     const auto& mo = pit->second.machine_only;
     const bool doubt = !r.known || r.plugin != plugin;
     if (doubt && pit->second.sticky.empty()) return override_::without_keys(def, mo);   // off by default, so off
