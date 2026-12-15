@@ -11,12 +11,16 @@
 //
 // TODO(linux): std::filesystem only — already portable.
 //
+#include "xi_atomic_io.hpp"   // flush_file
+
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace xi {
@@ -24,37 +28,31 @@ namespace wc {
 
 // The scratch dir holding the working copy, under the canonical project root.
 inline constexpr const char* kWorkingCopyDir = ".xinsp_work";
-inline constexpr const char* kSeedSuffix = ".seed";   // while it is being copied
-// A discarded one while it is being deleted.
-inline constexpr const char* kDiscardedDir = ".xinsp_work.discarded";
+inline constexpr const char* kPartSuffix = ".part";   // of a tree while it is being copied
+// A discarded or finished one while it is being deleted.
+inline constexpr const char* kDiscardedDir = ".xinsp_discarded";
 
-// Commit-in-progress journal marker. Written at the canonical root before a
-// commit's mirror starts and removed after it completes. If it survives (a
-// crash/power-loss mid-commit left the canonical tree torn), the next
-// open_project rolls the commit forward from the intact scratch.
-inline constexpr const char* kCommitMarker = ".xinsp_commit_pending";
-
-// Advisory single-writer stamp (xi_owner_lock.hpp). Named here so the seed/commit
-// exclusion below can skip it — it's per-process bookkeeping at the canonical root,
-// not project content, so it must never ride into the scratch or back onto canonical.
-inline constexpr const char* kOwnerFile = ".xinsp_owner";
+// The journal of a commit: a complete copy of the working copy as it was committed. It gets
+// this name when it is complete and on disk, before the first file of the project changes,
+// and goes when the last one has. While it is there the project may be a mixture of old and
+// new files, and the next commit, discard or open finishes it from HERE: the working copy can
+// have later edits (from the backend or an editor) that nobody committed.
+inline constexpr const char* kCommittedDir = ".xinsp_committed";
 
 // True if a project-relative path should be skipped when seeding/mirroring the
 // working copy. PRECISE on purpose: matching these names at ANY depth (the old
 // behaviour) silently dropped a USER directory that happened to share a name —
 // e.g. an asset/data folder named "build" under instances/<x>/ — from BOTH the
 // seed AND the commit prune, i.e. silent data loss the user never sees.
-//   - .xinsp_work / .git / commit-marker: only ever exist at the project ROOT, so
-//     anchor them there.
+//   - .xinsp_* (what this host keeps beside the project: the trees above, .xinsp_owner) and
+//     .git: only ever exist at the project ROOT, so anchor them there.
 //   - "build": the only in-tree build output is a CMake plugin's plugins/<name>/build
 //     (regenerated on rebuild — no point copying, and committing it back would
 //     clobber the canonical build). So exclude "build" ONLY under plugins/.
 inline bool is_excluded(const std::filesystem::path& rel) {
     if (rel.empty()) return false;
     const std::string first = rel.begin()->string();
-    if (first == kWorkingCopyDir || first == kDiscardedDir || first == std::string(kWorkingCopyDir) + kSeedSuffix || first == ".git" || first == kCommitMarker ||
-        first == kOwnerFile)
-        return true;
+    if (first.starts_with(".xinsp_") || first == ".git") return true;
     if (first == "plugins") {
         for (const auto& part : rel)
             if (part.string() == "build") return true;
@@ -67,8 +65,9 @@ inline bool is_excluded(const std::filesystem::path& rel) {
 // Returns false if any directory-create or file-copy failed: a swallowed error
 // here (disk full, read-only dest, a locked file) would leave a torn tree while
 // the caller reports success — see commit_working_copy.
+// `durable`: each file is on disk, not only in the system's cache, when this returns true.
 inline bool copy_tree_excluding(const std::filesystem::path& src,
-                                const std::filesystem::path& dst) {
+                                const std::filesystem::path& dst, bool durable = false) {
     std::error_code ec;
     bool ok = true;
     std::filesystem::create_directories(dst, ec);
@@ -88,6 +87,7 @@ inline bool copy_tree_excluding(const std::filesystem::path& src,
             if (op) { ok = false; continue; }
             std::filesystem::copy_file(it->path(), target,
                 std::filesystem::copy_options::overwrite_existing, op);
+            if (!op && durable && !flush_file(target)) ok = false;
         }
         if (op) ok = false;
     }
@@ -97,42 +97,35 @@ inline bool copy_tree_excluding(const std::filesystem::path& src,
     return ok;
 }
 
-// Seed a FRESH working-copy scratch at `scratch` from the canonical project
-// `canon`. Returns true only if the scratch is a COMPLETE copy that is safe to
-// present to the user as authoritative.
-//
-// THE INVARIANT THIS GUARDS: a torn seed must never become a committable scratch.
-// copy_tree_excluding can leave a half-populated tree on a disk error (full disk,
-// locked / permission-denied file) that still happens to carry project.json. If
-// the caller accepted that as authoritative, the user would edit it and the
-// eventual commit's mirror_tree would PRUNE the canonical files that merely failed
-// to copy in — silent data loss. So on a failed copy we tear the partial scratch
-// back DOWN (remove_all) and return false, ensuring nothing — not the immediate
-// open, not a later crash-resume / resume-existing path — can adopt it as a
-// working copy. Mirrors how commit_working_copy honours mirror_tree's bool.
-inline bool seed_working_copy(const std::filesystem::path& canon,
-                              const std::filesystem::path& scratch) {
-    // It gets its name when it is complete: a crash in between leaves nothing to resume.
+// Copy a tree that is there as a whole or not at all: it gets its name when it is complete, so
+// neither a failed copy nor a crash leaves a half one that somebody takes for the real thing.
+// (A torn working copy would be edited, and its commit would delete the project's files that
+// merely failed to copy in.)
+inline bool copy_whole_tree(const std::filesystem::path& src, const std::filesystem::path& dst, bool durable = false) {
     std::error_code ec;
-    auto part = scratch;
-    part += kSeedSuffix;
+    auto part = dst;
+    part += kPartSuffix;
     std::filesystem::remove_all(part, ec);
-    std::filesystem::remove_all(scratch, ec);
-    const bool ok = copy_tree_excluding(canon, part);
-    if (ok) std::filesystem::rename(part, scratch, ec);
-    if (ok && !ec) return true;
-    std::filesystem::remove_all(part, ec);
-    return false;
+    bool ok = copy_tree_excluding(src, part, durable);
+    if (ok) { std::filesystem::rename(part, dst, ec); ok = !ec; }
+    if (!ok) std::filesystem::remove_all(part, ec);
+    return ok;
 }
 
-// Mirror `src` (working copy) onto `dst` (canonical): copy/overwrite every
+// Seed a FRESH working-copy scratch at `scratch` from the canonical project `canon`.
+inline bool seed_working_copy(const std::filesystem::path& canon,
+                              const std::filesystem::path& scratch) {
+    std::error_code ec;
+    std::filesystem::remove_all(scratch, ec);
+    return copy_whole_tree(canon, scratch);
+}
+
+// Mirror `src` (a committed snapshot) onto `dst` (canonical): copy/overwrite every
 // file, then delete files/dirs in `dst` that aren't in `src` — so removals
 // (e.g. a deleted instance) propagate. Excluded paths are left untouched on
 // both sides (the canonical .git stays; build/ is regenerated). Idempotent, so
 // a crash-interrupted commit can be rolled forward by re-running it.
-// Returns false if the add/overwrite copy or any prune-removal failed — the
-// caller must then leave the commit marker in place so the next open rolls the
-// (still-intact) scratch forward, and report the failure rather than success.
+// Returns false if the add/overwrite copy or any prune-removal failed.
 inline bool mirror_tree(const std::filesystem::path& src,
                         const std::filesystem::path& dst) {
     std::error_code ec;
@@ -155,58 +148,46 @@ inline bool mirror_tree(const std::filesystem::path& src,
     return ok;
 }
 
-// Roll forward an interrupted working-copy commit so the canonical is never left
-// torn. If `canon` carries the commit-pending marker AND the scratch holds a
-// complete project.json, a prior commit_working_copy was cut short (crash / power
-// loss) — the canonical tree may be partially overwritten while the scratch stays
-// a complete, untouched snapshot. Re-run the idempotent mirror to FINISH the
-// commit and heal the canonical, then clear the marker.
-//
-// This is the single source of truth for the heal step, shared by open_project
-// (heal-on-open) AND the Discard path (reopen_fresh_working_copy): Discard must
-// NOT drop the scratch while it is the only thing that can heal a torn canonical,
-// so it calls this first.
-//
-// Returns true if there was nothing pending OR the roll-forward completed
-// (canonical healed, marker cleared). Returns false ONLY if a pending commit
-// existed but the heal mirror failed (persistent disk error: read-only / full) —
-// in that case the marker + scratch are KEPT so the next open retries, and the
-// caller MUST NOT drop the scratch (it is still the only recovery source).
-inline bool roll_forward_pending_commit(const std::filesystem::path& canon) {
-    std::filesystem::path marker  = canon / kCommitMarker;
-    std::filesystem::path scratch = canon / kWorkingCopyDir;
-    if (!std::filesystem::exists(marker) ||
-        !std::filesystem::exists(scratch / "project.json"))
-        return true;   // no interrupted commit pending — nothing to heal
-    std::fprintf(stderr, "[xinsp2] working copy: completing interrupted commit "
-                 "from %s (canonical may be torn)\n", scratch.string().c_str());
-    // Only clear the journal marker if the roll-forward actually succeeded. If the
-    // disk error that interrupted the original commit persists (read-only / full),
-    // mirror_tree returns false and we KEEP the marker + scratch so the next open
-    // retries — removing it here would strand a torn canonical with no record to
-    // heal it.
-    if (mirror_tree(scratch, canon)) {
-        std::error_code ec;
-        std::filesystem::remove(marker, ec);
+// Take a tree away: at once, by its name, then delete it. False: it is there as it was (a file
+// in it is open elsewhere).
+inline bool retire_tree(const std::filesystem::path& canon, const char* name) {
+    const auto tree = canon / name, gone = canon / kDiscardedDir;
+    std::error_code ec;
+    for (int tries = 0; tries < 25; ++tries) {
+        if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(20));   // a virus scanner, say
+        if (!std::filesystem::exists(tree, ec)) return !ec;
+        std::filesystem::remove_all(gone, ec);      // of an earlier one
+        std::filesystem::rename(tree, gone, ec);
+        if (ec) continue;
+        std::filesystem::remove_all(gone, ec);      // what stays is deleted by the next one
         return true;
     }
-    std::fprintf(stderr, "[xinsp2] working copy: roll-forward FAILED (disk error?) "
-                 "— keeping commit marker to retry on next open\n");
     return false;
 }
 
-// Throw the working copy away: at once, by its name, so no half-deleted one can be resumed
-// (and committed) later. False: it is there as it was (a file in it is open elsewhere).
-inline bool drop_working_copy(const std::filesystem::path& canon) {
-    const auto scratch = canon / kWorkingCopyDir, gone = canon / kDiscardedDir;
+// Finish a commit that was cut short (a crash, a disk error): the project gets exactly what was
+// committed. True = there is none pending (any more). False = it could not be finished; the
+// snapshot stays, and until it is done the project must not be taken for a whole one.
+inline bool finish_commit(const std::filesystem::path& canon) {
+    const auto snapshot = canon / kCommittedDir;
     std::error_code ec;
-    if (!std::filesystem::exists(scratch, ec)) return !ec;
-    std::filesystem::remove_all(gone, ec);      // of an earlier discard
-    std::filesystem::rename(scratch, gone, ec);
-    if (ec) return false;
-    std::filesystem::remove_all(gone, ec);      // what stays is deleted by the next one
-    return true;
+    if (!std::filesystem::exists(snapshot, ec)) return !ec;
+    if (mirror_tree(snapshot, canon) && retire_tree(canon, kCommittedDir)) return true;
+    std::fprintf(stderr, "[xinsp2] working copy: the commit in %s could not be finished (a file in use, disk error?); "
+                 "it is tried again by the next commit, discard or open\n", snapshot.string().c_str());
+    return false;
 }
+
+// Commit the working copy: the snapshot first, then the project. False before the snapshot is
+// complete = nothing happened; after it = pending, see finish_commit().
+inline bool commit_tree(const std::filesystem::path& scratch, const std::filesystem::path& canon) {
+    return finish_commit(canon) &&   // an earlier one: its snapshot is all that can heal the project
+           copy_whole_tree(scratch, canon / kCommittedDir, /*durable=*/true) && finish_commit(canon);
+}
+
+// Throw the working copy away as a whole, so no half-deleted one can be resumed (and
+// committed) later. False: it is there as it was.
+inline bool drop_working_copy(const std::filesystem::path& canon) { return retire_tree(canon, kWorkingCopyDir); }
 
 // Append `line` to <dir>/.gitignore if not already present (so the scratch dir
 // isn't accidentally committed). Best-effort; ignores I/O errors.
