@@ -76,7 +76,7 @@ Recognised top-level keys (anything else ignored, no error):
 | Key | Type | Req | Notes |
 |---|---|---|---|
 | `plugin` | string | yes | The plugin this instance is bound to. |
-| `config` | object | no | Passed verbatim to `set_def(json)` after construction. The plugin's [`machine_only`](c-abi.md#7-plugin-manifest--pluginjson) keys are left out (with an open warning): they come from the machine override only. |
+| `config` | object | no | Passed verbatim to `set_def(json)` after construction. The plugin's [`machine_only`](c-abi.md#7-plugin-manifest--pluginjson) keys are left out (with an open warning): they come from the machine override only. When it names an [asset](assets.md#references-in-a-def) that is not there, the plugin does not get it and the instance does not run. |
 | `max_concurrency` | number | no | Per-instance concurrency cap under a parallel dispatch pool. Honoured only for a **reentrant** plugin (`plugin.json reentrant: true`); `0`/absent = unlimited; a non-reentrant plugin is always 1. |
 | `group` | string | no | Dispatch group this source instance's triggers route to (a `project.json` `parallelism.groups[].name`). `""`/absent = `default_group`. Round-tripped by save. **Ignored for routing when `project.json` has a `workflows` block** (P2b-2: frames go to the workflows that subscribe to this instance — see below). |
 | `on_fault` | string | no | Per-instance override of the plugin's `on_fault` default (`reuse` / `reinit` / `refuse`). See [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "After a caught crash". |

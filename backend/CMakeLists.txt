@@ -1169,7 +1169,7 @@ if(WIN32)
 endif()
 if(MSVC)
     # Over 2^16 sections in a Debug object (C1128).
-    set_source_files_properties(src/service_main.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
+    set_source_files_properties(src/service_main.cpp src/service_cmd_project_lc.cpp src/runner_main.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
 endif()
 set_target_properties(xinsp_backend PROPERTIES OUTPUT_NAME "xinsp-backend")
 target_compile_definitions(xinsp_backend PRIVATE
