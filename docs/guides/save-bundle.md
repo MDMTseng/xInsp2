@@ -78,8 +78,9 @@ frames of 5 MB per second.
 **such a frame is never `reproduced`**. The same code is `same_code_unverified`, another one
 `cannot_reproduce`. Common is `bundle_compress_ok: "jpeg:80"` with `bundle_compress_ng:
 "lossless"`: a long history to look at, and every NG exact. A frame that an OK and an NG result
-share is kept as the NG one needs it. 16 bit images are never made lossy. A change
-of these settings counts for new frames; what was saved before stays as it was meant to be.
+share is kept as the NG one needs it, and a JPEG of a lower quality than asked for is made again. 16 bit images are never made lossy. A change
+of these settings counts for the frames that come after it; one that still waits to be written, or was saved
+before, stays as it was meant to be.
 
 On a change of the folder, the filter or the compression, and when the project closes, the recording ends
 with a record that says whether it is complete. Closing takes at most about 5 s, also when

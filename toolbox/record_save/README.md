@@ -31,7 +31,7 @@ walk (doc 07 §2 self-description).
 | `bundle_max_mb` | int  | `-1`             | size limit of the folder, oldest frames first; `-1` = 50 GB but at most a tenth of the disk, `0` = none |
 | `bundle_max_age_days` | int | `0`         | age limit; `0` = none |
 | `bundle_min_free_mb` | int | `5120`       | with less free on the disk no frame is saved; `0` = no floor |
-| `bundle_compress_ok` | string | `lossless` | what becomes of the saved frames of OK results: `off`, `lossless`, or `jpeg:<1..100>` (never counts as reproduced). Another text is refused |
+| `bundle_compress_ok` | string | `lossless` | what becomes of the saved frames of OK results: `off`, `lossless`, or `jpeg:<1..100>` (never counts as reproduced). Another text is refused, and the whole def with it: nothing changes |
 | `bundle_compress_ng` | string | `lossless` | the same for every other class |
 
 `get_def` also reports the read-only `count`. The sink checks the incoming

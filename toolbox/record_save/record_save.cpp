@@ -170,6 +170,18 @@ public:
         yyjson_doc* doc = yyjson_read(json.c_str(), json.size(), 0);
         yyjson_val* p = doc ? yyjson_doc_get_root(doc) : nullptr;
         if (!p) { yyjson_doc_free(doc); return false; }
+        // Any other text is refused, and the whole def with it, before anything changes:
+        // guessing could cost image quality.
+        int keeps[] = {keep_ok_, keep_ng_};
+        for (int i = 0; i < 2; ++i) {
+            auto* v = yyjson_obj_get(p, i ? "bundle_compress_ng" : "bundle_compress_ok");
+            if (!v) continue;
+            const auto k = yyjson_is_str(v) ? Keep::parse(yyjson_get_str(v)) : std::nullopt;
+            if (!k) { yyjson_doc_free(doc); return false; }
+            keeps[i] = *k;
+        }
+        keep_ok_ = keeps[0];
+        keep_ng_ = keeps[1];
         yyjson_val* od = yyjson_obj_get(p, "output_dir"); if (od && yyjson_is_str(od)) output_dir_ = yyjson_get_str(od);
         yyjson_val* nr = yyjson_obj_get(p, "naming_rule"); if (nr && yyjson_is_str(nr)) naming_rule_ = yyjson_get_str(nr);
         if (auto* v = yyjson_obj_get(p, "record_non_live")) record_non_live_ = yyjson_is_true(v);
@@ -185,19 +197,9 @@ public:
             bundle_min_free_mb_ = (int64_t)std::clamp(yyjson_get_num(v), 0.0, 1e9);
         if (auto* v = yyjson_obj_get(p, "bundle_max_age_days"); yyjson_is_num(v))
             bundle_max_age_days_ = (int64_t)std::clamp(yyjson_get_num(v), 0.0, 1e5);
-        // Any other text is refused: guessing could cost image quality.
-        bool good = true;
-        const auto keep = [&](const char* key, int& to) {
-            auto* v = yyjson_obj_get(p, key);
-            if (!v) return;
-            if (const auto k = yyjson_is_str(v) ? Keep::parse(yyjson_get_str(v)) : std::nullopt) to = *k;
-            else good = false;
-        };
-        keep("bundle_compress_ok", keep_ok_);
-        keep("bundle_compress_ng", keep_ng_);
         yyjson_doc_free(doc);
         apply_bundle_();
-        return good;
+        return true;
     }
 
 private:

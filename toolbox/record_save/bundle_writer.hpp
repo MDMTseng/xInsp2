@@ -130,7 +130,9 @@ public:
         if (move || (rules && !o.dir.empty())) {
             for (auto& [k, r] : omit_pending_) queue_.push_back(omit_item_(k, r, 0));
             omit_pending_.clear();
-            queue_.push_back({Item::Open, o.dir});
+            Item open{Item::Open, o.dir};
+            open.rules = std::make_shared<const BundleOptions>(o);
+            queue_.push_back(std::move(open));
         }
         cv_.notify_all();
     }
@@ -222,6 +224,7 @@ public:
         }
         if (full) { lose_("overload", boot, seq); return; }
         Item i{Item::Result, text, boot, seq};
+        i.keep = str_(data, "class") == "ok" ? opt_.keep_ok : opt_.keep_ng;
         if (pack != XI_PACK_NULL) {
             if (packs_queued_ >= opt_.max_frames) { i.skip = "overload"; overloaded_(); }
             else {
@@ -275,6 +278,8 @@ private:
         std::string    skip;                  // why the pack is not here
         bool           final = false;         // Marker: nothing resumes after this loss
         AskRef         ask = {};              // Result: the config it ran with
+        int            keep = Keep::kLossless;   // Result: how to keep its frame, as set when it came
+        std::shared_ptr<const BundleOptions> rules = {};   // Open: the settings of the session
     };
     static constexpr const char* kLowDisk = "low_disk";
     static constexpr const char* kPending = "config_pending";
@@ -404,6 +409,7 @@ private:
             end_("closed");
             drop_waiting_();
             want_ = i.text;
+            rules_ = *i.rules;
             if (!want_.empty()) open_dir_();
             else { std::lock_guard<std::mutex> g(mu_); lost_pending_.clear(); }
         } else if (have && !want_.empty()) {   // off: what still arrives from before belongs to no bundle
@@ -448,11 +454,13 @@ private:
     }
 
     // ---- the session: begin ... end ---------------------------------------------------
-    // An open that failed is tried again once a second.
+    // An open that failed is tried again once a second, also one that got as far as `begin`:
+    // without that record nobody knows how the frames after it are kept, so none is saved.
     bool ready_() {
-        if (log_.is_open() || torn_) return true;
+        if (begun_) return true;
         if (Clock::now() < retry_) return false;
-        open_dir_();
+        if (log_.is_open() || torn_) begin_();
+        else open_dir_();
         return true;
     }
     void open_dir_() {
@@ -499,20 +507,22 @@ private:
         prune_again_ = 0;
         check_space_();
         session_lost_ = false;
-        BundleOptions o;
-        { std::lock_guard<std::mutex> g(mu_); o = opt_; }
+        begin_();
+    }
+    void begin_() {
+        retry_ = Clock::now() + std::chrono::seconds(1);
+        const BundleOptions& o = rules_;
         append_("{\"type\":\"begin\",\"ts_ms\":" + std::to_string(xi::wall_ms()) + ",\"ok_every\":" +
                 std::to_string(o.ok_every) + ",\"non_live\":" + (o.non_live ? "true" : "false") + ",\"compress\":{\"ok\":\"" +
                 Keep::text(o.keep_ok) + "\",\"ng\":\"" + Keep::text(o.keep_ng) + "\"}}");
-        keep_ok_ = o.keep_ok;
-        keep_ng_ = o.keep_ng;
+        begun_ = true;
         std::lock_guard<std::mutex> g(mu_);
         open_ = true;
         error_.clear();
         report_();
     }
     void end_(const char* why) {
-        if (log_.is_open() || torn_) {
+        if (std::exchange(begun_, false)) {
             try {
                 flush_pending_();
                 resolve_();   // an answer since the last tick
@@ -654,7 +664,7 @@ private:
         }
         std::string note;
         if (why.empty()) {
-            try { frame = frame_(i.pack, str_(data, "class") == "ok" ? keep_ok_ : keep_ng_); }
+            try { frame = frame_(i.pack, i.keep); }
             catch (const std::exception& e) { why = "write_failed"; note = e.what(); }
         }
         if (why.empty()) {
@@ -703,6 +713,9 @@ private:
             const auto jpeg = root_ / "frames" / (hash + ".xex1j");
             std::error_code ec;
             if (const auto n = fs::file_size(jpeg, ec); !ec && fs::remove(jpeg, ec)) bytes_ -= n;
+            // Retention had removed it: the compressor works on the old file, for results that
+            // are gone. What it makes must not replace this one.
+            if (hash == active_) { stale_ = true; zip_.cancel(); }
             wait_for_compressor_(hash, keep);
         }
         forget_last_();
@@ -735,7 +748,13 @@ private:
             }
             return true;
         }
-        return fs::exists(with(".xex1z"), ec) || (keep > Keep::kLossless && fs::exists(with(".xex1j"), ec));
+        return fs::exists(with(".xex1z"), ec) || (keep > Keep::kLossless && jpeg_quality_(with(".xex1j")) >= keep);
+    }
+    // Of a .xex1j file, from its header. 0 = there is none.
+    static int jpeg_quality_(const fs::path& p) {
+        char head[6] = {};
+        std::ifstream in(p, std::ios::binary);
+        return in.read(head, sizeof head) && head[4] == 2 ? (uint8_t)head[5] : 0;
     }
     // The folder changes, or its settings: what waits is found again by the scan.
     void drop_waiting_() {
@@ -760,7 +779,7 @@ private:
         next_compress_();
     }
     void next_compress_() {
-        if (want_.empty() || !zip_.idle() || Clock::now() < zip_at_ || !(log_.is_open() || torn_)) return;
+        if (want_.empty() || !zip_.idle() || Clock::now() < zip_at_ || !begun_) return;
         const auto start = [this](FrameCompressor::Job j) { zip_.start(std::move(j), [this] { cv_.notify_all(); }); };
         if (waiting_.empty() && missed_) scan_due_ = true;
         if (std::exchange(scan_due_, false)) {
@@ -1322,7 +1341,8 @@ private:
     Clock::time_point  tick_, retry_, next_age_check_;
     uint64_t           prune_again_ = 0;   // not before the folder holds this much
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
-    int keep_ok_ = Keep::kLossless, keep_ng_ = Keep::kLossless;   // of this session
+    BundleOptions rules_;              // of this session: ok_every, non_live, keep_*
+    bool          begun_ = false;      // its `begin` is on disk; then log_ is open, or torn_
     std::unordered_map<std::string, int> waiting_;     // raw frames for the compressor, and how to keep them
     std::deque<std::string>              order_;       // of waiting_, oldest first; may name ones that left it
     std::string                          active_;      // the one it works on

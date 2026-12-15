@@ -149,6 +149,12 @@ int main() {
     std::string def = std::string("{\"enabled\":true,\"naming_rule\":\"cap_{count}\",\"output_dir\":\"")
                       + outdir.generic_string() + "\"}";
     CHECK(rec->set_def(def));
+    // One bad setting refuses the def; none of the others, before or after it, counts.
+    const std::string took = rec->get_def();
+    for (const char* bad : {
+             "{\"bundle_compress_ok\":\"jpeg:50\",\"bundle_compress_ng\":\"tiny\",\"output_dir\":\"elsewhere\",\"enabled\":false}",
+             "{\"bundle_compress_ng\":\"off\",\"bundle_compress_ok\":7,\"bundle_ok_every\":0}"})
+        CHECK(!rec->set_def(bad) && rec->get_def() == took);
     for (const char* marker : {"inject", "trial", "future", "", "wrong_type"}) {
         auto b = fi->builder_new();
         if (std::string_view(marker) == "wrong_type") fi->builder_add_i64(b, "$origin", 1);

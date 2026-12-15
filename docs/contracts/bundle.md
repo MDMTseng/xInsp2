@@ -39,6 +39,9 @@ a `.tmp` name, flushed, read back and compared, then renamed, and only then the 
 removed. So a frame can be there twice. A reader takes `.xex1`, else `.xex1z`, else
 `.xex1j`.
 
+A writer saves no frame before the `begin` of its recording is in `records.jsonl`: when the
+settings change and that record cannot be written, the results until it can are `lost`.
+
 **Nothing is missing silently.** Between a `begin` and its `end`, every `wf_seq` of a
 workflow from its first record to its last has a `frame` record or lies in an `omitted`
 range. A `wf_seq` with neither is lost, also without a marker. What a writer knows to be
