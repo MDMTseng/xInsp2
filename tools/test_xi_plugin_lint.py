@@ -35,6 +35,18 @@ class PluginLintTest(unittest.TestCase):
         doc.update(changes)
         (self.root / "package.json").write_text(json.dumps(doc), encoding="utf8")
 
+    def test_auto_enable_is_machine_only(self):
+        self.check(0, "--strict")
+        self.doc["manifest"]["switch"] = "output"
+        self.assertIn("machine_only", self.check(1, "--strict"))
+        self.doc["machine_only"] = ["auto_enable"]
+        self.assertIn("switched_off", self.check(1, "--strict"))
+        self.doc["machine_only"] += ["switched_off"]
+        self.check(0, "--strict")
+        del self.doc["manifest"]["switch"], self.doc["machine_only"]
+        (self.plugin / "probe.cpp").write_text('auto on = def["auto_enable"];', encoding="utf8")
+        self.assertIn("machine_only", self.check(1, "--strict"))
+
     def test_package(self):
         self.package(extra=True)
         self.check(0, "--strict")

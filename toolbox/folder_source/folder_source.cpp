@@ -50,7 +50,7 @@
 #include <xi/xi_frame.hpp>          // xi.frame/1 `acq`
 #include <xi/xi_contract.hpp>       // fault_json vocabulary (missing_input / wrong_type)
 #include <xi/xi_pack_contract.hpp>  // kFrame, kOrigin, kOriginInject, kFault*
-#include <xi/xi_thread.hpp>         // xi::spawn_worker — SEH-safe worker thread
+#include <xi/xi_switch.hpp>         // xi::spawn_worker — SEH-safe worker thread
 #include "yyjson.h"
 
 #include <algorithm>
@@ -386,7 +386,7 @@ public:
         idx_ = std::move(ix);
     }
 
-    ~FolderSource() override { stop_(); }
+    ~FolderSource() override { source_.close(); }
 
     // ---- pack door: the per-tick pump ----------------------------------------
     // Emits the next item (or, with an i64 `index` in the tick, that item).
@@ -469,7 +469,7 @@ public:
         }
 
         if (command == "stop") {
-            stop_();
+            source_.stop();
             return reply_({{"ok", "true"}});
         }
 
@@ -725,44 +725,27 @@ private:
 
     // ---- timed mode -----------------------------------------------------------------
     std::string start_() {
-        std::lock_guard<std::mutex> tl(thread_mu_);
-        if (streaming_.load()) return "";
         { std::lock_guard<std::mutex> lk(mu_); if (!(fps_ > 0.0)) return "fps_not_set"; }
         if (!pack_iface()) return "no_pack_plane";
-        if (thread_.joinable()) thread_.join();   // a worker that ended on its own
-        { std::lock_guard<std::mutex> wl(wake_mu_); stop_req_ = false; }
-        streaming_.store(true);
-        thread_ = xi::spawn_worker(name() + "-folder", [this] { run_loop_(); });
+        source_.start(name() + "-folder", [this](bool first) { return tick_(first); });
         return "";
     }
 
-    void stop_() {
-        std::lock_guard<std::mutex> tl(thread_mu_);
-        { std::lock_guard<std::mutex> wl(wake_mu_); stop_req_ = true; }
-        wake_cv_.notify_all();
-        if (thread_.joinable()) thread_.join();
-        streaming_.store(false);
-    }
-
-    void run_loop_() {
+    // One item, on the source thread.
+    std::chrono::microseconds tick_(bool first) {
         using clock = std::chrono::steady_clock;
-        auto next_t = clock::now();
-        for (;;) {
-            double fps;
-            { std::lock_guard<std::mutex> lk(mu_); fps = fps_; }
-            if (!(fps > 0.0)) break;
-            std::string why;
-            auto p = pick_next_(why);
-            if (!p) break;              // end of list (loop off) or no list
-            emit_pick_(*p);
-            next_t += std::chrono::duration_cast<clock::duration>(
-                std::chrono::duration<double>(1.0 / fps));
-            const auto now = clock::now();
-            if (next_t < now) next_t = now;   // late: no burst catch-up
-            std::unique_lock<std::mutex> wl(wake_mu_);
-            if (wake_cv_.wait_until(wl, next_t, [this] { return stop_req_; })) break;
-        }
-        streaming_.store(false);
+        if (first) next_t_ = clock::now();
+        double fps;
+        { std::lock_guard<std::mutex> lk(mu_); fps = fps_; }
+        std::string why;
+        std::optional<Pick> p;
+        if (fps > 0.0) p = pick_next_(why);
+        if (!p) { source_.stop(); return {}; }   // end of list (loop off) or no list
+        emit_pick_(*p);
+        next_t_ += std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
+        const auto now = clock::now();
+        if (next_t_ < now) next_t_ = now;   // late: no burst catch-up
+        return std::chrono::duration_cast<std::chrono::microseconds>(next_t_ - now);
     }
 
     // ---- replies --------------------------------------------------------------------
@@ -799,7 +782,7 @@ private:
             if (it.label) add_str(d, o, "current_label", *it.label);
             else          yyjson_mut_obj_add_null(d, o, "current_label");
         }
-        yyjson_mut_obj_add_bool(d, o, "streaming", streaming_.load());
+        yyjson_mut_obj_add_bool(d, o, "streaming", source_.on());
         yyjson_mut_obj_add_uint(d, o, "frames", frames_.load());
         yyjson_mut_obj_add_uint(d, o, "faults", faults_.load());
         yyjson_mut_obj_add_uint(d, o, "missing", ix->missing);
@@ -889,12 +872,8 @@ private:
 
     std::atomic<uint64_t> frames_{0}, faults_{0};
 
-    std::mutex thread_mu_;                  // start/stop
-    std::thread thread_;
-    std::atomic<bool> streaming_{false};
-    std::mutex wake_mu_;
-    std::condition_variable wake_cv_;
-    bool stop_req_ = false;                 // guarded by wake_mu_
+    std::chrono::steady_clock::time_point next_t_;   // source thread only
+    xi::SourceSwitch source_;   // last: its thread uses the members above
 };
 
 XI_PLUGIN_IMPL(FolderSource)

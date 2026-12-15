@@ -60,7 +60,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})               # trigger-only: the camera drives
 
         # ---- phase 1: recording ------------------------------------------
         c.call("exchange_instance", {"name": "cam", "cmd": {"command": "start"}})
@@ -142,7 +141,6 @@ def main() -> int:
         if after != before:
             fails.append(f"the sink wrote {after - before} file(s) while disabled")
 
-        c.call("stop")
         c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e}")

@@ -7,6 +7,7 @@
   "has_ui": true,
   "contracts": {"produces": ["xi.frame/1", "xi.fault/1"], "consumes": []},
   "manifest": {
+    "switch": "source",
     "inputs": [
       {"key": "command", "type": "string"},
       {"key": "value", "type": "double"}

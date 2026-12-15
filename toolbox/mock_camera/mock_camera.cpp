@@ -12,7 +12,7 @@
 #include <xi/xi_abi.hpp>       // xi::Plugin, xi::PackOut, xi::Image, new_pack()/emit()
 #include <xi/xi_frame.hpp>     // xi.frame/1 `acq`: the settings this frame was made with
 #include <xi/xi_mp.hpp>        // canonical msgpack Writer — build the xi/image blob descriptor
-#include <xi/xi_thread.hpp>    // xi::spawn_worker — SEH-safe capture thread
+#include <xi/xi_switch.hpp>    // xi::SourceSwitch — the capture thread and its on/off switch
 #include <xi/xi_json.hpp>      // parses set_def/exchange (canonical over cmd.find)
 #include <xi/xi_contract.hpp>  // fail-loud command inputs + schema-skew errors
 
@@ -93,7 +93,7 @@ public:
         ui_channel_ = "ui/" + std::string(name ? name : "cam");
     }
 
-    ~MockCamera() override { stop_(); }
+    ~MockCamera() override { source_.close(); }
 
     std::string get_def() const override {
         auto tags = xi::Json::array();
@@ -103,7 +103,7 @@ public:
             .set(keys::kWidth, w_.load())
             .set(keys::kHeight, h_.load())
             .set(keys::kFps, fps_.load())
-            .set(keys::kStreaming, running_.load())
+            .set(keys::kStreaming, source_.on())
             .set(keys::kGain, gain_.load())
             .set("ui_preview", ui_preview_.load())
             .dump();
@@ -149,8 +149,8 @@ public:
         auto p = xi::Json::parse(cmd_json);
         const std::string command = p[keys::kCommand].as_string();
 
-        if (command == keys::kStart)      { start_(); return get_def(); }
-        if (command == keys::kStop)       { stop_();  return get_def(); }
+        if (command == keys::kStart)      { source_.start(name() + "-source", [this](bool first) { return frame_(first); }); return get_def(); }
+        if (command == keys::kStop)       { source_.stop(); return get_def(); }
         if (command == keys::kGetStatus)  { return get_def(); }
         if (command == keys::kSetFps) {
             // Guard 2: the payload is required — fail loud, don't silently no-op.
@@ -183,7 +183,7 @@ public:
 
     // ---- pack-door CONSUMER (polaris2 ex-feedback) --------------------------
     //
-    // mock_camera EMITS pack frames (run_loop below) and ACCEPTS control packs
+    // mock_camera EMITS pack frames (frame_ below) and ACCEPTS control packs
     // through this same xi.pack@1 door — the closed-loop pattern (analysis in the
     // script, actuation back into the source, effective on the NEXT emitted frame:
     // frame-latency control, qa/qa_pack_feedback). The door speaks the same
@@ -220,7 +220,7 @@ public:
             out.str(keys::kAck, keys::kGetStatus);
             out.f64(keys::kGain, gain_.load());
             out.i64(keys::kSeq, seq_.load());
-            out.boolean(keys::kStreaming, running_.load());
+            out.boolean(keys::kStreaming, source_.on());
             return;
         }
         out.fault("unknown_command", keys::kCommand, *cmd);
@@ -231,10 +231,9 @@ private:
     static double clamp_gain_(double v) { return v < 0.05 ? 0.05 : (v > 8.0 ? 8.0 : v); }
 
     // Config touched from the dispatch/UI thread (set_def/exchange) and read from
-    // the capture worker (run_loop) — atomic so those cross-thread reads are sound.
+    // the capture worker (frame_) — atomic so those cross-thread reads are sound.
     // gain_ is additionally written by the pack DOOR (host-driven, another thread).
     std::atomic<int> w_{640}, h_{480}, fps_{10};
-    std::atomic<bool> running_{false};
     std::atomic<double> gain_{1.0};        // polaris2 ex-feedback brightness gain
     std::atomic<int> seq_{0};              // frame counter (door acks read it)
     std::atomic<bool> ui_preview_{false};  // spec 31 live-UI preview push (default off)
@@ -242,22 +241,6 @@ private:
     std::vector<std::string> tags_;
     const xi_cap_v1*  ui_cap_ = nullptr;   // xi.ui.egress funnel (resolved in ctor)
     std::string       ui_channel_;         // ui/<instance>
-    std::thread thread_;
-
-    void start_() {
-        if (running_.load()) return;
-        running_ = true;
-        // Blessed source thread: xi::spawn_worker installs the per-thread SEH
-        // translator + a top-level catch, so a stray fault in run_loop() is
-        // contained to this worker instead of killing the whole backend (a raw
-        // std::thread would run OUTSIDE that translator).
-        thread_ = xi::spawn_worker(name() + "-source", [this] { run_loop(); });
-    }
-
-    void stop_() {
-        running_ = false;
-        if (thread_.joinable()) thread_.join();
-    }
 
     // Zero-copy xi/image emit (spec 30): mint a self-describing blob, paint into
     // its 64B-aligned payload region IN PLACE (via a non-owning Image view over
@@ -304,69 +287,69 @@ private:
         if (rsp != XI_PACK_NULL) pk->release(rsp);
     }
 
-    void run_loop() {
-        seq_.store(0);
-        while (running_) {
-            const int seq = seq_.load();
-            // Snapshot config once per frame (set_def/exchange may retune it live).
-            const int w = w_.load(), h = h_.load(), fps = fps_.load();
-            const double g = gain_.load();
+    // One frame, on the capture thread.
+    std::chrono::microseconds frame_(bool first) {
+        if (first) seq_.store(0);
+        const int seq = seq_.load();
+        // Snapshot config once per frame (set_def/exchange may retune it live).
+        const int w = w_.load(), h = h_.load(), fps = fps_.load();
+        const double g = gain_.load();
 
-            // v12 + spec 30: the sealed pack is the sole data plane. Emit the
-            // frame as a self-describing xi/image BLOB whose pixels are painted
-            // IN PLACE in the minted buffer — a true zero-copy hand-off (seq +
-            // the gain it was painted with ride alongside).
-            //
-            // ex-feedback: apply the door-controlled brightness gain to THIS
-            // frame (saturating multiply; 1.0 is the identity). The pack ECHOES
-            // the gain so a closed-loop script controls against the actual
-            // per-frame plant state.
-            xi::PackOut f = new_pack();
-            f.i64(keys::kSeq, seq);
-            f.f64(keys::kGain, g);
-            xi::frame::write_acq(f, [&](xi::mp::MapBuilder& a) {
-                a.add("gain", g).add("width", (int64_t)w).add("height", (int64_t)h).add("fps", (int64_t)fps);
-            });
-            {
-                std::lock_guard<std::mutex> lk(tags_mu_);
-                if (!tags_.empty()) f.str("$tag", tags_[(size_t)seq % tags_.size()]);
-            }
-            add_image_blob_(f, keys::kFrame, w, h, 3, [&](xi::Image& img) {
-                uint8_t* p = img.data();
-                // Background: gradient that shifts with frame.
-                for (int y = 0; y < h; ++y) {
-                    for (int x = 0; x < w; ++x) {
-                        int i = (y * w + x) * 3;
-                        p[i + 0] = static_cast<uint8_t>((x * 200 / w + seq * 2) & 0xFF);
-                        p[i + 1] = static_cast<uint8_t>((y * 180 / h + seq * 3) & 0xFF);
-                        p[i + 2] = static_cast<uint8_t>(80 + (seq & 0x3F));
-                    }
-                }
-                // Frame counter in the top-left, on a black box.
-                for (int y = 2; y < 20; ++y) {
-                    for (int x = 2; x < 80; ++x) {
-                        if (x < w && y < h) {
-                            int i = (y * w + x) * 3;
-                            p[i] = p[i+1] = p[i+2] = 0;
-                        }
-                    }
-                }
-                draw_number(img, 4, 4, seq);
-                if (g != 1.0) {
-                    const size_t n = (size_t)w * (size_t)h * 3;
-                    for (size_t i = 0; i < n; ++i) {
-                        const double v = p[i] * g;
-                        p[i] = v >= 255.0 ? (uint8_t)255 : (uint8_t)(v + 0.5);
-                    }
-                }
-            });
-            emit(std::move(f));
-            seq_.fetch_add(1);
-
-            int sleep_ms = 1000 / std::max(fps, 1);
-            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+        // v12 + spec 30: the sealed pack is the sole data plane. Emit the
+        // frame as a self-describing xi/image BLOB whose pixels are painted
+        // IN PLACE in the minted buffer — a true zero-copy hand-off (seq +
+        // the gain it was painted with ride alongside).
+        //
+        // ex-feedback: apply the door-controlled brightness gain to THIS
+        // frame (saturating multiply; 1.0 is the identity). The pack ECHOES
+        // the gain so a closed-loop script controls against the actual
+        // per-frame plant state.
+        xi::PackOut f = new_pack();
+        f.i64(keys::kSeq, seq);
+        f.f64(keys::kGain, g);
+        xi::frame::write_acq(f, [&](xi::mp::MapBuilder& a) {
+            a.add("gain", g).add("width", (int64_t)w).add("height", (int64_t)h).add("fps", (int64_t)fps);
+        });
+        {
+            std::lock_guard<std::mutex> lk(tags_mu_);
+            if (!tags_.empty()) f.str("$tag", tags_[(size_t)seq % tags_.size()]);
         }
+        add_image_blob_(f, keys::kFrame, w, h, 3, [&](xi::Image& img) {
+            uint8_t* p = img.data();
+            // Background: gradient that shifts with frame.
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    int i = (y * w + x) * 3;
+                    p[i + 0] = static_cast<uint8_t>((x * 200 / w + seq * 2) & 0xFF);
+                    p[i + 1] = static_cast<uint8_t>((y * 180 / h + seq * 3) & 0xFF);
+                    p[i + 2] = static_cast<uint8_t>(80 + (seq & 0x3F));
+                }
+            }
+            // Frame counter in the top-left, on a black box.
+            for (int y = 2; y < 20; ++y) {
+                for (int x = 2; x < 80; ++x) {
+                    if (x < w && y < h) {
+                        int i = (y * w + x) * 3;
+                        p[i] = p[i+1] = p[i+2] = 0;
+                    }
+                }
+            }
+            draw_number(img, 4, 4, seq);
+            if (g != 1.0) {
+                const size_t n = (size_t)w * (size_t)h * 3;
+                for (size_t i = 0; i < n; ++i) {
+                    const double v = p[i] * g;
+                    p[i] = v >= 255.0 ? (uint8_t)255 : (uint8_t)(v + 0.5);
+                }
+            }
+        });
+        emit(std::move(f));
+        seq_.fetch_add(1);
+
+        return std::chrono::milliseconds(1000 / std::max(fps, 1));
     }
+
+    xi::SourceSwitch source_;   // last: its thread uses the members above
 };
 
 XI_PLUGIN_IMPL(MockCamera)

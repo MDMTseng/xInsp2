@@ -29,33 +29,33 @@
 #include <xi/xi_abi.hpp>    // xi::Plugin, xi::PackOut, xi::Image, new_pack()/emit()
 #include <xi/xi_mp.hpp>     // canonical msgpack Writer — the xi/image blob descriptor
 #include <xi/xi_json.hpp>
-#include <xi/xi_thread.hpp> // xi::spawn_worker — SEH-safe capture thread
+#include <xi/xi_switch.hpp> // xi::SourceSwitch — the capture thread and its on/off switch
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <thread>
 
 class TriggerSource : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
 
-    ~TriggerSource() override { stop_(); }
+    ~TriggerSource() override { source_.close(); }
 
     std::string exchange(const std::string& cmd) override {
         auto p = xi::Json::parse(cmd);
         auto command = p["command"].as_string();
-        if      (command == "start") start_();
-        else if (command == "stop")  stop_();
+        // Off at open. stop() replies at once and never waits for the thread.
+        if      (command == "start") source_.start(name() + "-source", [this](bool first) { return frame_(first); });
+        else if (command == "stop")  source_.stop();
         else if (command == "set_fps")
-            fps_ = std::max(1, std::min(120, p["value"].as_int(fps_)));
+            fps_ = std::max(1, std::min(120, p["value"].as_int(fps_.load())));
         return get_def();
     }
 
     std::string get_def() const override {
         return xi::Json::object()
-            .set("running", running_.load())
-            .set("fps",     fps_)
+            .set("streaming", source_.on())
+            .set("fps",     fps_.load())
             .set("ticks",   (int)ticks_.load())
             .dump();
     }
@@ -63,28 +63,14 @@ public:
     bool set_def(const std::string& json) override {
         auto p = xi::Json::parse(json);
         if (!p.valid()) return false;
-        fps_ = p["fps"].as_int(fps_);
+        fps_ = p["fps"].as_int(fps_.load());
         return true;
     }
 
 private:
-    std::atomic<bool> running_{false};
     std::atomic<int>  ticks_{0};
-    int               fps_ = 10;
-    std::thread       thread_;
-
-    void start_() {
-        if (running_.exchange(true)) return;
-        // Blessed source thread: xi::spawn_worker installs the per-thread SEH
-        // translator so a stray fault in run_loop_() is contained here instead
-        // of taking down the whole backend (a raw std::thread would not be).
-        thread_ = xi::spawn_worker(name() + "-source", [this] { run_loop_(); });
-    }
-
-    void stop_() {
-        if (!running_.exchange(false)) return;
-        if (thread_.joinable()) thread_.join();
-    }
+    std::atomic<int>  fps_{10};
+    int               seq_ = 0;   // source thread only
 
     // Zero-copy xi/image emit (spec 30): mint a self-describing blob, paint into
     // its 64B-aligned payload IN PLACE (via a non-owning Image view), adopt it
@@ -111,31 +97,29 @@ private:
         return ok;
     }
 
-    void run_loop_() {
+    // Emit one frame as a self-describing xi/image blob, painted IN PLACE in the minted
+    // buffer's 64B-aligned payload (zero-copy). new_pack() starts a host-side builder
+    // carrying the @4 blob supplement; emit() seals + dispatches. Default id =
+    // XI_TRIGGER_NULL → host mints a fresh trigger id; default ts = 0 → host stamps
+    // now(). The script reads this frame back as
+    // current_trigger().pack().image_blob("frame") (an xi/image blob read over xi.pack@4).
+    // Returns the time until the next frame.
+    std::chrono::microseconds frame_(bool first) {
         const int W = 320, H = 240;
-        int seq = 0;
-        while (running_.load()) {
-            // Emit one frame as a self-describing xi/image blob, painted IN PLACE
-            // in the minted buffer's 64B-aligned payload (zero-copy). new_pack()
-            // starts a host-side builder carrying the @4 blob supplement; emit()
-            // seals + dispatches. Default id = XI_TRIGGER_NULL → host mints a
-            // fresh trigger id; default ts = 0 → host stamps now(). The script
-            // reads this frame back as current_trigger().pack().image_blob("frame")
-            // (an xi/image blob read over xi.pack@4).
-            xi::PackOut f = new_pack();
-            f.i64("seq", seq);
-            add_image_blob_(f, "frame", W, H, 1, [&](xi::Image& img) {
-                uint8_t* px = img.data();
-                for (int i = 0; i < W * H; ++i) px[i] = (uint8_t)((i + seq) & 0xFF);
-            });
-            emit(std::move(f));
-
-            ++seq;
-            ticks_++;
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(1000 / std::max(fps_, 1)));
-        }
+        if (first) seq_ = 0;
+        xi::PackOut f = new_pack();
+        f.i64("seq", seq_);
+        add_image_blob_(f, "frame", W, H, 1, [&](xi::Image& img) {
+            uint8_t* px = img.data();
+            for (int i = 0; i < W * H; ++i) px[i] = (uint8_t)((i + seq_) & 0xFF);
+        });
+        emit(std::move(f));
+        ++seq_;
+        ticks_++;
+        return std::chrono::milliseconds(1000 / std::max(fps_.load(), 1));
     }
+
+    xi::SourceSwitch source_;   // last: its thread uses the members above
 };
 
 // A pure source publishes no pack door (nothing to call in-band) — just the

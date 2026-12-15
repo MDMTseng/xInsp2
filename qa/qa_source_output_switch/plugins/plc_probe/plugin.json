@@ -1,0 +1,16 @@
+{
+  "name": "plc_probe",
+  "description": "PLC stand-in: the output switch of the plugin conventions (xi_switch.hpp)",
+  "dll": "plc_probe.dll",
+  "factory": "xi_plugin_create",
+  "has_ui": false,
+  "sink": true,
+  "external": false,
+  "readonly_commands": ["get_status"],
+  "machine_only": ["auto_enable", "switched_off"],
+  "manifest": {
+    "switch": "output",
+    "inputs": [{ "key": "$seq", "type": "int" }],
+    "outputs": []
+  }
+}

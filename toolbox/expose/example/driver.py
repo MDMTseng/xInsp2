@@ -54,7 +54,6 @@ def main() -> int:
         # Subscribe to ONE of the two channels the script pushes.
         subscribe(c, ["measure"])
 
-        c.call("start", {"fps": 0})           # trigger-only: the camera drives
         c.drain_binary()                      # zero the binary baseline
         c.call("exchange_instance", {"name": "cam", "cmd": {"command": "start"}})
 
@@ -131,7 +130,6 @@ def main() -> int:
                          "unsubscribing one channel took out the other")
 
         c.call("exchange_instance", {"name": "cam", "cmd": {"command": "stop"}})
-        c.call("stop")
         c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e}")

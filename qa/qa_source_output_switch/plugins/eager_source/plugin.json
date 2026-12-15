@@ -1,0 +1,1 @@
+{ "name": "eager_source", "description": "Source that emits from the moment its def is applied: the stand-in for a hardware trigger without an off switch", "dll": "eager_source.dll", "factory": "xi_plugin_create", "has_ui": false, "external": false, "manifest": { "inputs": [], "outputs": [{ "key": "seq", "type": "int" }] } }

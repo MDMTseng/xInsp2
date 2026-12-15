@@ -23,7 +23,7 @@
 #include <xi/xi_mp.hpp>         // canonical msgpack Writer — build the xi/image blob descriptor
 #include <xi/xi_json.hpp>
 #include <xi/xi_contract.hpp>   // fail-loud schema-skew guard (kSchemaKey)
-#include <xi/xi_thread.hpp>   // xi::spawn_worker — SEH-safe capture thread
+#include <xi/xi_switch.hpp>   // xi::SourceSwitch — the capture thread and its on/off switch
 
 #include <utility>
 
@@ -41,13 +41,16 @@ class SyncedStereo : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
 
-    ~SyncedStereo() override { stop_(); }
+    ~SyncedStereo() override { source_.close(); }
 
     std::string exchange(const std::string& cmd) override {
         auto p = xi::Json::parse(cmd);
         auto command = p["command"].as_string();
-        if      (command == "start") start_();
-        else if (command == "stop")  stop_();
+        if      (command == "start") source_.start(name() + "-source", [this](bool) {
+            emit_one_();
+            return std::chrono::milliseconds(1000 / std::max(fps_.load(), 1));
+        });
+        else if (command == "stop")  source_.stop();
         else if (command == "fire") {                 // deterministic headless drive
             int n = p["n"].as_int(1); if (n < 1) n = 1; if (n > 10000) n = 10000;
             for (int i = 0; i < n; ++i) emit_one_();
@@ -63,7 +66,8 @@ public:
 
     std::string get_def() const override {
         return xi::Json::object()
-            .set("running", running_.load())
+            .set("running", source_.on())
+            .set("streaming", source_.on())
             .set("fps", fps_.load())
             .set("ticks", (int)ticks_.load())
             .dump();
@@ -88,26 +92,10 @@ public:
     }
 
 private:
-    std::atomic<bool> running_{false};
     std::atomic<int>  ticks_{0};
-    // Written from the control thread (exchange/set_def), read by run_loop_()'s
-    // worker — atomic for the same reason mock_camera's config fields are.
+    // Written from the control thread (exchange/set_def), read by the source
+    // thread — atomic for the same reason mock_camera's config fields are.
     std::atomic<int>  fps_{10};
-    std::thread       thread_;
-
-    void start_() {
-        if (running_.load()) return;
-        running_ = true;
-        // Blessed source thread: xi::spawn_worker installs the per-thread SEH
-        // translator + top-level catch so a stray fault in the grab loop is
-        // contained to this worker instead of taking down the whole backend.
-        thread_ = xi::spawn_worker(name() + "-source", [this] { run_loop_(); });
-    }
-
-    void stop_() {
-        running_ = false;
-        if (thread_.joinable()) thread_.join();
-    }
 
     std::atomic<int> seq_{0};
 
@@ -167,12 +155,7 @@ private:
         ticks_++;
     }
 
-    void run_loop_() {
-        while (running_.load()) {
-            emit_one_();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000 / std::max(fps_.load(), 1)));
-        }
-    }
+    xi::SourceSwitch source_;   // last: its thread uses the members above
 };
 
 XI_PLUGIN_IMPL(SyncedStereo)

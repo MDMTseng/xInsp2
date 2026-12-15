@@ -44,7 +44,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})           # trigger-only: the camera drives
         c.call("exchange_instance", {"name": "cam", "cmd": {"command": "start"}})
 
         live = drain(c, 2.5)
@@ -65,7 +64,6 @@ def main() -> int:
         elif any(result.get("$origin") != "replay" for result in replayed):
             fails.append("cache replay missing $origin=replay")
 
-        c.call("stop")
         c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e}")

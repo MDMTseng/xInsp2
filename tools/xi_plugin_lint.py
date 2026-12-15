@@ -106,6 +106,19 @@ def lint_manifest(path, schema):
         match = re.search(re.escape(json.dumps(key)) + r"\s*:", source)
         line = source.count("\n", 0, match.start()) + 1 if match else 1
         yield line, f"{field} {msg}"
+    # Plugin conventions "Switches": what turns an output on by itself is the machine's.
+    manifest = doc.get("manifest") if isinstance(doc, dict) else None
+    auto = isinstance(manifest, dict) and manifest.get("switch") == "output" or uses_auto_enable(path.parent)
+    missing = [k for k in ("auto_enable", "switched_off") if k not in (doc.get("machine_only") or [])] if auto else []
+    if missing:
+        yield 1, f"an output with auto_enable must declare machine_only: {', '.join(missing)} is missing"
+
+
+def uses_auto_enable(folder):
+    for path in [*folder.glob("*"), *folder.glob("src/*")]:
+        if path.suffix in NATIVE and re.search(r"\bauto_enable\b|\bOutputSwitch\b", path.read_text(encoding="utf-8-sig", errors="replace")):
+            return True
+    return False
 
 
 def lint_source(path):
