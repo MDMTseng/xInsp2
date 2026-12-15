@@ -2103,10 +2103,10 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
 | `gens.json` | `{def_gen, wf_gen}`: no higher generation was ever used |
-| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, session, persisted[, from]}`; `session` is the same for everything recorded between opening a project and the next project switch; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
-| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen` |
+| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen`. A change of a `$param:` or of a script-declared instance advances every workflow's, since no trace shows who reads those. `session` is as in `index.jsonl`; `mark` is the last `def_gen` that belongs to the generation before this line |
 
 On open the backend truncates an unterminated (torn) last line of each `.jsonl`
 file, so the next append starts a clean line.
@@ -2189,6 +2189,29 @@ like `audit_tail` it is not on the observer list.
 `$param:<name>`, `$script`) in the open project. `plugin` is the one it was recorded
 for. Error when the generation is unknown, pruned, has no def (a removal), or its blob is
 missing or does not match its SHA-256. Control seat, like `history`.
+
+### `get_config_gen`
+`args: { "workflow": "top_insp", "gen": 42 }` → what `prov.wf_gen` of a `run_result`
+stands for, as the complete config of the open project:
+
+```json
+{"workflow":"top_insp","gen":42,"current":true,"project":"c:/lines/l1",
+ "script":{"script_generation":3,"source_hash":"...","dll_hash":"...","main":"inspect.cpp","archive":"D:/machine/history/scripts/<hash>"},
+ "targets":[{"name":"det","plugin":"blob_analysis","def_gen":17,"hash":"...","def":{...}},
+            {"name":"$param:limit","plugin":"","def_gen":19,"hash":"...","def":{"value":90}}]}
+```
+
+`targets` has every instance and script param with a def, not only those in the workflow's
+use-trace; a param that was never set is missing (the script's default applies). Each def
+is the newest one up to the change that ended the generation. An instance the workflow has
+not used yet can change without a new `wf_gen`, so **ask after the run**: the answer then
+holds what that run used. `script.archive` is the archived source tree; it and the hashes
+are `null` without a source. `current`: no later generation of this workflow exists.
+
+Error when the generation is unknown or pruned, when retention removed a def it needs, when
+a history write failed, or when a backend older than this command recorded it. Control
+seat, like `history`. A change through `exchange_instance` or `set_param` can land during a
+run; that run still reports the generation it started with.
 
 ### `rollback`
 `args: { "instance": "cam0", "to_gen": 17 }` → `data: { "status", "instance",
