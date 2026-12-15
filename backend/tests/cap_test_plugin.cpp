@@ -15,6 +15,7 @@
 //   * "test.null"    — returns XI_PACK_NULL (the declared hard-internal-failure
 //                      sentinel) — the funnel must answer XI_CAP_EINTERNAL (-6),
 //                      never OK-with-a-null-out.
+//   * "test.block"   — stays inside the handler until the test opens its gate.
 //   * "test.reenter" — calls BACK into the capability plane targeting
 //                      "test.echo" (provided by THIS SAME instance) — the
 //                      funnel must refuse with XI_CAP_EREENTRY (-5) — and also
@@ -31,10 +32,12 @@
 //     what the test observes.
 //
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include <xi/xi_abi.h>
 
@@ -65,6 +68,18 @@ xi_pack_handle h_echo(void* self, xi_pack_handle in) {
     xi_pack_builder b = i->pack->builder_new();
     i->pack->builder_add_i64(b, "x_echo", x + 1);
     return i->pack->builder_seal(b);
+}
+
+// Runs until the test lets it go: "gate" = the address of a std::atomic<int> in the
+// same process; set to 1 on entry, then waits for 2.
+xi_pack_handle h_block(void* self, xi_pack_handle in) {
+    auto* i = static_cast<CapTestInstance*>(self);
+    int64_t g = 0;
+    if (!i || !i->pack || !i->pack->get_i64(in, "gate", &g) || !g) return XI_PACK_NULL;
+    auto* gate = reinterpret_cast<std::atomic<int>*>((intptr_t)g);
+    *gate = 1;
+    while (*gate != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return h_echo(self, in);
 }
 
 // The $v/$probe convention exemplar (doc 14 name-only registry refinement).
@@ -174,6 +189,7 @@ XI_EXPORT void* xi_plugin_create(const xi_host_api* host, const char* /*name*/) 
         i->reg_rc_crash   = i->provider->register_capability("test.crash",   &h_crash,   i);
         i->reg_rc_reenter = i->provider->register_capability("test.reenter", &h_reenter, i);
         i->provider->register_capability("test.null", &h_null, i);
+        i->provider->register_capability("test.block", &h_block, i);
         // Same-owner duplicate = overwrite (the reinit re-register path): OK.
         i->reg_rc_dup     = i->provider->register_capability("test.echo",    &h_echo,    i);
     }

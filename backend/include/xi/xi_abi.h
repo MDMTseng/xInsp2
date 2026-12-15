@@ -768,25 +768,42 @@ typedef struct xi_health_v1 {
  *             factory and the destructor. Valid from any thread until the
  *             instance is destroyed or rebuilt (on_fault=reinit), then stale.
  *   submit()  queue a command and return at once; legal on every thread, also
- *             inside process(). done() (may be NULL) runs once on a host thread,
- *             never on the submitting one, concurrently with process():
+ *             inside process(). done() (may be NULL) runs once:
  *             ok = 1 (reply ok), 0 (reply error) or XI_CTRL_ECANCELLED (dropped
- *             by a project switch before it ran). After the instance is
- *             destroyed or rebuilt done() is never called: the plugin frees its
- *             ctx in its destructor.
+ *             before it ran: project switch or backend shutdown). Only when
+ *             submit() returned 0, and never once the instance is destroyed or
+ *             rebuilt: the plugin frees its ctx in its destructor.
  *   call()    blocking form for the plugin's OWN threads. Refused with
  *             XI_CTRL_EDEADLK inside any plugin entry point or host callback:
- *             the command may have to wait for that very call. on_reply runs on
- *             the calling thread before call() returns. timeout_ms <= 0 = 10 s.
+ *             the command may have to wait for that very call. on_reply (may be
+ *             NULL) is called only when call() returns 1 or 0. timeout_ms <= 0
+ *             = 10 s.
  * submit returns 0 (accepted) or XI_CTRL_E*. call returns 1 (reply ok), 0
- * (reply error) or XI_CTRL_E*; on_reply is called only for 1 and 0.
+ * (reply error) or XI_CTRL_E*.
+ * THREADS. Two kinds of callback, with different rules:
+ *   done() (and xi.events@1 on_event) runs on the instance's DELIVERY THREAD, a
+ *     host thread that belongs to this one instance. These callbacks never
+ *     overlap each other; they run concurrently with process() and with the
+ *     plugin's own threads. done() never runs inside submit(), but it may run
+ *     before submit() has returned (on the other thread). Submitted from a
+ *     delivery callback it runs on that same thread, after the callback returned.
+ *     A crash or exception in it is caught by the host and charged to the instance.
+ *   on_reply() runs on the thread that called call(), inside call(). Nothing
+ *     serializes it: two threads in call() may run theirs at once, also next to a
+ *     delivery callback. It has no fault boundary; an exception goes to the
+ *     caller of call(). ctx and rsp_json are needed only until call() returns.
+ * Destroying or rebuilding the instance waits (bounded) for a callback of either
+ * kind, then none starts any more; a blocked call() returns XI_CTRL_ECANCELLED.
  * Never wait inside process()/exchange()/set_def() for a done().
  * Field order frozen forever; a change ships as xi_control_v2. */
 #define XI_CTRL_EINVAL      -1  /* not {"name":string,"args":object?}; null callback */
-#define XI_CTRL_ESTALE      -2  /* unknown token, or its instance is gone */
+#define XI_CTRL_ESTALE      -2  /* unknown token, its instance is gone, or the backend is shutting down */
 #define XI_CTRL_EDEADLK     -3  /* call() on a thread that must not wait */
-#define XI_CTRL_EBUSY       -4  /* too many outstanding commands of this instance */
-#define XI_CTRL_ECANCELLED  -5  /* cancelled before it ran, or the instance went away */
+#define XI_CTRL_EBUSY       -4  /* too many outstanding commands of this instance, or too
+                                   many command bytes queued by all; try later */
+#define XI_CTRL_ECANCELLED  -5  /* cancelled before it ran (project switch, shutdown); from
+                                   call() also: the instance is going away (whether the
+                                   command ran is then unknown) */
 #define XI_CTRL_ETIMEDOUT   -6  /* call() timed out; the command never ran */
 #define XI_CTRL_EINPROGRESS -7  /* call() timed out while the command was running:
                                    it completes, its reply is dropped */
@@ -816,14 +833,20 @@ typedef struct xi_control_v1 {
  *                  expired (the envelope then says "pack":{"id":N,"expired":true}).
  *                  Two kinds are notices, not journal records (no "seq"):
  *                    events_lost {resume_from}  the subscriber fell behind its
- *                       bound; the subscription has ENDED. Subscribe again from
- *                       resume_from (allowed right there) to miss nothing.
+ *                       bound; the subscription has ENDED and its slot is free.
+ *                       Subscribe again from resume_from (allowed right there)
+ *                       to miss nothing.
  *                    events_gap {from_boot_id}  the requested boot is no longer
  *                       on disk; delivery starts at the oldest record kept.
  *   unsubscribe()  no callback starts after it returns. It waits (bounded) for a
- *                  running one; XI_EVENTS_EBUSY = that one is still running. Inside
- *                  the subscription's own callback it returns at once.
- * A callback that crashes ends its subscription and is charged to the instance.
+ *                  running one; XI_EVENTS_EBUSY = that one is still running. On the
+ *                  delivery thread (inside any callback) it returns at once.
+ *   active()       1 = the subscription delivers, or one of its callbacks is running
+ *                  right now; 0 = it has ended (events_lost, a fault, unsubscribe)
+ *                  or never existed; XI_EVENTS_ESTALE. Any thread.
+ * Threads: on_event is a delivery callback, see xi.control@1 THREADS.
+ * A callback that crashes or throws, for a record or a notice, ends the
+ * subscription it was called for and is charged to the instance.
  * Field order frozen forever; a change ships as xi_events_v2. */
 #define XI_EVENTS_EINVAL -1   /* null callback / sub_id, or an unknown kind */
 #define XI_EVENTS_ESTALE -2   /* unknown token, or its instance is gone */
@@ -838,6 +861,7 @@ typedef struct xi_events_v1 {
                           const char* kinds_csv, xi_event_fn on_event, void* ctx,
                           uint64_t* sub_id);
     int32_t  (*unsubscribe)(uint64_t self, uint64_t sub_id);
+    int32_t  (*active)(uint64_t self, uint64_t sub_id);
 } xi_events_v1;
 
 /* ------------------------------------------------------------------ */

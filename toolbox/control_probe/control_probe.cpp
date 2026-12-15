@@ -14,8 +14,11 @@
 //   {"command":"set_delay","delay_ms":N}   {"command":"unsubscribe"}
 //   {"command":"read_packs"}   i64 "n" of every retained pack   {"command":"release_packs"}
 //   {"command":"storm","on":true}   plugin threads submit and call() non-stop
+//   {"command":"submit_many","cmds":[{"name":..,"args":..},..]}   queue them back to back
 //   {"command":"crash"}   access violation in exchange (drives on_fault=reinit)
 //   {"command":"get_status"}
+// A def {"subscribe":"kinds","submit":{..},"storm":true} does the same from set_def, the
+// only entry point a machine provider gets before a project is open (--lib-config).
 //
 #include <xi/xi_abi.hpp>
 #include <xi/xi_control.hpp>
@@ -41,8 +44,12 @@ public:
 
     bool set_def(const std::string& def) override {
         ctl_.bind(host());
-        std::lock_guard<std::mutex> g(mu_);
-        def_ = def;
+        { std::lock_guard<std::mutex> g(mu_); def_ = def; }
+        auto j = xi::Json::parse(def);
+        if (j["subscribe"].is_string() && !sub_.active())
+            sub_.subscribe(host(), j["subscribe"].as_string(), [this](const xi::HostEvent& e) { on_event_(e); });
+        if (j["submit"].is_object()) submit_(command_(j["submit"]));
+        if (j["storm"].as_bool(false) && !storm_on_) storm_();
         return true;
     }
     std::string get_def() const override { std::lock_guard<std::mutex> g(mu_); return def_; }
@@ -61,11 +68,13 @@ public:
         ctl_.bind(host());
         auto j = xi::Json::parse(text);
         const std::string command = j["command"].as_string();
-        const auto cmd = [&] {
-            return xi::ControlClient::command(j["name"].as_string(), j["args"].is_object() ? j["args"].dump() : "{}");
-        };
+        const auto cmd = [&] { return command_(j); };
         const auto rc = [](int v) { return xi::Json::object().set("rc", v).dump(); };
         if (command == "submit") return rc(submit_(cmd()));
+        if (command == "submit_many") {
+            for (int i = 0; i < j["cmds"].size(); ++i) submit_(command_(j["cmds"][i]));
+            return rc(0);
+        }
         if (command == "call") {
             const int ms = j["timeout_ms"].as_int(10000);
             if (!j["thread"].as_bool(true)) return rc(ctl_.call(cmd(), ms).rc);
@@ -102,20 +111,7 @@ public:
             return xi::Json::object().set("n", a).dump();
         }
         if (command == "storm") {
-            storm_on_ = j["on"].as_bool(true);
-            if (storm_on_) {
-                threads_.emplace_back([this] {
-                    while (storm_on_ && ctl_.submit(xi::ControlClient::command("ping"),
-                                                    [this](const xi::ControlReply&) { ++storm_done_; }) != XI_CTRL_ESTALE)
-                        std::this_thread::yield();
-                });
-                threads_.emplace_back([this] {
-                    while (storm_on_) {
-                        const int r = ctl_.call(xi::ControlClient::command("ping")).rc;
-                        if (r == XI_CTRL_ESTALE || r == XI_CTRL_ECANCELLED) break;
-                    }
-                });
-            }
+            if (j["on"].as_bool(true)) storm_(); else storm_on_ = false;
             return rc(0);
         }
         if (command == "crash") { volatile int* p = nullptr; *p = 1; }
@@ -137,6 +133,23 @@ public:
     }
 
 private:
+    static std::string command_(const xi::Json& c) {
+        return xi::ControlClient::command(c["name"].as_string(), c["args"].is_object() ? c["args"].dump() : "{}");
+    }
+    void storm_() {
+        storm_on_ = true;
+        threads_.emplace_back([this] {
+            while (storm_on_ && ctl_.submit(xi::ControlClient::command("ping"),
+                                            [this](const xi::ControlReply&) { ++storm_done_; }) != XI_CTRL_ESTALE)
+                std::this_thread::yield();
+        });
+        threads_.emplace_back([this] {
+            while (storm_on_) {
+                const int r = ctl_.call(xi::ControlClient::command("ping")).rc;
+                if (r == XI_CTRL_ESTALE || r == XI_CTRL_ECANCELLED) break;
+            }
+        });
+    }
     int submit_(const std::string& cmd) {
         return ctl_.submit(cmd, [this](const xi::ControlReply& r) {
             std::lock_guard<std::mutex> g(mu_);

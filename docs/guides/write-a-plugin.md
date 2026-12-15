@@ -608,8 +608,13 @@ public:
   your own events. If it falls too far behind you see an `events_lost` event and the
   helper resumes from the right place, so no event is skipped; attached packs may have
   expired by then.
+- An exception or crash in your callback ends that subscription (`active()` turns
+  false, so the pattern above starts it again) and marks the instance `plugin_fault`.
+- A command belongs to the project it was submitted under: a project switch answers the
+  waiting ones with `XI_CTRL_ECANCELLED`.
 - Nothing is delivered once your destructor starts. Join your threads and release the
-  packs you retained there.
+  packs you retained there. `ctl_.call(...)` returns `XI_CTRL_ECANCELLED` then, so a
+  thread blocked in it can be joined.
 - The helpers need a new `bind()` / `subscribe()` after a reload or an
   `on_fault=reinit` rebuild; doing it in `set_def` covers both.
 

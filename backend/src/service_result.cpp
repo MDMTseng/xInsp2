@@ -227,13 +227,10 @@ int32_t result_attach_cb(xi_pack_handle pack) {
     return 1;
 }
 
-// What a pack pins (its slab + every pooled entry), for the journal's pack budget.
+// What a pack pins, for the journal's pack budget (summed when it was built).
 static uint64_t pack_pinned_bytes_(xi_pack_handle h) {
     const xi::Pack* p = xi::PackRegistry::instance().pack(h);   // borrowed: we hold a ref
-    if (!p) return 0;
-    uint64_t n = p->slab_bytes();
-    if (p->handle_count()) p->for_each_entry([&](const xi::Pack::EntryView& e) { n += e.ext_len; });
-    return n;
+    return p ? p->pinned_bytes() : 0;
 }
 
 // kRunResultSchema (the stable wire schema tag) lives in xi_result_class.hpp,

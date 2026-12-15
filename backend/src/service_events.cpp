@@ -155,6 +155,8 @@ void journal_lifecycle_(const char* event, const std::string& fields_json) {
 }
 
 void journal_close_() {
+    static bool closed = false;   // main thread only
+    if (std::exchange(closed, true)) return;
     events_unsubscribe_all_();
     const bool plugins_done = plugin_clients_stop_();
     if (g_journal) {

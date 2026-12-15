@@ -96,7 +96,15 @@ void controlled_shutdown_teardown_();
 // documented cross-project leak class — previously duplicated verbatim in
 // open_project / close_project (and absent from create_project, which also
 // replaces the project).
-void reset_project_boundary_state_();
+// The returned guard spans the switch: hold it until the new project is in place (see
+// xi::clients::Registry::project_switch_begin).
+struct [[nodiscard]] PluginClientsSwitch {
+    PluginClientsSwitch();
+    ~PluginClientsSwitch();
+    PluginClientsSwitch(const PluginClientsSwitch&) = delete;
+    PluginClientsSwitch& operator=(const PluginClientsSwitch&) = delete;
+};
+PluginClientsSwitch reset_project_boundary_state_();
 #ifdef _WIN32
 BOOL WINAPI console_ctrl_handler_(DWORD type);
 #endif
@@ -474,7 +482,7 @@ void plugin_clients_install_();                    // publish xi.control@1 / xi.
 void plugin_clients_open_(xi::ws::Server& srv);    // connect them to the server + journal
 using CommandShellFn = void (*)(xi::ws::Server&, std::string_view);
 bool plugin_clients_poll_(xi::ws::Server& srv, CommandShellFn shell);   // control thread; true = more queued
-void plugin_clients_project_switch_();             // cancel what is still queued
+void plugin_clients_halt_();                       // teardown begins: no plugin command runs any more
 bool plugin_clients_stop_();                       // end every callback; false = leak the journal
 std::string plugin_clients_stats_json_();          // the plugin part of the "journal" block
 void cmd_subscribe_events_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

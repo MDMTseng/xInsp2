@@ -8,9 +8,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { Client, spawnBackend } from './helpers/client.mjs';
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { Client, backendExe, spawnBackend } from './helpers/client.mjs';
 import { tmpProject } from './helpers/tmp.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -63,10 +65,10 @@ function session(c) {
 }
 
 // Backend with its own machine dir (optional events.json); returns stderr + exit code.
-async function backend(fn, eventsJson) {
+async function backend(fn, eventsJson, args = []) {
     const machine = tmpProject('xi-machine-');
     if (eventsJson) writeFileSync(join(machine, 'events.json'), JSON.stringify(eventsJson));
-    const { child, port } = await spawnBackend(['--machine-dir=' + machine]);
+    const { child, port } = await spawnBackend(['--machine-dir=' + machine, ...args]);
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
     const exited = new Promise((r) => child.once('exit', (code) => r(code)));
@@ -75,13 +77,35 @@ async function backend(fn, eventsJson) {
         await c.opened();
         await c.nextText();   // hello
         await fn(session(c), c);
-        c.send({ type: 'cmd', id: 1, name: 'shutdown', args: {} });
+        if (child.exitCode === null) c.send({ type: 'cmd', id: 1, name: 'shutdown', args: {} });
         const code = await Promise.race([exited, sleep(30000).then(() => 'hang')]);
-        return { err, code };
+        return { err, code, records: journalRecords(machine) };
     } finally {
         c.close();
         child.kill();
     }
+}
+
+// Everything the journal of a machine dir has on disk, by seq.
+function journalRecords(machine) {
+    const dir = join(machine, 'events');
+    return readdirSync(dir).filter((f) => f.endsWith('.jsonl'))
+        .flatMap((f) => readFileSync(join(dir, f), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)))
+        .sort((a, b) => a.seq - b.seq);
+}
+
+// control_probe as a machine provider (autoloaded, survives project switches) named
+// "@auto:mprobe", with `def` applied at startup. Returns the backend arguments.
+const MP = '@auto:mprobe';
+function machineProvider(def) {
+    const src = resolve(dirname(fileURLToPath(import.meta.url)), '../../toolbox/control_probe');
+    const dir = tmpProject('pc-mp-');
+    mkdirSync(join(dir, 'mprobe'));
+    copyFileSync(join(src, 'xi-control_probe.dll'), join(dir, 'mprobe', 'mprobe.dll'));
+    const manifest = JSON.parse(readFileSync(join(src, 'plugin.json'), 'utf8'));
+    writeFileSync(join(dir, 'mprobe', 'plugin.json'), JSON.stringify({ ...manifest, name: 'mprobe', dll: 'mprobe.dll', lib: true, autoload: true }));
+    writeFileSync(join(dir, 'lib.json'), JSON.stringify({ mprobe: def }));
+    return ['--plugins-dir=' + dir, '--autoload-lib', '--lib-config', join(dir, 'lib.json')];
 }
 
 function project(prefix, instances, script) {
@@ -181,6 +205,12 @@ test('xi.control@1: plugin commands, audit principal, deadlock rule', { timeout:
         assert.equal((await s.status()).process_call_rc, EDEADLK);
         await s.cmd('stop');
 
+        // A listing is in the reply itself, not only in the broadcast.
+        await s.ex('cp', { command: 'submit', name: 'list_instances' });
+        r = await reply(11);
+        assert.deepEqual(parse(r.rsp.data).instances.map((x) => x.name).sort(), ['cp', 'sw_a', 'sw_b']);
+        assert.ok(Array.isArray(parse(r.rsp.data).params));
+
         // Audit + config history name the plugin.
         const recs = (await s.cmd('audit_tail', { n: 500 })).records;
         const mine = recs.filter((x) => x.principal === 'plugin:cp');
@@ -192,8 +222,9 @@ test('xi.control@1: plugin commands, audit principal, deadlock rule', { timeout:
         assert.ok(mine.some((x) => x.type === 'config' && x.target === 'sw_a' && x.op === 'set_instance_def'));
         assert.ok(ctl.every((x) => x.conn > 2 ** 40), 'a pseudo connection id');
 
-        // A plugin removing itself: the reply has nowhere to go, nothing hangs.
-        await s.ex('cp', { command: 'submit', name: 'remove_instance', args: { name: 'cp' } });
+        // A plugin removing itself from a blocking call(): the host wakes the call, so
+        // the destructor can join that thread; nothing hangs.
+        await s.ex('cp', { command: 'call', name: 'remove_instance', args: { name: 'cp' } });
         await s.until(async () => !(await s.raw('get_instance_def', { name: 'cp' })).ok, 'self-removal');
         await s.cmd('ping');
     });
@@ -223,9 +254,9 @@ test('xi.events@1 + xi::result_attach: packs, window, budget, lag, faults', { ti
         j = await s.journal();
         assert.ok(j.pack_refs <= 32 && j.pack_refs > 0, 'window ' + j.pack_refs);
         assert.deepEqual((await s.ex('cp', { command: 'read_packs' })).n, [1, 2, 3]);
-        assert.equal((await s.stats()).packs, (await s.journal()).pack_refs + 3);
+        await s.until(async () => (await s.stats()).packs === (await s.journal()).pack_refs + 3, 'the writer released the rest');
         await s.ex('cp', { command: 'release_packs' });
-        assert.equal((await s.stats()).packs, (await s.journal()).pack_refs);
+        await s.until(async () => (await s.stats()).packs === (await s.journal()).pack_refs, 'the writer released the rest');
 
         // Catch-up from the first event: delivered from disk, packs expired.
         const firstSeq = (await s.status()).seqs[0];
@@ -348,4 +379,65 @@ test('remove / reload / project switch / shutdown under a storm of requests and 
     assert.equal(code, 0);
     assert.doesNotMatch(err, /wedged|did not return in time|CRASH/);
     assert.match(err, /teardown: packs_live=0 image_handles=0/);
+});
+
+test('a machine provider: works from its first set_def, across project switches, until shutdown', { timeout: 300000 }, async () => {
+    const dir = project('pc-mp1-', { cp: 'control_probe' }, ATTACH);
+    const dir2 = project('pc-mp2-', { cp: 'control_probe' }, ATTACH);
+    const { err, code, records } = await backend(async (s, c) => {
+        // Subscribed and submitted during autoload, before the port was open.
+        let st = await s.until(async () => { const x = await s.status(MP); return x.replies.length >= 1 && x; }, 'early reply');
+        assert.equal(st.replies[0].rc, 1, JSON.stringify(st.replies[0]));
+        await s.cmd('open_project', { folder: slash(dir) });
+        await s.until(async () => (await s.status(MP)).last_event.data?.event === 'project_open', 'lifecycle event');
+        // Commands for the old project's `cp` racing a switch to a project that has a
+        // `cp` too: each ran before the switch or was cancelled.
+        for (let i = 0; i < 6; i++) {
+            const cmds = Array.from({ length: 30 }, () => ({ name: 'set_instance_def', args: { name: 'cp', def: { old: i + 1 } } }));
+            c.send({ type: 'cmd', id: 1, name: 'exchange_instance', args: { name: MP, cmd: { command: 'submit_many', cmds } } });
+            await s.cmd('open_project', { folder: slash(i % 2 ? dir : dir2) });
+            st = await s.until(async () => { const x = await s.status(MP); return x.replies.length === 1 + 30 * (i + 1) && x; }, 'all answered');
+            assert.ok(st.replies.every((x) => x.rc === 1 || x.rc === -5), 'ran or cancelled');
+            assert.equal((await s.cmd('get_instance_def', { name: 'cp' })).old, undefined, 'the new project is untouched');
+        }
+        // Queued behind a shutdown.
+        c.send({ type: 'cmd', id: 2, name: 'exchange_instance', args: { name: MP, cmd: { command: 'submit_many', cmds: [
+            { name: 'shutdown' }, { name: 'open_project', args: { folder: slash(dir) } }, { name: 'start', args: { fps: 10 } }] } } });
+        await new Promise((r) => c.ws.once('close', r));
+    }, undefined, machineProvider({ subscribe: 'lifecycle', submit: { name: 'ping' } }));
+    assert.equal(code, 0);
+    assert.match(err, /teardown: packs_live=0 image_handles=0/);
+    const at = records.findIndex((r) => r.data.cmd === 'shutdown');
+    assert.ok(at >= 0);
+    assert.deepEqual(records.slice(at + 1).filter((r) => r.kind === 'control' || r.data.event === 'project_open'), []);
+});
+
+test('nothing a client sends behind `shutdown` opens a project', { timeout: 120000 }, async () => {
+    const dir = project('pc-down-', { cp: 'control_probe' }, ATTACH);
+    const { code, records } = await backend(async (s, c) => {
+        c.send({ type: 'cmd', id: 1, name: 'shutdown', args: {} });
+        c.send({ type: 'cmd', id: 2, name: 'open_project', args: { folder: slash(dir) } });
+        await new Promise((r) => c.ws.once('close', r));
+    });
+    assert.equal(code, 0);
+    assert.ok(!records.some((r) => r.data.event === 'project_open'));
+});
+
+test('a failed bind ends cleanly with a machine provider hammering the client plane', { timeout: 120000 }, async () => {
+    const first = await spawnBackend();
+    try {
+        const { child } = await new Promise((res) => {
+            const machine = tmpProject('xi-machine-');
+            const ch = spawn(backendExe, ['--port=' + first.port, '--machine-dir=' + machine, ...machineProvider({ subscribe: '', storm: true })],
+                { stdio: ['ignore', 'ignore', 'pipe'] });
+            let text = '';
+            ch.stderr.on('data', (d) => { text += d; });
+            ch.once('exit', (code) => res({ child: { code, text } }));
+        });
+        assert.match(child.text, /failed to bind/);
+        assert.equal(child.code, 1, child.text.slice(-2000));
+        assert.doesNotMatch(child.text, /CRASH|wedged|did not stop/);
+    } finally {
+        first.child.kill();
+    }
 });

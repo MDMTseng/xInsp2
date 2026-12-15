@@ -864,6 +864,8 @@ public:
     size_t slab_bytes()   const { return slab_.data ? size_t(header()->slab_bytes) : 0; }
     size_t handle_count() const { return slab_.data ? header()->ext_count : 0; }
     const uint8_t* slab_data() const { return slab_.data.get(); }
+    // What the pack keeps in memory: its slab + every pooled entry. No walk.
+    uint64_t pinned_bytes() const { return slab_.data ? header()->slab_bytes + ext_bytes_ : 0; }
 
     // Read a string value for `key` from a canonical descriptor map (string keys,
     // fixed-width forms). Convention-layer helper (type_of sits on it; exported
@@ -912,7 +914,7 @@ public:
 private:
     friend class PackBuilder;
 
-    Pack(pack_detail::SlabBuf&& slab) noexcept : slab_(std::move(slab)) {}
+    Pack(pack_detail::SlabBuf&& slab, uint64_t ext_bytes) noexcept : slab_(std::move(slab)), ext_bytes_(ext_bytes) {}
 
     const uint8_t* slab() const { return slab_.data.get(); }
     const pack_detail::PackHeader* header() const {
@@ -979,10 +981,12 @@ private:
     }
     void move_from(Pack&& o) noexcept {
         slab_ = std::move(o.slab_);
+        ext_bytes_ = o.ext_bytes_;
         o.slab_ = {};
     }
 
     pack_detail::SlabBuf slab_;
+    uint64_t ext_bytes_ = 0;   // summed by the builder, see pinned_bytes()
 };
 
 template <> inline std::optional<int64_t> Pack::get<int64_t>(std::string_view k) const { return get_i64(k); }
@@ -1000,7 +1004,7 @@ template <> inline std::optional<bool>    Pack::get<bool>(std::string_view k) co
 class PackBuilder {
 public:
     PackBuilder() : s_(pack_detail::scratch_get()) {}
-    PackBuilder(PackBuilder&& o) noexcept : s_(o.s_), sealed_(o.sealed_) {
+    PackBuilder(PackBuilder&& o) noexcept : s_(o.s_), ext_live_(o.ext_live_), ext_bytes_(o.ext_bytes_), sealed_(o.sealed_) {
         o.s_ = nullptr;
         o.sealed_ = true;
     }
@@ -1008,6 +1012,7 @@ public:
         if (this != &o) {
             abandon_();
             s_ = o.s_; sealed_ = o.sealed_;
+            ext_live_ = o.ext_live_; ext_bytes_ = o.ext_bytes_;
             o.s_ = nullptr; o.sealed_ = true;
         }
         return *this;
@@ -1230,7 +1235,7 @@ public:
         pack_detail::scratch_put(s_);
         s_ = nullptr;
         ext_live_ = 0;
-        return Pack(std::move(slab));
+        return Pack(std::move(slab), ext_bytes_);
     }
 
 private:
@@ -1268,7 +1273,7 @@ private:
         e.len     = uint32_t(sizeof(pack_detail::ExtRecord));
         pack_detail::ExtRecord r{handle, total_len};
         std::memcpy(s_->payload.data() + e.off, &r, sizeof r);
-        if (handle) ++ext_live_;
+        if (handle) { ++ext_live_; ext_bytes_ += total_len; }
         s_->entries.push_back(e);
     }
     uint32_t bump_(uint32_t n, uint32_t align) {
@@ -1288,6 +1293,7 @@ private:
 
     pack_detail::BuilderScratch* s_ = nullptr;
     uint32_t ext_live_ = 0;            // live (non-null) handles this builder owns
+    uint64_t ext_bytes_ = 0;           // their total length
     bool sealed_ = false;
 };
 

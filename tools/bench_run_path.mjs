@@ -60,11 +60,13 @@ const SCRIPT = `
 #include <xi/xi.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_result.hpp>
+#include <xi/xi_script_pack.hpp>
 #include <xi/xi_workflow.hpp>
 #include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 static std::atomic<long long> g_n{0}, g_t0{0};
 static long long now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // The run that completes the batch reports ns/run as its message.
@@ -78,6 +80,13 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
 XI_WORKFLOW(leaf) { (void)wf; }
 XI_WORKFLOW(slow) { (void)wf; while (!xi::cancellation_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 XI_WORKFLOW(plain) { (void)wf; finish(); }
+// A 640x480 image pack per run, dropped at the end (pack) or attached to the result
+// (attach): the difference is what xi::result_attach costs. Past ~870 runs the event
+// window is at its pack_ref_bytes budget, so every attach also evicts one.
+static std::vector<uint8_t> g_px(640 * 480, 7);
+static xi::ScriptPack image_pack() { xi::ScriptPackBuilder b; b.add_i64("n", 1); b.add_image("img", 640, 480, 1, g_px.data()); return b.seal(); }
+XI_WORKFLOW(pack)   { (void)wf; auto p = image_pack(); finish(); }
+XI_WORKFLOW(attach) { (void)wf; auto p = image_pack(); xi::result_attach(p); finish(); }
 XI_WORKFLOW(use8)  { for (const char* i : {"o0","o1","o2","o3","o4","o5","o6","o7"}) xi::use(i).process(wf.in); finish(); }
 XI_WORKFLOW(call)  { for (int i = 0; i < 4; ++i) xi::workflow("leaf").call(wf.in); finish(); }
 XI_WORKFLOW(async) { auto a = xi::workflow("leaf").call_async(wf.in); auto b = xi::workflow("leaf").call_async(wf.in); a.get(); b.get(); finish(); }
@@ -94,6 +103,7 @@ XI_WORKFLOW(hog) {
 // workflow's run has 100 unfinished async calls.
 const SCENARIOS = {
     plain: ['plain', 1], 'plain x4': ['plain', 4], use8: ['use8', 1], call: ['call', 1], async: ['async', 1],
+    pack: ['pack', 1], attach: ['attach', 1], 'pack x4': ['pack', 4], 'attach x4': ['attach', 4],
     busy: ['plain', 4, true],
 };
 

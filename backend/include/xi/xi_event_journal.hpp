@@ -5,7 +5,7 @@
 //
 //   producer  append(kind, data): one fetch_add for `seq` (gapless per boot) plus one
 //             ring-slot write under a per-slot try-flag. Never blocks, never spins,
-//             never waits on a consumer, never notifies (consumers poll). A slot held
+//             never waits on a consumer, never notifies one (they poll). A slot held
 //             by a reader (only possible a full ring lap behind) drops the new event
 //             instead (append_failures). A slot overwritten, or an event dropped, before
 //             the writer persisted it becomes a `journal_gap`.
@@ -38,6 +38,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -112,85 +113,151 @@ public:
     uint64_t get() const { return h_; }
 };
 
-// §4.2c: the pack refs of the in-memory window, a side table keyed by seq. Touched only
-// by events that carry a pack, so an event without one costs nothing. Holds one ref per
-// entry; released when the entry leaves the ring window, when the byte budget is
-// exceeded (oldest first; the event stays), or on clear(). Releases run outside the lock.
+// §4.2c: the pack refs of the in-memory window, a side table indexed like the ring
+// (seq & mask). Touched only by events that carry a pack, so an event without one costs
+// nothing. Holds one ref per entry; dropped when the entry leaves the ring window, when
+// the byte budget is exceeded (oldest first; the event stays), or on clear().
+// Dropping is bookkeeping; the RELEASE (it may free many large images) runs on the
+// journal's writer thread. Only when more than a quarter of the budget waits for that
+// thread (a stalled disk) does the producer release the backlog itself.
+// Nothing here allocates after the first attach, so no path can lose or repeat a ref.
 class PackRefs {
-    struct Ref { uint64_t pack, bytes; };
+    struct Ref { uint64_t seq = 0, pack = 0, bytes = 0; };
     mutable std::mutex mu_;
-    std::map<uint64_t, Ref> refs_;
-    uint64_t bytes_ = 0, evicted_ = 0;
-    std::atomic<size_t> n_{0};
+    std::vector<Ref> slots_;                // ring_ entries, made by the first attach
+    std::vector<uint64_t> doomed_;          // dropped, not yet released; capacity fixed
+    uint64_t oldest_ = 0;                   // <= every held seq (while n_ > 0)
+    uint64_t bytes_ = 0, doomed_bytes_ = 0, evicted_ = 0;
+    std::atomic<size_t> n_{0}, n_doomed_{0};
+    std::mutex free_mu_;                    // held while a batch is released; taken before mu_
+    std::vector<uint64_t> freeing_;
     PackOps  ops_;
     uint64_t budget_ = 0;
+    size_t   ring_ = 0;
+    std::atomic<bool> deferred_{false};     // the writer thread calls reclaim()
 
-    using Dropped = std::vector<uint64_t>;
-    void pop_front_(Dropped& out) {   // under mu_
-        auto it = refs_.begin();
-        out.push_back(it->second.pack);
-        bytes_ -= it->second.bytes;
-        refs_.erase(it);
+    Ref* find_(uint64_t seq) const {        // under mu_
+        if (slots_.empty()) return nullptr;
+        auto& r = const_cast<Ref&>(slots_[seq & (ring_ - 1)]);
+        return r.pack && r.seq == seq ? &r : nullptr;
     }
-    void release_(const Dropped& d) const { if (ops_.release) for (auto h : d) ops_.release(h); }
+    void doom_(uint64_t pack, uint64_t bytes) {   // under mu_
+        if (doomed_.size() == doomed_.capacity()) { if (ops_.release) ops_.release(pack); return; }
+        doomed_.push_back(pack);
+        doomed_bytes_ += bytes;
+        n_doomed_.store(doomed_.size(), std::memory_order_release);
+    }
+    void drop_(Ref& r) {                    // under mu_
+        doom_(r.pack, r.bytes);
+        bytes_ -= r.bytes;
+        r = {};
+        n_.store(n_.load(std::memory_order_relaxed) - 1, std::memory_order_release);
+    }
+    Ref& first_() {                         // under mu_, n_ > 0; every seq is walked once
+        for (size_t i = 0; i < ring_; ++i, ++oldest_) if (Ref* r = find_(oldest_)) return *r;
+        oldest_ = UINT64_MAX;
+        for (auto& r : slots_) if (r.pack) oldest_ = std::min(oldest_, r.seq);
+        return *find_(oldest_);
+    }
+    void expire_(uint64_t low) {            // under mu_
+        while (n_.load(std::memory_order_relaxed) && oldest_ < low) {
+            Ref& r = first_();
+            if (r.seq >= low) return;
+            drop_(r);
+        }
+    }
 public:
-    void configure(PackOps ops, uint64_t budget) { ops_ = ops; budget_ = budget; }
-    const PackOps& ops() const { return ops_; }
+    void configure(PackOps ops, uint64_t budget, size_t ring, bool deferred) {   // ring: a power of two
+        ops_ = ops; budget_ = budget; ring_ = ring; deferred_ = deferred;
+    }
+    void release_inline() { deferred_ = false; }   // the writer is going away
 
-    // Takes over the caller's ref. `low` = the oldest seq still in the window.
-    void add(uint64_t seq, uint64_t pack, uint64_t bytes, uint64_t low) {
-        Dropped out;
-        try {
-            std::lock_guard lk(mu_);
-            refs_.emplace(seq, Ref{pack, bytes});
-            bytes_ += bytes;
-            while (!refs_.empty() && refs_.begin()->first < low) pop_front_(out);
-            while (!refs_.empty() && bytes_ > budget_) { pop_front_(out); ++evicted_; }
-            n_.store(refs_.size(), std::memory_order_release);
-        } catch (...) {   // no memory: the event stays, its pack reads as expired
-            if (ops_.release) ops_.release(pack);
-            return;
-        }
-        release_(out);
-    }
-    void expire(uint64_t low) {
-        if (!n_.load(std::memory_order_acquire)) return;
-        Dropped out;
+    // Takes over the caller's ref. `low` = the oldest seq still in the window. True =
+    // a batch is waiting: worth waking the writer before its next tick, so the freed
+    // buffers are back in the pixel pool's shelf (32 per size) for the next frames.
+    static constexpr size_t kBatch = 16;
+    bool backlog() const { return n_doomed_.load(std::memory_order_acquire) >= kBatch; }
+    bool add(uint64_t seq, uint64_t pack, uint64_t bytes, uint64_t low) noexcept {
+        size_t before, after;
+        bool now = !deferred_.load(std::memory_order_relaxed);
         {
             std::lock_guard lk(mu_);
-            while (!refs_.empty() && refs_.begin()->first < low) pop_front_(out);
-            n_.store(refs_.size(), std::memory_order_release);
+            before = doomed_.size();
+            if (slots_.empty()) {
+                try {
+                    doomed_.reserve(2 * ring_ + 64);
+                    freeing_.reserve(2 * ring_ + 64);
+                    slots_.resize(ring_);
+                } catch (...) {}   // no memory: the event stays, its pack reads as expired
+            }
+            if (slots_.empty()) {
+                if (ops_.release) ops_.release(pack);
+                return false;
+            }
+            expire_(low);
+            Ref& s = slots_[seq & (ring_ - 1)];
+            if (s.pack && s.seq > seq) doom_(pack, bytes);   // lapped by a newer event
+            else {
+                if (s.pack) drop_(s);
+                const size_t n = n_.load(std::memory_order_relaxed);
+                oldest_ = n ? std::min(oldest_, seq) : seq;
+                s = Ref{seq, pack, bytes};
+                bytes_ += bytes;
+                n_.store(n + 1, std::memory_order_release);
+                while (n_.load(std::memory_order_relaxed) && bytes_ > budget_) { drop_(first_()); ++evicted_; }
+            }
+            after = doomed_.size();
+            now = now || after > ring_ || doomed_bytes_ > budget_ / 4;
         }
-        release_(out);
+        if (now) reclaim();
+        return !now && before < kBatch && after >= kBatch;
     }
-    void drop(uint64_t seq) {
-        Dropped out;
+    // Release what was dropped. Returns when no release of this table is running.
+    void reclaim() noexcept {
+        std::lock_guard one(free_mu_);
         {
             std::lock_guard lk(mu_);
-            auto it = refs_.find(seq);
-            if (it == refs_.end()) return;
-            out.push_back(it->second.pack);
-            bytes_ -= it->second.bytes;
-            refs_.erase(it);
-            n_.store(refs_.size(), std::memory_order_release);
+            freeing_.swap(doomed_);
+            doomed_bytes_ = 0;
+            n_doomed_.store(0, std::memory_order_release);
         }
-        release_(out);
+        if (ops_.release) for (auto h : freeing_) ops_.release(h);
+        freeing_.clear();
     }
-    void clear() { expire(UINT64_MAX); }
+    // Writer tick: the window moved on (two loads when there is nothing to do).
+    void tick(uint64_t low) noexcept {
+        if (n_.load(std::memory_order_acquire)) { std::lock_guard lk(mu_); expire_(low); }
+        if (n_doomed_.load(std::memory_order_acquire)) reclaim();
+    }
+    void drop(uint64_t seq) noexcept {
+        {
+            std::lock_guard lk(mu_);
+            if (Ref* r = find_(seq)) drop_(*r);
+        }
+        if (!deferred_.load(std::memory_order_relaxed)) reclaim();
+    }
+    // Everything is released when it returns.
+    void clear() noexcept {
+        {
+            std::lock_guard lk(mu_);
+            expire_(UINT64_MAX);
+        }
+        reclaim();
+    }
     // The pack of `seq`, with a ref of its own for the caller; empty = expired.
     PackHold acquire(uint64_t seq) const {
         std::lock_guard lk(mu_);
-        auto it = refs_.find(seq);
-        if (it == refs_.end() || !ops_.retain || !ops_.retain(it->second.pack)) return {};
-        return PackHold(it->second.pack, ops_.release);
+        const Ref* r = find_(seq);
+        if (!r || !ops_.retain || !ops_.retain(r->pack)) return {};
+        return PackHold(r->pack, ops_.release);
     }
     bool held(uint64_t seq) const {
         std::lock_guard lk(mu_);
-        return refs_.count(seq) != 0;
+        return find_(seq) != nullptr;
     }
     void stats(uint64_t& n, uint64_t& bytes, uint64_t& evicted) const {
         std::lock_guard lk(mu_);
-        n = refs_.size(); bytes = bytes_; evicted = evicted_;
+        n = n_.load(); bytes = bytes_; evicted = evicted_;
     }
 };
 
@@ -586,7 +653,7 @@ public:
         while (n < cfg_.ring_size) n <<= 1;
         cfg_.ring_size = n;
         mask_ = n - 1;
-        refs_.configure(cfg_.packs, cfg_.pack_ref_bytes);
+        refs_.configure(cfg_.packs, cfg_.pack_ref_bytes, n, /*deferred=*/!cfg_.dir.empty());
         ring_ = std::make_unique<Slot[]>(n);
         // Previous boot on disk -> this boot's seq 1 is the boot_boundary. Only the
         // tail of each family's newest segment of that boot is read.
@@ -621,6 +688,7 @@ public:
     // wedged (a dead disk) for longer than `timeout`, it is detached and false is
     // returned; the caller must then keep the Journal alive (leak it) until exit.
     bool close(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+        refs_.release_inline();
         refs_.clear();
         {
             std::unique_lock lk(mu_);
@@ -662,6 +730,10 @@ public:
     uint64_t persisted_seq() const { return persisted_.load(std::memory_order_acquire); }
     // Every seq <= this has been handled by the writer: on disk (flushed) or lost.
     uint64_t written_through() const { return written_.load(std::memory_order_acquire); }
+    // The writer is at, or past, this seq: it may hold a copy that is not on disk yet.
+    // Read it only after get() said Gone: a smaller value then proves that the writer
+    // will find the seq gone as well (it is lost).
+    uint64_t claimed_through() const { return claimed_.load(std::memory_order_acquire); }
 
     enum class Slot_ { Present, NotYet, Gone };
     // Ring lookup of one seq. `out` receives a copy (readers only; never the
@@ -720,6 +792,9 @@ public:
     void test_hold_slot(uint64_t seq) const { lock_(ring_[seq & mask_]); }
     void test_release_slot(uint64_t seq) const { unlock_(ring_[seq & mask_]); }
     void test_fail_flushes(Family f, int n) { fail_flushes_[(int)f].store(n); }
+    // Runs on the writer thread between taking records and flushing them. Set it before
+    // the first append it should see, with the writer paused.
+    std::function<void()> test_before_commit;
 
 private:
     struct Slot {
@@ -738,7 +813,8 @@ private:
     // marked `lost` in the slot; the writer then records it as a journal_gap.
     uint64_t publish_(const char* kind, Family fam, std::string&& data, uint64_t pack, uint64_t bytes) noexcept {
         const uint64_t seq = next_.fetch_add(1, std::memory_order_acq_rel);
-        if (pack) refs_.add(seq, pack, bytes, seq >= cfg_.ring_size ? seq - cfg_.ring_size + 1 : 0);
+        if (pack && refs_.add(seq, pack, bytes, seq >= cfg_.ring_size ? seq - cfg_.ring_size + 1 : 0))
+            cv_.notify_all();   // no lock: a wakeup missed is the writer's next tick
         const int64_t ts = wall_ms();
         std::string old;
         Slot& s = ring_[seq & mask_];
@@ -794,11 +870,11 @@ private:
             {
                 std::unique_lock lk(mu_);
                 cv_.wait_for(lk, std::chrono::milliseconds(cfg_.writer_interval_ms),
-                             [&] { return closing_ || flush_req_; });
+                             [&] { return closing_ || flush_req_ || refs_.backlog(); });
                 closing = closing_;
                 flush_req_ = false;
             }
-            refs_.expire(ring_low());   // §4.2c window count (one load when none is held)
+            refs_.tick(ring_low());   // §4.2c: window count + the releases
             if (!paused_.load() || closing) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= next_retention) {   // startup, then on a timer (age bound)
@@ -842,8 +918,12 @@ private:
         };
         while (read_ < hi) {
             Event ev;
+            claimed_.store(read_, std::memory_order_release);   // before the copy (claimed_through)
             const auto st = get(read_, ev);
-            if (st == Slot_::NotYet) break;   // claimed, not yet published: next tick
+            if (st == Slot_::NotYet) {   // claimed by its producer, not yet published: next tick
+                claimed_.store(read_ - 1, std::memory_order_release);   // we hold no copy of it
+                break;
+            }
             if (st == Slot_::Gone) {
                 if (!gap_from) gap_from = read_;
                 ++read_;
@@ -854,6 +934,7 @@ private:
             ++read_;
         }
         close_gap(read_ - 1);
+        if (test_before_commit) test_before_commit();
         commit_(0);
         commit_(1);
         written_.store(read_ - 1, std::memory_order_release);
@@ -1036,7 +1117,7 @@ private:
     PackRefs refs_;
     int64_t boot_ord_ = 0;
     std::atomic<uint64_t> next_{1};
-    std::atomic<uint64_t> persisted_{0}, written_{0};
+    std::atomic<uint64_t> persisted_{0}, written_{0}, claimed_{0};
     std::atomic<uint64_t> gap_events_{0}, lost_events_{0}, write_errors_{0}, append_failures_{0}, subscriber_drops_{0};
     std::atomic<bool> paused_{false};
     std::atomic<int> fail_flushes_[2] = {0, 0};
@@ -1178,13 +1259,15 @@ private:
                     refreshed_ = false;
                     continue;
                 }
-                // Gone from the ring. Read W only now: if the writer had not reached
-                // next_ yet, it will find it gone too (lost, journal_gap), as will every
-                // seq below ring_low it has not reached.
+                // Gone from the ring. If the writer had not reached next_ yet, it will
+                // find it gone too (lost, journal_gap). If it has, but has not finished
+                // it, the record may sit in its buffer: wait for the flush. Later seqs
+                // are judged one by one, each by its own ring lookup.
+                const uint64_t claimed = j_.claimed_through();
                 const uint64_t w = j_.written_through();
                 if (next_ > w) {
-                    const uint64_t to = std::max(next_ + 1, j_.ring_low());
-                    next_ = have ? std::min(rseq, to) : to;
+                    if (next_ <= claimed) break;
+                    ++next_;
                     refreshed_ = false;
                     continue;
                 }

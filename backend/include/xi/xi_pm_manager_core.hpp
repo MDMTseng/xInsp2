@@ -238,6 +238,8 @@ public:
     // providers a closed project had displaced. Returns the count created.
     // (definition in xi_pm_load.hpp)
     int autoload_machine_providers();
+    // Process exit: destroy them all, and make no new ones.
+    void evict_machine_providers();
     // Deployment opt-in for machine autoload. OFF by default: a stock deployment
     // is byte-unchanged (no machine providers, so nothing that keys off a
     // capability's availability — e.g. expose's E2 JPEG preview — flips). The

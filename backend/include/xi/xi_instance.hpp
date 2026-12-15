@@ -106,6 +106,15 @@ public:
         return it == entries_.end() ? nullptr : it->second;
     }
 
+    // The first entry `pred` accepts. Unlike list() it pins nothing else, so a caller on
+    // a plugin's thread can never end up destroying an unrelated (or its own) instance.
+    template <class Pred>
+    std::shared_ptr<InstanceBase> find_if(Pred&& pred) {
+        std::lock_guard<std::mutex> g(mu_);
+        for (auto& [k, v] : entries_) if (pred(*v)) return v;
+        return nullptr;
+    }
+
     std::vector<std::shared_ptr<InstanceBase>> list() {
         std::lock_guard<std::mutex> g(mu_);
         std::vector<std::shared_ptr<InstanceBase>> out;
