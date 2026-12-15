@@ -11,6 +11,8 @@ of the stream. Then tools/xi_repro.py, with the production environment variables
      a plugin that does not declare external: not created, unless --allow-undeclared
   4. a def the plugin does not take, and a frame file that cannot be parsed: cannot
      reproduce, and the frames after it are not credited with its result
+  5. the config never came for some frames (as after a close at the wrong moment): opening the
+     project again takes it from the history, and it is the same one
 
 Run:  python qa/qa_save_bundle_hard/driver.py   (needs build/Release + toolbox)
 """
@@ -54,7 +56,7 @@ def take(c, results: list[dict], seconds: float) -> None:
 def variant(bundle: Path, dst: Path, change) -> Path:
     """A copy whose records went through `change(list) -> list`."""
     shutil.copytree(bundle, dst)
-    (dst / "records.jsonl").write_text("".join(json.dumps(r) + "\n" for r in change(records(dst))), encoding="utf-8")
+    (dst / "records.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in change(records(dst))), encoding="utf-8")
     return dst
 
 
@@ -131,8 +133,14 @@ def main() -> int:
         assert rs[-1]["type"] == "end" and rs[-1]["complete"] and not any(r["type"] == "lost" for r in rs), rs[-1]
         configs = {h: json.loads((bundle / "configs" / (h + ".json")).read_text(encoding="utf-8"))
                    for h in dict.fromkeys(r["config"] for r in frames if "config" in r)}
+        why = {r["seq"]: (r["skip"], r.get("note")) for r in frames if r.get("skip") in ("no_config", "config_pending", "write_failed")}
+        assert not why, f"{len(why)} frames without a config: {sorted(set(why.values()), key=str)}"
         names = [{t["name"]: t["def"] for t in x["targets"]} for x in configs.values()]
-        assert all(("det" in n) != ("det2" in n) for n in names) and "det2" in names[-1], "a renamed instance twice"
+        twice = [sorted(n) for n in names if "det" in n and "det2" in n]
+        assert not twice, f"a config has the renamed instance under both names: {twice}"
+        neither = [sorted(n) for n in names if "det" not in n and "det2" not in n]
+        assert not neither, f"a config without the renamed instance: {neither}"
+        assert "det2" in names[-1], f"the last config is from before the rename: {sorted(names[-1])}"
         assert len({n["@auto:imgcodec"] for n in names}) == 2, "both defs of the machine provider"
         builds = {p["dll_sha256"] for x in configs.values() for p in x["plugins"] if p["name"] == "scale"}
         assert len(builds) == 2 and "" not in builds, f"both builds of scale: {builds}"
@@ -214,7 +222,7 @@ def main() -> int:
         of_first = [r for r in mains if r.get("config") == first][:4]
 
         def bad_file(rs_):
-            raw = (bundle / "frames" / (of_first[1]["frame"] + ".xex1")).read_bytes()
+            raw = next((bundle / "frames").glob(of_first[1]["frame"] + ".xex1*")).read_bytes()   # raw or compressed
             h = put(tmp / "bad", "frames", ".xex1", raw[:len(raw) // 2])   # its name fits its bytes
             return [{**r, "frame": h} if r.get("seq") == of_first[1]["seq"] else r for r in rs_]
 
@@ -222,6 +230,40 @@ def main() -> int:
         by_seq = {f["seq"]: f for f in out}
         assert by_seq[of_first[1]["seq"]]["status"] == "cannot_reproduce", by_seq[of_first[1]["seq"]]
         assert [by_seq[r["seq"]]["status"] for r in (of_first[0], *of_first[2:])] == ["reproduced"] * 3
+
+        # --- 5. configs that never came are in the history -----------------------------------------
+        def forgotten(rs_):
+            return [{**{k: v for k, v in r.items() if k != "config"}, "skip": "config_pending"}
+                    if r["type"] == "frame" and "config" in r else r for r in rs_]
+
+        late = variant(bundle, tmp / "late", forgotten)
+        for f in (late / "configs").iterdir():
+            f.unlink()
+        proc = subprocess.Popen([str(backend_exe()), f"--port={PORT}", f"--machine-dir={machine}"],
+                                stdout=log, stderr=subprocess.STDOUT, cwd=str(REPO), env=env)
+        c = connect(PORT)
+        assert c, "no connect"
+        c.open_project(str(proj), timeout=300)
+        c.call("set_instance_def", {"name": "rec", "def": {"enabled": True, "bundle_dir": str(late)}})
+        end = time.time() + 60
+        while True:
+            st = c.call("exchange_instance", {"name": "rec", "cmd": {"command": "bundle_status"}})["bundle"]
+            if st["active"] and not st["config_pending"]:
+                break
+            assert time.time() < end, f"not resolved: {st}"
+            time.sleep(0.5)
+        c.call("close_project")
+        c.close()
+        proc.terminate(); proc.wait(timeout=15)
+        got = {(r["workflow"], r["wf_gen"]): r for r in records(late) if r["type"] == "resolved"}
+        want = {(r["result"]["workflow"], r["result"]["prov"]["wf_gen"]): r["config"] for r in frames if "config" in r}
+        assert got.keys() == want.keys() and all("config" in r for r in got.values()), (sorted(got), sorted(want))
+        for k, h in want.items():
+            x, y = configs[h], json.loads((late / "configs" / (got[k]["config"] + ".json")).read_text(encoding="utf-8"))
+            dlls = [{p["name"]: p["dll_sha256"] for p in z["plugins"]} for z in (x, y)]
+            assert (x["script"], x["targets"], dlls[0]) == (y["script"], y["targets"], dlls[1]), f"another config for {k}"
+        code, rep, out = repro(late, "--workflow", "main", "--limit", "12")
+        assert not rep["summary"]["differs"] and rep["summary"]["reproduced"] > 5, rep["summary"]
         ok = True
         print("VERDICT: PASS: no false reproduction, and nothing outside the temporary folder was touched")
         return 0

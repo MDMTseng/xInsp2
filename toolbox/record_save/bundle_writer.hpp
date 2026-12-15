@@ -4,9 +4,15 @@
 // tools/xi_repro.py can run the same frames again offline and compare the codes.
 //
 // Threads: on_event() runs on the instance's delivery thread and only queues (a retained
-// pack ref + the event text). One writer thread does everything slow: encoding, hashing,
-// files, and the blocking get_config_gen call. No dispatch thread ever comes here. When
-// the writer falls `max_frames` behind, the frame is recorded without its pack and counted.
+// pack ref + the event text) and submits get_config_gen at the first frame of a generation.
+// One writer thread does everything slow: encoding, hashing, files. No dispatch thread ever
+// comes here. When the writer falls `max_frames` behind, the frame is recorded without its
+// pack and counted.
+//
+// The config is asked for in event order, not when the frame gets its turn: by then the
+// project may be closed, and a closing instance gets no answers. A frame whose answer never
+// came is written with `config_pending`; whoever opens the folder next, with the same history
+// and project, asks again and appends a `resolved` record (resolve_).
 //
 // Nothing goes missing silently. A result has a record, or it is inside an `omitted` range
 // (the settings did not want it), or a `lost` marker says that results are gone. A marker
@@ -19,6 +25,11 @@
 // names a file that was not completely written, and a torn record line is not valid JSON.
 // Retention goes the other way round: records.jsonl is replaced first, then files go. It
 // counts and removes only files this writer made.
+//
+// Frames are saved raw, as fast as before. Compressing them comes after (bundle_compress.hpp):
+// a thread of the lowest priority writes the small file next to the raw one and checks it,
+// then this writer swaps them. The raw file goes last, so at any moment one of the two is
+// whole. Which frames wait is in memory, bounded; opening a folder finds the rest again.
 //
 // A full disk takes the whole station down, so the writer stops well before: below
 // `min_free` bytes free no frame is saved and the instance is degraded.
@@ -33,6 +44,7 @@
 #include <xi/xi_thread.hpp>
 #include <yyjson.h>
 
+#include "bundle_compress.hpp"
 #include "xex1_pack_dump.hpp"
 
 #include <algorithm>
@@ -78,6 +90,7 @@ struct BundleOptions {
     uint64_t    max_bytes = kAuto;         // 0 = no limit; kAuto = 50 GB, at most a tenth of the disk
     int64_t     max_age_ms = 0;            // 0 = no limit
     uint64_t    min_free = 5ull << 30;     // no frame is saved with less than this free; 0 = no floor
+    int         keep_ok = Keep::kLossless, keep_ng = Keep::kLossless;   // ng = everything that is not ok
 };
 
 // The writer and its state. Shared with its thread: one that is stuck in a disk call at
@@ -88,8 +101,8 @@ public:
     static constexpr std::chrono::milliseconds kDrain{2000};   // at stop: for what is queued
     static constexpr std::chrono::milliseconds kStall{2000};   // then for the disk call in progress
 
-    // Test seam: called before each disk step ("open", "append", "put", "prune"); true
-    // makes it fail.
+    // Test seam: called before each disk step ("open", "append", "put", "prune", and of a
+    // compressed frame "swap", "unraw"); true makes it fail.
     static inline std::function<bool(const char* step)> test_fail;
     // Test seam: the free space and size of the disk a folder is on. nullopt = cannot tell.
     static inline std::function<std::optional<fs::space_info>(const fs::path&)> space = [](const fs::path& p) {
@@ -100,6 +113,8 @@ public:
     // Retention reads records.jsonl into memory, and results without a frame add to it too:
     // with a size limit on, it has this one of its own.
     static inline uint64_t max_log = 512ull << 20;
+    static inline size_t max_waiting = 4096;   // frames known to wait for the compressor; the rest is looked up again
+    static inline std::chrono::milliseconds zip_retry{10000};   // after the compressor could not write
 
     void configure(const xi_host_api* host, const xi_pack_v1* pack, const xi_pack_v4* pack4, const BundleOptions& o) {
         ctl_.bind(host);
@@ -107,7 +122,8 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         if (!pack_) { pack_ = pack; pack4_ = pack4; }   // before the first event; never changes
         const bool move = o.dir != opt_.dir;
-        const bool rules = o.ok_every != opt_.ok_every || o.non_live != opt_.non_live;
+        const bool rules = o.ok_every != opt_.ok_every || o.non_live != opt_.non_live ||
+                           o.keep_ok != opt_.keep_ok || o.keep_ng != opt_.keep_ng;
         opt_ = o;
         // New rules start a new session, whose `begin` says them. Results omitted so far
         // belong to the old one.
@@ -120,8 +136,9 @@ public:
     }
 
     // {"active":..,"dir":..,"records":..,"frames":..,"skipped":N,"skipped_by":{reason:n},
-    //  "filtered":..,"lost":..,"pruned":..,"bytes":..,"queued":..,"max_bytes":..,"free_bytes":..,
-    //  "low_disk":..,"error":..}
+    //  "filtered":..,"lost":..,"config_pending":..,"pruned":..,"bytes":..,"queued":..,"max_bytes":..,"free_bytes":..,
+    //  "low_disk":..,"error":..,"compressed":..,"compress_saved_bytes":..,"compress_waiting":..,
+    //  "compress_paused":..,"compress_error":..}
     std::string status_json() {
         std::lock_guard<std::mutex> g(mu_);
         const auto num = [](uint64_t n) { return std::to_string(n); };
@@ -135,9 +152,11 @@ public:
             by += (by.empty() ? "" : ",") + xi::json_escape(why) + ":" + num(n);
         }
         o += ",\"skipped\":" + num(total) + ",\"skipped_by\":{" + by + "},\"filtered\":" + num(filtered_) +
-             ",\"lost\":" + num(lost_total_) + ",\"pruned\":" + num(pruned_) + ",\"bytes\":" + num(bytes_) +
+             ",\"lost\":" + num(lost_total_) + ",\"config_pending\":" + num(pending_) + ",\"pruned\":" + num(pruned_) + ",\"bytes\":" + num(total_()) +
              ",\"queued\":" + num(queue_.size()) + ",\"max_bytes\":" + num(cap_) + ",\"free_bytes\":" + num(free_) +
-             ",\"low_disk\":" + (low_disk_ ? "true" : "false") + ",\"error\":" + xi::json_escape(error_) + "}";
+             ",\"low_disk\":" + (low_disk_ ? "true" : "false") + ",\"error\":" + xi::json_escape(error_) +
+             ",\"compressed\":" + num(zipped_) + ",\"compress_saved_bytes\":" + num(zip_saved_) + ",\"compress_waiting\":" + num(zip_waiting_) +
+             ",\"compress_paused\":" + (zip_.paused ? "true" : "false") + ",\"compress_error\":" + xi::json_escape(zip_error_) + "}";
         return o;
     }
 
@@ -147,6 +166,7 @@ public:
             stop_at_ = Clock::now() + kDrain;
             stopping_ = true;
         }
+        zip_.request_stop();
         cv_.notify_all();
     }
     // False: the writer is still inside a disk call after the bound.
@@ -176,6 +196,9 @@ public:
         }
         const uint64_t seq = yyjson_get_uint(yyjson_obj_get(d.root, "seq"));
         if (kind != "run_result") {   // few and small, and the reader needs every one: no limit
+            // What was answered may no longer be the whole picture (an instance that no
+            // generation covers yet), so the next frame asks again.
+            if (kind == "config") asks_.clear();
             push_({kind == "config" ? Item::Config : Item::Uses, text, boot, seq});
             return;
         }
@@ -201,7 +224,18 @@ public:
         Item i{Item::Result, text, boot, seq};
         if (pack != XI_PACK_NULL) {
             if (packs_queued_ >= opt_.max_frames) { i.skip = "overload"; overloaded_(); }
-            else { pack_->retain(pack); i.pack = pack; ++packs_queued_; }
+            else {
+                pack_->retain(pack);
+                i.pack = pack;
+                ++packs_queued_;
+                zip_.saving = true;
+                yyjson_val* gen = yyjson_obj_get(prov, "wf_gen");
+                if (!wf.empty() && yyjson_is_uint(gen) && str_(data, "class") != "dropped") {
+                    auto& a = asks_[{wf, yyjson_get_uint(gen)}];
+                    if (!a) a = ask_config_(wf, yyjson_get_uint(gen), true);
+                    i.ask = a;
+                }
+            }
         }
         push_(std::move(i));
     }
@@ -218,12 +252,20 @@ public:
             catch (const std::exception& e) { fail(e.what()); }
         }
         if (last_ != XI_PACK_NULL) pack_->release(last_);
+        zip_.join();
         std::lock_guard<std::mutex> g(mu_);
         done_ = true;
         done_cv_.notify_all();
     }
 
 private:
+    // Questions to the host about one config, and the answers. Under mu_ while left > 0.
+    struct Ask {
+        int left = 0;
+        xi::ControlReply config, workflows, plugins;
+    };
+    using AskRef = std::shared_ptr<Ask>;
+
     struct Item {
         enum Kind { Open, Config, Uses, Marker, Result } kind;
         std::string    text;                  // Open: the folder; Marker: the record; else the event envelope
@@ -232,14 +274,40 @@ private:
         xi_pack_handle pack = XI_PACK_NULL;   // our ref
         std::string    skip;                  // why the pack is not here
         bool           final = false;         // Marker: nothing resumes after this loss
+        AskRef         ask = {};              // Result: the config it ran with
     };
     static constexpr const char* kLowDisk = "low_disk";
+    static constexpr const char* kPending = "config_pending";
     static constexpr size_t kMaxItems = 20000;   // waiting, with or without a pack
+
+    using RunKey = std::tuple<std::string, std::string, uint64_t>;   // boot, workflow, wf_gen
 
     // ---- under mu_ ------------------------------------------------------------------
     struct Range { uint64_t from = 0, to = 0; };
     using OmitKey = std::tuple<std::string, std::string, std::string>;   // boot, workflow, reason
     struct Lost { std::string boot; uint64_t events = 0, from = 0, to = 0; };
+
+    // Any thread, never waits. Answers come on the delivery thread; after the instance began
+    // to close none does.
+    void put_question_(const AskRef& a, const std::string& cmd, xi::ControlReply Ask::*to) {
+        ++a->left;
+        const int rc = ctl_.submit(cmd, [this, a, to](const xi::ControlReply& r) {
+            std::lock_guard<std::mutex> g(mu_);
+            (*a).*to = r;
+            if (!--a->left) cv_.notify_all();
+        });
+        if (rc) { ((*a).*to).rc = rc; --a->left; }
+    }
+    // `live`: of a run just now. Else the uses of today's workflows say nothing about it.
+    AskRef ask_config_(const std::string& wf, uint64_t gen, bool live) {
+        auto a = std::make_shared<Ask>();
+        put_question_(a, xi::ControlClient::command("get_config_gen", "{\"workflow\":" + xi::json_escape(wf) + ",\"gen\":" +
+                                                    std::to_string(gen) + "}"), &Ask::config);
+        if (live) put_question_(a, xi::ControlClient::command("list_workflows"), &Ask::workflows);
+        else a->workflows.rc = 0;
+        put_question_(a, xi::ControlClient::command("list_plugins"), &Ask::plugins);
+        return a;
+    }
 
     void push_(Item i) {
         queue_.push_back(std::move(i));
@@ -292,11 +360,13 @@ private:
     struct PackRef {   // releases an item's pack, also when its step throws
         BundleCore& c;
         xi_pack_handle h;
+        PackRef(BundleCore& core, xi_pack_handle pack) : c(core), h(pack) {}
+        PackRef(const PackRef&) = delete;
         ~PackRef() {
             if (h == XI_PACK_NULL) return;
             std::lock_guard<std::mutex> g(c.mu_);
             c.pack_->release(h);
-            --c.packs_queued_;
+            c.zip_.saving = --c.packs_queued_ > 0;
         }
     };
 
@@ -305,7 +375,7 @@ private:
         bool have = false;
         {
             std::unique_lock<std::mutex> g(mu_);
-            cv_.wait_for(g, std::chrono::milliseconds(trash_.empty() ? 1000 : 0), [&] { return stopping_ || !queue_.empty(); });
+            cv_.wait_for(g, std::chrono::milliseconds(trash_.empty() ? 1000 : 0), [&] { return stopping_ || !queue_.empty() || zip_.done(); });
             // Healthy again only after a while without a skip, so a watcher sees it.
             if (overload_ && Clock::now() - overload_at_ > std::chrono::seconds(3)) {
                 overload_ = false;
@@ -328,9 +398,11 @@ private:
                 return false;
             }
         }
-        const PackRef ref{*this, i.pack};
+        std::optional<PackRef> ref;
+        ref.emplace(*this, i.pack);
         if (have && i.kind == Item::Open) {
             end_("closed");
+            drop_waiting_();
             want_ = i.text;
             if (!want_.empty()) open_dir_();
             else { std::lock_guard<std::mutex> g(mu_); lost_pending_.clear(); }
@@ -348,10 +420,14 @@ private:
             if (!want_.empty() && ready_()) {
                 check_space_();
                 flush_pending_();
+                resolve_();
                 sync_();
                 prune_if_due_();
             }
         }
+        ref.reset();
+        if (!zip_.saving) compress_step_();
+        zip_waiting_ = waiting_.size() + missed_ + looked_for_ + (zip_.idle() ? scan_due_ : 1);
         for (int n = have ? 2 : 32; n > 0 && !trash_.empty(); --n) {
             std::error_code ec;
             fs::remove_all(*trash_.begin(), ec);
@@ -416,6 +492,9 @@ private:
             throw std::runtime_error("cannot open records.jsonl in " + want_);
         }
         bytes_ = disk_bytes_();
+        find_unresolved_();
+        zip_at_ = {};
+        scan_due_ = true;
         next_age_check_ = Clock::now();
         prune_again_ = 0;
         check_space_();
@@ -423,7 +502,10 @@ private:
         BundleOptions o;
         { std::lock_guard<std::mutex> g(mu_); o = opt_; }
         append_("{\"type\":\"begin\",\"ts_ms\":" + std::to_string(xi::wall_ms()) + ",\"ok_every\":" +
-                std::to_string(o.ok_every) + ",\"non_live\":" + (o.non_live ? "true}" : "false}"));
+                std::to_string(o.ok_every) + ",\"non_live\":" + (o.non_live ? "true" : "false") + ",\"compress\":{\"ok\":\"" +
+                Keep::text(o.keep_ok) + "\",\"ng\":\"" + Keep::text(o.keep_ng) + "\"}}");
+        keep_ok_ = o.keep_ok;
+        keep_ng_ = o.keep_ng;
         std::lock_guard<std::mutex> g(mu_);
         open_ = true;
         error_.clear();
@@ -433,6 +515,7 @@ private:
         if (log_.is_open() || torn_) {
             try {
                 flush_pending_();
+                resolve_();   // an answer since the last tick
                 append_("{\"type\":\"end\",\"ts_ms\":" + std::to_string(xi::wall_ms()) + ",\"reason\":\"" + why +
                         "\",\"complete\":" + (session_lost_ ? "false}" : "true}"));
                 sync_();
@@ -530,10 +613,7 @@ private:
 
     // ---- records ----------------------------------------------------------------------
     // A config change. `began_seq` and `wf_gens` tell the reader which runs it overlapped.
-    // What is cached may no longer be the whole picture (an instance that no generation
-    // covers yet), so ask again.
     void config_event_(const std::string& text) {
-        configs_.clear();
         Doc d(text);
         yyjson_val* data = yyjson_obj_get(d.root, "data");
         std::string line = "{\"type\":\"config\"," + ids_(d.root) + ",\"target\":" + xi::json_escape(str_(data, "target")) +
@@ -574,12 +654,25 @@ private:
         }
         std::string note;
         if (why.empty()) {
-            try { frame = frame_(i.pack); }
+            try { frame = frame_(i.pack, str_(data, "class") == "ok" ? keep_ok_ : keep_ng_); }
             catch (const std::exception& e) { why = "write_failed"; note = e.what(); }
         }
         if (why.empty()) {
-            try { config = config_(data, i.boot); }
-            catch (const std::exception& e) { why = "no_config"; note = e.what(); }
+            try {
+                if (!i.ask) throw NoConfig("the result has no wf_gen (config history off?)");
+                try {
+                    if (auto c = config_(i.ask, i.boot, std::chrono::seconds(5))) config = *c;
+                } catch (const NoConfig&) { throw; }
+                catch (const std::exception& e) { note = e.what(); }   // the host has it, this disk did not take it
+                if (config.empty()) {
+                    why = kPending;
+                    yyjson_val* prov = yyjson_obj_get(data, "prov");
+                    auto& u = unresolved_[{i.boot, str_(prov, "workflow"), yyjson_get_uint(yyjson_obj_get(prov, "wf_gen"))}];
+                    if (!u.ask) u.ask = i.ask;
+                    ++u.frames;
+                    ++u.ours;
+                }
+            } catch (const std::exception& e) { why = "no_config"; note = e.what(); }
         }
         std::string line = "{\"type\":\"frame\"," + ids_(d.root);
         if (!frame.empty())  line += ",\"frame\":\"" + frame + "\"";
@@ -596,14 +689,22 @@ private:
 
     // The attached pack as one canonical XEX1-v3 file. Workflows that share a source
     // attach the same pack: encoded once, stored once.
-    std::string frame_(xi_pack_handle h) {
-        if (h == last_) return last_hash_;
+    std::string frame_(xi_pack_handle h, int keep) {
+        if (h == last_ && have_frame_(last_hash_, keep)) return last_hash_;
         const xi::PackIn in(pack_, h, pack4_);
         namespace pc = xi::pack_contract;
         const std::string channel(in.str(pc::kChannel).value_or(""));
         const auto bytes = xi::xex1::encode_pack_v3(in, channel, (uint64_t)in.i64_or(pc::kSeq, 0),
                                                     in.has(pc::kChannel), in.has(pc::kSeq));
-        const auto hash = put_("frames", ".xex1", {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+        const auto hash = xi::sha256::sha256_bytes(bytes.data(), bytes.size());
+        if (!have_frame_(hash, keep, bytes.size())) {
+            put_("frames", ".xex1", {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, hash);
+            // It was there as JPEG, and this result wants it exact.
+            const auto jpeg = root_ / "frames" / (hash + ".xex1j");
+            std::error_code ec;
+            if (const auto n = fs::file_size(jpeg, ec); !ec && fs::remove(jpeg, ec)) bytes_ -= n;
+            wait_for_compressor_(hash, keep);
+        }
         forget_last_();
         pack_->retain(h);   // keeps the handle from meaning another pack while we compare with it
         last_ = h;
@@ -615,10 +716,147 @@ private:
         last_ = XI_PACK_NULL;
     }
 
+    // ---- compressed frames --------------------------------------------------------------
+    // Is the frame there, as good as `keep` asks for? One that is raw and still waiting is
+    // kept as the more careful of its results says.
+    bool have_frame_(const std::string& hash, int keep, uint64_t size = 0) {
+        const auto path = root_ / "frames" / hash;
+        const auto with = [&](const char* ext) { auto p = path; p += ext; return p; };
+        for (auto* ext : {".xex1", ".xex1z", ".xex1j"}) trash_.erase(with(ext));
+        std::error_code ec;
+        if (const auto n = fs::file_size(with(".xex1"), ec); !ec && (!size || n == size)) {
+            if (auto w = waiting_.find(hash); w != waiting_.end()) {
+                w->second = Keep::careful(w->second, keep);
+                if (w->second == Keep::kOff) waiting_.erase(w);
+            } else if (hash == active_) active_keep_ = Keep::careful(active_keep_, keep);
+            else if (scan_due_ || scanning_) {   // it may come out of the scan, which does not see this result
+                auto [s, fresh] = since_scan_.try_emplace(hash, keep);
+                if (!fresh) s->second = Keep::careful(s->second, keep);
+            }
+            return true;
+        }
+        return fs::exists(with(".xex1z"), ec) || (keep > Keep::kLossless && fs::exists(with(".xex1j"), ec));
+    }
+    // The folder changes, or its settings: what waits is found again by the scan.
+    void drop_waiting_() {
+        waiting_.clear();
+        order_.clear();
+        leave_.clear();
+        fails_.clear();
+        since_scan_.clear();
+        missed_ = looked_for_ = 0;
+        scan_due_ = false;
+        if (!zip_.idle()) { stale_ = true; zip_.cancel(); }
+    }
+    void wait_for_compressor_(const std::string& hash, int keep) {
+        if (keep == Keep::kOff || leave_.count(hash) || waiting_.count(hash)) return;
+        if (waiting_.size() >= max_waiting) { ++missed_; return; }
+        waiting_.emplace(hash, keep);
+        order_.push_back(hash);
+    }
+    // Take what the compressor finished and give it the next one. Never waits for it.
+    void compress_step_() {
+        if (zip_.done()) compressed_();
+        next_compress_();
+    }
+    void next_compress_() {
+        if (want_.empty() || !zip_.idle() || Clock::now() < zip_at_ || !(log_.is_open() || torn_)) return;
+        const auto start = [this](FrameCompressor::Job j) { zip_.start(std::move(j), [this] { cv_.notify_all(); }); };
+        if (waiting_.empty() && missed_) scan_due_ = true;
+        if (std::exchange(scan_due_, false)) {
+            scanning_ = true;
+            looked_for_ += std::exchange(missed_, 0);   // it finds those, not what is missed from here on
+            start({FrameCompressor::Job::Scan, root_, {}, 0, good_, max_waiting, leave_});
+            return;
+        }
+        while (!order_.empty()) {
+            const auto w = waiting_.find(order_.front());
+            std::error_code ec;
+            const auto raw = root_ / "frames" / (order_.front() + ".xex1");
+            const uint64_t size = w == waiting_.end() ? 0 : (uint64_t)fs::file_size(raw, ec);
+            if (w != waiting_.end() && !ec && !trash_.count(raw)) {
+                // It frees space in the end, so also below the floor; but it needs room first.
+                uint64_t room;
+                { std::lock_guard<std::mutex> g(mu_); room = free_; }
+                if (room && room < size + (64ull << 20)) { zip_at_ = Clock::now() + std::chrono::seconds(5); return; }
+                active_ = w->first;
+                active_keep_ = w->second;
+                waiting_.erase(w);
+                order_.pop_front();
+                start({FrameCompressor::Job::Frame, root_, active_, active_keep_});
+                return;
+            }
+            if (w != waiting_.end()) waiting_.erase(w);
+            order_.pop_front();
+        }
+    }
+    void compressed_() {
+        const auto job = zip_.job();
+        const auto r = zip_.take();
+        const bool scan = std::exchange(scanning_, false);
+        const auto hash = std::exchange(active_, {});
+        struct Temp {   // however this ends, the .tmp file is gone and not counted any more
+            fs::path p;
+            FrameCompressor& z;
+            ~Temp() {
+                std::error_code ec;
+                if (!p.empty()) fs::remove(p, ec);
+                z.temp_bytes = 0;
+            }
+        } temp{job.kind == job.Frame ? FrameCompressor::temp(job.root, job.hash, job.keep) : fs::path(), zip_};
+        if (std::exchange(stale_, false)) return;
+        if (scan) {
+            if (!r.error.empty()) { scan_due_ = true; zip_at_ = Clock::now() + std::chrono::seconds(2); return; }
+            missed_ += r.more;
+            looked_for_ = 0;
+            for (auto [h, keep] : r.found) {
+                if (auto s = since_scan_.find(h); s != since_scan_.end()) keep = Keep::careful(keep, s->second);
+                wait_for_compressor_(h, keep);
+            }
+            since_scan_.clear();
+            return;
+        }
+        const auto failed = [&](const std::string& why) {
+            zip_failed_(why);
+            if (r.damaged || ++fails_[hash] >= 3) leave_.insert(hash);   // until the folder is opened again
+            else {
+                wait_for_compressor_(hash, active_keep_);
+                zip_at_ = Clock::now() + zip_retry;
+            }
+        };
+        if (!r.error.empty()) return failed(r.error);
+        if (!r.made) { leave_.insert(hash); return; }   // not smaller
+        std::error_code ec;
+        const auto raw = root_ / "frames" / (hash + ".xex1");
+        const auto size = fs::file_size(raw, ec);
+        if (ec || trash_.count(raw)) return;             // retention was faster
+        if (active_keep_ != job.keep) { wait_for_compressor_(hash, active_keep_); return; }   // another result needs it better
+        const auto path = root_ / "frames" / (hash + Keep::ext(r.quality));
+        const auto old = fs::file_size(path, ec);   // a crash came between the rename and the removal
+        const uint64_t replaced = ec ? 0 : old;
+        if (failing_("swap")) ec = std::make_error_code(std::errc::io_error);
+        else fs::rename(temp.p, path, ec);
+        if (ec) return failed("cannot rename " + path.filename().string() + ".tmp");
+        bytes_ += r.size - replaced;
+        zip_.temp_bytes = 0;
+        if (r.quality)
+            append_("{\"type\":\"lossy\",\"frame\":\"" + hash + "\",\"codec\":\"jpeg\",\"quality\":" + std::to_string(r.quality) + "}");
+        if (failing_("unraw") || !fs::remove(raw, ec)) return failed("cannot remove " + raw.filename().string());   // open elsewhere
+        bytes_ -= size;
+        ++zipped_;
+        zip_saved_ += size - r.size;
+        if (fails_.erase(hash)) zip_failed_({});
+    }
+    void zip_failed_(const std::string& e) {
+        std::lock_guard<std::mutex> g(mu_);
+        zip_error_ = e;
+    }
+    uint64_t total_() const { return bytes_ + zip_.temp_bytes; }
+
     // Content-addressed put. Returns the hash. A file gets its name only when it is
     // complete, so one of the right size is the content; it is not read again.
-    std::string put_(const char* dir, const char* ext, std::string_view bytes) {
-        auto hash = xi::sha256::sha256_bytes(bytes.data(), bytes.size());
+    std::string put_(const char* dir, const char* ext, std::string_view bytes, std::string hash = {}) {
+        if (hash.empty()) hash = xi::sha256::sha256_bytes(bytes.data(), bytes.size());
         const auto path = root_ / dir / (hash + ext);
         trash_.erase(path);
         std::error_code ec;
@@ -629,25 +867,20 @@ private:
         return hash;
     }
 
-    // The config snapshot of the run: asked for AFTER the run (get_config_gen) and at the
-    // first frame of each generation, so it is far younger than anything retention removes.
-    // The generation covers the defs, the params, the script and the plugin builds.
-    std::string config_(yyjson_val* result, const std::string& boot) {
-        yyjson_val* prov = yyjson_obj_get(result, "prov");
-        const std::string wf = str_(prov, "workflow");
-        yyjson_val* gen = yyjson_obj_get(prov, "wf_gen");
-        if (wf.empty() || !yyjson_is_uint(gen)) throw std::runtime_error("the result has no wf_gen (config history off?)");
-        const auto key = wf + "\n" + std::to_string(yyjson_get_uint(gen));
-        if (auto it = configs_.find(key); it != configs_.end()) return it->second;
-        const std::string args = "{\"workflow\":" + xi::json_escape(wf) + ",\"gen\":" + std::to_string(yyjson_get_uint(gen)) + "}";
-        xi::ControlReply r;
-        for (int i = 0; i < 3; ++i) {
-            r = ctl_.call(xi::ControlClient::command("get_config_gen", args), 30000);
-            if (r.ok() || (r.rc < 0 && r.rc != XI_CTRL_ETIMEDOUT && r.rc != XI_CTRL_EBUSY)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // The config snapshot of a run: asked for AFTER the run and at the first frame of each
+    // generation, so it is far younger than anything retention removes. The generation covers
+    // the defs, the params, the script and the plugin builds. nullopt: no answer so far.
+    // Throws NoConfig when there is none to get.
+    struct NoConfig : std::runtime_error { using std::runtime_error::runtime_error; };
+    std::optional<std::string> config_(const AskRef& a, const std::string& boot, std::chrono::milliseconds wait) {
+        if (auto it = configs_.find(a); it != configs_.end()) return it->second;
+        {
+            std::unique_lock<std::mutex> g(mu_);
+            cv_.wait_for(g, wait, [&] { return !a->left || stopping_; });
+            if (a->left || a->config.rc < 0 || a->workflows.rc < 0 || a->plugins.rc < 0) return std::nullopt;
         }
-        Doc d(r.rsp);
-        if (!r.ok()) throw std::runtime_error(r.rc == 0 ? str_(d.root, "error") : "get_config_gen: " + std::to_string(r.rc));
+        Doc d(a->config.rsp);
+        if (!a->config.ok()) throw NoConfig(str_(d.root, "error"));
         yyjson_val* data = yyjson_obj_get(d.root, "data");
         yyjson_val* script = yyjson_obj_get(data, "script");
 
@@ -674,15 +907,117 @@ private:
             put_script_(source, u8path_(archive));
             text += "{\"source_hash\":\"" + source + "\",\"main\":" + xi::json_escape(str_(script, "main")) + "}";
         }
-        text += ",\"targets\":[" + targets + "],\"plugins\":[" + plugins_json_(plugins) + "]}\n";
-        {
-            const auto l = ctl_.call(xi::ControlClient::command("list_workflows"), 30000);
-            Doc w(l.rsp);
+        text += ",\"targets\":[" + targets + "],\"plugins\":[" + plugins_json_(plugins, a->plugins.rsp, !a->workflows.ok()) + "]}\n";
+        if (a->workflows.ok()) {
+            Doc w(a->workflows.rsp);
             yyjson_val* wd = yyjson_obj_get(w.root, "data");
             yyjson_arr_foreach(yyjson_obj_get(wd, "workflows"), i, n, t)
                 put_uses_(t, "name", boot, yyjson_get_uint(yyjson_obj_get(wd, "script_generation")));
         }
-        return configs_[key] = put_("configs", ".json", text);
+        return configs_[a] = put_("configs", ".json", text);
+    }
+
+    // ---- frames whose config was not answered -----------------------------------------
+    struct Unresolved { AskRef ask; uint64_t frames = 0, ours = 0; };   // ours: counted in skipped_
+
+    // What earlier recordings in this folder left open.
+    void find_unresolved_() {
+        unresolved_.clear();
+        history_.reset();
+        resolve_at_ = {};
+        std::ifstream in(log_path_, std::ios::binary);
+        for (std::string line; std::getline(in, line);) {
+            const bool frame = line.find("\"skip\":\"config_pending\"") != std::string::npos;
+            if (!frame && line.find("\"type\":\"resolved\"") == std::string::npos) continue;
+            Doc d(line);
+            yyjson_val* o = frame ? yyjson_obj_get(yyjson_obj_get(d.root, "result"), "prov") : d.root;
+            if (!o) continue;
+            const RunKey k{str_(d.root, "boot_id"), str_(o, "workflow"), yyjson_get_uint(yyjson_obj_get(o, "wf_gen"))};
+            if (frame) ++unresolved_[k].frames; else unresolved_.erase(k);
+        }
+        count_unresolved_();
+    }
+    void count_unresolved_() {
+        uint64_t n = 0;
+        for (auto& [k, u] : unresolved_) n += u.frames;
+        std::lock_guard<std::mutex> g(mu_);
+        pending_ = n;
+    }
+    // Once a second: write what was answered meanwhile, ask again for the rest. A frame is
+    // given up only when its generation is certain to be gone from the history it was in.
+    void resolve_() {
+        if (unresolved_.empty()) return;
+        for (auto it = unresolved_.begin(); it != unresolved_.end();) {
+            auto& [k, u] = *it;
+            bool done = false;
+            if (u.ask) {
+                std::string config, lost;
+                try {
+                    if (auto c = config_(u.ask, std::get<0>(k), std::chrono::milliseconds(0))) config = *c;
+                } catch (const NoConfig& e) { lost = e.what(); if (lost.empty()) lost = "no config"; }
+                catch (const std::exception& e) { fail(e.what()); ++it; continue; }   // not written: the next tick tries again
+                if (!config.empty() || !lost.empty()) { resolved_(k, config, lost); done = true; }
+                else {
+                    std::lock_guard<std::mutex> g(mu_);
+                    if (!u.ask->left) u.ask.reset();   // refused or cancelled
+                }
+            }
+            if (done) it = unresolved_.erase(it); else ++it;
+        }
+        count_unresolved_();
+        if (Clock::now() < resolve_at_ || std::all_of(unresolved_.begin(), unresolved_.end(), [](auto& x) { return !!x.second.ask; })) return;
+        // Which history and which project are these? Generation numbers mean nothing elsewhere.
+        std::unique_lock<std::mutex> g(mu_);
+        if (!history_) {
+            history_ = std::make_shared<Ask>();
+            put_question_(history_, xi::ControlClient::command("machine_info"), &Ask::config);
+            put_question_(history_, xi::ControlClient::command("history", "{\"instance\":\"$script\",\"limit\":0}"), &Ask::workflows);
+            return;
+        }
+        if (history_->left) return;
+        g.unlock();
+        resolve_at_ = Clock::now() + std::chrono::minutes(1);
+        if (!history_->config.ok() || !history_->workflows.ok()) { history_.reset(); return; }
+        Doc m(history_->config.rsp), h(history_->workflows.rsp);
+        const auto dir = u8path_(str_(yyjson_obj_get(m.root, "data"), "machine_dir")) / "history";
+        const auto project = str_(yyjson_obj_get(h.root, "data"), "project");
+        std::map<RunKey, std::string> lines;   // generation -> its project
+        std::set<std::string> boots;
+        for (auto* f : {"workflows.jsonl", "scripts.jsonl"}) {
+            std::ifstream in(dir / f, std::ios::binary);
+            for (std::string line; std::getline(in, line);) {
+                Doc d(line);
+                const auto boot = str_(d.root, "boot_id");
+                boots.insert(boot);
+                if (yyjson_val* gen = yyjson_obj_get(d.root, "wf_gen"))
+                    lines[{boot, str_(d.root, "workflow"), yyjson_get_uint(gen)}] = str_(d.root, "project");
+            }
+        }
+        bool asked = false;
+        for (auto& [k, u] : unresolved_) {
+            if (u.ask) continue;
+            if (auto it = lines.find(k); it != lines.end()) {
+                std::lock_guard<std::mutex> l(mu_);
+                if (it->second == project) u.ask = ask_config_(std::get<1>(k), std::get<2>(k), false);
+            } else if (boots.count(std::get<0>(k))) {
+                u.ask = std::make_shared<Ask>();
+                u.ask->config = {0, "{\"error\":\"generation " + std::to_string(std::get<2>(k)) + " is no longer in the config history\"}"};
+                u.ask->workflows.rc = u.ask->plugins.rc = 0;
+            } else continue;   // another machine's: the bundle may go back there
+            if (u.ask) asked = true;
+        }
+        if (!asked) resolve_at_ = Clock::now() + std::chrono::minutes(10);
+    }
+    void resolved_(const RunKey& k, const std::string& config, const std::string& lost) {
+        append_("{\"type\":\"resolved\",\"boot_id\":" + xi::json_escape(std::get<0>(k)) + ",\"workflow\":" +
+                xi::json_escape(std::get<1>(k)) + ",\"wf_gen\":" + std::to_string(std::get<2>(k)) +
+                (lost.empty() ? ",\"config\":\"" + config + "\"}" : ",\"lost\":" + xi::json_escape(lost) + "}"));
+        const uint64_t ours = unresolved_[k].ours;
+        if (!ours) return;
+        std::lock_guard<std::mutex> g(mu_);
+        auto& open = skipped_[kPending];
+        if (!(open -= std::min(open, ours))) skipped_.erase(kPending);
+        (lost.empty() ? frames_ : skipped_["no_config"]) += ours;
     }
 
     void put_script_(const std::string& hash, const fs::path& archive) {
@@ -696,13 +1031,17 @@ private:
         fs::copy(archive, tmp, fs::copy_options::recursive, ec);
         if (!ec) fs::rename(tmp, dest, ec);
         if (ec) throw std::runtime_error("cannot copy the script source: " + ec.message());
+        for (fs::recursive_directory_iterator f(dest, ec), end; !ec && f != end; f.increment(ec)) {
+            std::error_code e2;
+            if (const auto n = f->file_size(e2); !e2 && f->is_regular_file(e2)) bytes_ += n;
+        }
     }
 
     // Name, version, DLL hash and declared reach of each plugin the config uses. The hash is
-    // the host's, of the DLL that ran; the plugin's folder may hold a newer one by now.
-    std::string plugins_json_(const std::map<std::string, std::string>& plugins) {
-        const auto r = ctl_.call(xi::ControlClient::command("list_plugins"), 30000);
-        Doc d(r.rsp);
+    // the host's, of the DLL that ran; the plugin's folder may hold a newer one by now. Asked
+    // `late`, its manifest counts only when the DLL is still that one.
+    std::string plugins_json_(const std::map<std::string, std::string>& plugins, const std::string& list, bool late) {
+        Doc d(list);
         std::map<std::string, std::string> folders;
         size_t i, n;
         yyjson_val* p;
@@ -716,6 +1055,10 @@ private:
                 if (auto manifest = read_(dir / "plugin.json")) {
                     Doc m(*manifest);
                     if (str_(m.root, "name") != name) continue;
+                    if (late) {
+                        const auto dll = read_(u8path_(folders[name]) / u8path_(str_(m.root, "dll")));
+                        if (!dll || xi::sha256::sha256_bytes(dll->data(), dll->size()) != hash) break;
+                    }
                     version = str_(m.root, "version");
                     if (yyjson_is_true(yyjson_obj_get(m.root, "sink")) || str_(m.root, "role") == "sink") flags += ",\"sink\":true";
                     if (yyjson_val* x = yyjson_obj_get(m.root, "external"); yyjson_is_bool(x)) flags += ",\"external\":" + json_(x);
@@ -734,11 +1077,17 @@ private:
         std::u8string u = p.filename().u8string();
         std::string_view n(reinterpret_cast<const char*>(u.data()), u.size());
         if (n.ends_with(".tmp")) n.remove_suffix(4);
+        if (ext == ".xex1" && (n.ends_with(".xex1z") || n.ends_with(".xex1j"))) n.remove_suffix(1);
         return n.size() == 64 + ext.size() && n.ends_with(ext) &&
                n.substr(0, 64).find_first_not_of("0123456789abcdef") == std::string_view::npos;
     }
     static constexpr std::pair<const char*, const char*> kKinds[] = {
         {"frames", ".xex1"}, {"configs", ".json"}, {"defs", ".json"}, {"scripts", ""}};
+    // The compressor's unfinished file: counted in temp_bytes, and not this writer's to remove.
+    static bool temp_(const fs::path& p) {
+        const auto u = p.filename().u8string();
+        return FrameCompressor::is_temp({reinterpret_cast<const char*>(u.data()), u.size()});
+    }
     uint64_t disk_bytes_() const {
         uint64_t n = 0;
         std::error_code ec, e2;
@@ -749,7 +1098,7 @@ private:
         for (auto* f : {"bundle.json", "records.jsonl"}) add(fs::directory_entry(root_ / f, e2));
         for (auto& [dir, ext] : kKinds)
             for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec)) {
-                if (!ours_(it->path(), ext)) continue;
+                if (!ours_(it->path(), ext) || temp_(it->path())) continue;
                 if (*ext) { add(*it); continue; }
                 std::error_code e3;
                 for (fs::recursive_directory_iterator f(it->path(), e3), last; !e3 && f != last; f.increment(e3)) add(*f);
@@ -763,17 +1112,18 @@ private:
         // Below a limit by a step, so this does not run for every frame.
         const auto under = [](uint64_t n) { return n - std::min<uint64_t>(n / 10, 512u << 20); };
         const auto excess = [&](uint64_t have, uint64_t limit) { return max && have > limit; };
-        const bool over = (excess(bytes_, max) || excess(good_, max_log)) && bytes_ >= prune_again_;
+        const bool over = (excess(total_(), max) || excess(good_, max_log)) && total_() >= prune_again_;
         if (!over && !(age && Clock::now() >= next_age_check_)) return;
+        if (scanning_) zip_.leave_log();   // Windows does not replace a file that is open; it looks again later
         next_age_check_ = Clock::now() + std::chrono::minutes(10);
-        prune_(excess(bytes_, max) ? under(max) : 0, excess(good_, max_log) ? under(max_log) : 0, age ? xi::wall_ms() - age : 0);
+        prune_(excess(total_(), max) ? under(max) : 0, excess(good_, max_log) ? under(max_log) : 0, age ? xi::wall_ms() - age : 0);
         // Still over: what is left cannot go. Not again before the folder has grown.
-        prune_again_ = excess(bytes_, max) || excess(good_, max_log) ? bytes_ + max / 100 : 0;
+        prune_again_ = excess(total_(), max) || excess(good_, max_log) ? total_() + max / 100 : 0;
     }
 
     struct Rec {
         size_t at = 0, len = 0;
-        char type = '?';   // first letter of the type; '?' = torn or unknown
+        char type = '?';   // first letter of the type, 'y' = lossy; '?' = torn or unknown
         int64_t ts = 0;
         uint64_t wf_seq = 0;
         std::string boot, wf, frame, config;
@@ -795,9 +1145,11 @@ private:
             r.len = nl + 1 - at;
             Doc d(text->substr(at, nl - at));
             const auto type = str_(d.root, "type");
-            for (const char* known : {"frame", "config", "uses", "begin", "end", "lost", "omitted", "pruned"})
+            for (const char* known : {"frame", "config", "uses", "begin", "end", "lost", "omitted", "pruned", "resolved"})
                 if (type == known) r.type = *known;
             r.boot = str_(d.root, "boot_id");
+            if (r.type == 'r') r.config = str_(d.root, "config");
+            if (type == "lossy") { r.type = 'y'; r.frame = str_(d.root, "frame"); }
             if (r.type == 'p') before = yyjson_get_uint(yyjson_obj_get(d.root, "records"));
             if (r.type == 'f') {
                 r.ts = yyjson_get_sint(yyjson_obj_get(d.root, "ts_ms"));
@@ -816,13 +1168,14 @@ private:
         for (size_t i = 0; i < newest; ++i) {
             auto& r = recs[i];
             if (r.type != 'f') continue;
-            if (!(to_bytes && bytes_ > to_bytes + freed) && !(to_log && good_ > to_log + freed_log) && !(cutoff && r.ts < cutoff))
+            if (!(to_bytes && total_() > to_bytes + freed) && !(to_log && good_ > to_log + freed_log) && !(cutoff && r.ts < cutoff))
                 break;
             freed += r.len;
             freed_log += r.len;
             std::error_code ec;
             if (!r.frame.empty() && last_use[r.frame] == i)
-                if (const auto n = fs::file_size(root_ / "frames" / (r.frame + ".xex1"), ec); !ec) freed += n;
+                for (auto* ext : {".xex1", ".xex1z", ".xex1j"})
+                    if (const auto n = fs::file_size(root_ / "frames" / (r.frame + ext), ec); !ec) freed += n;
             ++gone;
             cut = i + 1;
         }
@@ -835,6 +1188,7 @@ private:
                 frames.insert(recs[i].frame);
                 configs.insert(recs[i].config);
             }
+        for (auto& r : recs) if (r.type == 'r' && boots.count(r.boot)) configs.insert(r.config);
         // Where each workflow's records start now: results before that are not a gap.
         std::map<std::pair<std::string, std::string>, uint64_t> upto;
         size_t session = 0;
@@ -852,13 +1206,14 @@ private:
             first = false;
         }
         out += "]}\n";
-        // Before the cut stay: config changes and uses of a boot that still has frames, and
+        // Before the cut stay: config changes, uses and resolved configs of a boot that still has frames, and
         // the begin and the losses of the session the cut is in. Whole sessions go whole.
         for (size_t i = 0; i < recs.size(); ++i) {
             const auto& r = recs[i];
-            const bool context = (r.type == 'c' || r.type == 'u') && boots.count(r.boot);
+            const bool context = (r.type == 'c' || r.type == 'u' || r.type == 'r') && boots.count(r.boot);
             const bool current = i >= session && (r.type == 'b' || r.type == 'l' || r.type == '?');
-            if (r.type != 'p' && (i >= cut || context || current)) out.append(*text, r.at, r.len);
+            const bool keep = r.type == 'y' ? frames.count(r.frame) != 0 : r.type != 'p' && (i >= cut || context || current);
+            if (keep) out.append(*text, r.at, r.len);
         }
         log_.close();
         torn_ = true;   // opened again at the right size, whichever file it is then
@@ -886,7 +1241,7 @@ private:
         const auto sweep = [&](const char* dir, const char* ext, const std::unordered_set<std::string>& keep) {
             std::error_code ec;
             for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec))
-                if (ours_(it->path(), ext) && !keep.count(it->path().filename().string().substr(0, 64))) trash_.insert(it->path());
+                if (ours_(it->path(), ext) && !temp_(it->path()) && !keep.count(it->path().filename().string().substr(0, 64))) trash_.insert(it->path());
         };
         sweep("frames", ".xex1", frames);
         sweep("configs", ".json", configs);
@@ -941,16 +1296,20 @@ private:
     const xi_pack_v4*       pack4_ = nullptr;
     BundleOptions           opt_;
     int                     packs_queued_ = 0;
+    std::map<std::pair<std::string, uint64_t>, AskRef> asks_;   // workflow, wf_gen; since the last config change
+    uint64_t                pending_ = 0;   // frames without a config so far, of this folder
     bool                    open_ = false, overload_ = false, low_disk_ = false, stopping_ = false, done_ = false;
     uint64_t                records_ = 0, frames_ = 0, filtered_ = 0, lost_total_ = 0, pruned_ = 0;
     uint64_t                cap_ = 0, free_ = 0;   // what check_space_ found; cap_ 0 = no size limit
     std::map<std::string, uint64_t> skipped_, ok_seen_;   // by reason; OK results by workflow
     std::map<OmitKey, Range>    omit_pending_;
     std::map<std::string, Lost> lost_pending_;            // by reason
-    std::string                 error_;
+    std::string                 error_, zip_error_;
     Clock::time_point           stop_at_, overload_at_;
 
-    std::atomic<uint64_t> bytes_{0};   // what the folder holds
+    std::atomic<uint64_t> bytes_{0};   // what the folder holds, without zip_'s unfinished file
+    std::atomic<uint64_t> zipped_{0}, zip_saved_{0}, zip_waiting_{0};
+    FrameCompressor       zip_;
 
     // Writer thread only.
     std::string    want_;              // the folder to write to
@@ -963,9 +1322,22 @@ private:
     Clock::time_point  tick_, retry_, next_age_check_;
     uint64_t           prune_again_ = 0;   // not before the folder holds this much
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
+    int keep_ok_ = Keep::kLossless, keep_ng_ = Keep::kLossless;   // of this session
+    std::unordered_map<std::string, int> waiting_;     // raw frames for the compressor, and how to keep them
+    std::deque<std::string>              order_;       // of waiting_, oldest first; may name ones that left it
+    std::string                          active_;      // the one it works on
+    int                                  active_keep_ = 0;
+    uint64_t missed_ = 0, looked_for_ = 0;   // raw frames beyond max_waiting; those of them that a scan looks for
+    bool scan_due_ = false, scanning_ = false, stale_ = false;
+    std::unordered_map<std::string, int> since_scan_, fails_;
+    std::unordered_set<std::string>      leave_;       // stay raw: damaged, or not smaller
+    Clock::time_point                    zip_at_;
     xi_pack_handle last_ = XI_PACK_NULL;
     std::string    last_hash_;
-    std::map<std::string, std::string> configs_;   // workflow + wf_gen -> config hash
+    std::map<AskRef, std::string>   configs_;      // the config files written so far
+    std::map<RunKey, Unresolved>    unresolved_;
+    AskRef                          history_;      // machine_info + history, for resolve_
+    Clock::time_point               resolve_at_;
     std::map<std::string, std::string> uses_;      // workflow -> its last `uses` record
 };
 

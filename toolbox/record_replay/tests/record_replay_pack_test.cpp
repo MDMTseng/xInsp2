@@ -29,6 +29,7 @@
 #include <xi/xi_sha256.hpp>
 #include <xi/xi_mp.hpp>             // xi::mp::Writer (build the nested-mp fixture entry)
 
+#include "bundle_codec.hpp"         // a bundle's compressed frames
 #include "xex1_pack_dump.hpp"       // encode_pack_v3 — the shared encoder (the oracle)
 
 #include <cstdint>
@@ -359,6 +360,60 @@ int main() {
         CHECK(with_hash(xi::sha256::sha256_file(image)).find("\"emitted\":true") != std::string::npos);
         drain();
         std::filesystem::remove_all(file.parent_path());
+    }
+
+    // -----------------------------------------------------------------------
+    // (E3) A save bundle's folder: raw, compressed and JPEG frames side by side.
+    // -----------------------------------------------------------------------
+    SECTION("compressed frames: same pack, checked by the raw file's hash; JPEG says so");
+    {
+        const auto dir = outdir / "mixed";
+        std::filesystem::create_directories(dir);
+        // Big enough for JPEG to be lossy, and for its blocks to be whole.
+        std::vector<uint8_t> px(64 * 64);
+        for (size_t i = 0; i < px.size(); ++i) px[i] = (uint8_t)(i * 37 % 251);
+        xi_pack_builder b = fi->builder_new();
+        fi->builder_add_i64(b, "count", 7);
+        CHECK(xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 64, 64, 1, px.data()));
+        const xi_pack_handle in = fi->builder_seal(b);
+        const std::vector<uint8_t> raw = xi::xex1::encode_pack_v3(xi::PackIn(fi, in, xi::pack_v4_iface()), "", 0, false, false);
+        fi->release(in);
+        const auto hash = xi::sha256::sha256_bytes(raw.data(), raw.size());
+        const auto put = [&](const char* name, const std::vector<uint8_t>& bytes) {
+            std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+        };
+        const auto z = xi::bundle_codec::encode(raw, 0), j = xi::bundle_codec::encode(raw, 60);
+        put("a.xex1", raw); put("a.xex1z", z);
+        put("b.xex1j", j);  put("b.xex1z", z);
+        put("c.xex1j", j);
+        CHECK(replayer.ad->set_def("{\"dir\":\"" + dir.generic_string() + "\"}"));
+        for (int i = 0; i < 4; ++i) drive_process(fi, *replayer.ad);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            CHECK(got.size() == 3);   // each frame once
+            for (size_t i = 0; i < got.size(); ++i) {
+                xi::ImageBlobView v;
+                CHECK(xi::read_u8_image(xi::pack_v4_iface(), got[i].pack, "frame", v) && v.width == 64);
+                const bool same = v.payload.size() == px.size() && std::equal(px.begin(), px.end(), v.payload.begin());
+                CHECK(same == (i < 2));
+            }
+        }
+        drain();
+        const auto emit = [&](const char* name, const std::string& h) {
+            return replayer.ad->exchange("{\"command\":\"emit_file\",\"value\":\"" + (dir / name).generic_string() + "\",\"sha256\":\"" + h + "\"}");
+        };
+        const auto good = emit("a.xex1z", hash), lossy = emit("c.xex1j", hash);
+        CHECK(good.find("\"emitted\":true") != std::string::npos && good.find("lossy") == std::string::npos);
+        CHECK(lossy.find("\"emitted\":true") != std::string::npos && lossy.find("\"lossy\":60") != std::string::npos);
+        drain();
+        auto torn = z;
+        torn.resize(torn.size() / 2);
+        put("d.xex1z", torn);
+        CHECK(emit("a.xex1z", std::string(64, '0')).find("does not match its hash") != std::string::npos);
+        CHECK(emit("d.xex1z", hash).find("damaged compressed frame") != std::string::npos);
+        { std::lock_guard<std::mutex> lk(m); CHECK(got.empty()); }
+        CHECK(replayer.ad->set_def("{\"dir\":\"" + outdir.generic_string() + "\"}"));
+        std::filesystem::remove_all(dir);
     }
 
     // -----------------------------------------------------------------------

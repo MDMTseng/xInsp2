@@ -91,6 +91,15 @@ class Reading(Folder):
         with self.assertRaises(xr.BundleError):
             loose.blob("frames", "../../x", ".xex1")
 
+    def test_frame_files(self):
+        b = self.bundle()
+        h = self.put("frames", ".xex1z", b"z")
+        (self.root / "frames" / (h + ".xex1j")).write_bytes(b"j")
+        self.assertEqual([p.suffix for p in b.frame_files(h)], [".xex1z", ".xex1j"])
+        for bad in ("0" * 64, "../../x", None):
+            with self.assertRaises(xr.Cannot):
+                b.frame_files(bad)
+
     def test_config_and_kv(self):
         c = self.bundle().config(self.config())
         self.assertEqual((c["targets"][0]["def"], c["uses_kv"], c["bad"]), ({"t": 1}, False, []))
@@ -110,6 +119,15 @@ class Reading(Folder):
         self.assertEqual({k: [r["result"]["code"] for r in b.records(v)] for k, v in b.groups.items()},
                          {("b", "w"): [1, 3, 5, 7], ("a", "w"): [2, 4, 6, 8]})
         self.assertEqual((self.bundle(*rs, limit=3).frames, self.bundle(*rs, workflow="x").frames), (3, 0))
+
+    def test_config_that_came_later(self):
+        late = {"skip": "config_pending", "frame": "f"}
+        got = {"type": "resolved", "boot_id": "b", "workflow": "w", "wf_gen": 2, "config": "c"}
+        b = self.bundle(BEGIN, rec(1, 1, 1, 2, **late), rec(2, 2, 2, 3, **late), rec(3, 3, 3, 4, **late), END,
+                        BEGIN, got, rec(4, 4, 4, 2, frame="f", config="c"), {**got, "wf_gen": 3, "config": None, "lost": "pruned"}, END)
+        self.assertEqual({k: [(r["result"]["code"], r["config"]) for r in b.records(v)] for k, v in b.groups.items()},
+                         {("c", "w"): [(1, "c"), (4, "c")]})
+        self.assertEqual([(r["skip"], r.get("note")) for r in b.records(b.skipped)], [("no_config", "pruned"), ("config_pending", None)])
 
     def test_a_large_bundle_is_read_in_linear_time(self):
         line = json.dumps(rec(frame="f", config="c")).encode() + b"\n"

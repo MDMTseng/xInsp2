@@ -17,7 +17,8 @@
 //   - bundle_dir: a folder for a save bundle (bundle_writer.hpp): every result with the
 //     pack the script attached and the config it ran with. Independent of the pack door.
 //     bundle_ok_every picks which OK results, bundle_max_mb / bundle_max_age_days bound it, and
-//     below bundle_min_free_mb of free disk nothing is saved.
+//     below bundle_min_free_mb of free disk nothing is saved. bundle_compress_ok / _ng say
+//     how saved frames are made smaller afterwards.
 //
 
 #include <xi/xi_abi.hpp>
@@ -161,6 +162,7 @@ public:
                ",\"bundle_ok_every\":" + std::to_string(bundle_ok_every_) + ",\"bundle_max_mb\":" + std::to_string(bundle_max_mb_) +
                ",\"bundle_max_age_days\":" + std::to_string(bundle_max_age_days_) +
                ",\"bundle_min_free_mb\":" + std::to_string(bundle_min_free_mb_) +
+               ",\"bundle_compress_ok\":\"" + Keep::text(keep_ok_) + "\",\"bundle_compress_ng\":\"" + Keep::text(keep_ng_) + "\"" +
                ",\"count\":" + std::to_string(save_count_) + "}";
     }
 
@@ -183,9 +185,19 @@ public:
             bundle_min_free_mb_ = (int64_t)std::clamp(yyjson_get_num(v), 0.0, 1e9);
         if (auto* v = yyjson_obj_get(p, "bundle_max_age_days"); yyjson_is_num(v))
             bundle_max_age_days_ = (int64_t)std::clamp(yyjson_get_num(v), 0.0, 1e5);
+        // Any other text is refused: guessing could cost image quality.
+        bool good = true;
+        const auto keep = [&](const char* key, int& to) {
+            auto* v = yyjson_obj_get(p, key);
+            if (!v) return;
+            if (const auto k = yyjson_is_str(v) ? Keep::parse(yyjson_get_str(v)) : std::nullopt) to = *k;
+            else good = false;
+        };
+        keep("bundle_compress_ok", keep_ok_);
+        keep("bundle_compress_ng", keep_ng_);
         yyjson_doc_free(doc);
         apply_bundle_();
-        return true;
+        return good;
     }
 
 private:
@@ -200,6 +212,7 @@ private:
     int64_t bundle_max_mb_ = -1;   // -1 = automatic, from the size of the disk
     int64_t bundle_max_age_days_ = 0;
     int64_t bundle_min_free_mb_ = (int64_t)(BundleOptions{}.min_free >> 20);
+    int keep_ok_ = Keep::kLossless, keep_ng_ = Keep::kLossless;
     BundleWriter bundle_;
 
     void apply_bundle_() {
@@ -210,6 +223,8 @@ private:
         o.ok_every = bundle_ok_every_;
         o.max_bytes = bundle_max_mb_ < 0 ? BundleOptions::kAuto : (uint64_t)bundle_max_mb_ << 20;
         o.min_free = (uint64_t)bundle_min_free_mb_ << 20;
+        o.keep_ok = keep_ok_;
+        o.keep_ng = keep_ng_;
         o.max_age_ms = bundle_max_age_days_ * 86400000;
         bundle_.configure(host(), pack_iface(), pack4_iface(), o);
     }

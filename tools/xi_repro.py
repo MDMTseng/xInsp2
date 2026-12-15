@@ -9,7 +9,8 @@ one by one, and reports each frame as
 
   reproduced            everything the result depends on was checked, and the code is the same
   same_code_unverified  the same code, but under conditions that are not the recorded ones
-                        or could not be checked: not a reproduction, the reason says why
+                        (an image kept as JPEG is one) or could not be checked: not a
+                        reproduction, the reason says why
   differs               it ran and gave another code
   cannot_reproduce      with the reason
 
@@ -57,6 +58,7 @@ REPLAY_PLUGIN = "record_replay"
 SAVER_PLUGIN = "record_save"
 DEFAULT_SOURCE = "xi_replay"          # for a run whose trigger had no named source
 PROVIDER = "@auto:"                   # a machine capability provider in a config's targets
+FRAME_EXT = (".xex1", ".xex1z", ".xex1j")
 SHOWN = 50                            # frames printed one by one; the report file has all
 SKIP_TEXT = {
     "overload": "frame skipped: the saver could not keep up",
@@ -66,6 +68,8 @@ SKIP_TEXT = {
     "pack_expired": "frame skipped: the attached pack had expired",
     "write_failed": "frame skipped: it could not be written",
     "no_config": "no config snapshot",
+    "config_pending": "the recording ended before the host gave this frame's config. Open the project once more with "
+                      "record_save on this folder, on the machine it ran on: it is taken from the config history",
     "low_disk": "frame skipped: the disk was almost full",
 }
 KV_RE = re.compile(rb"\bxi::kv\s*\(|\bxi_kv\.hpp|\bXI_KV_SCHEMA\b|\bxi::set_kv_migrate\b")
@@ -196,6 +200,8 @@ class Bundle:
         self.scripts: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)   # (boot, script_generation)
         self.uses: dict[tuple[str, int, str], set[str]] = defaultdict(set)
         self.uses_cut: set[tuple[str, int, str]] = set()
+        # (boot, workflow, wf_gen) -> the config that arrived after its frames, or why there is none
+        self.resolved: dict[tuple[str, str, int], dict] = {}
         self.boots: dict[str, Transitions] = defaultdict(Transitions)
         self.frames = 0
         self.torn: list[int] = []          # line numbers that are not records
@@ -210,7 +216,14 @@ class Bundle:
         covers: dict[tuple[str, str], Cover] = defaultdict(Cover)
         upto: dict[tuple[str, str], int] = {}
         behind: dict[str, tuple[int, int]] = {}   # boot -> (resume_from, events) of a subscription that fell behind
+        open_: list[tuple[int, str, dict]] = []   # frames whose config may be in a `resolved` record further on
         in_session = False
+
+        def take(here: int, wf: str, r: dict, config: str) -> None:
+            g = config, wf
+            self.groups.setdefault(g, array("Q")).append(here)
+            self.sources[g].add(r["result"].get("source") or DEFAULT_SOURCE)
+            self.scripts[g].add((r.get("boot_id") or "", (r["result"].get("prov") or {}).get("script_generation") or 0))
 
         def close(finished: bool) -> None:
             nonlocal in_session
@@ -253,13 +266,15 @@ class Bundle:
                     if (workflow and wf != workflow) or (limit and self.frames >= limit):
                         continue
                     self.frames += 1
+                    if r.get("skip") == "config_pending" and r.get("frame"):
+                        open_.append((here, wf, r))
+                        continue
                     if r.get("skip") or not r.get("frame") or not r.get("config"):
                         self.skipped.append(here)
                         continue
-                    g = r["config"], wf
-                    self.groups.setdefault(g, array("Q")).append(here)
-                    self.sources[g].add(r["result"].get("source") or DEFAULT_SOURCE)
-                    self.scripts[g].add((boot, prov.get("script_generation") or 0))
+                    take(here, wf, r, r["config"])
+                elif kind == "resolved":
+                    self.resolved[boot, r.get("workflow") or "", r.get("wf_gen") or 0] = r
                 elif kind == "config":
                     self.boots[boot].change(r)
                 elif kind == "uses":
@@ -292,6 +307,14 @@ class Bundle:
                     for u in r.get("upto") or []:
                         upto[u["boot_id"], u["workflow"]] = u["wf_seq"]
         close(False)
+        for here, wf, r in open_:
+            if config := self.late(r).get("config"):
+                take(here, wf, r, config)
+            else:
+                self.skipped.append(here)
+        if open_:   # back in recorded order
+            self.groups = {g: array("Q", sorted(v)) for g, v in sorted(self.groups.items(), key=lambda x: min(x[1]))}
+            self.skipped = array("Q", sorted(self.skipped))
         for _, events in behind.values():
             self.lost["events_lost"] += events
         for boot, t in self.boots.items():
@@ -301,12 +324,24 @@ class Bundle:
                     used[wf] |= names
             t.finish(used)
 
+    def late(self, r: dict) -> dict:
+        """The `resolved` record of a frame whose config was still missing. {} = none."""
+        prov = r["result"].get("prov") or {}
+        return self.resolved.get((r.get("boot_id") or "", prov.get("workflow") or "", prov.get("wf_gen") or 0)) or {}
+
     def records(self, offsets):
         """The frame records at these places, one at a time."""
         with open(self.root / "records.jsonl", "rb") as f:
             for at in offsets:
                 f.seek(at)
-                yield json.loads(f.readline())
+                r = json.loads(f.readline())
+                if r.get("skip") == "config_pending":
+                    late = self.late(r)
+                    if late.get("config"):
+                        r["config"] = late["config"]
+                    elif late:
+                        r["skip"], r["note"] = "no_config", late.get("lost")
+                yield r
 
     def problems(self) -> list[str]:
         """Why this bundle does not account for every result of its recording."""
@@ -333,6 +368,16 @@ class Bundle:
         if sha256(data) != name:
             self.mismatch(f"{kind}/{name[:12]}{ext} does not match its hash (torn or changed)", bad)
         return data
+
+    def frame_files(self, name) -> list[Path]:
+        """A frame as it is stored: raw, compressed, or kept as JPEG; the best first. Two of
+        them = the saver was stopped between two steps; each is whole."""
+        if not re.fullmatch(r"[0-9a-f]{64}", str(name)):
+            raise Cannot(f"bad frame reference {name!r}")
+        found = [p for ext in FRAME_EXT if (p := (self.root / "frames" / (name + ext)).resolve()).is_file()]
+        if not found:
+            raise Cannot(f"frames/{name[:12]} is missing from the bundle")
+        return found
 
     def mismatch(self, what: str, bad: list[str] | None = None) -> None:
         if self.check:
@@ -621,7 +666,8 @@ class Session:
                 continue
             keys = same_def(want, got)
             if have.get((plan.create.get(name) or {}).get("plugin"), {}).get("name") == SAVER_PLUGIN:
-                keys = [k for k in keys if k != "count"]
+                # Not its counter, nor how it keeps a bundle: here it has none, and an older one has no such setting.
+                keys = [k for k in keys if k != "count" and not k.startswith("bundle_")]
             if keys:
                 wrong.append(f"{name} runs with another {', '.join(keys[:5])}")
         real = self.params()
@@ -647,9 +693,10 @@ class Session:
         r = self.c.call("list_params")
         return {p["name"]: p["value"] for p in (r or {}).get("params") or [] if "value" in p}
 
-    def run(self, source: str, frame: Path, digest: str, workflow: str) -> dict:
+    def run(self, source: str, frame: Path, digest: str, workflow: str) -> tuple[dict, int]:
         """Emit one dump under its own trigger id and wait for the result with that id:
-        whatever else runs or arrives late cannot be taken for this frame's."""
+        whatever else runs or arrives late cannot be taken for this frame's. Returns the
+        result and the JPEG quality of the image, 0 = the recorded one."""
         c = self.c
         while True:
             try:
@@ -673,7 +720,7 @@ class Session:
             data = ev.get("data") or {}
             if ev.get("name") == "run_result" and data.get("trigger_id") == r["trigger_id"] \
                     and (data.get("workflow") or "main") == workflow:
-                return data
+                return data, int(r.get("lossy") or 0)
         raise TimeoutError(f"no result within {self.a.timeout:g} s")
 
     def reached(self, workflow: str, plan: Plan) -> str:
@@ -785,18 +832,19 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                         relaxed.append("--backend-arg")
                     while rec is not None:
                         item, t = item_of(rec), b.boots[rec.get("boot_id") or ""]
-                        path = (b.root / "frames" / (item["frame"] + ".xex1")).resolve()
-                        changed = []
+                        changed, lossy = [], 0
                         try:
-                            try:
-                                if not re.fullmatch(r"[0-9a-f]{64}", str(item["frame"])):
-                                    raise Cannot(f"bad frame reference {item['frame']!r}")
-                                res = s.run(item["source"], path, item["frame"], workflow)
-                            except Cannot as e:
-                                if b.check or "does not match its hash" not in str(e):
-                                    raise
-                                b.mismatch(f"frames/{item['frame'][:12]}.xex1 does not match its hash (torn or changed)", changed)
-                                res = s.run(item["source"], path, "", workflow)
+                            for path in (paths := b.frame_files(item["frame"])):
+                                try:
+                                    res, lossy = s.run(item["source"], path, item["frame"], workflow)
+                                    break
+                                except Cannot as e:
+                                    if path != paths[-1]:
+                                        continue
+                                    if b.check or "does not match its hash" not in str(e):
+                                        raise
+                                    b.mismatch(f"frames/{path.name[:12]}{path.suffix} does not match its hash (torn or changed)", changed)
+                                    res, lossy = s.run(item["source"], path, "", workflow)
                             if res.get("class") == "dropped":
                                 raise Cannot("the replay dropped this frame")
                         except Cannot as e:
@@ -809,6 +857,7 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                             break
                         item["got"], item["got_msg"] = res.get("code"), res.get("msg")
                         invalid = [x for x in (
+                            f"the image was kept as JPEG (quality {lossy}), its pixels are not the recorded ones" if lossy else "",
                             t.overlap(workflow, item["wf_gen"] or 0, item["seq"] or 0),
                             "the script uses xi::kv state, which the bundle does not hold" if cfg["uses_kv"] else "",
                             s.reached(workflow, plan)) if x]

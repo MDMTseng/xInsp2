@@ -671,4 +671,4 @@ next jump.
 ## License
 
 See individual files for vendored library licenses (yyjson — MIT;
-stb_image_write — public domain). Everything else is this project's own.
+stb_image_write — public domain; Zstandard in `toolbox/record_save/vendor/zstd` — BSD). Everything else is this project's own.

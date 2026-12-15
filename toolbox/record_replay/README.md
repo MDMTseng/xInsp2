@@ -53,7 +53,7 @@ file cannot wedge a replay loop. Pre-v3 files are refused by design — see
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `dir` | `""` | directory scanned for `*.xex1` (non-recursive) |
+| `dir` | `""` | directory scanned for `*.xex1` and a save bundle's `*.xex1z`, `*.xex1j` (non-recursive); of a frame that is there twice only the best |
 | `loop` | `false` | wrap to the first file after the last |
 | `enabled` | `true` | gate |
 
@@ -62,7 +62,10 @@ Exchange commands: `{"command":"rewind"}` (rescan + restart),
 `{"command":"emit_file","value":"<path>"}` emits that one dump at once, whatever `dir`, the
 cursor and `enabled` say, and replies `{"emitted":true,"trigger_id":"<hex>"}` or
 `{"emitted":false,"error":"..."}`. The id is new for every call; the `run_result` of that frame
-has the same `trigger_id`. With `"sha256":"<hash>"` the bytes it parses must have that hash. It
+has the same `trigger_id`. With `"sha256":"<hash>"` the bytes it parses must have that hash; of
+a [compressed frame](../../docs/contracts/bundle.md#compressed-frames) these are the unpacked
+ones. A JPEG frame cannot have it: it is checked against its own checksum, and the reply has
+`"lossy":<quality>`. It
 emits the whole dump or nothing, no `$fault` pack either: a corrupt file, or an image that
 cannot be allocated, is only an error. `tools/xi_repro.py` drives a replay with it.
 Every other command replies with the def, which also reflects `position`/`total` for
