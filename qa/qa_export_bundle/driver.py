@@ -57,7 +57,7 @@ def exports_every_asset() -> list[str]:
         import export_bundle
         (out / "project" / "assets" / names[0]).unlink()
         try:
-            export_bundle.check_bundle(out / "project", ["t0", "t1", "t2"], free_port())
+            export_bundle.check_bundle(out, ["t0", "t1", "t2"], free_port())
             fails.append("a bundle without an asset passed the check")
         except RuntimeError as e:
             if names[0] not in str(e): fails.append(f"the check does not name the asset: {e}")
@@ -68,6 +68,76 @@ def exports_every_asset() -> list[str]:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"assets in the bundle: {'ok' if not fails else fails}")
+    return fails
+
+
+def needs_only_the_bundle() -> list[str]:
+    """A project with a toolbox plugin, a package and an asset. The bundle runs from another
+    folder. With any of their files gone, neither the check of the export nor verify_bundle.py
+    finds them anywhere else, although this machine offers them in every way there is: also
+    when deploy.json does not list them, so that only loading can tell."""
+    sys.path.insert(0, str(REPO / "tools"))
+    import export_bundle, verify_bundle
+    toolbox = REPO / "toolbox"
+    tmp = Path(tempfile.mkdtemp(prefix="xi_qa_export_"))
+    fails: list[str] = []
+    old_env = os.environ.get("XINSP2_EXTRA_PLUGIN_DIRS")
+    os.environ["XINSP2_EXTRA_PLUGIN_DIRS"] = str(toolbox)
+    try:
+        proj, out = tmp / "proj", tmp / "out"
+        data = b"P5\n2 2\n255\n\x01\x01\x01\x01"
+        (proj / "assets" / "testsets").mkdir(parents=True)
+        (proj / "assets" / "t.pgm").write_bytes(data)
+        shutil.copytree(toolbox / "folder_source" / "example" / "assets" / "testsets" / "demo", proj / "assets" / "testsets" / "demo")
+        shutil.copytree(toolbox / "_packages" / "example_pkg", proj / "packages" / "example_pkg", ignore=shutil.ignore_patterns("build"))
+        tpl = {"template": {"schema": "xi.template/1", "image": {"$asset": "t.pgm", "sha256": hashlib.sha256(data).hexdigest()}}}
+        for name, plugin, cfg in (("cam", "mock_camera", {}), ("size", "package_probe", {}), ("tpl", "template_probe", tpl)):
+            (proj / "instances" / name).mkdir(parents=True)
+            (proj / "instances" / name / "instance.json").write_text(json.dumps({"plugin": plugin, "config": cfg}))
+        (proj / "project.json").write_text(json.dumps({"name": "p", "script": "inspect.cpp"}))
+        (proj / "inspect.cpp").write_text("#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n#include <xi/xi_script_pack.hpp>\n#include <xi/xi_result.hpp>\nXI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; xi::ok(1, \"ran\"); }\n")
+        export_bundle.export(proj, out, plugin_dirs=[str(toolbox)])
+        moved = tmp / "other place" / "line"
+        shutil.copytree(out, moved)
+        names = ["cam", "size", "tpl"]
+        exe = moved / "bin" / "xinsp-backend.exe"
+        with export_bundle.throwaway_backend(exe, free_port(), export_bundle.clean_env(), f"--plugins-dir={toolbox}") as c:
+            export_bundle.open_complete(c, moved / "project")
+            c.call("compile_and_load", {"path": str(moved / "project" / "script.dll")}, timeout=120)
+            rid = c.call("run")["run_id"]
+            end = time.time() + 10
+            while True:
+                ev = c._inbox_events.get(timeout=max(.1, end - time.time()))
+                if ev.get("name") == "run_result" and ev["data"]["run_id"] == rid: break
+            if ev["data"].get("msg") != "ran": fails.append(f"the moved bundle gave {ev['data']}")
+            if outside := [p["name"] for p in c.list_plugins() if not Path(p["folder"]).resolve().is_relative_to(moved.resolve())]:
+                fails.append(f"plugins from outside the bundle: {outside}")
+            c.call("close_project")
+
+        def verify(b: Path) -> int:
+            return verify_bundle.main([str(b), "--project", str(proj), "--testset", "demo", "--out", str(tmp / "v"), f"--plugins-dir={toolbox}"])
+        if rc := verify(out): fails.append(f"verify of the whole bundle: {rc}")
+        manifest = json.loads((out / "deploy.json").read_text(encoding="utf-8"))
+        dlls = {p: f for p in ("mock_camera", "package_probe") for f in manifest["files"] if f.endswith(f"{p}.dll")}
+        for what, rel in {**dlls, "asset": "project/assets/t.pgm"}.items():
+            for listed in (True, False):
+                b = tmp / f"without {what} {listed}"
+                shutil.copytree(out, b)
+                (b / rel).unlink()
+                if not listed:
+                    (b / "deploy.json").write_text(json.dumps({**manifest, "files": {k: v for k, v in manifest["files"].items() if k != rel}}))
+                try:
+                    export_bundle.check_bundle(b, names, free_port())
+                    fails.append(f"the check passed without {rel} (listed: {listed})")
+                except export_bundle.ExportError as e: print(f"  without {what}, listed {listed}: {str(e)[:150]}")
+                if verify(b) != 2: fails.append(f"verify passed without {rel} (listed: {listed})")
+    except Exception as e:
+        fails.append(f"needs only the bundle: {type(e).__name__}: {e}")
+    finally:
+        if old_env is None: os.environ.pop("XINSP2_EXTRA_PLUGIN_DIRS")
+        else: os.environ["XINSP2_EXTRA_PLUGIN_DIRS"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"nothing from outside the bundle: {'ok' if not fails else fails}")
     return fails
 
 
@@ -88,7 +158,7 @@ def main() -> int:
             print(r.stdout[-1500:]); fails.append(f"export failed rc={r.returncode}")
             print("VERDICT: FAIL: " + "; ".join(fails)); return 1
         for need in ["bin/xinsp-backend.exe", "project/script.dll",
-                     "project/plugins/burst_source/build", "fe.json", "run.bat"]:
+                     "project/plugins/burst_source/burst_source.dll", "fe.json", "run.bat"]:
             if not (bundle / need).exists(): fails.append(f"bundle missing {need}")
 
         # 2. Run the bundle backend with a STRIPPED PATH (no MSVC / no cl.exe) + --aot.
@@ -132,9 +202,9 @@ def main() -> int:
         fails.append(f"{e}")
     finally:
         shutil.rmtree(bundle, ignore_errors=True)
-        shutil.rmtree(Path(os.environ['LOCALAPPDATA']) / 'Temp' / 'xi_export_dev', ignore_errors=True)
 
     fails += exports_every_asset()
+    fails += needs_only_the_bundle()
     print("VERDICT:", "PASS" if not fails else "FAIL: " + "; ".join(fails))
     return 0 if not fails else 1
 

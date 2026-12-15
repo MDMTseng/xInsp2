@@ -28,6 +28,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_health.cpp` | the core-owned health/state contract's service surface (adoption-map item 10 / triage Bucket E). |
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
 | `service_main.cpp` | xinsp-backend.exe entry point (M2 skeleton). |
+| `service_mode.cpp` | production mode: what the backend refuses in it, the exported bundle it may be running from (xi_deploy.hpp), and the two optional hooks of a bundle, the capabilities xi.asset.decode and… |
 | `service_plugin_clients.cpp` | plugins as control clients (xi.control@1) and in-process event subscribers (xi.events@1); production-ready-core.md §5. |
 | `service_result.cpp` | the status registry (set_status_internal / status_cb) and the per-run Result surface (result_cb, trigger_id_hex, outcome_class_for_code, emit_run_result). |
 | `service_seat.cpp` | multi-client WS seat POLICY (the transport, xi::ws::Server, only tracks WHICH connection holds the Control seat; this TU decides what each seat may do). |
@@ -72,6 +73,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_control.hpp` | plugin-side helpers over xi.control@1 (issue backend commands) and xi.events@1 (subscribe to the host event journal). |
 | `xi_crash_dump.hpp` | minidump + crash-report forensics for the compute core. |
 | `xi_cv.hpp` | OpenCV convenience helpers with xInsp2's RGB convention baked in. |
+| `xi_deploy.hpp` | the manifest of an exported bundle, `deploy.json` (xi.deploy/1, docs/contracts/deploy.md): what files it has, and whether they are still those. |
 | `xi_dynlib.hpp` | cross-platform dynamic-module loader shim. |
 | `xi_emit_gate.hpp` | ordered-emit gate for the dispatch lanes. |
 | `xi_event_journal.hpp` | the host event journal (`xi.event/1`). |
@@ -183,6 +185,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `get_health` | `cmd_get_health_` | `backend/src/service_health.cpp` |
 | `get_history_def` | `cmd_get_history_def_` | `backend/src/service_main.cpp` |
 | `get_instance_def` | `cmd_get_instance_def_` | `backend/src/service_cmd_project.cpp` |
+| `get_mode` | `cmd_get_mode_` | `backend/src/service_mode.cpp` |
 | `get_plugin_ui` | `cmd_get_plugin_ui_` | `backend/src/service_cmd_plugin.cpp` |
 | `get_state` | `cmd_get_state_` | `backend/src/service_cmd_observability.cpp` |
 | `history` | `cmd_history_` | `backend/src/service_main.cpp` |
@@ -212,6 +215,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `save_instance_config` | `cmd_save_instance_config_` | `backend/src/service_cmd_project.cpp` |
 | `save_project` | `cmd_save_project_` | `backend/src/service_cmd_project_lc.cpp` |
 | `set_instance_def` | `cmd_set_instance_def_` | `backend/src/service_cmd_project.cpp` |
+| `set_mode` | `cmd_set_mode_` | `backend/src/service_mode.cpp` |
 | `set_param` | `cmd_set_param_` | `backend/src/service_cmd_project.cpp` |
 | `set_process_priority` | `cmd_set_process_priority_` | `backend/src/service_cmd_plugin.cpp` |
 | `set_timer_fps` | `cmd_set_timer_fps_` | `backend/src/service_cmd_dispatch.cpp` |

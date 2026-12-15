@@ -18,7 +18,8 @@ else. What an asset means is agreed between plugins and tools in a
 
 A project folder is complete: every version its defs name is in it. A copy, an export bundle
 or a commit of the working copy needs nothing else. A commit that cannot store one of them commits
-nothing, and an export opens its result to check it.
+nothing, and an export opens its result to check it. In an export bundle the files may be
+[encoded](../contracts/asset-decode.md); names, hashes and commands stay those of the decoded bytes.
 
 **Names** are relative paths with `/`, at most 200 bytes of UTF-8. Refused are `..`, absolute
 paths, `\ : * ? " < > |`, control characters, a component that starts with a dot or a space or

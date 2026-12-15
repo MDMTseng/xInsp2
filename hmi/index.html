@@ -25,6 +25,11 @@
     #seat[hidden], #seat-take[hidden] { display:none; }
     #seat[data-kind="observer"] { background:#7a4a1e; }
     #seat[data-kind="control"]  { background:#1e6a3a; }
+    /* Production or dev mode (get_mode); red when the bundle is damaged or the licence refused. */
+    #mode { font-size:12px; padding:2px 10px; border-radius:10px; white-space:nowrap; color:var(--xi-fg); border:1px solid var(--xi-border); }
+    #mode[hidden] { display:none; }
+    #mode[data-kind="dev"] { color:#fff; background:#7a4a1e; border-color:transparent; }
+    #mode[data-kind="alert"] { color:#fff; background:#8a1f1f; border-color:transparent; }
     #seat-take { font: 12px system-ui; padding: 2px 10px; border-radius: 10px; cursor:pointer;
                  color:var(--xi-fg); background:transparent; border:1px solid var(--xi-accent); white-space:nowrap; }
     #seat-take:hover { background: color-mix(in srgb, var(--xi-accent) 20%, transparent); }
@@ -62,6 +67,7 @@
     <h1>xInsp2 — Production HMI</h1>
     <span id="err"></span>
     <span id="conn">connecting…</span>
+    <span id="mode" hidden></span>
     <span id="seat" hidden></span>
     <button id="seat-take" type="button" hidden></button>
   </header>

@@ -211,6 +211,11 @@
         "command": "xinsp2.takeControl",
         "title": "xInsp2: Take Control of the Backend",
         "icon": "$(unlock)"
+      },
+      {
+        "command": "xinsp2.setMode",
+        "title": "xInsp2: Enter or Leave Production Mode",
+        "icon": "$(lock)"
       }
     ],
     "viewsContainers": {
@@ -251,12 +256,12 @@
       {
         "view": "xinsp2.instances",
         "contents": "No project open yet.\n[Try a Sample Project](command:xinsp2.createSampleProject)\n[Browse Example Projects…](command:xinsp2.tryExample)\n\nOr start from scratch:\n[Create New Project](command:xinsp2.createProject)\n[Open Existing Project](command:xinsp2.openProject)\n[Open Recent…](command:xinsp2.openRecent)\n\n[Read Getting Started](command:xinsp2.openGettingStarted)",
-        "when": "xinsp2.connected && !xinsp2.hasProject && !xinsp2.busy && !xinsp2.readOnly"
+        "when": "xinsp2.connected && !xinsp2.hasProject && !xinsp2.busy && !xinsp2.readOnly && !xinsp2.production"
       },
       {
         "view": "xinsp2.instances",
         "contents": "Project is open but has no instances yet.\n\nAn instance is a configured use of a plugin in this project.\n[Add First Instance](command:xinsp2.createInstance)\n\nNo plugins available? [Open the Plugin Browser](command:xinsp2.pluginBrowser) to add one.",
-        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.hasInstances && !xinsp2.readOnly"
+        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.hasInstances && !xinsp2.readOnly && !xinsp2.production"
       },
       {
         "view": "xinsp2.instances",
@@ -266,6 +271,16 @@
       {
         "view": "xinsp2.workflows",
         "contents": "No workflows yet. They appear here after the inspection script is compiled."
+      },
+      {
+        "view": "xinsp2.instances",
+        "contents": "Production mode: no source project opens here.\n[Go Back to Dev Mode](command:xinsp2.setMode)",
+        "when": "xinsp2.connected && !xinsp2.hasProject && !xinsp2.busy && !xinsp2.readOnly && xinsp2.production && !xinsp2.productionLocked"
+      },
+      {
+        "view": "xinsp2.instances",
+        "contents": "This backend runs an exported bundle in production mode. The bundle opens its own project; no other opens here.\n[Show Health](command:xinsp2.showHealth)",
+        "when": "xinsp2.connected && !xinsp2.hasProject && !xinsp2.busy && !xinsp2.readOnly && xinsp2.productionLocked"
       }
     ],
     "menus": {
@@ -277,7 +292,7 @@
         },
         {
           "command": "xinsp2.createInstance",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && xinsp2.hasPlugins && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && xinsp2.hasPlugins && !xinsp2.readOnly && !xinsp2.production",
           "group": "navigation@1"
         },
         {
@@ -312,34 +327,39 @@
         },
         {
           "command": "xinsp2.createProjectPlugin",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly && !xinsp2.production",
           "group": "1_plugins@2"
         },
         {
           "command": "xinsp2.rebuildPlugins",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly && !xinsp2.production",
           "group": "1_plugins@3"
         },
         {
           "command": "xinsp2.openProjectSettings",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly && !xinsp2.production",
           "group": "2_project@1"
         },
         {
           "command": "xinsp2.openProject",
-          "when": "view == xinsp2.instances && xinsp2.connected && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && xinsp2.connected && !xinsp2.readOnly && !xinsp2.production",
           "group": "2_project@2"
         },
         {
           "command": "xinsp2.closeProject",
           "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "2_project@3"
+        },
+        {
+          "command": "xinsp2.setMode",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly && !xinsp2.productionLocked",
+          "group": "3_mode@1"
         }
       ],
       "editor/title": [
         {
           "command": "xinsp2.compile",
-          "when": "xinsp2.isActiveScript && xinsp2.connected && !xinsp2.readOnly",
+          "when": "xinsp2.isActiveScript && xinsp2.connected && !xinsp2.readOnly && !xinsp2.production",
           "group": "navigation@1"
         },
         {
@@ -386,12 +406,12 @@
         },
         {
           "command": "xinsp2.renameInstance",
-          "when": "view == xinsp2.instances && viewItem =~ /^instance/ && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance/ && !xinsp2.readOnly && !xinsp2.production",
           "group": "inline@3"
         },
         {
           "command": "xinsp2.removeInstance",
-          "when": "view == xinsp2.instances && viewItem =~ /^instance/ && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance/ && !xinsp2.readOnly && !xinsp2.production",
           "group": "inline@4"
         },
         {
@@ -436,6 +456,78 @@
         {
           "command": "xinsp2.stopSource",
           "when": "false"
+        },
+        {
+          "command": "xinsp2.compile",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.rebuildPlugins",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.exportProjectPlugin",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.createProjectPlugin",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.createProject",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.openProject",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.createInstance",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.runPluginUITests",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.openRecent",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.refreshPlugins",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.addPluginFolder",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.removePluginFolder",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.removeInstance",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.renameInstance",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.createSampleProject",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.tryExample",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.openProjectSettings",
+          "when": "!xinsp2.production"
+        },
+        {
+          "command": "xinsp2.setMode",
+          "when": "xinsp2.connected && !xinsp2.readOnly && !xinsp2.productionLocked"
         }
       ]
     },
@@ -566,7 +658,8 @@
     "test:corestate": "node --experimental-strip-types --test test/core_state.test.mjs test/instance_config.test.mjs",
     "test:stopall": "node --experimental-strip-types --test test/stop_all.test.mjs",
     "test:stepmap": "node --experimental-strip-types --test test/step_map_sources.test.mjs test/step_map_editor.test.mjs test/step_map_model.test.mjs test/step_map_panel.test.mjs",
-    "test:integration": "node --test test/ws_basic.test.mjs"
+    "test:integration": "node --test test/ws_basic.test.mjs",
+    "test:mode": "node --experimental-strip-types --test test/mode_state.test.mjs"
   },
   "devDependencies": {
     "@types/vscode": "^1.85.0",

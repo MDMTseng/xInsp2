@@ -272,6 +272,12 @@ public:
     // instance's def before set_def, and every instance.json save writes the
     // PROJECT layer only (machine-patched keys restored). Null = no overrides.
     void set_machine_overrides(override_::Store* s) { overrides_ = s; }
+    // Production mode: project plugins load the DLL they have, none is compiled.
+    void set_prebuilt_only(bool on) { std::lock_guard<std::mutex> lk(mu_); compile_env_.aot = on; }
+    // The exported bundle that the projects opened here belong to ("" = none).
+    void set_release(std::string id) { std::lock_guard<std::mutex> lk(mu_); release_ = std::move(id); }
+    // Instances no open creates (--without-instance). A use of one is "no such instance".
+    void set_without_instances(std::set<std::string> names) { std::lock_guard<std::mutex> lk(mu_); without_ = std::move(names); }
     override_::Store* machine_overrides() const { return overrides_; }
     // `def` for a NEW object of instance `name`, made from the files, plus what is known
     // of the one it replaces (Remembered): an output that was switched off stays off.
@@ -609,6 +615,19 @@ private:
     }
 
     std::mutex mu_;
+    // open_project holds mu_ while plugins get their def, and one of them may call a
+    // capability there: what the host notes about that call comes back here, on this thread.
+    std::atomic<std::thread::id> loading_on_{};
+    struct LoadingHere {
+        std::atomic<std::thread::id>& t;
+        explicit LoadingHere(std::atomic<std::thread::id>& x) : t(x) { t = std::this_thread::get_id(); }
+        ~LoadingHere() { t = std::thread::id(); }
+    };
+    std::unique_lock<std::mutex> lock_unless_loading_() {
+        std::unique_lock<std::mutex> lk(mu_, std::defer_lock);
+        if (loading_on_.load() != std::this_thread::get_id()) lk.lock();
+        return lk;
+    }
     std::map<std::filesystem::path, std::vector<packages::Package>> global_packages_;
     std::vector<packages::Package> project_packages_;
     packages::Report package_report_;
@@ -647,6 +666,8 @@ private:
     std::unordered_map<std::string, Remembered> remembered_;
     std::string project_id_;               // override_::project_id of the open (canonical) folder
     bool reopening_ = false;               // open_project for a discard: no new session
+    std::string release_;
+    std::set<std::string> without_;
     std::string identity_(const std::string& key) const { return project_id_ + "\n" + override_::fold(key); }
     Remembered* recall_locked_(const std::string& key, bool make);
     bool keep_switch_locked_(const InstanceInfo& ii, const std::optional<std::string>& def, std::string* err);
@@ -655,7 +676,7 @@ private:
     std::string with_remembered_locked_(const std::string& name, const std::string& plugin, const std::string& def);
     void set_project_id_locked_(const std::string& canonical) {
         project_id_ = override_::project_id(canonical);
-        if (overrides_) overrides_->set_project_folder(canonical);
+        if (overrides_) overrides_->set_project_folder(canonical, release_);
     }
     // instance name -> `override_key` in its instance.json ("" = none), of every instance
     // folder, also one that does not load.

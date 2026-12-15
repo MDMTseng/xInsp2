@@ -18,6 +18,11 @@ hash of other files (the project's `assets/`) is remembered by size, file id and
 (`Stamp`). The modification time would not do: a tool that restores a file sets it back. The next put replaces a damaged one, or
 it comes back from the project folder. Files are read in pieces of 1 MiB, never held whole.
 
+**Encoded files.** In an exported bundle `set_encoded` maps the hash of an encoded file to the
+version it stands for. `file_sha` answers with that version, and an import calls the decoder
+([`xi.asset.decode`](../contracts/asset-decode.md)) into a `.tmp` file and takes it if its hash is
+right. Once per version: afterwards the blob is there, decoded.
+
 **A version is a history entry.** Its target is `$asset:<name>`, its def
 `{"$asset", "sha256", "size", "media_type"}`. So generations, `persisted`, audit, `history` and
 `get_history_def` are the ones every def has. Such a target advances no `wf_gen` and is not among

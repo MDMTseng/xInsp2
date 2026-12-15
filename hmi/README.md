@@ -38,7 +38,7 @@ index.html?ws=ws://<host>:<port>/&dashboard=./dashboard.json
 
 | File | Role |
 |---|---|
-| `index.html` | shell: top bar + connection badge (+ a live health pill next to it) + grid container |
+| `index.html` | shell: top bar + connection badge (+ a live health pill and the [mode](../docs/guides/deploy.md#production-mode) chip next to it: Production, Dev mode, or in red a damaged bundle or a refused licence) + grid container |
 | `app.mjs` | WS host — connect, consume the generic event stream, lay out the grid, `feed()` cards |
 | `lib/xi-components.esm.js` | vendored ui-components bundle: the `xi-*` elements, cards, and layout engine |
 | `dashboard.json` | the layout: a **split-pane tree** of `{dir:"row"\|"col",weights,children}` nodes with `{card:{type,bind,config}}` leaves |

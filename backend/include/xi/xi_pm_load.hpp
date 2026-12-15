@@ -1185,7 +1185,7 @@ inline PluginInfo* PluginManager::find_plugin(const std::string& name) {
 // FE can quarantine the offending DLL via G1's .xi_certify.json). Returns false
 // if the plugin isn't registered.
 inline bool PluginManager::plugin_location(const std::string& name, std::string& folder, std::string& dll) {
-    std::lock_guard<std::mutex> lk(mu_);
+    const auto lk = lock_unless_loading_();
     auto it = plugins_.find(name);
     if (it == plugins_.end()) return false;
     folder = it->second.folder_path;

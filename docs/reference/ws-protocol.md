@@ -197,12 +197,14 @@ Out-of-band notifications that don't fit the above.
 { "type": "event", "name": "state_dropped", "data": { "store": "kv", "old_schema": 1, "new_schema": 2 } }
 { "type": "event", "name": "compile_started", "data": { "path": "..." } }
 { "type": "event", "name": "compile_finished", "data": { "path": "...", "ok": true } }
-{ "type": "event", "name": "hello", "data": { "version": "0.1.0", "commit": "abc123", "abi": 2, "conn": 2, "role": "observer", "controller": 1 } }
+{ "type": "event", "name": "hello", "data": { "version": "0.1.0", "commit": "abc123", "abi": 2, "conn": 2, "role": "observer", "controller": 1, "mode": "dev" } }
+{ "type": "event", "name": "mode_changed", "data": { "mode": "production", "principal": "anonymous" } }
 { "type": "event", "name": "control_changed", "data": { "controller": 2, "previous": 1 } }
 { "type": "event", "name": "health_changed", "data": { "schema": "xi.health/1", "state": "degraded", "since_ms": 1751430000123, "component": { "kind": "instance", "name": "cam0", "health": "degraded", "reason_code": "plugin_fault" }, "ts_ms": 1751430000123 } }
 ```
 
-`hello` is sent to the connecting client only. `control_changed` is broadcast
+`hello` is sent to the connecting client only; `mode` is as in [`get_mode`](#get_mode--set_mode).
+`mode_changed` is broadcast when [`set_mode`](#get_mode--set_mode) changed it. `control_changed` is broadcast
 whenever the control seat changes hands: `controller` is the new holder's `conn`
 (`0` = the seat is now free because the controller disconnected) and `previous` the
 old one; a demoted controller learns it is now read-only from this event.
@@ -243,6 +245,7 @@ It fires once per run (before `run_finished`) **and** once per
 | `dispatch_stopped` | was still queued at shutdown |
 | `config_fault` | was queued at, or arrived after, a [partial commit](#commit_group) or a half-applied recipe |
 | `project_closed` | was queued when the project was replaced or closed |
+| `license_refused` | was queued at, or arrived after, a refused [licence](../contracts/license-check.md) |
 | `workflow_not_declared` | was queued for a workflow that the newly loaded script no longer declares |
 
 **What became of a frame.** A frame that no workflow takes is not a trigger: it gets no
@@ -850,9 +853,9 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `state` | top-level machine: `boot` → `project_loaded` → `running` ⇄ `degraded` / `draining` / `fault`. `degraded` = running but a runtime fault is live |
 | `since_ms` | wall-clock ms when the current `state` was entered (age = `now − since_ms`) |
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
-| `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` |
+| `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` \| `host`: `bundle` (an [exported bundle](../contracts/deploy.md)) and `license` (a project with a [licence check](../contracts/license-check.md) in production mode), both with a `detail` text |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
-| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` (a def was refused; at an open or a rebuild the instance then does not run) \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
+| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` (a def was refused; at an open or a rebuild the instance then does not run) \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| `bundle_mismatch` (files of the bundle are not as exported) \| `license_refused` / `license_no_answer` \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
 | instance extras | `crash_count` — process()-crash count (also on `get_state`); `skipped_recovering` — calls of frames that came while the instance was being rebuilt after a fault ([`on_fault: "reinit"`](../guides/write-a-plugin.md#after-a-caught-crash--on_fault-policy-optional)) and were not given to it; the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
 | instance `used_by` | the workflows whose runtime use-trace contains this instance (P2b-1; more than one = shared). Empty until a workflow has run and `use()`d it |
@@ -876,6 +879,39 @@ unless declared). A quarantined instance is re-enabled through the existing
 config-commit surface — `set_instance_def` / `commit_group`. See the plugin
 authoring guide (`docs/guides/write-a-plugin.md`) and
 `docs/new_gen/04-health-contract.md`.
+
+### `get_mode` / `set_mode`
+In **production mode** the backend runs what is loaded and changes no program: no compiler, no
+other set of plugins or instances, no other project. [Deploy guide](../guides/deploy.md#production-mode).
+
+`get_mode` `args: {}` → `data`, also the reply of `set_mode` `args: { "mode": "dev" | "production" }`:
+
+```json
+{ "mode": "production", "locked": true,
+  "bundle": { "id": "3fa9…", "name": "Line 1", "created": "…", "ok": true, "errors": [], "tuned": ["project/project.json"] },
+  "license": { "state": "ok", "detail": "", "trouble": "", "since_ms": 1751430000123 },
+  "refused": { "compile_and_load": "change it in dev mode, test it, and export a new bundle" } }
+```
+
+| Field | Meaning |
+|---|---|
+| `locked` | the backend runs from an exported bundle: always production, `set_mode dev` is refused |
+| `bundle` | `null`, or the [bundle](../contracts/deploy.md): `errors` is damage, `tuned` what was changed on purpose since the export |
+| `license` | `null` (nobody is asked), or the state of the [licence](../contracts/license-check.md): `ok` \| `refused` \| `no_answer`. `trouble`: the last timed check gave no answer; the line runs on |
+| `refused` | the commands that are refused now, with what to do instead. Empty in dev mode. A client hides these instead of keeping a list |
+
+A refused command replies `ok: false`, `error: "mode_refused: …"`, `data: { "code": "mode_refused",
+"mode": "production", "command": …, "instead": … }`, and is audited. Refused are
+`compile_and_load`, `recompile_project_plugin`, `rebuild_plugins`, `rescan_plugins`,
+`export_project_plugin`, `set_toolchain_override`, `create_project`, `open_project`,
+`create_instance`, `remove_instance`, `rename_instance` and `discard_working_copy`. In a bundle
+its own project, its own script DLL and `discard_working_copy` are allowed. Everything else works
+as in dev mode: params, defs, `prepare` / `commit`, rollback, overrides, `put_asset`, switches. A
+`commit_working_copy` is refused when the working copy has more than config.
+
+`set_mode` changes nothing that runs. It needs the control seat, and a plugin cannot send it. The mode
+is not kept over a restart; `--mode=production` starts in it. A change is in the lifecycle journal
+(`mode_changed {mode, principal}`).
 
 ### `list_workflows`
 `args: {}` → the active script's workflows (production-ready-core.md §1.2, P2b-1..P2b-3).
@@ -1282,7 +1318,7 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `run_result` | the `run_result` event body (above), `run_id` included |
 | `control` | the command audit record (`audit_tail`) |
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
-| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `dispatch_up` (a script is loaded, or a hold ended), `dispatch_held {reason}` (`partial_commit`), `partial_commit_accepted {instances, principal}`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
+| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `dispatch_up` (a script is loaded, or a hold ended), `dispatch_held {reason}` (`partial_commit`, `license_refused`, `license_no_answer`), `mode_changed {mode, principal}`, `partial_commit_accepted {instances, principal}`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
 | `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
 | `workflow` | a script swap (or a project switch / close, which unloads the script) added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
 | `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, switching, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge, a new `wf_gen`, `switching` on / off and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled). `script_generation` too |
@@ -1754,7 +1790,7 @@ appears as `last_status` in the crash report if the backend dies.
 ## Connection lifecycle
 
 1. Client connects to `ws://host:PORT/`.
-2. Backend sends a welcome `event` with `name: "hello"` and `data: { "version": "...", "commit": "<git-sha>", "abi": 2, "conn": <your connection id>, "role": "control"|"observer", "controller": <control-seat holder's id, 0 = free> }`. The `hello` goes to **that connection only**. `hello.data.abi` is the v12 stamp (bumped `1`→`2` at THE CUT); a v12 client should read it on connect and **warn loudly on mismatch** — a v11 client and a v12 backend no longer share a data plane.
+2. Backend sends a welcome `event` with `name: "hello"` and `data: { "version": "...", "commit": "<git-sha>", "abi": 2, "conn": <your connection id>, "role": "control"|"observer", "controller": <control-seat holder's id, 0 = free>, "mode": "dev"|"production" }`. The `hello` goes to **that connection only**. `hello.data.abi` is the v12 stamp (bumped `1`→`2` at THE CUT); a v12 client should read it on connect and **warn loudly on mismatch** — a v11 client and a v12 backend no longer share a data plane.
 3. Client sends `cmd: version` to double-check, then `cmd: load_project` if it has one.
 4. Client drives `compile_and_load` → `run` cycles.
 5. Either side closes the socket to end the session; backend on `cmd: shutdown` also exits its process.
@@ -1779,7 +1815,7 @@ and holds one of two seats:
   connections, e.g. `expose` — see above).
 - **Observer allow-list.** Core commands an observer may run: `ping`, `version`,
   `machine_info`, `claim_control`, `status`, `metrics`, `dispatch_stats`, `image_pool_stats`,
-  `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`,
+  `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`, `get_mode`,
   `list_workflows`, `toolchain_health`, `list_params`, `list_instances`, `list_plugins`,
   `get_instance_def`, `get_state`, `get_plugin_ui`, `list_assets`, `get_asset`,
   `get_dashboard`, `subscribe_events`,
@@ -1960,7 +1996,8 @@ extension, or `xinsp-fe.exe` on a line — see
 | `--health-file=PATH` | — | mirror the top-level health state to PATH on every `health_changed` (the FE passes it so `fe_status` needn't hold the WS slot) |
 | `--heartbeat-file=PATH` | — | periodically rewrite PATH from the serve loop; the FE respawns on staleness ("bound but not serving") |
 | `--certify-plugin DIR` | — | certify mode: load DIR's plugin DLL + call its factory once in this throwaway process, exit `0` ok / `42` abi_mismatch / abnormal = crashed (used by discovery for crash isolation) |
-| `--aot` | off | prebuilt bundle: load existing plugin/script DLLs, **never invoke the compiler** (a `.dll` `script` path loads directly; plugins load the newest `build/*.dll`). See [`guides/deploy.md`](../guides/deploy.md) export bundle |
+| `--mode=production` | `dev` | start in [production mode](#get_mode--set_mode): load existing plugin and script DLLs, **never invoke the compiler** (plugins load the newest `build/*.dll`). `--aot` is the same. The backend of an [exported bundle](../guides/deploy.md#export-bundle) is always in it |
+| `--without-instance=NAME` | — | do not create this instance (repeatable). For test tools: the real device stays untouched. `use()` of it reports it as missing |
 
 Performance notes: on Windows the backend raises the OS timer resolution to **1 ms**
 (`timeBeginPeriod(1)`, plus the Windows 11 opt-out that keeps it in force for a process without a window) at startup so sleeps / timer-tick fps / CV waits are tight,

@@ -62,6 +62,14 @@ that names the asset, not in `plugin.json` `contracts`.
 | [xi.template/1](template.md) | object in a def + image asset | Taught image with its anchor and region |
 | [xi.model/1](model.md) | object in a def + model asset | Model file with its tensors and preprocessing |
 
+## Deployment
+
+| Contract | Scope |
+|---|---|
+| [xi.deploy/1](deploy.md) | Manifest of an exported bundle: every file, and what it was built from |
+| [xi.asset.decode](asset-decode.md) | Capability: decode the assets of a bundle |
+| [xi.license.check](license-check.md) | Capability: may this machine run the bundle? |
+
 ## Recorded data
 
 | Contract | Location | Scope |

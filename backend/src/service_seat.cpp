@@ -41,7 +41,7 @@ namespace {
 const std::unordered_set<std::string_view> kObserverCmds = {
     "ping", "version", "machine_info", "claim_control",
     "status", "metrics", "dispatch_stats", "image_pool_stats", "recent_errors",
-    "crash_reports", "open_project_warnings", "get_health", "list_workflows", "toolchain_health",
+    "crash_reports", "open_project_warnings", "get_health", "get_mode", "list_workflows", "toolchain_health",
     "list_params", "list_instances", "list_plugins",
     "get_instance_def", "get_state", "get_plugin_ui", "list_assets", "get_asset", "get_dashboard",
     "subscribe_events", "unsubscribe_events",   // event journal (audit kinds withheld from observers)
@@ -88,6 +88,10 @@ bool seat_allows_(xi::ws::Server& srv, xi::ws::ConnId conn,
     // A plugin (xi.control@1) has no seat: the seat check is waived, the role check
     // and the audit are not. Connection-scoped commands make no sense for it.
     const bool plugin = xi::clients::Registry::is_plugin_conn(conn);
+    if (plugin && cmd.name == "set_mode") {
+        why = "a plugin cannot change the mode";
+        return false;
+    }
     if (plugin && (cmd.name == "claim_control" || cmd.name == "subscribe_events" || cmd.name == "unsubscribe_events")) {
         why = cmd.name == "claim_control" ? "a plugin needs no control seat"
                                           : "a plugin subscribes through xi.events@1";
@@ -148,7 +152,8 @@ void send_hello(xi::ws::Server& srv, xi::ws::ConnId conn, xi::ws::Seat seat) {
                 + R"(","commit":")" + XINSP2_COMMIT
                 + R"(","abi":2,"conn":)" + std::to_string(conn)
                 + R"(,"role":")" + (seat == xi::ws::Seat::Control ? "control" : "observer")
-                + R"(","controller":)" + std::to_string(srv.control_conn()) + "}";
+                + R"(","controller":)" + std::to_string(srv.control_conn())
+                + R"(,"mode":")" + mode_name_() + "\"}";
     srv.send_text_to(conn, e.to_json());
 }
 

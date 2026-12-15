@@ -95,7 +95,7 @@ competes on **iteration and verification**:
 |---|---|---|
 | **dev** | yes | Full edit → compile → run loop. |
 | **production mode** (dev machine) | yes, kept | Runs exactly like an export bundle (precompiled script, export load path), but you can still edit and recompile. Shows before export whether the export will behave the same. |
-| **export** | **no** | A bundle with precompiled script and plugin DLLs. Today this is FE + BE `--aot` via `tools/export_bundle.py` ([`guides/deploy.md`](./guides/deploy.md)). `xinsp-runner.exe` is a candidate base. Encrypted assets and a licence-check hook are roadmap item 7. |
+| **export** | **no** | A bundle with precompiled script and plugin DLLs. FE + BE in production mode, made by `tools/export_bundle.py` ([`guides/deploy.md`](./guides/deploy.md)). Encoded assets and a licence check are optional capability hooks. |
 
 "No compiler" is a property of the export bundle, not a limit of the core.
 

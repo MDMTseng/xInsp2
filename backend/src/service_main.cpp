@@ -829,6 +829,8 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"get_health", cmd_get_health_},
     {"list_workflows", cmd_list_workflows_},   // P2b-1 (service_workflows.cpp)
     {"claim_control", cmd_claim_control_},
+    {"get_mode", cmd_get_mode_},   // service_mode.cpp
+    {"set_mode", cmd_set_mode_},
 };
 
 // One dispatch shell (adoption-map item 1 / review 09 findings 1-2). The parse,
@@ -888,6 +890,7 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
                              (force ? "claim_control.force" : parsed->name));
                 return true;
             }
+            if (mode_refuses_(srv, id, *parsed)) return true;   // for everyone: a client, a plugin, the autostart
             const auto seat_before = srv.control_conn();
             {
                 ConfigBegan began;
@@ -1020,7 +1023,9 @@ int main(int argc, char** argv) {
                 "  --working-copy       edit a <project>/.xinsp_work scratch copy (transactional;\n"
                 "                       resumes on crash respawn). commit_working_copy to save\n"
                 "  --priority=CLASS     process priority: high|above|normal|below|realtime (Win)\n"
-                "  --aot                prebuilt bundle: load existing plugin/script DLLs, no compiler\n"
+                "  --mode=production    no compiler, no change of the script, plugin or instance set (--aot: the same).\n"
+                "                       An exported bundle (deploy.json beside bin/) is always in it\n"
+                "  --without-instance=NAME  do not create this instance (repeatable; export --verify)\n"
                 "  --version, -v        print version and exit\n"
                 "  --help, -h           this help\n",
                 XINSP2_VERSION);
@@ -1162,6 +1167,11 @@ int main(int argc, char** argv) {
     plugin_clients_install_();
     xi::assets::install();   // xi.asset@1
 
+    // An exported bundle: its files are checked before any plugin of it is loaded, and the
+    // plugins are its own, not what some folder further up or the environment offers.
+    const bool in_bundle = bundle_start_(std::filesystem::path(xi::cli::get_exe_dir()));
+    if (in_bundle && bundle_usable_()) g_eng.plugins_dir = bundle_plugins_().string();
+
     // Find and scan plugins directory (sibling of backend/)
     //
     // TWO names, deliberately. "plugins" is the RUNTIME name: a shipped bundle
@@ -1173,7 +1183,7 @@ int main(int argc, char** argv) {
     // failed at exchange_instance.
     {
         std::filesystem::path p = xi::cli::get_exe_dir();
-        for (int i = 0; i < 6 && g_eng.plugins_dir.empty(); ++i) {
+        for (int i = 0; i < 6 && !in_bundle && g_eng.plugins_dir.empty(); ++i) {
             for (const char* name : {"plugins", "toolbox"}) {
                 if (std::filesystem::exists(p / name)) {
                     g_eng.plugins_dir = (p / name).string();
@@ -1203,6 +1213,10 @@ int main(int argc, char** argv) {
     // Additional plugin folders from --plugins-dir / XINSP2_EXTRA_PLUGIN_DIRS.
     // Lets external SDKs keep their plugin DLLs in place — no copy needed.
     for (auto& dir : xi::cli::parse_extra_plugin_dirs(argc, argv)) {
+        if (in_bundle) {
+            std::fprintf(stderr, "[xinsp2] WARNING: plugin dir ignored, a bundle has its own plugins: %s\n", dir.c_str());
+            continue;
+        }
         if (!std::filesystem::exists(dir)) {
             std::fprintf(stderr, "[xinsp2] extra plugin dir not found: %s\n", dir.c_str());
             continue;
@@ -1236,12 +1250,20 @@ int main(int argc, char** argv) {
     env.opencv_dir     = g_eng.opencv_dir;
     env.turbojpeg_root = g_eng.turbojpeg_root;
     env.ipp_root       = g_eng.ipp_root;
-    // --aot: this is a prebuilt bundle — load existing plugin DLLs instead of
-    // compiling (no cl.exe on the target). The autostart script should point at a
-    // .dll too (compile_and_load loads a .dll directly).
-    env.aot = xi::cli::has_flag(argc, argv, "--aot");
-    if (env.aot) std::fprintf(stderr, "[xinsp2] AOT mode: loading prebuilt plugin/script DLLs (no compiler)\n");
     g_eng.plugin_mgr().set_compile_env(env);
+    const std::string mode = xi::cli::parse_str_flag(argc, argv, "--mode");
+    if (!mode.empty() && mode != "dev" && mode != "production") {
+        std::fprintf(stderr, "[xinsp2] FATAL: --mode=%s: expected dev or production\n", mode.c_str());
+        return 2;
+    }
+    mode_start_(mode == "production" || xi::cli::has_flag(argc, argv, "--aot"));
+    {
+        std::set<std::string> without;
+        constexpr std::string_view flag = "--without-instance=";
+        for (int i = 1; i < argc; ++i)
+            if (std::string_view a = argv[i]; a.starts_with(flag)) without.emplace(a.substr(flag.size()));
+        g_eng.plugin_mgr().set_without_instances(std::move(without));
+    }
 
     xi::ws::Server srv;
     srv.on_open  = [&](xi::ws::ConnId conn, xi::ws::Seat seat) {
@@ -1680,6 +1702,10 @@ int main(int argc, char** argv) {
                 "{\"type\":\"cmd\",\"id\":1,\"name\":\"open_project\",\"args\":{\"path\":"
                 + xp::json_escape(project)
                 + (working_copy ? ",\"working_copy\":true" : "") + "}}");
+            if (command_failed) {
+                degraded = true;
+                std::fprintf(stderr, "[xinsp2] autostart: degraded - the project did not open\n");
+            }
 
             if (autostart_fps != 0) {   // else project.json runtime.timer_fps
                 set_timer_interval_(autostart_fps > 0 ? std::max(1, 1000 / autostart_fps) : 0);
@@ -1699,7 +1725,9 @@ int main(int argc, char** argv) {
             } else {
                 script = g_eng.plugin_mgr().project().script_path;
             }
-            if (script.empty() || !std::filesystem::exists(script)) {
+            if (degraded) {
+                // Nothing to load the script into.
+            } else if (script.empty() || !std::filesystem::exists(script)) {
                 std::fprintf(stderr,
                     "[xinsp2] autostart: no script file (%s); open only\n",
                     script.empty() ? "none given" : script.c_str());
@@ -1794,6 +1822,7 @@ int main(int argc, char** argv) {
         // xi.control@1: plugin commands run here, serialized with client commands.
         plugin_cmds_left = plugin_clients_poll_(srv, handle_command);
         control_tick_();
+        license_poll_(srv);
         seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();

@@ -307,7 +307,7 @@
       }
     },
     "hello.schema.json": {
-      "sha256": "d4de308eb54da2332bd234b63528af74e90ffaf0f5d36744ce202b43937e65c2",
+      "sha256": "bd2dc1afbb1c61851ce0c1d63e7be7d6f17c73e60479509d7101e755882e7f2d",
       "shape": {
         "$id": "https://xinsp.dev/contract/schemas/hello.schema.json",
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -321,6 +321,13 @@
                 "type": "integer"
               },
               "commit": {
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "dev",
+                  "production"
+                ],
                 "type": "string"
               },
               "version": {

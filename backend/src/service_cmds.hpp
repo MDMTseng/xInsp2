@@ -553,6 +553,28 @@ std::string wf_used_by_json_(const std::vector<WfHealthSnap>& snap, const std::s
 void wf_append_health_components_(std::string& out, bool& first, const std::vector<WfHealthSnap>& snap,
                                   const std::map<std::string, xi::HealthRegistry::RowView>& rows);
 
+// ---- production mode, exported bundles (service_mode.cpp; docs/internals/production-mode.md) ----
+bool bundle_start_(const std::filesystem::path& exe_dir);   // true: this backend is one's; its files are checked
+bool bundle_usable_();                                      // ... and they are all as exported
+std::filesystem::path bundle_plugins_();
+void mode_start_(bool production);                          // after the plugin manager has its compile env
+bool production_mode_();
+const char* mode_name_();
+// The one gate in command dispatch. True: refused, and answered.
+bool mode_refuses_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd& cmd);
+bool bundle_may_open_(const std::string& folder, bool working_copy, std::string& err);
+void mode_project_opened_(xi::ws::Server& srv);             // asks for the licence
+void mode_project_closed_();
+// The licence was refused: dispatch stays down. Control thread and emitters.
+bool license_hold_();              // defined with config_fault_() in service_dispatch.cpp
+void license_hold_set_(bool on);
+bool dispatch_hold_();             // either of the two
+std::string license_text_();
+void license_poll_(xi::ws::Server& srv);                    // every turn of the main loop, between commands
+void mode_health_components_(std::string& out, bool& first);
+void cmd_get_mode_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_set_mode_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+
 // ---- host event journal (production-ready-core.md §4; service_events.cpp) ----
 namespace xi::journal { class Journal; }
 void journal_open_(const std::filesystem::path& machine_dir, const std::string& boot_id);

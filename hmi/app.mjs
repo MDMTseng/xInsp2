@@ -498,7 +498,38 @@ document.getElementById("seat-take")?.addEventListener("click", async () => {
 });
 client.onEvent((m) => { if (m.type === "event" && seat.onEvent(m)) renderSeat(); });
 
-client.onOpen(() => { dlog("WS OPEN ✓"); setConn("● live", "#1e6a3a"); requestDashboard(); requestHealth(); });
+// ---- production mode --------------------------------------------------------------
+// The HMI sends nothing that production mode refuses, so this only says which one it is:
+// a line must not run in dev mode by accident. An older backend has no get_mode: no chip.
+const MODE_TEXT = {
+  en: { production: "Production", dev: "Dev mode", damaged: "Damaged bundle", license: "No licence",
+        tipProduction: "The program is fixed. Values, templates and switches can still be changed.",
+        tipDev: "The program can be changed while the line runs. Switch to production mode before you hand it over.",
+        bundle: "Bundle", tuned: "Changed since the export", errors: "Not as exported" },
+  "zh-TW": { production: "生產模式", dev: "開發模式", damaged: "軟體包損壞", license: "授權無效",
+        tipProduction: "程式已固定，仍可調整參數、樣板與開關。",
+        tipDev: "產線運行時程式仍可被修改，交付前請切換到生產模式。",
+        bundle: "軟體包", tuned: "匯出後調整過", errors: "與匯出時不同" },
+};
+function renderMode(m) {
+  const chip = document.getElementById("mode");
+  if (!chip) return;
+  chip.hidden = !m?.mode;
+  if (chip.hidden) return;
+  const t = MODE_TEXT[SEAT_LANG] || MODE_TEXT.en, prod = m.mode === "production", b = m.bundle;
+  const noLicense = prod && m.license && m.license.state !== "ok", damaged = b && !b.ok;
+  chip.dataset.kind = damaged || noLicense ? "alert" : prod ? "production" : "dev";
+  chip.textContent = damaged ? t.damaged : noLicense ? t.license : prod ? t.production : t.dev;
+  chip.title = [prod ? t.tipProduction : t.tipDev, b && `${t.bundle}: ${b.name} ${b.id.slice(0, 12)}`,
+    damaged && `${t.errors}: ${b.errors.slice(0, 5).join("; ")}`, b?.tuned?.length && `${t.tuned}: ${b.tuned.slice(0, 8).join(", ")}`,
+    noLicense && m.license.detail].filter(Boolean).join("\n");
+}
+const requestMode = () => client.cmd("get_mode").then(renderMode).catch(() => renderMode(null));
+client.onEvent((m) => {
+  if (m.name === "mode_changed" || (m.name === "health_changed" && m.data?.component?.kind === "host")) requestMode();
+});
+
+client.onOpen(() => { dlog("WS OPEN ✓"); setConn("● live", "#1e6a3a"); requestDashboard(); requestHealth(); requestMode(); });
 client.onClose((info) => {
   ready = false;
   state.result = null;
@@ -508,7 +539,7 @@ client.onClose((info) => {
   // Health is per-connection; drop the pill + re-pull on reconnect (a stale
   // "running" from a dead backend would mislead).
   resetHealth();
-  seat.reset(); renderSeat();
+  seat.reset(); renderSeat(); renderMode(null);
   if (info.busy) {
     // Connection-limit reject: the backend is up and healthy but out of connection
     // slots (ws-protocol.md "Seats"). Say so instead of a generic "disconnected" —

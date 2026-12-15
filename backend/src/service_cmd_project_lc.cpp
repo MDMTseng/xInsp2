@@ -540,6 +540,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // (resume if present, else seed) so edits are transactional + crash-
         // durable. Default false = legacy in-place behaviour.
         bool working_copy = xp::get_bool_field(parsed->args_json, "working_copy");
+        if (std::string why; !bundle_may_open_(*folder, working_copy, why)) { send_rsp_err(srv, id, why); return; }
         auto open_guard = quiesce_dispatch_for_lifecycle_op_("open_project", &srv, /*keep_frames=*/false);
         // Wave-2 #3: drop everything owned by the project being replaced — the
         // per-source emit-time map AND the script replay
@@ -631,6 +632,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // paths via cmd:toolchain_health — the core no longer touches .vscode.)
             record_loaded_instances_(srv, "open_project");
             journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).dump());
+            mode_project_opened_(srv);
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
             if (unloaded) workflows_after_swap_({}, g_eng.script_generation.load(std::memory_order_relaxed));
         } else {
@@ -675,6 +677,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // reset_project_boundary_state_ above — one primitive, no second copy.)
         // No project is open now: later config/history records must not be filed
         // under the project just closed.
+        mode_project_closed_();
         const std::string closed_folder = std::move(g_eng.project_folder);
         g_eng.project_folder.clear();
         config_begin_session_();

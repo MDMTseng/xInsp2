@@ -1034,6 +1034,9 @@ add_test(NAME config_history COMMAND test_config_history)
 add_executable(test_assets tests/test_assets.cpp)
 target_link_libraries(test_assets PRIVATE xi_core)
 add_test(NAME assets COMMAND test_assets)
+add_executable(test_deploy tests/test_deploy.cpp)
+target_link_libraries(test_deploy PRIVATE xi_core)
+add_test(NAME deploy COMMAND test_deploy)
 # P4a machine base override: merge-patch semantics + project-layer unmerge + store.
 add_executable(test_machine_override tests/test_machine_override.cpp)
 target_link_libraries(test_machine_override PRIVATE xi_core)
@@ -1156,6 +1159,7 @@ add_executable(xinsp_backend
     src/service_cmd_project.cpp
     src/service_cmd_override.cpp
     src/service_assets.cpp
+    src/service_mode.cpp
     src/service_cmd_observability.cpp
     src/service_events.cpp
     src/service_plugin_clients.cpp

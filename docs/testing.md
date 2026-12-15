@@ -10,7 +10,7 @@ The `ctest` stage of `tools/gate.py` runs `python tools/test_xi_plugin_lint.py`,
 testset-loader units), `python tools/test_header_deps.py` (a touched header rebuilds, in every console codepage), `python tools/test_xi_repro.py` (save bundle reading, what
 counts as complete, overlapping config changes, which instances are created, that every shipped plugin and template declares `external`,
 status and exit code rules), `python tools/test_check_sdk_headers.py`,
-`python tools/test_native_dll_lint.py` and the advisory `python tools/xi_plugin_lint.py toolbox`
+`python tools/test_production_mode.py` (every command is in the refusal table or the allowed set; what `verify_bundle.py` calls the same), `python tools/test_native_dll_lint.py` and the advisory `python tools/xi_plugin_lint.py toolbox`
 scan. The lint test also validates every toolbox, SDK example and SDK template
 `plugin.json` against the schema. Backend CTest `plugin_load_checks` covers the
 host side (unknown-key and native DLL warnings, and schema keys equal to the
@@ -346,6 +346,7 @@ cd vscode-extension && node test/runUserJourney.mjs
 | `runProjectPluginJourney` | in-project plugin create / edit / typo / fix / instance / export (12 screenshots) |
 | `runImageViewerJourney` | plugin + interactive image viewer pan/zoom/fit/1:1/tool ops (18 screenshots, scripted via `xinsp2.imageViewer.applyOp`) |
 | `runUxStates` | UX state transitions (welcome → project → instance) |
+| `runProductionMode` | production mode: nothing compiled on save, the refusal, back to dev (screenshots: states × dark/light × two widths, `XI_SHOT_DIR`) |
 | `runCrashDump` | backend crash → minidump + crash report survive with correct breadcrumbs |
 | `runE2E` / `runJsonSourceUI` / `runHoverContract` / `runWebuiScreenshot` / `runStepMapEditor` / `runStepMapPanel` / `runStepMapLive` / `runTryExample` | launchers for the matching Extension Host suites below |
 | `runPipeline` | launches `e2e/full_pipeline.cjs` directly (step-by-step screenshots) |
@@ -371,6 +372,7 @@ capture screenshots via `Win32 PrintWindow` for human spot-checks.
 | `hover_contract.cjs` | `runHoverContract.mjs` |
 | `webui_screenshot.cjs` | `runWebuiScreenshot.mjs` |
 | `try_example.cjs` | `runTryExample.mjs` |
+| `production_mode.cjs` | `runProductionMode.mjs` |
 | `step_map_editor.cjs` | `runStepMapEditor.mjs` |
 | `step_map_panel.cjs` | `runStepMapPanel.mjs` |
 | `step_map_live.cjs` | `runStepMapLive.mjs` |
@@ -719,6 +721,15 @@ Precise wording so the baselines aren't over-read:
   project via `tools/export_bundle.py`, then runs the bundle backend with `--aot`
   and a **stripped PATH** (no `cl.exe`) and still inspects — proving prebuilt
   plugin/script DLLs load with no compiler on the target.
+  It also removes a toolbox plugin, a package plugin and an asset from a bundle, with and without
+  their entry in `deploy.json`: the open check and `verify_bundle.py` must fail although the repo has them.
+- **Production mode, end to end** — `qa/qa_production_mode/` exports a project with a package, an
+  encoded template, a licence plugin, an `auto_enable` output and a plugin that stands for real equipment. It
+  verifies the bundle (same, another def, a missing frame, a script that needs the equipment), then
+  runs it with a bare `PATH`: damaged and added files, outputs off, tuning kept over a restart,
+  every way around the refusals (a plugin client, a working copy, `save_project`, another project), the licence
+  refused, unreachable and accepted again, and production mode on the dev box and back. Units:
+  CTest `deploy` (manifest, damage and tuning, encoded assets).
 - **ImagePool throughput** — `backend/tests/bench_image_pool.cpp` (gated as
   `perf_image_pool`): create/release cost; its header records why buffer reuse isn't worth it.
 - **Pack-plane per-frame cost** — `backend/tests/bench_pack.cpp` (gated as

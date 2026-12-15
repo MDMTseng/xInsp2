@@ -70,49 +70,117 @@ give it `ws://host:<be-port>/` and it's self-sufficient. Dev mirrors this: the V
 Code extension is the source (managed mode spawns BE with `--project`; attach mode
 leaves it to FE). Rule everywhere: **whoever spawns BE passes it the project path.**
 
-## Export bundle — copy to another PC, run with minimal requirements
+## Export bundle
 
-`python tools/export_bundle.py <project> <out> [--fps N] [--port P]` produces a self-contained
-folder (✅ implemented; `--fps` = the bundle's `--autostart-fps`, default 0 = project.json;
-`--port` = the throwaway dev backend used to compile, default 7920). The **target machine needs no toolchain** — the script +
-project plugins are **pre-compiled on the dev box** (via a throwaway dev backend
-with an empty machine directory, so this machine's overrides, `auto_enable` included, do not apply)
-and shipped as DLLs; the target backend loads them with **`--aot`** (a `.dll`
-`script` path is loaded directly; project plugins load the newest `build/*.dll`
-instead of compiling), so the target never runs `cl.exe`. Proven by
-`qa/qa_export_bundle/` (runs the bundle with a stripped PATH — no `cl.exe`
-reachable — and still inspects).
+An exported bundle is a folder that runs a project on another PC. The PC needs Windows x64 and a
+browser for the HMI: no compiler, no OpenCV, no Node. A bundle cannot change its program. Values,
+defs, assets and switches stay adjustable.
+
+```
+python tools/export_bundle.py <project> <out> --verify=<testset>
+```
+
+| Option | |
+|---|---|
+| `--verify=TESTSET` | run the testset on the project and on the bundle and compare, [see below](#is-it-the-same) |
+| `--fps=N` | timer ticks of the line: 0 = `project.json` (default), -1 = none |
+| `--plugins-dir=DIR` | another plugin folder of the dev box (repeatable) |
+| `--with-plugin=NAME` | ship a plugin that no instance uses, e.g. one the script looks for (repeatable) |
+| `--live=ws://…` | note in the manifest which config generations of a running dev backend this is, and warn about defs that it runs with another value |
+| `--asset-encoder=CMD`, `--encoding=NAME` | [encoded assets](#encoded-assets-and-a-licence-check) |
+
+The tool opens the project in a backend of its own on an empty machine folder, compiles it
+optimized, and copies what it needs: the **saved** project. Then the finished bundle opens its copy, with its own backend, an
+empty machine folder and no compiler. The export fails, and leaves no bundle, when an instance does not
+run in either: an [asset](../reference/assets.md) that is not in the project folder, a def the plugin refuses. Unsaved values, and
+[overrides](../reference/ws-protocol.md#machine-base-overrides) of the dev machine, are not in it.
 
 ```
 <out>/
-  bin/        xinsp-fe.exe, xinsp-backend.exe + all runtime DLLs
-              (OpenCV, accelerators, the VC++ redist DLLs)
-  project/    project.json (script → script.dll), instances/,
-              plugins/<p>/{plugin.json, build/*.dll prebuilt}, script.dll, dashboard*.json
-  hmi/        the static HMI artifact (index.html, *.mjs)
-  fe.json     launch config (project=./project, be_args ["--aot"])
-  run.bat     starts xinsp-fe.exe --project=… --autostart-fps=N --be-arg=--aot
-  README.txt
+  deploy.json  every file with its hash, and what it was built from (contracts/deploy.md)
+  bin/         xinsp-fe.exe, xinsp-backend.exe and all runtime DLLs (OpenCV, accelerators, VC++)
+  plugins/     the shared plugins and packages the project uses
+  project/     project.json, script.dll, instances/, assets/, plugins/ and packages/ with prebuilt DLLs
+  hmi/         the static HMI
+  fe.json, run.bat, README.txt
 ```
 
-Each `--be-arg` value is one backend argument; the FE quotes it when building
-the backend command line, so a value with spaces such as
-`--be-arg="--machine-dir=D:\Line 1\machine"` arrives intact. An explicit machine
-directory must exist, or the backend refuses to start (exit code 2).
+Sources, build folders and machine folders are left out. Start it with `run.bat`, or run
+`bin/xinsp-fe.exe` as a service. `run.bat` and `fe.json` may be changed on the target, for example to put the
+machine folder elsewhere: each `--be-arg` value is one backend argument and the FE quotes it, so
+`--be-arg="--machine-dir=D:\Line 1\machine"` arrives intact. An explicit machine folder must
+exist, or the backend refuses to start (exit code 2).
 
-The exported `project/` is opened once more before the export reports success, by a backend with
-`--aot` and an empty machine directory. The export fails, and leaves no bundle, when an instance
-of it does not run or is missing: an [asset](../reference/assets.md) that is not in the folder, a
-def the plugin refuses. Left out of the copy are `.xinsp_*`, `snapshots/`, `*.log` and
-`_results_*.json` at the top of the project only.
+**First start on a machine.** The backend compares every file with `deploy.json`. If one is
+missing, changed or too many, no plugin is loaded, no project opens, and health, HMI and log say which
+file: copy the folder again. Every output is off. Somebody enables it, or sets `auto_enable` in this
+machine's override, at the machine.
 
-**Target requirements:** Windows + (shipped) VC++ runtime DLLs. No MSVC, no OpenCV
-install, no Node — the HMI runs in the machine's browser; the script/plugins are
-prebuilt. The backend loads the prebuilt script DLL instead of compiling (so the
-toolchain is a *build/export-time* dependency, not a *run-time* one). See
-[`guides/build-and-run.md`](../guides/build-and-run.md) for the dev-box toolchain that export
-itself needs.
+**Later.** What operators change (params, defs, templates) is written to `project/` and shows as "tuned
+since the export". The program itself must stay as exported, at every start.
 
+**The next release** is a new export. Replace `bin/`, `plugins/`, `project/`, `hmi/` and the files beside
+them, and remove `.opened`. Keep `machine/`: it has the overrides, history and audit of the machine. Two things
+to know: values tuned on the line are in the old `project/`, so bring them back to the dev project
+first; and `auto_enable` counts for one bundle only, so outputs are off again after an update. What an operator
+switched off at this machine stays off as well, whatever the bundle.
+
+Proof: `qa/qa_export_bundle/` and `qa/qa_production_mode/` run bundles with a bare `PATH`.
+
+### Is it the same?
+
+```
+python tools/verify_bundle.py <bundle> --project <project> --testset <name or folder>
+```
+
+It runs the testset twice, on the project in dev mode and on a copy of the bundle in production
+mode without a compiler, each with an empty machine folder. For each frame it compares code,
+message, class and `reason_code`, and the config the result was made with, def by def. So it also finds
+a project that has moved on since the export although no verdict changed. The report is `verify-<time>.json`.
+
+| Exit code | |
+|---|---|
+| 0 | the same |
+| 1 | something differs |
+| 3 | nothing differs, but a frame did not run, or ran without an instance the script needs: not verified |
+| 2 | nothing was run |
+
+No output is ever on. Sinks are not created, nor are instances whose plugin declares
+`"external": true` in `plugin.json`, as with [`xi_repro.py`](save-bundle.md). `--create NAME` runs the
+real one after all, twice. `--allow-undeclared PLUGIN` accepts a plugin that does not say.
+Measurements that the script only pushes to `expose` are not compared; put what matters in the message.
+
+### Production mode
+
+A bundle is always in production mode. On the dev box the same mode is for trying how the line
+will behave: in VS Code *xInsp2: Enter or Leave Production Mode*, on the wire
+[`set_mode`](../reference/ws-protocol.md#get_mode--set_mode), at start `--mode=production` (`--aot` is the
+same).
+
+| | Dev | Production |
+|---|---|---|
+| compile the script, build plugins | yes | refused |
+| add, remove or rename instances, other plugins | yes | refused |
+| open another project | yes | refused |
+| params, defs, commit, rollback, overrides, switches | yes | yes |
+| `put_asset` (teach a template again) | yes | yes; like every change it is in the history and the audit |
+| commit a working copy | yes | yes, unless it changes more than instances, assets and params |
+
+VS Code hides what is refused and shows *Production* in the status bar. Saving a source file then
+compiles nothing. The HMI shows the mode beside its connection state, so nobody leaves a line in dev mode
+by accident. The mode ends when a dev backend restarts.
+
+### Encoded assets and a licence check
+
+Both are optional, and the platform has no scheme of its own. A project brings a `lib` plugin, and an
+instance of it.
+
+- **Assets.** `--asset-encoder=CMD` runs `CMD <src> <dst>` for each asset that a def names. On the
+  target the plugin undoes it through [`xi.asset.decode`](../contracts/asset-decode.md). Read there what
+  this protects and what not.
+- **Licence.** A plugin that provides [`xi.license.check`](../contracts/license-check.md) is asked when
+  the bundle opens its project, and again when it says so. After a no the running inspections end, then frames are
+  dropped with the reason, and health and the HMI show it. Tuning goes on.
 
 ---
 

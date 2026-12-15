@@ -1,0 +1,9 @@
+{
+  "name": "line_io",
+  "description": "Stand-in for a plugin that works with real equipment: it writes a file wherever it is created",
+  "dll": "line_io.dll",
+  "factory": "xi_plugin_create",
+  "external": true,
+  "has_ui": false,
+  "manifest": { "inputs": [], "outputs": [] }
+}

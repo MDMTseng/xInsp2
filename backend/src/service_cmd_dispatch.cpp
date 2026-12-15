@@ -140,6 +140,7 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         if (config_fault_())
             return send_rsp_err(srv, id, "run refused: a commit failed and left instance(s) " + config_fault_text_() +
                                 " half applied; " + kEndHold);
+        if (license_hold_()) return send_rsp_err(srv, id, "run refused: " + license_text_());
         auto rs = g_eng.routing.load();
         auto lane = rs ? rs->manual_lane : nullptr;
         if (!lane) return send_rsp_err(srv, id, "run: the script has no `main`");

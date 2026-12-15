@@ -139,6 +139,9 @@ module.exports = {
         if (suite === 'step_map_live') {
             return require('./step_map_live.cjs').run();
         }
+        if (suite === 'production_mode') {
+            return require('./production_mode.cjs').run();
+        }
         return run();
     }
 };

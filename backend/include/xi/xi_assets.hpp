@@ -306,6 +306,18 @@ public:
     void set_project(const fs::path& assets) { std::lock_guard lk(mu_); project_ = assets; }
     void set_machine(const fs::path& assets) { std::lock_guard lk(mu_); machine_ = assets; }
 
+    // Files whose bytes are an encoding of the version they stand for (an exported bundle may
+    // have some, xi.deploy/1 `encoded`): hash of the file -> hash of the decoded bytes. Such a
+    // file counts as that version everywhere; `decode` writes it to `dst` when it is needed.
+    struct Encoded { std::string sha256, encoding; };
+    using DecodeFn = std::function<bool(const fs::path& src, const fs::path& dst, const Encoded& e, std::string& err)>;
+    void set_encoded(std::unordered_map<std::string, Encoded> files, DecodeFn decode) {
+        std::lock_guard lk(mu_);
+        encoded_ = std::move(files);
+        decode_ = std::move(decode);
+        files_.clear();
+    }
+
     Pin pin(const std::string& sha) {
         Pin p;
         std::lock_guard lk(mu_);
@@ -357,6 +369,42 @@ public:
 
     // Copy a file in. Throws.
     Pin import(const fs::path& file, const std::string& want = {}) {
+        if (const auto e = encoding_(file)) return decode_file_(file, *e, want);
+        return import_bytes_(file, want);
+    }
+
+    // SHA-256 of any file (an encoded one: of what it stands for), "" when it is not there, or
+    // (`busy`) there but cannot be read. Hashed again only when its size or time changed since
+    // this process last did.
+    std::string file_sha(const fs::path& file, bool* busy = nullptr) {
+        const auto sha = raw_sha_(file, busy);
+        std::lock_guard lk(mu_);
+        const auto it = encoded_.find(sha);
+        return it == encoded_.end() ? sha : it->second.sha256;
+    }
+
+private:
+    std::optional<Encoded> encoding_(const fs::path& file) {
+        { std::lock_guard lk(mu_); if (encoded_.empty()) return std::nullopt; }
+        const auto sha = raw_sha_(file, nullptr);
+        std::lock_guard lk(mu_);
+        const auto it = encoded_.find(sha);
+        return it == encoded_.end() ? std::nullopt : std::optional(it->second);
+    }
+    Pin decode_file_(const fs::path& file, const Encoded& e, const std::string& want) {
+        DecodeFn fn;
+        fs::path tmp;
+        { std::lock_guard lk(mu_); fn = decode_; tmp = dir_ / ("dec-" + std::to_string(seq_.fetch_add(1)) + ".tmp"); }
+        struct Litter { fs::path p; ~Litter() { detail::discard(p); } } litter{tmp};
+        std::string err;
+        if (!want.empty() && want != e.sha256) throw std::runtime_error(u8(file) + " stands for another version");
+        if (Pin have = pin(e.sha256); find(e.sha256, err)) return have;   // decoded before
+        err.clear();
+        if (!fn || !fn(file, tmp, e, err))
+            throw std::runtime_error("cannot decode " + u8(file.filename()) + " (" + e.encoding + "): " + (err.empty() ? "no decoder" : err));
+        return import_bytes_(tmp, e.sha256);   // what it gave is checked like any other bytes
+    }
+    Pin import_bytes_(const fs::path& file, const std::string& want) {
         std::FILE* f = detail::open_read(file);
         if (!f) throw std::runtime_error("cannot read " + u8(file));
         struct Close { std::FILE* f; ~Close() { std::fclose(f); } } close{f};
@@ -367,9 +415,7 @@ public:
         return w.finish(want);
     }
 
-    // SHA-256 of any file, "" when it is not there, or (`busy`) there but cannot be read. Hashed
-    // again only when its Stamp changed since this process last did.
-    std::string file_sha(const fs::path& file, bool* busy = nullptr) {
+    std::string raw_sha_(const fs::path& file, bool* busy) {
         const auto st = detail::stamp(file);
         if (!st) {
             std::error_code ec;
@@ -390,6 +436,7 @@ public:
         return sha;
     }
 
+public:
     // The blob's file, its bytes checked. While somebody pins the blob that is done once: the
     // file is held open so that nobody can change it (ReadLock). Without a pin nothing is
     // remembered, so whoever acquires it next gets bytes that were checked for him.
@@ -605,6 +652,8 @@ private:
     Clock::time_point pass_{};
     std::unordered_map<std::string, Verified> verified_;           // pinned blobs whose bytes were checked
     std::unordered_map<std::string, Known> files_;                 // other files: their last hash
+    std::unordered_map<std::string, Encoded> encoded_;
+    DecodeFn decode_;
 };
 
 inline void Pin::drop() { if (auto* s = std::exchange(s_, nullptr)) s->unpin_(sha_); }

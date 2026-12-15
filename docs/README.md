@@ -33,7 +33,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`guides/batch-testing.md`](./guides/batch-testing.md) | Run the inspection over a labeled testset: confusion matrix, measurement Cpk, A/B compare (`tools/xi_batch.py`). |
 | [`guides/save-bundle.md`](./guides/save-bundle.md) | Save production frames with their config and run them again offline (`tools/xi_repro.py`). |
 | [`guides/extend-the-ui.md`](./guides/extend-the-ui.md) | Add a command / tree / webview to the VS Code extension. |
-| [`guides/deploy.md`](./guides/deploy.md) | Production: boot order, AOT bundle, working-copy edits. |
+| [`guides/deploy.md`](./guides/deploy.md) | Production: boot order, export and verify a bundle, production mode, working-copy edits. |
 
 ## Exact contracts (`reference/`)
 | Reference | Subject |
@@ -57,6 +57,7 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`internals/pack-plane.md`](./internals/pack-plane.md) | The v3 Pack data currency: container memory model, seal/registry/owner sweep, `$fault`/provenance contract, dual-carry dispatch, ingress, XEX1-v3. |
 | [`internals/dispatch.md`](./internals/dispatch.md) | How an emit becomes a run: the pack dispatch funnel (`emit_pack` → one `TriggerEvent` → `current_trigger()`), dispatch groups, ordered output (`result_order` + staged sinks). |
 | [`internals/fe-be.md`](./internals/fe-be.md) | FE supervisor over the BE compute core, crash history. |
+| [`internals/production-mode.md`](./internals/production-mode.md) | Production mode: the command gate, the bundle check, the licence and asset-decode hooks. |
 | [`internals/comms-sidecar.md`](./internals/comms-sidecar.md) | Line safety as a comms plugin's own sidecar process (replaces FE PLC safe-state). |
 | [`internals/typed-io.md`](./internals/typed-io.md) | Typed, compile-checked keyed reads on the pack plane (`_keys.gen.h` constants + script-side `ScriptTypedPack`) + the contract codegen; the retired Record typed-I/O layer kept as labeled history. |
 
@@ -78,7 +79,7 @@ For working **on** the framework (not just authoring a project on it):
 | [`guides/build-and-run.md`](./guides/build-and-run.md) | Toolchain setup, build from source, and the edit→run dev loop in detail. |
 | [`testing.md`](./testing.md) | The whole test surface — C++ unit (`ctest`), Node WS suites, VS Code E2E, the `qa/qa_*` drivers — and how to add a test. |
 | [`guides/write-a-plugin.md`](./guides/write-a-plugin.md) | Authoring, building (in-project + standalone `cmake`), UI-testing, and exporting a plugin. |
-| [`guides/deploy.md`](./guides/deploy.md) | The `--aot` export bundle (`tools/export_bundle.py`) — ship to a PC with no compiler. |
+| [`guides/deploy.md`](./guides/deploy.md) | The export bundle (`tools/export_bundle.py`) — ship to a PC with no compiler. |
 
 ## Design records & agent aids
 | Where | What |
@@ -103,6 +104,7 @@ that file. (No `status.md` ↔ `architecture.md` re-statement to keep in sync.)
 | A plugin DLL export or an `xi_host_api` entry | `reference/c-abi.md` |
 | What crosses the boundary (Pack / Image / typed I/O) | `reference/data-types.md` (+ `internals/typed-io.md` if it's the mechanics) |
 | A top-level `plugin.json` key | `reference/c-abi.md` §7 + `sdk/plugin.schema.json` + `kManifestKeys` in `xi_pm_parse.hpp` (a ctest keeps the last two equal) |
+| Production mode, the bundle check, the licence or decode hook | `contracts/deploy.md`, `license-check.md`, `asset-decode.md` + `internals/production-mode.md` + `guides/deploy.md` |
 | What a plet's `mount(el, ctx)` gets, or a `pluginlet.json` key | `reference/plet-host.md` + `PLET_HOST_VERSION` + `sdk/pluginlet.schema.json` |
 | Added / removed a header in `backend/include/xi`, or its audience | `sdk/headers.json` |
 | Instance load / persist / `instance.json` | `reference/instances.md` |
