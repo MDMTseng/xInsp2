@@ -3,6 +3,7 @@
   "description": "Locate the largest bright component relative to a taught frame",
   "dll": "xi-blob_pose.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "contracts": {
     "produces": [

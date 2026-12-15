@@ -576,28 +576,10 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         const uint64_t def_gen = config_record_script_(config_principal_(srv), script_gen,
                                                        src_snapshot, res.dll_path, &wf_gen,
                                                        workflows_names_(), &wf_gens);
-        // The history head of a param is its live value: record the ones a replay (or, after
-        // a restart, the script default) made differ. Params never set are not recorded.
-        {
-            const std::string principal = config_principal_(srv);
-            for (auto& [n, p] : live_params_()) {
-                bool cached, from_file;
-                {
-                    std::lock_guard<std::mutex> lk(g_eng.script_mu);
-                    cached = g_eng.param_cache.count(n) != 0;
-                    from_file = cached && g_eng.saved_param_types.count(n) && !g_eng.saved_param_warned.count(n);
-                }
-                const std::string target = "$param:" + n;
-                if (!cached && !config_has_head_(target)) continue;
-                ConfigExtra extra;
-                extra.persisted = from_file && !g_eng.plugin_mgr().has_working_copy();
-                config_reconcile_def_(principal, target, "compile_and_load", "{\"value\":" + p.value + "}", extra);
-            }
-            for (auto& w : param_warnings) {
-                const std::string msg = "saved param not applied: " + w;
-                std::fprintf(stderr, "[xinsp2] WARNING: %s\n", msg.c_str());
-                xp::LogMsg lm; lm.level = "warn"; lm.msg = msg; srv.send_text(lm.to_json());
-            }
+        for (auto& w : param_warnings) {
+            const std::string msg = "saved param not applied: " + w;
+            std::fprintf(stderr, "[xinsp2] WARNING: %s\n", msg.c_str());
+            xp::LogMsg lm; lm.level = "warn"; lm.msg = msg; srv.send_text(lm.to_json());
         }
         journal_lifecycle_("script_swap", "{\"script_generation\":" + std::to_string(script_gen) +
                                           ",\"def_gen\":" + std::to_string(def_gen) + "}");

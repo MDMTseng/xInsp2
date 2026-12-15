@@ -313,7 +313,7 @@ int main() {
                             last = rec.seq;
                             ++seen;
                         }
-                        more = !last_round || !batch.empty();
+                        more = !last_round || !batch.empty() || cur.more();   // more(): its scan budget ran out
                     }
                     if (seen != (uint64_t)kEvents) bad.fetch_add(1);
                     (void)r;

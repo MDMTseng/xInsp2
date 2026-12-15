@@ -910,7 +910,7 @@ Read-only (observers may call it).
   { "name": "main", "legacy": true, "inputs": [], "outputs": [],
     "subscriptions": [ {"source":"*","tags":[]} ], "lanes": [],
     "state": "ready", "health": "degraded", "reason_code": "hp:link_down",
-    "switching": false, "calls": 0, "wf_gen": 41, "wf_seq": 1207, "used": ["hp"] },
+    "switching": false, "calls": 0, "wf_gen": 41, "wf_seq": 1207, "used": ["hp"], "used_complete": true, "missing": [] },
   { "name": "top_insp", "legacy": false,
     "inputs":  [ {"key":"img","type":"image","required":true},
                  {"key":"cfg","type":"json","required":false,"default":"{}"} ],
@@ -919,7 +919,8 @@ Read-only (observers may call it).
     "lanes": [ {"group":"","max_parallel":2,"queue_depth":8,"overflow":"drop_oldest",
                 "result_order":"arrival","queue_now":0,"running":1,"high_watermark":3,"dropped":0} ],
     "state": "running", "health": "unknown", "reason_code": "",
-    "switching": false, "calls": 12, "wf_gen": 42, "wf_seq": 0, "used": [] } ] }
+    "switching": false, "calls": 12, "wf_gen": 42, "wf_seq": 0, "used": [], "used_complete": true,
+    "missing": [ {"name":"plc","push_only":true} ] } ] }
 ```
 
 | Field | Meaning |
@@ -934,6 +935,8 @@ Read-only (observers may call it).
 | `calls` | how many times it ran through `xi::workflow(..).call` / `call_async` since boot. Calls take no `wf_seq` and do not move `state` |
 | `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result`. `wf_gen` advances on every script swap and whenever an instance in `used` gets a new `def_gen` (any command that records a config change; a `commit_group` that changes several used instances advances it once). It is current before the new def can be used by a new run, except for an `exchange_instance` that changes the def: the host only learns of that when the exchange returns |
 | `used` | its runtime use-trace (instances `use()`d by its runs, including through workflows it called; reset on script swap and project open/close) |
+| `used_complete` | `false`: more instances than the trace can hold; `used` is a part |
+| `missing` | instances its runs reached for that do not exist (the call got "no such instance"), since the last script swap, at most 64. `push_only`: only `push()`ed to, so the script got no reply it could use |
 
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
@@ -1298,7 +1301,7 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop {reason?}` (`reason:"partial_commit"` when a failed commit stopped the line), `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
 | `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
 | `workflow` | a script swap (or a project switch / close, which unloads the script) added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
-| `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, switching, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge, a new `wf_gen`, `switching` on / off and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled) |
+| `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, switching, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge, a new `wf_gen`, `switching` on / off and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled). `script_generation` too |
 
 Delivery order: without `from` the subscription is live only (from `head_seq + 1`).
 With `from` it replays from that point: older boots from their segment files (each
@@ -2107,13 +2110,17 @@ the only code that bumps `def_gen`:
 {"type":"config","ts":1797292800000,"boot_id":"...","principal":"alice","project":"c:/lines/l1","target":"cam0","plugin":"blob_analysis","op":"set_instance_def","old":{"value":1},"new":{"value":2},"truncated":false,"def_gen":42,"ok":true}
 ```
 
+`began_seq` and `wf_gens` (`{workflow: new wf_gen}`) tell which runs the change overlapped:
+a `run_result` of such a workflow with an older `wf_gen` and a journal `seq` >= `began_seq`
+may have read the new value. One with a smaller `seq` finished before.
+
 `old`/`new` are the canonical effective defs (`null` when there is none, e.g.
 create/remove). `layer` is `"project"`, `"machine"` (a
 [machine override](#machine-base-overrides) write: `set_instance_def
 {layer:"machine"}`, `clear_override`) or `"both"` (a `rollback` of an instance
 with an override). Above 2048 bytes a def becomes a text prefix with
 `truncated:true`. Failed attempts are recorded `ok:false` with `error` and the
-unchanged `def_gen`. `rename_instance` adds `from`. A def snapshot that cannot be
+unchanged `def_gen`. `rename_instance` adds `from` to the new name's. A def snapshot that cannot be
 read (plugin `get_def` crashed) yields an `ok:false` record with
 `error:"def snapshot unavailable ..."` and no generation: the change is
 unverified, never a hashless generation. `warning` marks a live change with a
@@ -2132,13 +2139,14 @@ name of the instance (`""` for script instances and `$` targets).
 | `exchange_instance` (command not in `readonly_commands`) | `exchange_instance` | instance (only when its def changed) |
 | `prepare_instance` (tier-1 fallback only) / `commit_group` | `prepare_instance` / `commit_group` | instance (only when its live def changed) |
 | `rollback` | `rollback` | instance (exactly one record, `layer:"both"` when it wrote both) |
-| `create_instance` / `remove_instance` / `rename_instance` | same name | instance (`rename`: the new name) |
+| `create_instance` / `remove_instance` | same name | instance |
+| `rename_instance` | `rename_instance` | two entries: the old name (`new:null`, no def from here on), then the new one |
+| any command that makes, changes or drops a machine capability provider; `open_project` | `machine_provider` | `@auto:<plugin>`, with the def it really runs |
 | `open_project` / `discard_working_copy` | same name | each loaded instance |
 | `load_project` | `load_project` | each param / instance, recorded as it is applied (a target named twice gets two generations) |
 | `set_param` | `set_param` | `$param:<name>`; old/new are the values the DLL reports (a ranged param clamps) |
-| `compile_and_load` | `compile_and_load` | `$param:<name>` whose live value after the load differs from its history head (a saved value applied, or the script default after a restart) |
-| `compile_and_load` | `compile_and_load` | `$script` |
-| `recompile_project_plugin` / `rebuild_plugins` | same name | each reloaded instance whose effective def differs from its history head |
+| `compile_and_load` | `compile_and_load` | `$script`; before it each `$param:` and script instance whose value in the new DLL is not the recorded one (a range that clamps, a def it refused, a new or a removed declaration, a saved value applied after `open_project`) |
+| `recompile_project_plugin` / `rebuild_plugins` | same name | each reloaded instance whose effective def or DLL differs from its history head |
 | on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host`; the effective def after the restore |
 
 **`def_gen`** comes from one global, monotonically increasing counter that
@@ -2166,10 +2174,10 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
 | `gens.json` | `{def_gen, wf_gen}`: no higher generation was ever used |
-| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, session, persisted[, from]}`; `session` is the same for everything recorded between opening a project and the next project switch; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, session, persisted[, from][, dll]}`; `dll` = SHA-256 of the plugin DLL the instance ran; `session` is the same for everything recorded between opening a project and the next project switch; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed. `{unwritten, session, project, instance}`: an entry whose write failed, noted with the next one that worked |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
-| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen`. A change of a `$param:` or of a script-declared instance advances every workflow's, since no trace shows who reads those. `session` is as in `index.jsonl`; `mark` is the last `def_gen` that belongs to the generation before this line |
+| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen`. A change of a `$param:`, a script-declared instance or a capability provider advances every workflow's, since no trace shows who reads those. `session` is as in `index.jsonl`; `mark` is the last `def_gen` that belongs to the generation before this line, `prev` that generation (also when its line could not be written) |
 
 On open the backend truncates an unterminated (torn) last line of each `.jsonl`
 file, so the next append starts a clean line.
@@ -2263,19 +2271,22 @@ stands for, as the complete config of the open project:
 ```json
 {"workflow":"top_insp","gen":42,"current":true,"project":"c:/lines/l1",
  "script":{"script_generation":3,"source_hash":"...","dll_hash":"...","main":"inspect.cpp","archive":"D:/machine/history/scripts/<hash>"},
- "targets":[{"name":"det","plugin":"blob_analysis","def_gen":17,"hash":"...","def":{...}},
+ "targets":[{"name":"det","plugin":"blob_analysis","def_gen":17,"dll_sha256":"...","hash":"...","def":{...}},
             {"name":"$param:limit","plugin":"","def_gen":19,"hash":"...","def":{"value":90}}]}
 ```
 
 `targets` has every instance and script param with a def, not only those in the workflow's
-use-trace; a param that was never set is missing (the script's default applies). Each def
+use-trace, machine capability providers (`@auto:<plugin>`) included. Params and script
+instances have the value the loaded script really started with. `dll_sha256`: the plugin
+DLL that ran (`null` for a script's own; also on Linux so far). Each def
 is the newest one up to the change that ended the generation. An instance the workflow has
 not used yet can change without a new `wf_gen`, so **ask after the run**: the answer then
 holds what that run used. `script.archive` is the archived source tree; it and the hashes
 are `null` without a source. `current`: no later generation of this workflow exists.
 
-Error when the generation is unknown or pruned, when retention removed a def it needs, when
-a history write failed, or when a backend older than this command recorded it. Control
+The answer is complete or an error, never a part: the generation is unknown or pruned,
+retention removed a def it may need, a history write failed (of one of its defs, or of the
+workflow generation after it), an index line cannot be read, or an older backend recorded it. Control
 seat, like `history`. A change through `exchange_instance` or `set_param` can land during a
 run; that run still reports the generation it started with.
 

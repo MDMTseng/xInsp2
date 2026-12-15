@@ -1,0 +1,1 @@
+{ "plugin": "blob_analysis", "config": { "threshold": 90, "min_area": 1 } }

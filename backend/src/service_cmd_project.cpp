@@ -64,6 +64,15 @@ std::optional<std::string> param_value_(const std::string& name) {
     return it == all.end() ? std::nullopt : std::optional<std::string>(it->second.value);
 }
 
+// What a list thunk of the loaded script answers. Takes script_mu.
+template <class Thunk>
+static std::string script_list_(Thunk&& thunk) {
+    std::lock_guard<std::mutex> lk(g_eng.script_mu);
+    if (!g_eng.script().ok() || !thunk()) return {};
+    std::vector<char> buf(64 * 1024);
+    int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false, [&](char* b, int len) { return thunk()(b, len); });
+    return n > 0 ? std::string(buf.data(), (size_t)n) : std::string();
+}
 std::map<std::string, LiveParam> parse_params_(const std::string& json) {
     std::map<std::string, LiveParam> out;
     yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
@@ -81,17 +90,7 @@ std::map<std::string, LiveParam> parse_params_(const std::string& json) {
 }
 
 std::map<std::string, LiveParam> live_params_() {
-    std::string json;
-    {
-        std::lock_guard<std::mutex> lk(g_eng.script_mu);
-        if (!g_eng.script().ok() || !g_eng.script().list_params) return {};
-        std::vector<char> buf(64 * 1024);
-        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
-            [&](char* b, int len) { return g_eng.script().list_params(b, len); });
-        if (n <= 0) return {};
-        json.assign(buf.data(), (size_t)n);
-    }
-    return parse_params_(json);
+    return parse_params_(script_list_([] { return g_eng.script().list_params; }));
 }
 
 // "params": save_project's array [{name, type, value}] or a plain {name: value} object.
@@ -127,6 +126,17 @@ void seed_saved_script_values_(const std::string& project_json) {
         }
     }
     yyjson_doc_free(d);
+}
+std::vector<std::string> script_instances_() {
+    std::vector<std::string> out;
+    const std::string json = script_list_([] { return g_eng.script().list_instances; });
+    if (yyjson_doc* d = yyjson_read(json.data(), json.size(), 0)) {
+        size_t i, n; yyjson_val* it;
+        if (yyjson_is_arr(yyjson_doc_get_root(d))) yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, it)
+            if (const char* nm = yyjson_get_str(yyjson_obj_get(it, "name"))) out.push_back(nm);
+        yyjson_doc_free(d);
+    }
+    return out;
 }
 
 static std::string param_def_(const std::optional<std::string>& raw) {
@@ -506,6 +516,7 @@ void cmd_create_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "create_instance",
                                                 std::nullopt, snapshot_def_(*iname), extra);
+            config_sync_providers_(config_principal_(srv));   // it may have displaced one
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
             send_rsp_err(srv, id, create_err.empty() ? "failed to create instance" : create_err);
@@ -542,6 +553,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             extra.plugin = old_plugin;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
                                                 old_def, std::nullopt, extra);
+            config_sync_providers_(config_principal_(srv));   // one may be back
             wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing (they got their new wf_gen above)
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
@@ -561,6 +573,8 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         // sweep_packs_for frees a pack a lane worker still holds mid-inspect → UAF.
         // Quiesce dispatch first, exactly like every sibling lifecycle op.
         auto _rn_guard = quiesce_dispatch_for_lifecycle_op_("rename_instance", &srv);
+        const std::string old_plugin = config_plugin_of_(*old_name);
+        auto old_def = snapshot_def_(*old_name);
         using RR = xi::PluginManager::RenameResult;
         RR rr = g_eng.plugin_mgr().rename_instance(_rn_guard.token(), *old_name, *new_name);
         if (rr == RR::Rejected) {
@@ -583,14 +597,25 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
                 if (base != InstState::Faulted) xi::health().set_lifecycle(*new_name, xi::Lifecycle::Ready);
                 else xi::health().set_core_service(*new_name, xi::Service::Fault, xi::kReasonPrepareFailed);
             }
+            // Two entries, one new workflow generation: the old name has no def from here
+            // on, the new one has it.
+            ConfigBatch batch;
+            ConfigExtra gone;
+            gone.batch = &batch;
+            gone.plugin = old_plugin;
+            gone.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();
+            apply_config_change_(config_principal_(srv), *old_name, "rename_instance", std::move(old_def), std::nullopt, gone);
             ConfigExtra extra;
+            extra.batch = &batch;
             extra.from = *old_name;
-            extra.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();
+            extra.persisted = gone.persisted;
             // P4a: the machine override moved with it; a failed move is a caveat.
             if (!g_eng.plugin_mgr().override_rename_error().empty())
                 extra.warning = "machine override not moved: " + g_eng.plugin_mgr().override_rename_error();
             uint64_t gen = apply_config_change_(config_principal_(srv), *new_name, "rename_instance",
                                                 std::nullopt, snapshot_def_(*new_name), extra);
+            config_batch_publish_(batch);
+            config_batch_write_(batch);
             wf_instance_gone_(*old_name);   // P2b-1: users of the old name -> dependency_missing (after their bump)
             if (rr == RR::NotPersisted)
                 send_rsp_err(srv, id, "renamed in memory but could not persist to disk "

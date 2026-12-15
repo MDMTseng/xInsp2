@@ -849,6 +849,10 @@ typedef struct xi_events_v1 {
   journal's. `XI_PACK_NULL` = nothing attached, or no longer held, in which case the
   envelope says `"pack":{"id":N,"expired":true}`. Like every consumer ref, a retained
   pack is not swept on destroy: release it in your destructor.
+- **The instance goes** (destroy, reinit, reload, shutdown). What was journaled before is
+  still delivered, for at most 1 s; `xi.control@1` is closed by then. If that is not
+  enough, the last callback is an `events_lost` notice with `"closing":true`: a plugin that
+  must account for every event records it.
 - **`unsubscribe`**: no callback starts after it returns. It waits for a running one at
   most ~2 s (`XI_EVENTS_EBUSY` = still running); on the delivery thread it returns at
   once. Destroy, reload and shutdown end subscriptions by themselves (lifetime rules
@@ -916,6 +920,7 @@ inside `manifest` and `contributes` are not checked at load.
 | `reentrant` (alias `thread_safe`) | `process`/`exchange`/`get_def`/`set_def` are safe to call concurrently on one instance. Default `false` = host serializes per instance (so a parallel dispatch pool is safe by default). Set `true` only if internally thread-safe. **Which type are you + the caveats** (T0 stateless-free, T1 host-protected, T2 lock-it-yourself, T3 double-slot): see [`guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "Concurrency & config-change safety". |
 | `json_fallback` | **Omit from conventions v1 manifests.** The backend still parses this legacy field. The v12 Record removal deleted the corresponding load gate (`xi_cabi_adapter.hpp`). |
 | `sink` (alias `"role": "sink"`) | **Ordered output sink.** A script feeds it with `xi::use("<this instance>").push(pack)`; the push is NOT run inline during the inspect — the host **stages** it and flushes it AFTER the inspect, inside the ordered-emit gate, so the side effect (comm → PLC, `expose` push) lands in **frame (arrival) order** even under parallel dispatch (`dispatch_threads > 1`), instead of completion order. Fire-and-forget: there is no reply. `process()` on a declared sink is rejected fail-loud (returns an empty pack + a warn-once; `docs/new_gen/17`). Before sealing, the producer stamps `"$seq"` with `xi::run_id()` (the frame's arrival id, == the run's wire `run_id`) for correlation; a dropped frame simply never arrives (no head-of-line gap). The shipped `expose` plugin uses this; see `sdk/examples/comm` for a comm/PLC example. |
+| `external` | `true` = an instance acts on something outside the backend process: a PLC, a device, a network peer, another system. `false` = it does not. The host does nothing with it; a tool that runs a project offline (`tools/xi_repro.py`) does not create an `external` instance, like a `sink`. Declare it: a plugin that says neither is created and listed in the tool's output as undeclared. Not implied by `sink` alone, since a gateway can also answer `process()` or `exchange()`. |
 | `build` (alias `prebuilt`) | `"source"` (default) = backend compiles the plugin's `.cpp` with `cl.exe`. `"cmake"` (or `"prebuilt": true`) = the plugin owns its build (own `CMakeLists.txt`, for external libs / CUDA); the backend loads the prebuilt `<name>.dll` and `cmd:rebuild_plugins` runs its CMake. See `guides/write-a-plugin.md` (External libraries & CUDA). |
 | `abi_version` | The `XI_ABI_VERSION` compiled against — written only into a plugin.json that `cmd:export_project_plugin` **synthesizes** (`xi_plugin_export.hpp:137`; a source `plugin.json` is copied as-is). Informational: the load gate (§4) reads the DLL's `xi_plugin_abi_version()` export, not this field. |
 | `version` | Optional release version of a loose plugin ([packages](packages.md)). |

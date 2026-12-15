@@ -146,6 +146,7 @@ public:
     // Does this instance provide a capability (shadowed ones included)? Then any plugin
     // may be calling into it, which no workflow's use-trace shows.
     bool provides(ImagePoolOwnerId owner) {
+        if (owner == 0) return false;
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& [n, e] : entries_) if (e.owner == owner) return true;
         for (auto& [n, st] : shadows_) for (auto& e : st) if (e.owner == owner) return true;

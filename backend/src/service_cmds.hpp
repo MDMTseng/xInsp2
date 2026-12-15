@@ -211,7 +211,7 @@ void staged_def_superseded_(const std::string& instance);
 // config_batch_write_ does all file and journal writes after the lanes run again.
 struct ConfigBatch {
     std::vector<xi::config::History::Cause> causes;
-    std::vector<std::function<void()>> writes;
+    std::vector<std::function<void(const std::map<std::string, uint64_t>& wf_gens)>> writes;
     xi::config::History::WfBump bump;
 };
 void config_batch_publish_(ConfigBatch& b);
@@ -226,6 +226,18 @@ struct ConfigExtra {
     std::string warning;     // live, with a caveat (e.g. a restore the plugin rejected)
     std::optional<std::string> plugin;   // plugin name; default: looked up from the live instance
     std::string layer = "project";       // P4a: "machine" for override writes (set/clear), "both" = a rollback that wrote both
+    std::map<std::string, uint64_t> wf_gens;   // "$script" only: the generations the swap gave out
+};
+// When did the change being recorded begin, i.e. from which journal seq on can a published
+// result have seen the new value? Set around every command and around a plugin rebuild on a worker thread; the
+// config record carries it (`began_seq`) with the generations the change ended, so a reader
+// can tell the runs that overlapped it. Control plane and fault path only.
+struct ConfigBegan {
+    ConfigBegan();
+    ~ConfigBegan();
+    // Dispatch is stopped and empty: no result so far has seen what this command changes.
+    static void drained();
+    uint64_t outer;
 };
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,
@@ -240,6 +252,8 @@ std::string config_plugin_of_(const std::string& target);
 std::optional<std::string> snapshot_def_(const std::string& name);
 // Effective value of a script param (raw JSON token from list_params); takes script_mu.
 std::optional<std::string> param_value_(const std::string& name);
+// The names of the instances the loaded script declares.
+std::vector<std::string> script_instances_();
 uint64_t config_gen_(const std::string& target);
 // A project was opened / created / closed (before its first config record).
 void config_begin_session_();
@@ -247,9 +261,6 @@ void config_begin_session_();
 // `warning` is set). Returns the new def_gen or 0. Used after restores/rebuilds.
 uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
                            const std::string& warning = {});
-// Same for a value that is no instance def (a script param): `now` is the live value.
-uint64_t config_reconcile_def_(const std::string& principal, const std::string& target, const std::string& op,
-                               std::optional<std::string> now, const ConfigExtra& extra);
 // The active script's params: name -> {type, value as a raw JSON token}; takes script_mu.
 struct LiveParam { std::string type, value; };
 std::map<std::string, LiveParam> live_params_();
@@ -257,8 +268,13 @@ std::map<std::string, LiveParam> parse_params_(const std::string& list_json);
 // Project open: the saved param values / script-instance defs of project.json become the
 // values the next compile_and_load replays into the script.
 void seed_saved_script_values_(const std::string& project_json);
-// Has `target` a history head in the open project?
-bool config_has_head_(const std::string& target);
+// Record every machine capability provider ("@auto:<plugin>") that is new in this project
+// session, changed or gone. After anything that can make, replace or drop one.
+void config_sync_providers_(const std::string& principal);
+// After a script swap: record the values the NEW script really has (a param it clamped, a
+// def it refused) and drop the params / script instances it does not declare any more.
+// Part of config_record_script_: the entries belong to the generations the swap gave out.
+void config_sync_script_(const std::string& principal);
 // Flip persisted for the heads of `targets` in the open project (and, with
 // `removed`, every unpersisted removal head of it).
 void config_mark_persisted_(const std::set<std::string>& targets, bool removed = false);
@@ -425,6 +441,9 @@ void wf_reconcile_async_();
 void wf_project_closed_();
 // An instance was removed / renamed away (its old name): retire its trace index.
 void wf_instance_gone_(const std::string& name);
+// The running workflow reached for an instance that does not exist (the call was refused).
+// Error path only. list_workflows reports it as `missing`.
+void wf_note_missing_(const char* name, bool push);
 // P2b-3: the instances in `causes` (one renamed from `from` when set) reached new def
 // generations: make a new wf_gen current for every workflow whose trace contains one
 // of them, or for all when one is script_wide (memory only; the caller writes the returned bump). Config choke point only.

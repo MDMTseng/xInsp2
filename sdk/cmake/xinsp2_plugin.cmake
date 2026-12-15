@@ -29,6 +29,8 @@ set(XINSP2_INCLUDE ${XINSP2_ROOT}/backend/include)
 set(XINSP2_VENDOR  ${XINSP2_ROOT}/backend/vendor)
 set(XINSP2_YYJSON  ${XINSP2_VENDOR}/yyjson/yyjson.c)
 
+include(${CMAKE_CURRENT_LIST_DIR}/xi_header_deps.cmake)
+
 if(MSVC)
     # /EHa (async exceptions) is REQUIRED, not cosmetic: the host runs every
     # plugin call under _set_se_translator (xi_seh.hpp), turning an SEH fault

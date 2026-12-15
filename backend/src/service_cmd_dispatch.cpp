@@ -1000,6 +1000,7 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<st
             const auto h = barrier.hold(now, workflow, from_trace, err);
             if (h == WorkflowBarrier::Hold::Failed) return send_rsp_err(srv, id, "commit_group: " + err);
             scoped = h == WorkflowBarrier::Hold::Ok;
+            if (scoped) ConfigBegan::drained();   // the workflows it touches are held
             if (scoped) retarget(std::move(now));
         }
         if (!scoped) {

@@ -445,6 +445,7 @@ public:
     }
 
     ImagePoolOwnerId owner_id() const { return owner_id_; }
+    HMODULE module() const { return dll_; }   // the plugin DLL this object runs
     // Replace the auto-allocated id with one the caller pre-allocated
     // (used by open_project / create_instance to tag handles the
     // plugin's ctor allocates BEFORE the adapter exists). The

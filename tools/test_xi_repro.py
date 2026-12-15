@@ -6,9 +6,13 @@ The live leg is qa/qa_save_bundle/driver.py (run_qa).
 """
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import random
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,11 +20,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xi_repro as xr  # noqa: E402
 
 
-def rec(code=1, **kw):
-    r = {"type": "frame", "boot_id": "b", "seq": 1, "ts_ms": 1000,
-         "result": {"code": code, "ms": 5, "workflow": "w", "prov": {"workflow": "w", "wf_seq": 1, "wf_gen": 1}}}
+BEGIN, END = {"type": "begin"}, {"type": "end", "complete": True}
+
+
+def rec(code=1, seq=1, wf_seq=1, gen=1, **kw):
+    r = {"type": "frame", "boot_id": "b", "seq": seq, "ts_ms": 1000,
+         "result": {"code": code, "ms": 5, "workflow": "w",
+                    "prov": {"workflow": "w", "wf_seq": wf_seq, "wf_gen": gen, "script_generation": 1}}}
     r.update(kw)
     return r
+
+
+def change(target, seq, began, **wf_gens):
+    return {"type": "config", "boot_id": "b", "seq": seq, "began_seq": began, "target": target, "wf_gens": wf_gens}
 
 
 class Folder(unittest.TestCase):
@@ -37,8 +49,9 @@ class Folder(unittest.TestCase):
         (self.root / kind / (h + ext)).write_bytes(data)
         return h
 
-    def lines(self, *rs, tail=b""):
+    def bundle(self, *rs, tail=b"", **kw):
         (self.root / "records.jsonl").write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in rs) + tail)
+        return xr.Bundle(self.root, **kw)
 
     def config(self, text="xi::ok(1);", **kw):
         src = self.root / "tmp"
@@ -57,71 +70,229 @@ class Reading(Folder):
         with self.assertRaises(xr.BundleError):
             xr.Bundle(self.root / "frames")
         (self.root / "bundle.json").write_text('{"schema":"xi.bundle/2"}')
-        self.lines()
         with self.assertRaises(xr.BundleError):
-            xr.Bundle(self.root)
+            self.bundle()
 
     def test_torn_records(self):
-        self.lines(rec(), {"type": "config", "target": "d"}, {"type": "frame"}, tail=b'{"type":"frame","bo')
-        b = xr.Bundle(self.root)
-        self.assertEqual((len(b.frames), len(b.changes), b.torn), (1, 1, [3, 4]))
+        b = self.bundle(BEGIN, rec(frame="f", config="c"), change("d", 2, 2), {"type": "frame"}, tail=b'{"type":"frame","bo')
+        self.assertEqual((b.frames, b.torn), (1, [4, 5]))
+        self.assertTrue(b.problems())
 
     def test_blob_hash(self):
-        self.lines()
+        b = self.bundle()
         h = self.put("frames", ".xex1", b"data")
-        self.assertEqual(xr.Bundle(self.root).blob("frames", h, ".xex1"), b"data")
+        self.assertEqual(b.blob("frames", h, ".xex1"), b"data")
         (self.root / "frames" / (h + ".xex1")).write_bytes(b"dat")
         with self.assertRaises(xr.BundleError):
-            xr.Bundle(self.root).blob("frames", h, ".xex1")
-        loose = xr.Bundle(self.root, check_hashes=False)
-        self.assertEqual(loose.blob("frames", h, ".xex1"), b"dat")
-        self.assertTrue(loose.notes)
+            b.blob("frames", h, ".xex1")
+        loose, bad = self.bundle(check_hashes=False), []
+        self.assertEqual(loose.blob("frames", h, ".xex1", bad), b"dat")
+        self.assertTrue(loose.notes and bad)
         with self.assertRaises(xr.BundleError):
             loose.blob("frames", "../../x", ".xex1")
 
     def test_config_and_kv(self):
-        self.lines()
-        c = xr.Bundle(self.root).config(self.config())
-        self.assertEqual((c["targets"][0]["def"], c["uses_kv"]), ({"t": 1}, False))
+        c = self.bundle().config(self.config())
+        self.assertEqual((c["targets"][0]["def"], c["uses_kv"], c["bad"]), ({"t": 1}, False, []))
 
     def test_kv_found(self):
-        self.lines()
-        self.assertTrue(xr.Bundle(self.root).config(self.config("auto n = xi::kv().get_i64(\"n\", 0);"))["uses_kv"])
+        self.assertTrue(self.bundle().config(self.config("auto n = xi::kv().get_i64(\"n\", 0);"))["uses_kv"])
 
     def test_changed_script(self):
-        self.lines()
         h = self.config()
         (next((self.root / "scripts").iterdir()) / "sub" / "a.hpp").write_text("y")
         with self.assertRaises(xr.BundleError):
-            xr.Bundle(self.root).config(h)
+            self.bundle().config(h)
+
+    def test_order_and_limit(self):
+        rs = [BEGIN, *(rec(code=n, seq=n, wf_seq=n, frame="f", config="ab"[n % 2]) for n in range(1, 9)), END]
+        b = self.bundle(*rs)
+        self.assertEqual({k: [r["result"]["code"] for r in b.records(v)] for k, v in b.groups.items()},
+                         {("b", "w"): [1, 3, 5, 7], ("a", "w"): [2, 4, 6, 8]})
+        self.assertEqual((self.bundle(*rs, limit=3).frames, self.bundle(*rs, workflow="x").frames), (3, 0))
+
+    def test_a_large_bundle_is_read_in_linear_time(self):
+        line = json.dumps(rec(frame="f", config="c")).encode() + b"\n"
+        def seconds(n):
+            (self.root / "records.jsonl").write_bytes(b'{"type":"begin"}\n' + b"".join(
+                line.replace(b'"wf_seq": 1', b'"wf_seq": %d' % i) for i in range(n)))
+            t = time.perf_counter()
+            b = xr.Bundle(self.root)
+            count = sum(1 for _ in b.records(b.groups["c", "w"]))
+            self.assertEqual((b.frames, count, b.unaccounted), (n, n, 0))
+            return time.perf_counter() - t
+        seconds(1000)
+        self.assertLess(seconds(40000), 25 * max(seconds(4000), 0.02))
+
+
+class Completeness(Folder):
+    def problems(self, *rs, **kw):
+        return len(self.bundle(*rs, **kw).problems())
+
+    def test_whole(self):
+        self.assertEqual(self.problems(BEGIN, rec(wf_seq=4), rec(wf_seq=6), rec(wf_seq=5), END), 0)
+        omitted = {"type": "omitted", "reason": "filtered", "boot_id": "b", "workflow": "w", "from": 2, "to": 8}
+        b = self.bundle(BEGIN, rec(wf_seq=1), rec(wf_seq=9), omitted, END)
+        self.assertEqual((b.problems(), b.omitted), ([], {"filtered": 7}))
+        # Recording was off in between: no gap.
+        self.assertEqual(self.problems(BEGIN, rec(wf_seq=1), END, BEGIN, rec(wf_seq=50), END), 0)
+
+    def test_holes(self):
+        self.assertEqual(self.problems(BEGIN, rec(wf_seq=1), rec(wf_seq=3), END), 1)
+        self.assertEqual(self.bundle(BEGIN, rec(wf_seq=1), rec(wf_seq=9), END).unaccounted, 7)
+        self.assertEqual(self.problems(BEGIN, rec()), 1)                     # no end
+        self.assertEqual(self.problems(BEGIN, rec(), BEGIN, rec(wf_seq=2), END), 1)
+        self.assertEqual(self.problems(rec(), {"type": "end"}), 1)           # it says it is not complete
+        lost = {"type": "lost", "reason": "overload", "boot_id": "b", "from_seq": 5, "events": 3}
+        self.assertEqual(self.bundle(BEGIN, rec(), lost, END).problems(), ["3 events lost: overload"])
+
+    def test_events_lost(self):
+        lost = {"type": "lost", "reason": "events_lost", "boot_id": "b", "from_seq": 5, "events": 4100}
+        self.assertEqual(self.problems(BEGIN, rec(), lost, rec(seq=5, wf_seq=2), END), 0)    # it caught up
+        self.assertEqual(self.problems(BEGIN, rec(), lost, END), 1)
+        self.assertEqual(self.problems(BEGIN, rec(), {**lost, "closing": True}, {"type": "end", "complete": False}), 1)
+
+    def test_pruned(self):
+        pruned = {"type": "pruned", "records": 7, "upto": [{"boot_id": "b", "workflow": "w", "wf_seq": 8}]}
+        omitted = {"type": "omitted", "reason": "filtered", "boot_id": "b", "workflow": "w", "from": 5, "to": 5}
+        self.assertEqual(self.problems(pruned, BEGIN, rec(wf_seq=9), omitted, END), 0)
+        self.assertEqual(self.problems(pruned, BEGIN, rec(wf_seq=12), omitted, END), 1)
+
+    def test_cover(self):
+        for seed in range(50):
+            r = random.Random(seed)
+            c, have = xr.Cover(), set()
+            for _ in range(r.randrange(1, 40)):
+                a = r.randrange(1, 100)
+                b = a + r.randrange(5)
+                c.add(a, b)
+                have.update(range(a, b + 1))
+            upto = r.randrange(120)
+            want = sum(n not in have and n > upto for n in range(min(have), max(have)))
+            self.assertEqual(c.missing(upto), want)
+
+
+class Overlap(Folder):
+    """A run of generation 1; the change that ends it began at seq 10 and is recorded at 20."""
+
+    def why(self, seq, gen, *rs):
+        return self.bundle(BEGIN, rec(seq=seq, gen=gen), *rs, END).boots["b"].overlap("w", gen, seq)
+
+    def test_transition(self):
+        c = change("$param:x", 20, 10, w=2)
+        self.assertEqual(self.why(9, 1, c), "")                      # finished before it began
+        self.assertIn("$param:x was changed", self.why(10, 1, c))
+        self.assertIn("$param:x was changed", self.why(30, 1, c))    # a long run, published after the record
+        self.assertEqual(self.why(15, 2, c), "")                     # started with the new value
+        self.assertEqual(self.why(30, 2, c), "")
+
+    def test_a_change_that_moved_no_generation(self):
+        c = change("side", 20, 10)
+        self.assertEqual(self.why(15, 1, c), "")    # the workflow does not use it
+        uses = {"type": "uses", "boot_id": "b", "script_generation": 1, "workflow": "w", "used": ["side"]}
+        self.assertEqual([bool(self.why(s, 1, c, uses)) for s in (9, 10, 19, 20, 21)], [False, True, True, False, False])
+
+    def test_the_change_is_not_in_the_bundle(self):
+        later = rec(seq=40, wf_seq=2, gen=3)
+        self.assertIn("does not have the change", self.why(5, 1, later))
+        self.assertEqual(self.why(5, 1, change("x", 20, 10, w=2), later), "")
+        cut = {"type": "lost", "reason": "write_failed", "boot_id": "b", "from_seq": 4, "events": 1}
+        self.assertIn("may have changed", self.why(5, 1, cut))
+        self.assertEqual(self.why(3, 1, cut), "")
+
+
+class Planning(Folder):
+    OK = {"external": False}
+
+    def plan(self, targets, used, manifests, create=(), skip=(), source="cam", complete=True, plugins=()):
+        h = self.put("defs", ".json", b'{"output_dir":"C:/line","bundle_dir":"C:/b","enabled":true}')
+        cfg = self.config(targets=[{"name": n, "plugin": p, "def": h} for n, p in targets], plugins=list(plugins))
+        uses = {"type": "uses", "boot_id": "b", "script_generation": 1, "workflow": "w", "used": list(used)}
+        if not complete:
+            uses["complete"] = False
+        r = rec(frame="f", config=cfg)
+        r["result"]["source"] = source
+        b = self.bundle(BEGIN, r, *([uses] if used is not None and manifests is not None else []), END)
+        a = argparse.Namespace(create=list(create), skip=list(skip))
+        return xr.Plan(b, b.config(cfg), (cfg, "w"), manifests or {}, a, Path("T"))
+
+    def test_only_what_was_used(self):
+        p = self.plan([("cam", "c"), ("det", "d"), ("idle", "d"), ("@auto:codec", "codec")], ["det"], {"d": self.OK, "codec": {}})
+        self.assertEqual(list(p.create), ["xi_auto_codec", "det"])     # the provider first
+        self.assertEqual((p.sources, p.undeclared, p.relaxed), (["cam"], {"codec"}, []))
+
+    def test_sinks_and_gateways(self):
+        t = [("det", "d"), ("plc", "gw"), ("view", "expose")]
+        m = {"d": self.OK, "gw": {"external": True}, "expose": {"sink": True}}
+        p = self.plan(t, ["det", "view"], m)            # plc was not used: no reason to refuse
+        self.assertEqual((list(p.create), p.absent), (["det"], {"view": True}))
+
+    def test_gateway_used(self):
+        for m, rec_ in (({"gw": {"external": True}}, {}), ({"gw": {}}, {"name": "gw", "external": True})):
+            self.setUp()
+            with self.assertRaisesRegex(xr.Cannot, "plc .*external"):
+                self.plan([("plc", "gw")], ["plc"], m, plugins=[rec_] if rec_ else [])
+
+    def test_external_provider(self):
+        with self.assertRaisesRegex(xr.Cannot, "external"):
+            self.plan([("@auto:gw", "gw")], [], {"gw": {"external": True}})
+
+    def test_create_on_request_is_not_a_reproduction(self):
+        p = self.plan([("plc", "gw")], ["plc"], {"gw": {"external": True}}, create=["plc"])
+        self.assertTrue(list(p.create) == ["plc"] and p.relaxed)
+
+    def test_skip_is_not_a_reproduction(self):
+        p = self.plan([("det", "d")], ["det"], {"d": self.OK}, skip=["det"])
+        self.assertTrue(not p.create and p.relaxed)
+
+    def test_unknown_reach(self):
+        with self.assertRaisesRegex(xr.Cannot, "unknown reach"):
+            self.plan([("det", "d")], ["det"], None)
+        self.setUp()
+        with self.assertRaisesRegex(xr.Cannot, "incomplete"):
+            self.plan([("det", "d")], ["det"], {"d": self.OK}, complete=False)
+
+    def test_script_calls_its_source(self):
+        with self.assertRaisesRegex(xr.Cannot, "image source cam"):
+            self.plan([("cam", "c")], ["cam"], {"c": self.OK})
+
+    def test_the_saver_writes_into_the_temporary_folder(self):
+        p = self.plan([("rec", xr.SAVER_PLUGIN)], ["rec"], {xr.SAVER_PLUGIN: {}})
+        self.assertEqual((p.create["rec"]["config"]["output_dir"], p.create["rec"]["config"]["bundle_dir"]),
+                         ("T/record_save/rec", ""))
+
+    def test_environment(self):
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ.update(XINSP2_AUTOLOAD_LIB="1", XINSP2_LIB_CONFIG="x", XINSP2_MACHINE_DIR="y", XINSP_STATION_ID="s", KEEP_ME="1")
+        env = xr.clean_env()
+        self.assertFalse([k for k in env if k.startswith("XINSP")])
+        self.assertEqual(env["KEEP_ME"], "1")
 
 
 class Judging(unittest.TestCase):
-    def judge(self, got, uses_kv=False, changes=()):
-        i = {"code": 5, "got": got, "_rec": rec(5), "status": xr.CANNOT, "reason": ""}
-        xr.judge(i, {"uses_kv": uses_kv}, list(changes))
-        return i["status"]
-
     def test_status(self):
-        self.assertEqual(self.judge(5), xr.REPRODUCED)
-        self.assertEqual(self.judge(5, uses_kv=True), xr.REPRODUCED)
-        self.assertEqual(self.judge(-5), xr.DIFFERS)
-        self.assertEqual(self.judge(-5, uses_kv=True), xr.CANNOT)
-        self.assertEqual(self.judge(-5, changes=[{"boot_id": "b", "ts_ms": 996}]), xr.CANNOT)
-        self.assertEqual(self.judge(-5, changes=[{"boot_id": "b", "ts_ms": 900}]), xr.DIFFERS)
-        self.assertEqual(self.judge(-5, changes=[{"boot_id": "other", "ts_ms": 996}]), xr.DIFFERS)
+        def judge(got, invalid=(), relaxed=()):
+            i = {"code": 5, "got": got, "status": xr.CANNOT, "reason": ""}
+            xr.judge(i, list(invalid), list(relaxed))
+            return i["status"]
+        self.assertEqual(judge(5), xr.REPRODUCED)
+        self.assertEqual(judge(-5), xr.DIFFERS)
+        self.assertEqual(judge(5, invalid=["kv"]), xr.SAME_CODE)
+        self.assertEqual(judge(-5, invalid=["kv"]), xr.CANNOT)
+        self.assertEqual(judge(5, relaxed=["another DLL"]), xr.SAME_CODE)
+        self.assertEqual(judge(-5, relaxed=["another DLL"]), xr.DIFFERS)
 
-    def test_gaps(self):
-        def at(n):
-            r = rec()
-            r["result"]["prov"]["wf_seq"] = n
-            return r
-        self.assertEqual(xr.gaps([at(4), at(2), at(7)]), 3)
+    def test_same_def(self):
+        self.assertEqual(xr.same_def({"a": 1, "b": [1, 2]}, {"b": [1.0, 2], "a": 1}), [])
+        self.assertEqual(xr.same_def({"a": 1, "b": {"c": True}}, {"a": 2, "b": {"c": 1}, "d": 0}), ["a", "b.c", "d"])
 
     def test_exit_code(self):
-        def code(r, d, c, torn=()):
-            return xr.exit_code({"summary": {xr.REPRODUCED: r, xr.DIFFERS: d, xr.CANNOT: c, "torn_records": list(torn)}})
-        self.assertEqual([code(3, 0, 0), code(3, 1, 1), code(3, 0, 1), code(3, 0, 0, [2]), code(0, 0, 0)], [0, 1, 3, 3, 3])
+        def code(r, u, d, c, problems=()):
+            return xr.exit_code({"frames": r + u + d + c, xr.REPRODUCED: r, xr.SAME_CODE: u, xr.DIFFERS: d, xr.CANNOT: c,
+                                 "bundle_problems": list(problems)})
+        self.assertEqual([code(3, 0, 0, 0), code(3, 1, 1, 1), code(3, 0, 0, 1), code(3, 1, 0, 0), code(3, 0, 0, 0, ["lost"]),
+                          code(0, 0, 0, 0)], [0, 1, 3, 3, 3, 3])
 
 
 if __name__ == "__main__":

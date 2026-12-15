@@ -93,7 +93,7 @@
             const b = s.bundle;
             const why = Object.entries(b.skipped_by || {}).map(([k, n]) => `${k} ${n}`).join(', ');
             document.getElementById('s-bundle').textContent = !b.active && !b.error ? 'off'
-                : `${b.frames} frames saved, ${b.skipped} skipped${why ? ` (${why})` : ''}, ${b.queued} waiting${b.error ? ` \u2014 ${b.error}` : ''}`;
+                : `${b.frames} frames saved, ${b.skipped} skipped${why ? ` (${why})` : ''}${b.filtered ? `, ${b.filtered} filtered` : ''}${b.lost ? `, ${b.lost} LOST` : ''}, ${b.queued} waiting${b.error ? ` \u2014 ${b.error}` : ''}`;
             return;
         }
         if (s.bundle_dir !== undefined) document.getElementById('bundleDir').value = s.bundle_dir;

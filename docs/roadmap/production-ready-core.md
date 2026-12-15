@@ -1037,11 +1037,14 @@ workflow's `wf_gen` (before, two runs with different params could report the sam
 Nothing on the hot path. Toolbox: `record_save` `bundle_dir` (`bundle_writer.hpp`),
 `record_replay` `emit_file`, `acq` in `mock_camera`, `folder_source` and the SDK
 (`xi_frame.hpp`). Known limits: an `exchange` the script itself makes to change a
-plugin's settings has no generation; the DLL hash is that of the file on disk when the
-config is first saved; files a def names and state across frames are not in the bundle
+plugin's settings has no generation; files a def names and state across frames are not in the bundle
 ([list](../guides/save-bundle.md#what-a-bundle-does-not-hold)). Also shipped: an
 autoloaded machine provider without a `--lib-config` entry gets `set_def("{}")`, so it
-can subscribe before the port opens.
+can subscribe before the port opens. The review that followed (never a false `reproduced`,
+never real equipment) added: plugin builds, capability providers and the script's real
+param values in a generation, `began_seq` / `wf_gens` on config records, a `get_config_gen`
+that is complete or an error, `missing` in `list_workflows`, a bounded delivery of pending
+events when an instance goes, and the `external` key of `plugin.json`.
 
 **Deferred P1 review items** (post-merge review of P1/P2a):
 

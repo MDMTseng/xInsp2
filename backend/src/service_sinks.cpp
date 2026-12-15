@@ -82,6 +82,7 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     // concurrent reset_reinit_fails). The winner runs the whole rebuild + accounting
     // sequence below, exactly as the single-fault case always did.
     if (!adapter->consume_reinit_pending()) return;
+    ConfigBegan began;
     // Config choke point (review #11): a rebuild re-applies the committed def; the
     // record carries the def that is EFFECTIVE afterwards (one get_def — fault path
     // only, never per frame; this runs before process(), outside any CallScope). A
@@ -203,7 +204,7 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     // + once per sink name.
     if (push_off_dispatch_thread_()) { warn_push_off_thread_(name); return -6; }
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) return -1;
+    if (!inst) { wf_note_missing_(name, true); return -1; }
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!a || !a->has_pack_door()) return -4;
     UseScope use(a);
@@ -245,7 +246,7 @@ int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
     if (!name) return -1;
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) return -1;
+    if (!inst) { wf_note_missing_(name, false); return -1; }
     // Item-14 gates live on the C-ABI adapter; a non-adapter instance has no
     // quarantine/reinit state — guarded_plugin_call skips the gates/policy for
     // a null adapter but keeps the culprit stamp + catch + stack recovery.
@@ -305,7 +306,7 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
         return 0;
     }
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) return -1;
+    if (!inst) { wf_note_missing_(name, false); return -1; }
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter) return -4;                       // non-C-ABI instance: no door
     UseScope use(adapter);

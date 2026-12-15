@@ -43,6 +43,7 @@ if(CCACHE_PROGRAM)
     set(CMAKE_C_COMPILER_LAUNCHER   "${CCACHE_PROGRAM}")
     message(STATUS "xinsp2: ccache found (${CCACHE_PROGRAM}) — active under Ninja/Make; the VS generator ignores it")
 endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/../sdk/cmake/xi_header_deps.cmake)   # after the launcher, before any target
 
 # Faster linker: the build links ~76 executables (60 backend + 16 plugin tests),
 # and LINKING (not caching-friendly — ccache caches compiles, not links) is the

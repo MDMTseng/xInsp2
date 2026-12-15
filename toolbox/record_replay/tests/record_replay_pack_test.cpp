@@ -26,6 +26,7 @@
 #include <xi/xi_pack_contract.hpp>  // reserved keys: xi::pack_contract::kChannel/kSeq
 #include <xi/xi_trigger_bus.hpp>    // the pack dispatch sink (TriggerBus)
 #include <xi/xi_frame.hpp>           // write_acq / read_acq
+#include <xi/xi_sha256.hpp>
 #include <xi/xi_mp.hpp>             // xi::mp::Writer (build the nested-mp fixture entry)
 
 #include "xex1_pack_dump.hpp"       // encode_pack_v3 — the shared encoder (the oracle)
@@ -135,6 +136,18 @@ static void drive_process(const xi_pack_v1* fi, xi::CAbiInstanceAdapter& ad) {
     fi->release(in);
 }
 
+// The host as the replayer sees it, with a blob door that can refuse (no image memory).
+static bool g_no_blobs = false;
+static const void* (*g_real_get)(const char*, uint32_t) = nullptr;
+static const void* get_interface_(const char* name, uint32_t version) {
+    const void* p = g_real_get(name, version);
+    if (!p || std::string(name) != "xi.pack" || version != 4) return p;
+    static xi_pack_v4 v4 = *static_cast<const xi_pack_v4*>(p);
+    static const auto real = v4.builder_add_blob;
+    v4.builder_add_blob = [](auto... a) { return g_no_blobs ? decltype(real(a...)){} : real(a...); };
+    return &v4;
+}
+
 int main() {
     std::printf("[test] record -> save -> replay: the P3 closed loop\n");
 
@@ -191,7 +204,10 @@ int main() {
 
     Dll saver, replayer;
     if (!saver.load(RECORD_SAVE_DLL_PATH, &host, "rec0")) return 1;
-    if (!replayer.load(RECORD_REPLAY_DLL_PATH, &host, "rep0")) return 1;
+    xi_host_api replay_host = host;
+    g_real_get = host.get_interface;
+    replay_host.get_interface = &get_interface_;
+    if (!replayer.load(RECORD_REPLAY_DLL_PATH, &replay_host, "rep0")) return 1;
 
     // -----------------------------------------------------------------------
     // (A) RECORD + SAVE: persist one pack through the real record_save door.
@@ -312,20 +328,36 @@ int main() {
         std::filesystem::create_directories(file.parent_path());
         std::filesystem::rename(outdir / name, file);
         const auto u8 = file.generic_u8string();
-        CHECK(cmd(std::string(u8.begin(), u8.end())) == "{\"emitted\":true}");
+        const auto rsp = cmd(std::string(u8.begin(), u8.end()));
+        CHECK(rsp.find("{\"emitted\":true,\"trigger_id\":\"") == 0);
         {
             std::lock_guard<std::mutex> lk(m);
             CHECK(got.size() == 1);
             if (got.size() == 1) {
+                char hex[33];   // the result of this frame will say this id
+                std::snprintf(hex, sizeof hex, "%016llx%016llx", (unsigned long long)got[0].id.hi, (unsigned long long)got[0].id.lo);
+                CHECK(rsp.find(hex) != std::string::npos);
                 auto acq = xi::frame::read_acq(xi::PackIn(fi, got[0].pack));
                 CHECK(acq && acq->f64("exposure_us") == 800.0 && acq->i64("gain") == 2);
             }
         }
         drain();
         CHECK(cmd((outdir / "nothing.xex1").generic_string()).find("\"emitted\":false") != std::string::npos);
-        drain();   // the $fault pack
         CHECK(cmd("").find("\"emitted\":false") != std::string::npos);
         CHECK(replayer.ad->get_def() == position);
+        // All or nothing: a wrong hash, or an image that cannot be allocated, emits no pack,
+        // neither a partial one nor a $fault whose result could pass for this frame's.
+        const auto image = (outdir / "cap_000001.xex1").generic_string();
+        const auto with_hash = [&](const std::string& h) {
+            return replayer.ad->exchange("{\"command\":\"emit_file\",\"value\":\"" + image + "\",\"sha256\":\"" + h + "\"}");
+        };
+        CHECK(with_hash(std::string(64, '0')).find("does not match its hash") != std::string::npos);
+        g_no_blobs = true;
+        CHECK(cmd(image).find("cannot rebuild the entry 'frame'") != std::string::npos);
+        g_no_blobs = false;
+        { std::lock_guard<std::mutex> lk(m); CHECK(got.empty()); }
+        CHECK(with_hash(xi::sha256::sha256_file(image)).find("\"emitted\":true") != std::string::npos);
+        drain();
         std::filesystem::remove_all(file.parent_path());
     }
 

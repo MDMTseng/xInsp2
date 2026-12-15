@@ -90,6 +90,7 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
         ConfigExtra extra; extra.persisted = persisted;
         apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
     }
+    config_sync_providers_(principal);
 }
 
 void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {

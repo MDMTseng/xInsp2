@@ -389,6 +389,17 @@ test('saved params survive a restart; one that no longer fits keeps the default'
         }
         assert.equal(await head(s, 'thr'), 42, 'history head = live value');
         assert.equal(await head(s, 'kind'), true);
+        // The generation a run reports resolves to the values it really had.
+        const gen = async () => (await s.ok('list_workflows')).workflows.find((w) => w.name === 'insp').wf_gen;
+        const at = async (g) => Object.fromEntries((await s.ok('get_config_gen', { workflow: 'insp', gen: g })).targets
+            .filter((t) => t.name.startsWith('$param:')).map((t) => [t.name.slice(7), t.def.value]));
+        const g = await gen();
+        assert.deepEqual(await at(g), { thr: 42, gain: 0.1, kind: true });
+        await s.ok('set_param', { name: 'thr', value: 50 });
+        assert.ok(await gen() > g);
+        assert.equal((await at(await gen())).thr, 50);
+        assert.equal((await at(g)).thr, 42);
+        await s.ok('set_param', { name: 'thr', value: 42 });
     };
     await withBackend(async (c) => {
         const s = session(c);
