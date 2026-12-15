@@ -52,7 +52,7 @@ inline int PluginManager::scan_plugins(const QuiesceToken& /*quiesced: proof the
         }
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     auto gated = [&](const std::string& folder) {
         // Part III G1.3 — gate discovery on the cached certify verdict. A
         // plugin whose last certification CRASHED a throwaway child process
@@ -402,7 +402,7 @@ inline void PluginManager::resolve_external_project_plugins_locked_(
 }
 
 inline int PluginManager::compile_project_plugins(const std::string& project_folder) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     return compile_project_plugins_locked(project_folder);
 }
 

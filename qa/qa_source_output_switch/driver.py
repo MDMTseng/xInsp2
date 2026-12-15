@@ -28,9 +28,10 @@ def check(ok, what):
 sys.stdout.reconfigure(line_buffering=True, encoding="utf-8")
 port = free_port()
 log = open(TMP / "be.log", "wb")
-be = subprocess.Popen([os.environ.get("XINSP_BACKEND_EXE") or str(backend_exe()), f"--port={port}",
-                       f"--machine-dir={TMP / 'machine'}", f"--plugins-dir={REPO / 'toolbox'}"],
-                      stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+spawn = lambda: subprocess.Popen([os.environ.get("XINSP_BACKEND_EXE") or str(backend_exe()), f"--port={port}",
+                                  f"--machine-dir={TMP / 'machine'}", f"--plugins-dir={REPO / 'toolbox'}"],
+                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+be = spawn()
 
 
 def connect():
@@ -45,15 +46,19 @@ def connect():
 
 
 try:
-    c = connect()
     results = []
-    inner = c._handle_text
 
-    def seen(m):
-        if m.get("type") == "event" and m.get("name") == "run_result":
-            results.append(m["data"])
-        inner(m)
-    c._handle_text = seen
+    def attach():
+        c = connect()
+        inner = c._handle_text
+
+        def seen(m):
+            if m.get("type") == "event" and m.get("name") == "run_result":
+                results.append(m["data"])
+            inner(m)
+        c._handle_text = seen
+        return c
+    c = attach()
 
     def refused(fn):
         try:
@@ -285,6 +290,19 @@ try:
     plcdef({"hold_max_age_ms": 200}); plc("disable"); plc("reset_counts"); c.call("run"); quiet(); time.sleep(0.4)
     s = plc("enable"); check((s["sent"], s["expired"]) == (0, 1), f"too old: not sent, counted: {s}")
     plcdef({"off_policy": "drop"})
+
+    print("[killed] a script switches the output off, and the backend dies 30 ms later")
+    c.call("save_instance_config", {"name": "plc"}); auto(); c.set_param("work_ms", 0)
+    back = []
+    for _ in range(12):
+        plc("enable"); results.clear()
+        c.set_param("off", 1); c.call("run")
+        while not results: time.sleep(0.001)
+        time.sleep(0.03)
+        be.kill(); be.wait(); c.close()
+        be = spawn(); c = attach(); op(); back.append(plc()["enabled"]); comp(); c.set_param("work_ms", 0)
+    check(not any(back), f"off after the restart: {back}")
+    plc("enable"); op(); check(plc()["enabled"], "and on after an enable"); comp()
 
     print("[source off] a full block lane, and the run that must free it waits for the source")
     pj = json.loads((PROJ / "project.json").read_text())

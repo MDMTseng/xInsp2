@@ -139,7 +139,7 @@ is source-specific; alerting is the consumer's call, unchanged from
 | `quarantined` | instance | `on_fault=refuse` (or a reinit that escalated) pulled the instance from service → `unavailable` / `failed` (item 14) |
 | `prepare_failed` | instance | `prepare` / `commit` / `set_def` failed → `fault` / `failed`. After an open, a reload or a reinit that means: the instance does not run, and keeps its def |
 | `load_failed` | instance | the instance could not be created (skipped at project open, lost in a hot reload / rebuild) → `fault` / `failed` |
-| `asset_missing` | instance | the configured def names an [asset](../reference/assets.md) that is not there, so the instance does not run → `failed` |
+| `asset_missing` | instance | the configured def names an [asset](../reference/assets.md) that is not there, so the instance does not run → `failed`. Or the plugin runs a def whose asset cannot be kept: a recovery would go back to the def before it |
 | `fault_streak` | instance | opt-in: N consecutive fault-pack replies → `degraded` |
 | *(plugin token)* | instance | a plugin's own `xi.health@1` reason (`link_down`, `session_failed`, …), `origin: plugin` |
 | `compile_error` | script | the last `compile_and_load` failed to build or load → `failed` |

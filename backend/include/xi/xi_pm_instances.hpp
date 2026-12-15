@@ -44,7 +44,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
                                const std::string& instance_name,
                                const std::string& plugin_name,
                                std::string* err) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     auto fail = [&](std::string msg) -> InstanceInfo* {
         bind_override_keys_locked_();
         if (err) *err = std::move(msg);
@@ -167,7 +167,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
 // Save an instance's current config to its folder.
 // Returns false if the instance is unknown OR its on-disk write failed.
 inline bool PluginManager::save_instance(const std::string& instance_name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     auto it = project_.instances.find(instance_name);
     if (it == project_.instances.end()) return false;
     return save_instance_json(it->second);
@@ -177,7 +177,7 @@ inline bool PluginManager::save_instance(const std::string& instance_name) {
 // both registries. Optionally deletes the on-disk folder.
 inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                            const std::string& instance_name, bool delete_folder, std::string* err) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     auto it = project_.instances.find(instance_name);
     if (it == project_.instances.end()) return false;
     const std::string folder = it->second.folder_path;
@@ -246,7 +246,7 @@ inline bool PluginManager::write_override_key_(const std::filesystem::path& fold
 // but the config write failed.
 inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                                                   const std::string& old_name, const std::string& new_name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     rename_error_.clear();
     if (old_name == new_name) return RenameResult::Ok;
     if (!is_valid_instance_name(new_name)) return RenameResult::Rejected;   // no path escape via the name
@@ -412,6 +412,17 @@ PluginManager::snapshot_instances() {
     for (auto& [iname, ii] : project_.instances)
         out.push_back({iname, ii.plugin_name, ii.instance});
     return out;
+}
+
+// The def in the instance.json of `name`: the project layer as it is on disk ("{}" = none).
+inline std::string PluginManager::saved_def(const std::string& name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = project_.instances.find(name);
+    std::ifstream f(std::filesystem::path(it == project_.instances.end() ? std::string() : it->second.folder_path) / "instance.json", std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string def;
+    return detail_find_key(ss.str(), "config", def) ? def : "{}";
 }
 
 inline void PluginManager::set_instance_state(const std::string& name, InstState s,
@@ -749,10 +760,10 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
     if (ii.fault_streak > 0)
         out += "  \"health\": {\"fault_streak\": " + std::to_string(ii.fault_streak) + "},\n";
     out += "  \"config\": ";
+    std::string def = "{}";
     // P4a: instance.json holds the PROJECT layer only — machine-override keys are
     // restored to their project values, never baked in.
     {
-        std::string def = "{}";
         if (ii.instance && !get_def_quiet(*ii.instance, def)) return false;   // keep the file: the def is unknown
         if (overrides_ && ii.instance) {
             std::string oerr;
@@ -769,6 +780,14 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         out += def;
     }
     out += "\n}\n";
+    // A rollback that moved both layers ends here: from this write on the two belong together.
+    const auto saved = [&](bool done) {
+        std::string why;
+        if (!overrides_ || overrides_->project_saved(ii.name, def, done, why)) return true;
+        std::fprintf(stderr, "[xinsp2] '%s' %s: %s\n", ii.name.c_str(), done ? "is saved, its machine override is not up to date" : "not saved", why.c_str());
+        return false;
+    };
+    if (!saved(false)) return false;
     // D-P1-5: surface atomic_write failures so the user knows their
     // edit didn't reach disk.
     if (!xi::atomic_write(path, out)) {
@@ -778,6 +797,7 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
             path.string().c_str());
         return false;
     }
+    (void)saved(true);   // not done: the next open sees that the project has it
     return true;
 }
 

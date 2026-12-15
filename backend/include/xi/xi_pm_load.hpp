@@ -195,12 +195,12 @@ inline int PluginManager::autoload_machine_providers_locked_() {
 }
 
 inline int PluginManager::autoload_machine_providers() {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     return autoload_machine_providers_locked_();
 }
 
 inline void PluginManager::evict_machine_providers() {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     autoload_enabled_ = false;
     while (!machine_instances_.empty()) {
         const std::string plugin = machine_instances_.begin()->first;
@@ -210,7 +210,7 @@ inline void PluginManager::evict_machine_providers() {
 
 inline bool PluginManager::reload_machine_provider(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                                    const std::string& plugin_name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     // Only meaningful for an autoload plugin with no project instance holding the
     // slot; if a project instance provides it, that one is authoritative.
     if (project_provides_plugin_locked_(plugin_name)) return false;
@@ -684,7 +684,7 @@ inline int PluginManager::compile_plugin_folders_locked_(const std::vector<std::
 // running inspection isn't disrupted.
 inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                                                               const std::string& plugin_name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     RecompileResult r;
     auto orig_it = project_plugin_origin_.find(plugin_name);
     if (orig_it == project_plugin_origin_.end()) {
@@ -960,7 +960,7 @@ inline PluginManager::PluginRebuildReport PluginManager::rebuild_cmake_plugins(c
                                           const std::string& cmake_exe,
                                           const std::string& config,
                                           const std::vector<std::string>& only) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     PluginRebuildReport rep;
     // XINSP2_ROOT for a plugin's CMakeLists = <root> from <root>/backend/include.
     std::string xinsp_root =

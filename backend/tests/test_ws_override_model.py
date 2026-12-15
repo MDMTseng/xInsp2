@@ -16,7 +16,9 @@ say what the model says:
      part of a def, a prepare that nobody committed;
   7. an instance whose def the plugin refuses does not run, and keeps that def until it gets a
      better one;
-  8. a commit that was cut short is finished as it was, without what was edited since.
+  8. a commit that was cut short is finished as it was, without what was edited since;
+  9. a rollback that nobody saved is gone after a restart, with both its layers: the machine
+     override never stays with a project it was not made for.
 
   test_ws_override_model.py <backend> <switch_probe_plugin> <switch_probe_staged> [--seeds A-B] [--steps N]
 
@@ -67,7 +69,9 @@ def ref(t): return {"$asset": t[0], "sha256": sha(t[1])} if t else ""
 
 class Model:
     def __init__(self):
-        self.ov = {}        # key -> {"plugin", "n": int|None, "t": t|None, "auto": {project: bool}}
+        self.ov = {}        # key -> {"plugin", "n": int|None, "t": t|None, "auto": {project: bool},
+                            #         "was": {project: {"n", "t", "disk", "to"}}}: the n and t from before
+                            # a rollback that project does not have on disk yet; its def (n, t) there, and the new one
         self.canon = {p: {"inst": {}, "dirs": set(), "files": {}} for p in PROJECTS}
         self.work = {p: None for p in PROJECTS}      # the scratch
         self.pending = {}                            # project whose commit was cut short -> what was committed
@@ -120,6 +124,12 @@ class Model:
         if p in self.pending: self.canon[p] = self.pending.pop(p)
 
     def load(self):
+        for k, _, n, t in self.disk["inst"].values():
+            o = self.ov.get(k)
+            was = o and o["was"].pop(self.proj, None)
+            if was:
+                if was["to"] != (n, t): o["n"], o["t"] = was["n"], was["t"]
+                self._tidy(k)
         self.live = {n: self.make(*v) for n, v in self.disk["inst"].items()}
 
     def open(self, p, wc, same_session=False):
@@ -141,6 +151,8 @@ class Model:
         i = self.live[name]
         self.disk["inst"][name] = [i["key"], i["plugin"], i["n"], i["t"]]
         self.disk["dirs"].add(name)
+        o = self.ov.get(i["key"])
+        if o and o["was"].pop(self.proj, None): self._tidy(i["key"])
 
     # One command, done. False = it must be refused, and nothing changes.
     def do(self, op, *a):
@@ -229,9 +241,15 @@ class Model:
     def do_rollback(self, name, gen, n, t):
         i = self.live[name]
         o = self.ov.get(i["key"])
+        applies = o and o["plugin"] == i["plugin"]
+        before = applies and dict(n=o["n"], t=o["t"])
         for k, v in (("n", n), ("t", t)):
-            if o and o["plugin"] == i["plugin"] and o[k] is not None: o[k] = v
+            if applies and o[k] is not None: o[k] = v
             else: i[k] = v
+        if applies:
+            disk, now = tuple(self.disk["inst"][name][2:]), (i["n"], i["t"])
+            if disk == now: o["was"].pop(self.proj, None)
+            else: o["was"].setdefault(self.proj, dict(before, disk=disk))["to"] = now
         return True
 
     # Versions the project in `d` names, or an instance runs with from the project layer.
@@ -247,9 +265,12 @@ class Model:
         i = self.live[name]
         o = self.ov.get(i["key"])
         if o and o["plugin"] != i["plugin"] or (d.get("t") or (0, 0))[1] == NEVER: return False
-        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "t": None, "auto": {}})
+        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "t": None, "auto": {}, "was": {}})
         for k in ("n", "t"):
-            if k in d: o[k] = GONE if d[k] is None else d[k] if d[k] != i[k] else None
+            if k in d:
+                o[k] = GONE if d[k] is None else d[k] if d[k] != i[k] else None
+                for w in o["was"].values():    # what is set now holds, whatever becomes of the rollback
+                    w[k] = GONE if d[k] is None else d[k] if d[k] != w["disk"][k == "t"] else None
         if "auto_enable" in d: o["auto"][self.proj] = d["auto_enable"]
         self._applied(i)
         self._tidy(i["key"])
@@ -257,7 +278,7 @@ class Model:
 
     def _tidy(self, key):
         o = self.ov[key]
-        if o["n"] is None and o["t"] is None and not o["auto"]: del self.ov[key]
+        if o["n"] is None and o["t"] is None and not o["auto"] and not o["was"]: del self.ov[key]
 
     def do_clear(self, name, key):
         i = self.live[name]
@@ -265,7 +286,9 @@ class Model:
         if not o: return False
         if key not in ("n", "t") and o["plugin"] == i["plugin"]: i["auto"] = False
         if key is None: del self.ov[i["key"]]; return True
-        if key in ("n", "t"): o[key] = None
+        if key in ("n", "t"):
+            o[key] = None
+            for w in o["was"].values(): w[key] = None
         else: o["auto"].pop(self.proj, None)
         self._applied(i)
         self._tidy(i["key"])
@@ -608,7 +631,7 @@ def run(seed, base):
                     assert not rsp["ok"] and ("crash" in rsp["error"]) == (want is None), rsp
                     M = after
                     if rnd.random() < .5: time.sleep(rnd.choice([.01, .15]))   # the rebuild comes by itself
-                elif want and rnd.random() < .04 and not (op == "commit" and any(
+                elif want and rnd.random() < (.4 if op == "rollback" else .04) and not (op == "commit" and any(
                         M.disk["inst"][n][2:] != [i["n"], i["t"]] for n, i in M.live.items())):
                     trace.append((op, *a, "(killed meanwhile)")); count["kills"] += 1
                     be.send(name, args)
@@ -620,13 +643,18 @@ def run(seed, base):
                         c.disk["dirs"].add(a[0]); both.append(c)
                     if op == "rename":                   # the def of the last save, not the live one
                         c = copy.deepcopy(after)
-                        c.disk["inst"][a[1]][2:] = M.disk["inst"][a[0]][2:]; both.append(c)
+                        c.disk["inst"][a[1]][2:] = M.disk["inst"][a[0]][2:]; c.ov = copy.deepcopy(M.ov); both.append(c)
                     recover(both)
                 else:
                     trace.append((op, *a))
                     rsp = be.cmd(name, **args)
                     assert rsp["ok"] == want, f"reply {rsp}, expected ok={want}"
                     if want or op == "commit": M = after
+                    if want and op == "rollback" and rnd.random() < .4:     # done, and not saved
+                        trace.append(("kill",)); count["kills"] += 1
+                        be.kill()
+                        recover([M])
+                        continue
                     if not want: count["refused"] += 1
                     elif op == "put": stored.add(a[1])
                     elif op in ("project", "ref", "machine", "rollback", "clear"):
@@ -645,8 +673,118 @@ def run(seed, base):
         be.log.close()
 
 
+def fixed(base):
+    """What the random walk would need luck for: a rollback over both layers, and a kill before,
+    while and after it is saved; a def that names an asset nobody has once it runs."""
+    for p in PLUGINS:
+        d = base / "plugins" / p
+        d.mkdir(parents=True)
+        shutil.copy(A.staged if p == "robot" else A.plugin, d / (p + ".dll"))
+        (d / "plugin.json").write_text(json.dumps(dict(name=p, dll=p + ".dll", factory="xi_plugin_create", has_ui=False,
+                                                       machine_only=["auto_enable"], manifest=dict(sticky=["switched_off"]))))
+    (base / "machine").mkdir()
+    proj = base / "p"
+    (proj / "instances").mkdir(parents=True)
+    (proj / "project.json").write_text('{"name":"p"}')
+    ov, inst = base / "machine" / "overrides" / "a.json", proj / "instances" / "a" / "instance.json"
+    be = Backend(base)
+    T = [ref((FILES[0], v)) for v in (1, 2)]
+    put_ = lambda v: be.ok("put_asset", name=FILES[0], bytes=base64.b64encode(text(v).encode()).decode())
+    set_ = lambda d, layer="project": be.ok("set_instance_def", name="a", layer=layer, **{"def": d})
+    open_ = lambda wc=False: be.ok("open_project", folder=str(proj), working_copy=wc)
+
+    def now():
+        d = be.ok("get_instance_def", name="a", layers=True)
+        assert d["effective"]["n"] == (d["machine"] or {}).get("n", d["project"]["n"]), d
+        return d["effective"]["n"], T.index(d["effective"]["t"]) + 1
+
+    def again(wc=False, opened=True):
+        if be.proc and be.proc.poll() is None: be.kill()
+        be.start()
+        if opened: open_(wc)
+
+    try:
+        for plugin in PLUGINS:                       # (one applies a def at once, one stages it)
+            shutil.rmtree(base / "machine" / "overrides", ignore_errors=True)
+            again()
+            be.ok("create_instance", name="a", plugin=plugin)
+            put_(1); put_(2)
+            set_({"t": T[0]}); g1 = set_({"n": 1}, "machine")["def_gen"]           # 1: n on this machine, t in the project
+            set_({"t": T[1]}); set_({"n": 2}, "machine"); be.ok("save_instance_config", name="a")
+            assert now() == (2, 2)
+            # Killed at some point of the rollback: what was there before, or it whole. The project
+            # has no part of it, so it is what was there before.
+            for pause in (0, .0005, .001, .002, .004, .008, .015, .03, .06):
+                be.send("rollback", dict(instance="a", to_gen=g1)); time.sleep(pause)
+                again()
+                assert now() == (2, 2), (plugin, pause, now())
+            before = ov.read_bytes()
+            # Done, and not saved: the same, also when the working copy is thrown away.
+            be.ok("rollback", instance="a", to_gen=g1)
+            assert now() == (1, 1) and ov.read_bytes() != before
+            again()
+            assert now() == (2, 2) and ov.read_bytes() == before, (now(), ov.read_text())
+            again(True)
+            be.ok("rollback", instance="a", to_gen=g1); be.ok("discard_working_copy")
+            assert now() == (2, 2), now()
+            open_(); shutil.rmtree(proj / ".xinsp_work")
+            # An override set after it holds, the rest of the rollback does not.
+            again()
+            be.ok("rollback", instance="a", to_gen=g1); set_({"n": 5}, "machine")
+            again()
+            assert now() == (5, 2), now()
+            set_({"n": 2}, "machine")
+            # Killed between the two writes of the save that ends it: instance.json has it.
+            be.ok("rollback", instance="a", to_gen=g1)
+            unsaved = ov.read_bytes()
+            assert b"before_rollback" in unsaved
+            be.ok("save_instance_config", name="a")
+            assert b"before_rollback" not in ov.read_bytes()
+            be.kill(); ov.write_bytes(unsaved); again()
+            assert now() == (1, 1) and b"before_rollback" not in ov.read_bytes(), now()
+            for pause in (0, .0005, .001, .002, .004, .008):    # or at any point of it: one or the other
+                set_({"t": T[1]}); set_({"n": 2}, "machine"); be.ok("save_instance_config", name="a")
+                be.ok("rollback", instance="a", to_gen=g1)
+                be.send("save_instance_config", dict(name="a")); time.sleep(pause)
+                again()
+                assert now() in ((1, 1), (2, 2)), (plugin, pause, now())
+
+            # It takes a def and then names an asset that nobody has: the commit failed, health says
+            # why, and a recovery goes to the def before it.
+            again()
+            row = lambda: next(x for x in be.ok("get_health")["components"] if x["kind"] == "instance" and x["name"] == "a")
+            set_({"n": 3}, "machine")
+            be.ok("exchange_instance", name="a", cmd={"teach": ref((FILES[0], NEVER))})
+            be.ok("prepare_instance", name="a", **{"def": {"n": 4}}) if plugin == "robot" else None
+            r = be.cmd("commit_group", instances=["a"]) if plugin == "robot" else \
+                be.cmd("set_instance_def", name="a", layer="machine", **{"def": {"n": 4}})
+            assert not r["ok"] and FILES[0] in json.dumps(r), r
+            assert (row()["health"], row()["reason_code"]) == ("failed", "asset_missing"), row()
+            if plugin == "robot": be.ok("accept_partial_commit")
+            be.ok("exchange_instance", name="a", cmd={"t": T[0]})              # taught again, and now it is there
+            assert row()["health"] == "ok", row()
+            be.ok("exchange_instance", name="a", cmd={"t": ref((FILES[0], NEVER))})
+            assert (row()["health"], row()["reason_code"]) == ("failed", "asset_missing"), row()
+            set_({"t": T[0]})
+            assert row()["health"] == "ok", row()
+            be.ok("remove_instance", name="a", delete_folder=True)
+            be.ok("clear_override", instance="a")
+    finally:
+        be.kill()
+        be.log.close()
+
+
 lo, _, hi = A.seeds.partition("-")
 total, failed, t0 = {}, [], time.time()
+if int(lo) == 1:
+    tmp = Path(tempfile.mkdtemp(prefix="ovm-fixed-", dir="."))
+    try: fixed(tmp.resolve())
+    except Exception:  # noqa: BLE001
+        print(f"fixed sequence FAILED; kept: {tmp.resolve()}")
+        raise
+    for f in tmp.rglob("*"): f.chmod(0o700)
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"fixed sequences ok ({time.time() - t0:.0f} s)", flush=True)
 for seed in range(int(lo), int(hi or lo) + 1):
     tmp = Path(tempfile.mkdtemp(prefix=f"ovm-{seed}-", dir="."))
     try:

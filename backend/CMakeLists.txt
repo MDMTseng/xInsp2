@@ -501,9 +501,10 @@ target_link_libraries(test_cap_autoload PRIVATE xi_core)
 if(WIN32)
     target_link_libraries(test_cap_autoload PRIVATE Ws2_32)
 endif()
-add_dependencies(test_cap_autoload cap_test_plugin)
+add_dependencies(test_cap_autoload cap_test_plugin switch_probe_plugin)
 target_compile_definitions(test_cap_autoload PRIVATE
-    CAP_TEST_PLUGIN_DLL="$<TARGET_FILE:cap_test_plugin>")
+    CAP_TEST_PLUGIN_DLL="$<TARGET_FILE:cap_test_plugin>"
+    SWITCH_PROBE_DLL="$<TARGET_FILE:switch_probe_plugin>")
 add_test(NAME cap_autoload_test COMMAND test_cap_autoload)
 
 # [ABI v12 THE CUT: test_crash_leak_counter removed — it asserted
@@ -1088,8 +1089,9 @@ target_link_libraries(test_switch_rebuild PRIVATE xi_core)
 if(WIN32)
     target_link_libraries(test_switch_rebuild PRIVATE Ws2_32)
 endif()
-add_dependencies(test_switch_rebuild switch_probe_plugin)
-target_compile_definitions(test_switch_rebuild PRIVATE SWITCH_PROBE_DLL="$<TARGET_FILE:switch_probe_plugin>")
+add_dependencies(test_switch_rebuild switch_probe_plugin switch_probe_staged)
+target_compile_definitions(test_switch_rebuild PRIVATE SWITCH_PROBE_DLL="$<TARGET_FILE:switch_probe_plugin>"
+    SWITCH_PROBE_STAGED_DLL="$<TARGET_FILE:switch_probe_staged>")
 add_test(NAME switch_rebuild COMMAND test_switch_rebuild)
 set_tests_properties(switch_rebuild PROPERTIES TIMEOUT 120)
 

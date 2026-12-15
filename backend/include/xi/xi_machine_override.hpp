@@ -28,10 +28,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -421,6 +423,32 @@ inline std::string overlay(const std::string& json, const std::string& from) {
     }).value_or(json);
 }
 
+// What a plugin reports against what it was given: 0 all there, 1 something is not reported,
+// 2 something has another value.
+inline int diff_vals(yyjson_val* want, yyjson_val* have) {
+    if (yyjson_is_num(want) && yyjson_is_num(have)) {
+        const double a = yyjson_get_num(want), b = yyjson_get_num(have);   // float32 fields round
+        return std::fabs(a - b) <= 1e-6 * (std::max)({1.0, std::fabs(a), std::fabs(b)}) ? 0 : 2;
+    }
+    if (yyjson_get_type(want) != yyjson_get_type(have)) return 2;
+    size_t i, n;
+    yyjson_val *k, *v;
+    int r = 0;
+    if (yyjson_is_obj(want)) {
+        yyjson_obj_foreach(want, i, n, k, v) {
+            yyjson_val* h = yyjson_obj_getn(have, yyjson_get_str(k), yyjson_get_len(k));
+            r = (std::max)(r, h ? diff_vals(v, h) : yyjson_is_null(v) ? 0 : 1);   // null: "the default" (complete_def_)
+        }
+        return r;
+    }
+    if (yyjson_is_arr(want)) {
+        if (yyjson_arr_size(want) != yyjson_arr_size(have)) return 2;
+        yyjson_arr_foreach(want, i, n, v) r = (std::max)(r, diff_vals(v, yyjson_arr_get(have, i)));
+        return r;
+    }
+    return yyjson_equals(want, have) ? 0 : 2;
+}
+
 inline std::vector<std::string> key_names(const std::string& json) {
     std::vector<std::string> out;
     yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
@@ -463,6 +491,31 @@ inline std::string all_marked(const std::vector<std::string>& sticky) {
     return def;
 }
 
+// Does `have`, what the plugin reports, show that it took `want`? A key that still has the
+// plugin's default (`defaults`) although another value was asked for says no: what a new object
+// reports proves nothing. Any other value is the plugin's way of writing what it got. `told`:
+// the plugin said that it took the def, so a key that it does not report is no sign against it.
+inline bool shows(const std::string& want, const std::string& have, const std::string& defaults,
+                  const std::vector<std::string>& sticky, bool told) {
+    if (is_empty_object(have)) return is_empty_object(defaults);   // a plugin that never reports: nobody can say
+    const auto doc = [](const std::string& t) { return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(t.data(), t.size(), 0), yyjson_doc_free); };
+    const auto w = doc(want), h = doc(have), d = doc(defaults);
+    if (!w || !h || !yyjson_is_obj(yyjson_doc_get_root(h.get()))) return false;
+    bool seen = told, asked = false;
+    size_t i, n; yyjson_val *k, *v;
+    yyjson_obj_foreach(yyjson_doc_get_root(w.get()), i, n, k, v) {
+        const std::string name(yyjson_get_str(k), yyjson_get_len(k));
+        if (yyjson_is_null(v) || std::find(sticky.begin(), sticky.end(), name) != sticky.end()) continue;
+        asked = true;
+        auto now = yyjson_obj_getn(yyjson_doc_get_root(h.get()), name.data(), name.size());
+        auto was = yyjson_obj_getn(d ? yyjson_doc_get_root(d.get()) : nullptr, name.data(), name.size());
+        if (!now) continue;
+        if (diff_vals(v, now) > 1 && was && yyjson_equals(now, was)) return false;
+        seen = true;
+    }
+    return seen || !asked;
+}
+
 // ---- whose override is whose ----------------------------------------------
 
 // A key for a new instance `name`: its name, unless another instance (one renamed away
@@ -502,6 +555,15 @@ inline std::map<std::string, std::string> assign_keys(const std::map<std::string
 
 // ---- the on-disk store ---------------------------------------------------
 
+// The machine layer as it was before a rollback that moved both layers. The override file is
+// written at once, the project layer only when the project is saved: until then a restart (or a
+// discard) has the project from before, and must get the machine layer that belongs to it.
+struct BeforeRollback {
+    std::string patch;     // without the machine_only keys: those are not rolled back
+    std::string project;   // the def in instance.json then
+    std::string becomes;   // the project layer the rollback made: once instance.json has it, the rollback holds
+};
+
 struct Override {
     std::string plugin;
     std::string patch = "{}";   // RFC 7386 merge patch, as it applies in the open project
@@ -509,6 +571,7 @@ struct Override {
     std::map<std::string, std::string> by_project;   // project id -> its machine_only keys
     std::string unplaced = "{}";          // machine_only keys in the shared patch: no project set them
     std::vector<std::string> ignored;     // machine_only keys set elsewhere and not in this project
+    std::map<std::string, BeforeRollback> unsaved;   // project id -> a rollback it does not have on disk yet
 };
 
 class Store {
@@ -568,7 +631,7 @@ public:
         for (auto it = by_project.begin(); it != by_project.end();)
             it = is_empty_object(it->second) ? by_project.erase(it) : std::next(it);
         const std::string shared = overlay(project_id_.empty() ? patch : without_keys(patch, keys), o.unplaced);
-        if (by_project.empty() && is_empty_object(shared)) return remove_(name, err);
+        if (by_project.empty() && o.unsaved.empty() && is_empty_object(shared)) return remove_(name, err);
         std::string text;
         {
             yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
@@ -585,6 +648,17 @@ public:
                 auto bp = yyjson_mut_obj(d);
                 for (auto& [id, v] : by_project) detail::put(d, bp, id.data(), id.size(), detail::parse(d, v));
                 yyjson_mut_obj_add_val(d, root, "by_project", bp);
+            }
+            if (!o.unsaved.empty()) {
+                auto un = yyjson_mut_obj(d);
+                for (auto& [id, b] : o.unsaved) {
+                    auto v = yyjson_mut_obj(d);
+                    yyjson_mut_obj_add_val(d, v, "patch", detail::parse(d, b.patch));
+                    yyjson_mut_obj_add_val(d, v, "project", detail::parse(d, b.project));
+                    yyjson_mut_obj_add_val(d, v, "becomes", detail::parse(d, b.becomes));
+                    detail::put(d, un, id.data(), id.size(), v);
+                }
+                yyjson_mut_obj_add_val(d, root, "before_rollback", un);
             }
             size_t n = 0;
             char* s = yyjson_mut_write(d, YYJSON_WRITE_PRETTY, &n);
@@ -681,6 +755,42 @@ public:
         return false;
     }
 
+    // ---- a rollback that is not saved yet --------------------------------------------
+    // `next` is the override after a rollback, `now` the one before it: remember what belongs to
+    // the project on disk, whose def is `saved`. Not when the project layer is that one anyway.
+    void note_rollback(Override& next, const Override& now, const std::string& saved) const {
+        std::lock_guard lk(mu_);
+        const auto keys = machine_only_keys_(now.plugin);
+        if (same_(saved, next.base, keys)) { next.unsaved.erase(project_id_); return; }
+        auto& b = next.unsaved.try_emplace(project_id_, BeforeRollback{without_keys(now.patch, keys), saved, {}}).first->second;
+        b.becomes = next.base;
+    }
+    // An open found `saved` in instance.json. Was a rollback never saved there, then the machine
+    // layer goes back to the one that belongs to it. False: that could not be written.
+    bool project_opened(const std::string& name, const std::string& saved, std::string& err) {
+        std::lock_guard lk(mu_);
+        auto o = read_(name, nullptr);
+        const auto b = o ? o->unsaved.find(project_id_) : decltype(o->unsaved.find(project_id_)){};
+        if (!o || b == o->unsaved.end()) return true;
+        const auto keys = machine_only_keys_(o->plugin);
+        if (!same_(saved, b->second.becomes, keys)) {
+            o->patch = overlay(without_keys(b->second.patch, keys), pick_keys(o->patch, keys));
+            o->base = b->second.project;
+        }
+        o->unsaved.erase(b);
+        return put_(name, *o, err);
+    }
+    // instance.json of `name` is about to say `saved`, or (`done`) says it.
+    bool project_saved(const std::string& name, const std::string& saved, bool done, std::string& err) {
+        std::lock_guard lk(mu_);
+        auto o = read_(name, nullptr);   // unreadable: nothing is known of a rollback
+        const auto b = o ? o->unsaved.find(project_id_) : decltype(o->unsaved.find(project_id_)){};
+        if (!o || b == o->unsaved.end()) return true;
+        if (done) o->unsaved.erase(b);
+        else b->second.becomes = saved;
+        return put_(name, *o, err);
+    }
+
     // ---- project-layer memory (the project def behind each overridden instance) ----
     void clear_project() { std::lock_guard lk(mu_); project_.clear(); }
     void set_project(const std::string& name, std::string def) { std::lock_guard lk(mu_); project_[key_(name)] = std::move(def); }
@@ -723,6 +833,14 @@ private:
         return it == keys_.end() ? name : it->second;
     }
     std::filesystem::path path_(const std::string& name) const { return dir_ / std::filesystem::u8path(key_(name) + ".json"); }
+    static bool same_(const std::string& a, const std::string& b, const std::vector<std::string>& but) {
+        const auto parse = [&](const std::string& t) {
+            const std::string s = without_keys(t, but);
+            return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(s.data(), s.size(), 0), yyjson_doc_free);
+        };
+        const auto x = parse(a), y = parse(b);
+        return x && y && yyjson_equals(yyjson_doc_get_root(x.get()), yyjson_doc_get_root(y.get()));
+    }
     static std::optional<std::string> bytes_(const std::filesystem::path& p) {
         std::ifstream f(p, std::ios::binary);
         if (!f) return std::nullopt;
@@ -763,6 +881,10 @@ private:
         if (auto bp = yyjson_obj_get(root, "by_project"); yyjson_is_obj(bp))
             yyjson_obj_foreach(bp, i, n, k, v)
                 if (yyjson_is_obj(v)) o.by_project[std::string(yyjson_get_str(k), yyjson_get_len(k))] = w(v);
+        if (auto un = yyjson_obj_get(root, "before_rollback"); yyjson_is_obj(un))
+            yyjson_obj_foreach(un, i, n, k, v)
+                if (auto p = yyjson_obj_get(v, "patch"), j = yyjson_obj_get(v, "project"), b = yyjson_obj_get(v, "becomes"); yyjson_is_obj(p) && j && b)
+                    o.unsaved[std::string(yyjson_get_str(k), yyjson_get_len(k))] = {w(p), w(j), w(b)};
         yyjson_doc_free(d);
         const auto keys = machine_only_keys_(o.plugin);
         o.unplaced = pick_keys(o.patch, keys);

@@ -503,7 +503,9 @@ public:
         return get_def_call_();
     }
     std::string get_def_call_() const {   // the caller holds the CallScope
-        if (refused_.load(std::memory_order_acquire)) return refused_def();
+        return refused_.load(std::memory_order_acquire) ? refused_def() : get_def_text_();
+    }
+    std::string get_def_text_() const {
         std::vector<char> buf(4096);
         int n = get_def_fn_(inst_, buf.data(), (int)buf.size());
         // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
@@ -522,10 +524,9 @@ public:
         if (!hold_assets_(j, hold)) return false;
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
-        bool ok = set_def_fn_(inst_, j.c_str()) == 0;
-        if (ok) confirm_(j, hold);
-        else raise_plugin_fault(take_fault_fn_);
-        return ok;
+        if (set_def_fn_(inst_, j.c_str()) == 0) return confirm_(j, hold, /*told=*/true);
+        raise_plugin_fault(take_fault_fn_);
+        return false;
     }
 
     // ---- assets a def names (xi_assets.hpp) ----------------------------------
@@ -533,6 +534,14 @@ public:
     // refused by the plugin itself): an `$asset` reference without its bytes. The plugin
     // keeps the def it has.
     std::string asset_error() const { std::lock_guard<std::mutex> lk(def_mu_); return asset_error_; }
+    // Why the def that the plugin reports is not the committed one ("" = it is): the plugin took
+    // it, and it names an asset whose bytes cannot be kept, or the readback shows the plugin's
+    // defaults. A recovery goes back to the def before it.
+    std::string unconfirmed() const { std::lock_guard<std::mutex> lk(def_mu_); return unconfirmed_; }
+    // For the control thread, which tells health: true once after it changed.
+    bool take_unconfirmed_news() { return unconfirmed_news_.exchange(false, std::memory_order_acq_rel); }
+    std::string unconfirmed_told;   // control thread only: what health was told
+
     // The def of a NEW object could not be applied: an asset of it is not there, or the plugin
     // did not take it. It must not run with the plugin's defaults: it is quarantined, and
     // get_def() keeps saying that def (so a save does not replace it) until one is accepted.
@@ -577,7 +586,7 @@ public:
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         if (span) {
             span->after = def_in_call_();
-            if (span->before && span->after && *span->before != *span->after) keep_committed_(*span->after, {});
+            if (span->before && span->after && *span->before != *span->after) (void)keep_committed_(*span->after, {});
         }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
@@ -666,7 +675,7 @@ public:
             assets::Hold h;
             std::string def;
             { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); std::swap(def, staged_def_); }
-            confirm_(def, h);
+            (void)confirm_(def, h, /*told=*/false);   // refused() and unconfirmed() say what came of it
         }
     }
 
@@ -746,7 +755,12 @@ public:
     static inline std::atomic<bool (*)()> may_rebuild_here{nullptr};   // null: every thread may
     // Something waits for the control thread: a rebuild, or a switch a script may have moved.
     static inline std::atomic<bool> control_due{false};
-    void note_switch_used() { switch_used_.store(true, std::memory_order_release); control_due.store(true, std::memory_order_release); }
+    // True: nobody said so since the control thread looked last, so it must be woken.
+    bool note_switch_used() {
+        const bool first = !switch_used_.exchange(true, std::memory_order_acq_rel);
+        control_due.store(true, std::memory_order_release);
+        return first;
+    }
     bool take_switch_used() { return switch_used_.exchange(false, std::memory_order_acq_rel); }
     static bool rebuild_here() { auto f = may_rebuild_here.load(std::memory_order_acquire); return !f || f(); }
     void note_turned_away() { turned_away_.fetch_add(1, std::memory_order_relaxed); }
@@ -894,8 +908,11 @@ public:
                     why = "the plugin did not take its def back after a fault" + (why.empty() ? why : ": set_def " + why);
                 }
             }
-            if (restore_ok_) confirm_(restore, hold);
-            else refuse_until_set(restore, why);
+            if (restore_ok_ && !confirm_(restore, hold, /*told=*/true)) {
+                restore_ok_ = false;
+                why = refused() ? refused_why() : unconfirmed();
+            }
+            if (!restore_ok_) refuse_until_set(restore, why);
         }
         return true;
     }
@@ -914,17 +931,30 @@ private:
         return ok;
     }
     // THE rule for what a recovery restores: the def the plugin says it runs, read back in the
-    // call that put it in place, and the pins of exactly the assets that def names. Never what
+    // call that put it in place, with every asset that def names pinned. Never what
     // was sent (it may be a part of a def) and never what is only prepared. A plugin that
     // reports nothing has the sum of what it took.
-    void confirm_(const std::string& taken, const assets::Hold& fresh) {
-        if (refused_.exchange(false, std::memory_order_acq_rel)) set_quarantined(false);
-        auto now = def_in_call_();
+    // False: it is not committed (unconfirmed() says why). A refused instance stays refused then.
+    bool confirm_(const std::string& taken, const assets::Hold& fresh, bool told) {
+        auto now = reported_();
+        if (refused() && !override_::shows(taken, now.value_or("{}"), default_def_, sticky_, told)) {
+            const std::string why = "the plugin did not take the def: it reports its defaults";
+            { std::lock_guard<std::mutex> lk(def_mu_); refused_why_ = why; }
+            set_unconfirmed_(why);
+            return false;
+        }
         if (!now || override_::is_empty_object(*now)) { const auto had = committed_def(); now = had.empty() ? taken : override_::overlay(had, taken); }
-        keep_committed_(*now, fresh);
+        if (!keep_committed_(*now, fresh)) {
+            std::lock_guard<std::mutex> lk(def_mu_);
+            refused_why_ = unconfirmed_;
+            return false;
+        }
+        if (refused_.exchange(false, std::memory_order_acq_rel)) set_quarantined(false);
+        return true;
     }
-    // `fresh`: pins the caller has. Those and the live ones are not looked up again.
-    void keep_committed_(const std::string& def, const assets::Hold& fresh) {
+    // `fresh`: pins the caller has. Those and the live ones are not looked up again. All or
+    // nothing: a def with an asset that cannot be kept is not one to go back to.
+    bool keep_committed_(const std::string& def, const assets::Hold& fresh) {
         assets::Hold hold;
         for (auto& r : assets::refs_of(def)) {
             const auto has = [&](const assets::Hold& h) { return std::any_of(h.begin(), h.end(), [&](auto& p) { return p.sha256() == r.sha256; }); };
@@ -933,17 +963,37 @@ private:
             std::string err;
             if (held) hold.push_back(assets::store().pin(r.sha256));
             else if (auto p = assets::store().acquire(r, err)) hold.push_back(std::move(*p));   // it taught itself one
-            else std::fprintf(stderr, "[xinsp2] WARNING: '%s': %s\n", name_.c_str(), err.c_str());
+            else {
+                set_unconfirmed_("the plugin runs a def that cannot be kept: " + err + "; after a fault it gets the one before it");
+                return false;
+            }
         }
+        set_unconfirmed_({});
         std::lock_guard<std::mutex> lk(def_mu_);
         committed_def_ = def;
         std::swap(live_assets_, hold);   // the old ones go after the new ones are in place
+        return true;
+    }
+    void set_unconfirmed_(const std::string& why) {
+        {
+            std::lock_guard<std::mutex> lk(def_mu_);
+            if (why == unconfirmed_) return;
+            unconfirmed_ = why;
+        }
+        unconfirmed_news_.store(true, std::memory_order_release);
+        control_due.store(true, std::memory_order_release);
+        if (!why.empty()) std::fprintf(stderr, "[xinsp2] ERROR: '%s': %s\n", name_.c_str(), why.c_str());
     }
     // get_def() for a caller inside the CallScope: nullopt (and logged) when it fails.
     std::optional<std::string> def_in_call_() const {
+        if (refused_.load(std::memory_order_acquire)) return refused_def();
+        return reported_();
+    }
+    // What the plugin itself says, also while the instance is refused.
+    std::optional<std::string> reported_() const {
         if (!get_def_fn_ || !inst_) return "{}";
         std::string d;
-        if (!quiet_plugin_call(*this, "get_def()", [&] { d = get_def_call_(); return true; }) || d.empty()) return std::nullopt;
+        if (!quiet_plugin_call(*this, "get_def()", [&] { d = get_def_text_(); return true; }) || d.empty()) return std::nullopt;
         return d;
     }
 
@@ -1060,7 +1110,8 @@ private:
     bool                   restore_ok_ = true;                // last reinit() restored committed_def_
     mutable std::mutex     def_mu_;                      // the defs and holds below
     std::string            committed_def_, staged_def_;
-    std::string            asset_error_, refused_def_, refused_why_;
+    std::string            asset_error_, refused_def_, refused_why_, unconfirmed_;
+    std::atomic<bool>      unconfirmed_news_{false};
     std::string            default_def_ = "{}";          // set once, by arm_reinit()
     assets::Hold           live_assets_, staged_assets_;
     std::atomic<bool>      refused_{false};              // see refuse_until_set()

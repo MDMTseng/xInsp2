@@ -71,8 +71,15 @@ for every plugin.
 - **Switch a large asset** with `prepare_instance` and `commit_group`. The plugin loads it in
   `prepare`, beside the running inspection, and swaps a pointer in `commit`.
 
-Instances that a script declares itself are an exception: the host records their defs and keeps
-the bytes they name, but does not check them, and the script cannot open an asset.
+- **A plugin that makes its own reference** (it teaches a template in a command, or adds one to the
+  def it takes) gets it kept as well. When nobody has those bytes, the command that set or
+  committed the def fails, `get_health` says `asset_missing`, and after a fault or a reinit the
+  instance gets the def before it. Put the asset first, then name it.
+
+Instances that a script declares itself follow the same rules: a def whose bytes are missing is
+refused before the script sees it. One difference: a def saved in `project.json` is given to a newly
+loaded script in any case (the alternative is the default in its source), and `get_state` says
+`faulted` with what is missing. A script cannot open an asset.
 
 ## In a plugin
 

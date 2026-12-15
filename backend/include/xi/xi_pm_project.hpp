@@ -28,7 +28,7 @@ namespace xi {
 
 inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                           const std::string& folder, const std::string& name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     remember_all_locked_();
     set_project_id_locked_(folder);
     if (overrides_) overrides_->set_keys({});
@@ -84,7 +84,7 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
 }
 
 inline void PluginManager::close_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/) {
-    std::lock_guard<std::mutex> lk(mu_);
+    Building lk(*this);
     remember_all_locked_();
     if (overrides_) overrides_->set_keys({});
     for (auto& [k, v] : project_.instances) {
@@ -196,16 +196,14 @@ inline PluginManager::Discard PluginManager::reopen_fresh_working_copy(const Qui
 
 inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                         const std::string& folder_arg, bool working_copy) {
-    std::lock_guard<std::mutex> lk(mu_);
-    LoadingHere loading{loading_on_};
+    Building lk(*this);
 
     // A commit that was cut short is finished before anything reads the project. When that is
     // not possible the project is a mixture: only a working copy that is there already can be
     // opened.
     if (!xi::wc::finish_commit(folder_arg) &&
         !(working_copy && std::filesystem::exists(std::filesystem::path(folder_arg) / kWorkingCopyDir / "project.json"))) {
-        last_open_error_ = "an interrupted commit of this project cannot be finished (a file is in use, or the disk is full "
-                           "or read-only): free it and open the project again";
+        last_open_error_ = xi::wc::kCannotFinish;
         return false;
     }
 
@@ -975,7 +973,13 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 }
                 if (created && ii.instance) {
                     std::string cfg_val;
-                    if (overrides_) overrides_->set_machine_only(*plugin, pi.machine_only, pi.sticky);
+                    if (overrides_) {
+                        overrides_->set_machine_only(*plugin, pi.machine_only, pi.sticky);
+                        std::string saved = "{}", why;
+                        (void)detail_find_key(ic, "config", saved);
+                        if (!overrides_->project_opened(inst_name, saved, why))
+                            last_open_warnings_.push_back({inst_name, *plugin, "its machine override is the one of a rollback that was never saved: " + why});
+                    }
                     const bool live_state = !pi.machine_only.empty();   // always gets a first def, so a later edit is not its first
                     auto effective = [&](const std::string& cfg) {
                         return with_remembered_locked_(inst_name, *plugin, apply_machine_override_on_load_(inst_name, *plugin, cfg));
@@ -1112,6 +1116,7 @@ inline bool PluginManager::load_def_locked_(InstanceBase& inst, const std::strin
     const bool ok = set_def_quiet(inst, def);
     if (auto* a = dynamic_cast<CAbiInstanceAdapter*>(&inst); a && !ok) {
         std::string why = a->asset_error();
+        if (why.empty()) why = a->unconfirmed();
         if (why.empty()) why = "the plugin refused its def (the backend log has what it said)";
         a->refuse_until_set(def, why);
         set_state_locked_(name, InstState::Faulted, why);

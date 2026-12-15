@@ -48,7 +48,9 @@ stands for. The store calls the provider when it imports that version and checks
 decoded bytes. From then on it is a blob like any other: each acquire verifies the decoded bytes, and
 a damaged blob is decoded again from the bundle. A
 provider can be called inside `open_project`, where the plugin manager already holds its lock on
-this thread; what a capability call needs of the manager there uses `lock_unless_loading_()`.
+this thread; what a capability call needs of the manager there uses `lock_unless_loading_()`. Everything
+in the manager that makes, configures or destroys instances takes its lock as `Building`, which marks
+the thread.
 
 **The mode is not kept.** A dev backend that restarts is in dev mode again, unless it is started
 with `--mode=production`. A bundle is always in production mode.

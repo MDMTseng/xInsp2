@@ -249,35 +249,11 @@ static uint64_t record_transition_(const std::string& principal, const std::stri
 // some, so only a clear sign fails the commit: the def did not move at all AND
 // contradicts the prepared one. Any other difference is reported as a warning.
 enum class CommitCheck { Applied, NotApplied, Unclear };
-// See def_diff_.
-static int diff_vals_(yyjson_val* want, yyjson_val* have) {
-    if (yyjson_is_num(want) && yyjson_is_num(have)) {
-        const double a = yyjson_get_num(want), b = yyjson_get_num(have);   // float32 fields round
-        return std::fabs(a - b) <= 1e-6 * std::max({1.0, std::fabs(a), std::fabs(b)}) ? 0 : 2;
-    }
-    if (yyjson_get_type(want) != yyjson_get_type(have)) return 2;
-    size_t i, n;
-    yyjson_val *k, *v;
-    int r = 0;
-    if (yyjson_is_obj(want)) {
-        yyjson_obj_foreach(want, i, n, k, v) {
-            yyjson_val* h = yyjson_obj_getn(have, yyjson_get_str(k), yyjson_get_len(k));
-            r = std::max(r, h ? diff_vals_(v, h) : yyjson_is_null(v) ? 0 : 1);   // null: "the default" (complete_def_)
-        }
-        return r;
-    }
-    if (yyjson_is_arr(want)) {
-        if (yyjson_arr_size(want) != yyjson_arr_size(have)) return 2;
-        yyjson_arr_foreach(want, i, n, v) r = std::max(r, diff_vals_(v, yyjson_arr_get(have, i)));
-        return r;
-    }
-    return yyjson_equals(want, have) ? 0 : 2;
-}
 using JsonDoc = std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>;
 static JsonDoc parse_def_(const std::string& s) { return JsonDoc(yyjson_read(s.data(), s.size(), 0), yyjson_doc_free); }
 int def_diff_(const std::string& want, const std::string& have) {
     auto w = parse_def_(want), h = parse_def_(have);
-    return w && h ? diff_vals_(yyjson_doc_get_root(w.get()), yyjson_doc_get_root(h.get())) : -1;
+    return w && h ? xi::override_::diff_vals(yyjson_doc_get_root(w.get()), yyjson_doc_get_root(h.get())) : -1;
 }
 bool def_took_(const std::string& want, const std::optional<std::string>& before, const std::string& live) {
     const int d = def_diff_(want, live);
@@ -507,8 +483,9 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                     xi::health().set_lifecycle(*iname, prior);
                     return false;
                 }
-                set_inst_state(*iname, InstState::Faulted, "prepare returned false");
-                err = "prepare returned false";
+                if (adapter) err = adapter->unconfirmed();
+                if (err.empty()) err = "prepare returned false";
+                set_inst_state(*iname, InstState::Faulted, err);
                 return false;
             case PluginCallResult::Kind::Quarantined:
                 err = "instance quarantined (on_fault=refuse): " + *iname;
@@ -531,6 +508,8 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             std::string cmd = "{\"command\":\"prepare\",\"def\":" + def_str;
             if (folder) { cmd += ",\"folder\":"; xp::json_escape_into(cmd, *folder); }
             cmd += "}";
+            xi::assets::Hold assets;   // like a plugin instance: without its assets it is not asked
+            if (!xi::assets::store().hold(def_str, assets, err)) return false;
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                 // Script-side prepare enters plugin code — guard like the backend
@@ -546,9 +525,6 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                         // Remember what was staged: commit verifies the effective def
                         // against it (a script instance without a prepare/commit
                         // handler answers {} to both and changes nothing — review #2).
-                        xi::assets::Hold assets;
-                        std::string why;
-                        if (!xi::assets::store().hold(def_str, assets, why)) std::fprintf(stderr, "[xinsp2] WARNING: prepared for '%s': %s\n", name.c_str(), why.c_str());
                         g_script_prepared[name] = {def_str, std::move(assets)};
                         g_script_superseded.erase(name);
                         data.assign(buf.data(), (size_t)n);
@@ -720,7 +696,10 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 }
                 if (ok && adapter && adapter->refused()) {   // its configured def is still not in place
                     ok = false;
-                    r = "{\"error\":" + xi::json_escape("nothing was prepared for it, and it does not run: " + adapter->refused_why()) + "}";
+                    r = "{\"error\":" + xi::json_escape("it does not run: " + adapter->refused_why()) + "}";
+                } else if (std::string why; ok && adapter && !(why = adapter->unconfirmed()).empty()) {
+                    ok = false;
+                    r = "{\"error\":" + xi::json_escape(why) + "}";
                 }
                 if (stale) {   // stays marked until the next prepare
                     if (ok) out[i].warning = stale;
@@ -1158,6 +1137,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             // convention is optional for script instances and answers {} by default.
             outs.resize(1);
             int rc = -1;
+            if (!no_asset.empty()) return fail(no_asset);   // not asked: nothing happened
             {
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().set_instance_def) {
