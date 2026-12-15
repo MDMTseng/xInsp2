@@ -448,10 +448,12 @@ public:
     // final record with "removed":true. Tokens bound to it go stale.
     void remove_row(const std::string& name) {
         std::unique_lock<std::mutex> lk(mu_);
-        auto it = rows_.find(name);
-        if (it == rows_.end()) return;
+        // Tokens first, row or no row: an instance removed before its first report
+        // has no row yet, and its late report would create one.
         for (auto t = tokens_.begin(); t != tokens_.end();)
             t = (t->second == name) ? tokens_.erase(t) : std::next(t);
+        auto it = rows_.find(name);
+        if (it == rows_.end()) return;
         Row gone = it->second;
         rows_.erase(it);
         pending_.erase(name);
