@@ -144,7 +144,7 @@ test('double start is handled gracefully', { timeout: 90000 }, async () => {
         assert.equal(cr.ok, true);
 
         // First start
-        c.send({ type: 'cmd', id: 1, name: 'start', args: { fps: 5 } });
+        c.send({ type: 'cmd', id: 1, name: 'set_timer_fps', args: { fps: 5 } });
         const r1 = await ackRsp(c);
         assert.equal(r1.ok, true, 'first start ok');
 
@@ -152,7 +152,7 @@ test('double start is handled gracefully', { timeout: 90000 }, async () => {
         c.drainText();
 
         // Second start — should not crash
-        c.send({ type: 'cmd', id: 2, name: 'start', args: { fps: 5 } });
+        c.send({ type: 'cmd', id: 2, name: 'set_timer_fps', args: { fps: 5 } });
         const r2 = await ackRsp(c);
         // May return ok:true (restart) or ok:true with already:true
         // Either is acceptable as long as no crash
@@ -162,7 +162,7 @@ test('double start is handled gracefully', { timeout: 90000 }, async () => {
         c.drainText();
 
         // Stop and verify backend alive
-        c.send({ type: 'cmd', id: 3, name: 'stop' });
+        c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 0 } });
         const sr = await ackRsp(c);
         assert.equal(sr.ok, true, 'stop ok after double start');
 
@@ -180,12 +180,12 @@ test('double stop without start does not crash', { timeout: 10000 }, async () =>
         await c.nextText();
 
         // Stop without ever starting
-        c.send({ type: 'cmd', id: 1, name: 'stop' });
+        c.send({ type: 'cmd', id: 1, name: 'set_timer_fps', args: { fps: 0 } });
         const r1 = await c.nextNonLog();
         assert.equal(r1.ok, true, 'first stop ok (no-op)');
 
         // Stop again
-        c.send({ type: 'cmd', id: 2, name: 'stop' });
+        c.send({ type: 'cmd', id: 2, name: 'set_timer_fps', args: { fps: 0 } });
         const r2 = await c.nextNonLog();
         assert.equal(r2.ok, true, 'second stop ok (no-op)');
 

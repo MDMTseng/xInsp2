@@ -81,7 +81,6 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
-        c.call("start", {"fps": 0})       # enable the pipeline; fires drive it
         drain_verdicts(c)                 # zero the event baseline
 
         # Deterministic drive: small bursts so the dispatch queue never drops.
@@ -105,7 +104,6 @@ def main() -> int:
                 break
             time.sleep(0.1)
 
-        c.call("stop")
         print(f"ok_verdicts={len(oks)} ng={len(ngs)} seqs={[o[0] for o in oks][:16]}")
 
         # 1. gathered packs reached the script.

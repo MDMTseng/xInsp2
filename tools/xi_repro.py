@@ -635,7 +635,7 @@ class Session:
         if wrong and not self.a.allow_def_mismatch:
             raise Cannot("the recorded config could not be restored: " + "; ".join(wrong))
         relaxed += ["not the recorded config (allowed): " + w for w in wrong]
-        self.c.call("start", {"fps": 0})
+        self.c.call("set_timer_fps", {"fps": 0})
         return relaxed
 
     def params(self) -> dict:

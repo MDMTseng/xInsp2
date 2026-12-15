@@ -76,7 +76,7 @@ def main() -> int:
             with Client(url=f"ws://127.0.0.1:{PORT}/", timeout=60) as c:
                 c.open_project(str(ROOT), timeout=300)
                 c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=180)
-                c.call("start", {"fps": 10})   # workers pick up ticks and wedge
+                c.call("set_timer_fps", {"fps": 10})   # workers pick up ticks and wedge
         except Exception as e:
             # The backend may exit mid-call once it hard-trips; that's expected.
             print(f"[note] client call interrupted (backend likely exiting): {e}")

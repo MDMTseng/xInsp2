@@ -124,7 +124,7 @@ def test_clean_shutdown_with_project():
         with Client(url=f"ws://127.0.0.1:{port}/", timeout=60) as c:
             c.open_project(str(PROJ_INSTANCES), timeout=300)
             c.compile_and_load(str(PROJ_INSTANCES / "inspect.cpp"), timeout=180)
-            c.call("start", {"fps": 60})
+            c.call("set_timer_fps", {"fps": 60})
             time.sleep(1.0)
             try: c.call("shutdown")
             except Exception: pass
@@ -159,7 +159,7 @@ def test_open_close_cycle():
             for i in range(cycles):
                 c.open_project(str(PROJ_SOURCE), timeout=300)
                 c.compile_and_load(str(PROJ_SOURCE / "inspect.cpp"), timeout=180)
-                c.call("start", {"fps": 120})
+                c.call("set_timer_fps", {"fps": 120})
                 time.sleep(0.4)
                 c.call("close_project")          # the #6 race: close mid-stream
                 if be.poll() is not None:

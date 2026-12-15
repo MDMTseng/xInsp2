@@ -91,14 +91,14 @@ def phase1(fails: list[str]) -> None:
         for ch in ("a", "b", "bad"):
             c.exchange_instance("expose", {"command": "subscribe", "channels": [ch]})
         c.drain_binary()
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
         frames = latest_per_channel(c, {"a", "b", "bad"}, 6.0)
         stats = {}
         try:
             stats = c.exchange_instance("codec", {"command": "stats"}) or {}
         except Exception as e:
             fails.append(f"phase1: codec stats exchange failed: {e!r}")
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
 
         # good channels carry a full-resolution preview
         for ch in ("a", "b"):
@@ -186,14 +186,14 @@ def phase2(fails: list[str]) -> None:
         for ch in ("a", "b"):
             c.exchange_instance("expose", {"command": "subscribe", "channels": [ch]})
         c.drain_binary()
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
         frames = latest_per_channel(c, {"a", "b"}, 5.0)
         status = {}
         try:
             status = c.status() or {}
         except Exception as e:
             fails.append(f"phase2: status() failed: {e!r}")
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
 
         for ch in ("a", "b"):
             fr = frames.get(ch)

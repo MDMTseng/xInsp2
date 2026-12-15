@@ -138,9 +138,9 @@ both the compiler and IntelliSense, so they can't drift. Recompile to apply.
   [`write-a-script.md`](write-a-script.md).)
 - **Headless (what FE/production does):**
   ```powershell
-  backend/build/Release/xinsp-backend.exe --project=qa/qa_group_parallelism --autostart-fps=-1
+  backend/build/Release/xinsp-backend.exe --project=qa/qa_group_parallelism
   ```
-  (`-1` = trigger-only; the project's sources drive it.)
+  (The project's sources drive it; `--autostart-fps=N` adds timer ticks.)
 - **HMI:** `node hmi/serve.mjs` then open the printed URL (or
   `hmi/index.html?ws=ws://127.0.0.1:7823/`).
 - **First change:** edit a project's `inspect.cpp` and re-run — the backend

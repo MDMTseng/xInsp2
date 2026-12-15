@@ -66,7 +66,7 @@ async function dispatchStats(c, id) {
     return r.data;
 }
 
-test('dispatch dropped/high-watermark lifetime counters survive cmd:start (P1-8)', { timeout: 180000 }, async () => {
+test('drop counters survive a reload and go to 0 only by reset_dispatch_stats (P1-8)', { timeout: 180000 }, async () => {
     const dir = tmpProject('xinsp2-p18-');
     // queue_depth 1 + 1 worker + an 80ms inspect, fed by a 100fps (10ms) timer → drops.
     writeFileSync(join(dir, 'project.json'), JSON.stringify({
@@ -86,33 +86,35 @@ test('dispatch dropped/high-watermark lifetime counters survive cmd:start (P1-8)
         assert.equal((await c.rsp(2)).ok, true, 'compile_and_load ok');
 
         // Run continuous at 100fps for ~1.5s so the slow inspect overflows the depth-1 queue.
-        c.send({ type: 'cmd', id: 3, name: 'start', args: { fps: 100 } });
+        c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 100 } });
         assert.equal((await c.rsp(3)).ok, true, 'start ok');
         await sleep(1500);
 
         const ds1 = await dispatchStats(c, 4);
-        assert.ok(ds1.dropped > 0, `expected per-run drops, got ${ds1.dropped}`);
+        assert.ok(ds1.dropped > 0, `expected drops, got ${ds1.dropped}`);
         assert.ok(ds1.dropped_lifetime > 0, `expected dropped_lifetime > 0, got ${ds1.dropped_lifetime}`);
         assert.ok(ds1.queue_depth_high_watermark_lifetime >= 1,
             `expected hw_lifetime >= 1, got ${ds1.queue_depth_high_watermark_lifetime}`);
         const lifeDrops = ds1.dropped_lifetime;
         const lifeHw = ds1.queue_depth_high_watermark_lifetime;
 
-        // Restart: per-run counters reset (lanes recreated), lifetime must NOT.
-        c.send({ type: 'cmd', id: 5, name: 'stop' });
+        // A script reload and a def change reset nothing; only the explicit command does.
+        c.send({ type: 'cmd', id: 5, name: 'set_timer_fps', args: { fps: 0 } });
         await c.rsp(5);
-        c.send({ type: 'cmd', id: 6, name: 'start', args: { fps: 100 } });
-        assert.equal((await c.rsp(6)).ok, true, 'restart ok');
+        c.send({ type: 'cmd', id: 6, name: 'compile_and_load', args: { path: slash(join(dir, 'inspect.cpp')) } });
+        assert.equal((await c.rsp(6)).ok, true, 'reload ok');
+        let ds2 = await dispatchStats(c, 7);
+        assert.ok(ds2.dropped >= ds1.dropped, `dropped survives a reload (was ${ds1.dropped}, now ${ds2.dropped})`);
+        for (let i = 0; !ds2.idle && i < 50; ++i) { await sleep(50); ds2 = await dispatchStats(c, 100 + i); }
+        assert.equal(ds2.idle, true, 'the queues run empty');
+        assert.equal(ds2.queue_depth_now + ds2.running, 0);
 
-        const ds2 = await dispatchStats(c, 7);   // immediately after restart
-        assert.ok(ds2.dropped < lifeDrops,
-            `per-run dropped should reset on start (was ${lifeDrops}, now ${ds2.dropped})`);
-        assert.ok(ds2.dropped_lifetime >= lifeDrops,
-            `dropped_lifetime must survive restart (was ${lifeDrops}, now ${ds2.dropped_lifetime})`);
-        assert.ok(ds2.queue_depth_high_watermark_lifetime >= lifeHw,
-            `hw_lifetime must survive restart (was ${lifeHw}, now ${ds2.queue_depth_high_watermark_lifetime})`);
-
-        c.send({ type: 'cmd', id: 8, name: 'stop' });
-        await c.rsp(8);
+        c.send({ type: 'cmd', id: 8, name: 'reset_dispatch_stats' });
+        assert.equal((await c.rsp(8)).ok, true);
+        const ds3 = await dispatchStats(c, 9);
+        assert.equal(ds3.dropped, 0);
+        assert.equal(ds3.queue_depth_high_watermark, 0);
+        assert.ok(ds3.dropped_lifetime >= lifeDrops, 'dropped_lifetime is never reset');
+        assert.ok(ds3.queue_depth_high_watermark_lifetime >= lifeHw);
     });
 });

@@ -15,6 +15,11 @@ struct OverridePlan {
     std::string project;                         // the project layer after
 };
 
+// plugin.json machine_only of `plugin` (never null).
+const std::vector<std::string>& machine_only_keys_(const std::string& plugin);
+// Does a project-layer def leave the machine_only keys as they are live? A client that
+// sends back the def it read is fine; a changed key is refused (err).
+bool machine_only_unchanged_(const std::string& name, const std::string& plugin, const std::string& def, std::string& err);
 // Plan a set_instance_def. False (with err) = refuse the request.
 bool override_plan_set_def_(const std::string& name, const std::string& plugin, const std::string& layer,
                             const std::string& requested, OverridePlan& plan, std::string& err);

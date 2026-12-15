@@ -64,7 +64,7 @@ def main() -> int:
             print(f"[set_param_storm] param_names={names[:5]}...", flush=True)
 
             try:
-                c.call("start", {"fps": 60}, timeout=10)
+                c.call("set_timer_fps", {"fps": 60}, timeout=10)
             except Exception as e:
                 findings.append({"setup": "start", "err": repr(e)[:300],
                                  "fatal": True})
@@ -113,7 +113,7 @@ def main() -> int:
             tA.join(timeout=10); tB.join(timeout=5)
 
             try:
-                c.call("stop", timeout=10)
+                c.call("set_timer_fps", {"fps": 0}, timeout=10)
             except Exception as e:
                 findings.append({"final": "stop", "exc": repr(e)[:300], "fatal": True})
 

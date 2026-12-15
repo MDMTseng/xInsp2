@@ -121,7 +121,7 @@ def main() -> int:
         subscribe(c, ["rec", "rep"])
 
         # fps>0: the synthetic timer tick clocks the script's replay pump.
-        c.call("start", {"fps": 20})
+        c.call("set_timer_fps", {"fps": 20})
         c.drain_binary()
         drain_verdicts(c)
 
@@ -181,7 +181,7 @@ def main() -> int:
         status = c.exchange_instance("replay", {"command": "get_status"})
         if isinstance(status, str):
             status = json.loads(status)
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         print(f"phase2: rep_verdicts={len(reps)} rep_frames={len(frames['rep'])} "
               f"ng={len(ngs)} cursor={status.get('position')}/{status.get('total')} "
               f"first_rec={recs[0] if recs else None} "

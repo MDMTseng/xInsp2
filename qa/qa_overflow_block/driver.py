@@ -70,7 +70,6 @@ def _emitted(defval) -> int:
 def _load(c):
     c.call("open_project", {"path": str(ROOT)})
     c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-    c.call("start", {"fps": 0})
 
 
 def phase1(fails: list[str]) -> None:
@@ -110,7 +109,7 @@ def phase1(fails: list[str]) -> None:
         st = {g["name"]: g for g in (c.call("dispatch_stats").get("groups") or [])}
         drop_blk = int(st.get("blk", {}).get("dropped", 0))
         drop_drp = int(st.get("drp", {}).get("dropped", 0))
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
 
         print(f"blk (block):       emitted={emit_blk} processed={n['blk']} dropped={drop_blk}")
         print(f"drp (drop_oldest): emitted={emit_drp} processed={n['drp']} dropped={drop_drp}")
@@ -148,7 +147,7 @@ def phase2(fails: list[str]) -> None:
         # Teardown WHILE parked. If the cv_not_full stop-wake is missing, close_project
         # hangs forever joining the still-parked emit thread; here it must return fast.
         t0 = time.time()
-        c.call("stop", timeout=20)
+        c.call("set_timer_fps", {"fps": 0}, timeout=20)
         c.call("close_project", timeout=20)
         dt = time.time() - t0
         c.close()

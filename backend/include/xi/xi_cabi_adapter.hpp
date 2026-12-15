@@ -174,6 +174,10 @@ struct PluginInfo {
     // exchange({"command":"$conn_closed","conn":<id>}) so it can drop per-connection state.
     std::vector<std::string> readonly_commands;
     bool        conn_events = false;
+    // plugin.json `"machine_only": ["auto_enable", ...]`: def keys that belong to the
+    // deployment. The core ignores them in the project layer (instance.json, recipes),
+    // refuses a project-layer set that changes one, and accepts them in the machine layer.
+    std::vector<std::string> machine_only;
     // Informational lib-plugin marker (plugin.json `"lib": true`, doc 14): a
     // capability provider with NO data plane — never wired as a pipeline input/
     // output. Parsed for documentation + as a sanity signal; the autoload gate
@@ -614,6 +618,8 @@ public:
     void* raw_instance() const { return inst_; }
     // The last def the plugin accepted ("" = none yet).
     const std::string& committed_def() const { return committed_def_; }
+    // An exchange command changed the live def: a later on_fault=reinit restores this one.
+    void note_def(const std::string& def) { committed_def_ = def; }
     bool reentrant() const { return reentrant_; }
     bool is_sink()   const { return is_sink_; }   // ordered output sink (see PluginInfo::is_sink)
 

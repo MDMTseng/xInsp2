@@ -60,7 +60,7 @@ script** that orchestrates them per frame. The bets:
 ```
 
 - **`xinsp-backend.exe` (BE)** — the compute core. Opens a project, compiles the
-  script + plugins, runs continuous dispatch, serves a WebSocket API. All plugins
+  script + plugins, runs the inspections, serves a WebSocket API. All plugins
   run **in-process** (a hard plugin crash takes the BE down — the accepted trade
   for zero-copy speed; the FE respawns it).
 - **`xinsp-fe.exe` (FE)** — the supervisor / root in production: spawn + monitor

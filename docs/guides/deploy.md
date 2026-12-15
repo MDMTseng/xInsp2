@@ -12,8 +12,8 @@
 OS boot / login
   └─ Windows Service (SCM) or Task Scheduler / a Job object        ← OS owns the root
         └─ xinsp-fe.exe        (the ONLY root; supervisor: monitor + respawn)
-              └─ spawn xinsp-backend.exe --project=<DIR> --autostart-fps=N|-1
-                      └─ BE self-opens the project → compiles/loads → start (continuous)
+              └─ spawn xinsp-backend.exe --project=<DIR>
+                      └─ BE self-opens the project → compiles/loads; dispatch is then on
         FE holds the BE in a Job Object (no orphans), monitors, respawns, and
         records crash history. "Go safe on a BE crash" is a comms plugin's own
         sidecar process (it watches the BE and signals the PLC on death) — not FE.
@@ -73,7 +73,7 @@ leaves it to FE). Rule everywhere: **whoever spawns BE passes it the project pat
 ## Export bundle — copy to another PC, run with minimal requirements
 
 `python tools/export_bundle.py <project> <out> [--fps N] [--port P]` produces a self-contained
-folder (✅ implemented; `--fps` = the bundle's `--autostart-fps`, default 10;
+folder (✅ implemented; `--fps` = the bundle's `--autostart-fps`, default 0 = project.json;
 `--port` = the throwaway dev backend used to compile, default 7920). The **target machine needs no toolchain** — the script +
 project plugins are **pre-compiled on the dev box** (via a throwaway dev backend)
 and shipped as DLLs; the target backend loads them with **`--aot`** (a `.dll`
@@ -138,7 +138,7 @@ aren't lost.
 | Action | Command | Effect |
 |---|---|---|
 | **Open** | `open_project { "path": DIR, "working_copy": true }` | If `.xinsp_work` exists → **resume** it (crash recovery / unsaved session). Else → **seed** it from the canonical project. The BE then runs entirely on the scratch. **If the seed copy fails** (disk full, a locked/permission-denied file), the open is **aborted** with an error and the partial scratch is **removed** — a torn seed that merely happens to carry `project.json` must never be accepted as authoritative, because the eventual `commit_working_copy` mirror would then **prune** the canonical files that only failed to copy in (silent data loss). Removing the partial scratch also stops a later crash-resume from adopting it. |
-| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — the mirror touches files continuous workers are reading), then mirrors the scratch back onto the canonical project — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates). The commit is journalled: a `.xinsp_commit_pending` marker is written at the canonical root before the mirror and removed after. If a crash/power-loss interrupts the mirror (leaving the canonical torn), the marker survives, and the next `open_project` rolls the commit **forward** — the scratch is never modified by a commit, so it's a complete snapshot, and the mirror is idempotent, so re-running it heals the canonical. |
+| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — the mirror touches files the workers are reading), then mirrors the scratch back onto the canonical project — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates). The commit is journalled: a `.xinsp_commit_pending` marker is written at the canonical root before the mirror and removed after. If a crash/power-loss interrupts the mirror (leaving the canonical torn), the marker survives, and the next `open_project` rolls the commit **forward** — the scratch is never modified by a commit, so it's a complete snapshot, and the mirror is idempotent, so re-running it heals the canonical. |
 | **Discard changes** | `discard_working_copy` | Delete the scratch, re-seed from the canonical project, reopen. Throws away uncommitted edits. **Crash-recovery guard:** if a `.xinsp_commit_pending` marker is present (a prior `commit_working_copy` was interrupted, leaving the canonical possibly torn), Discard **completes that commit first** — it rolls the scratch forward onto the canonical (the same heal `open_project` does) and clears the marker **before** removing the scratch. A pending commit is *not* "uncommitted edits"; it's a half-applied commit the user already requested, and the intact scratch is the only thing that can heal the torn canonical (rolling *back* is impossible — the canonical bytes are already partly overwritten). So Discard never leaves the canonical torn. If the heal mirror fails (persistent disk error), the scratch + marker are **kept** for a later retry rather than discarded. |
 
 `open_project`'s response carries `"working_copy": true`, `"canonical_path"`, and
@@ -157,7 +157,7 @@ named `build` elsewhere (e.g. under `instances/<x>/`) is copied normally.
 Pass **`--working-copy`** alongside `--project` to autostart in working-copy mode:
 
 ```
-xinsp-backend --port=7823 --project=C:\line\proj --working-copy --autostart-fps=10
+xinsp-backend --port=7823 --project=C:\line\proj --working-copy
 ```
 
 On a crash, the FE supervisor respawns the backend with the **same** flags; the

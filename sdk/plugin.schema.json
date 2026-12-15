@@ -49,12 +49,19 @@
       "description": "true = the host sends exchange({command:'$conn_closed', conn}) to every live instance when a WS connection closes, so the plugin can drop per-connection state.",
       "type": "boolean"
     },
+    "machine_only": {
+      "description": "Def keys that belong to this machine, not to the project (for example auto_enable). The core ignores them in instance.json and in recipes, refuses a project-layer set that changes one, and reads them from the machine override only.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonblank" },
+      "uniqueItems": true
+    },
     "json_fallback": false,
     "manifest": {
       "description": "Inputs, outputs and tunables for tools and agents. The host passes it through, so extra keys (params, exchange, capabilities, notes) are allowed here.",
       "type": "object",
       "required": ["inputs", "outputs"],
       "properties": {
+        "switch": { "enum": ["source", "output"], "description": "The plugin has the on/off switch of the plugin conventions. source: exchange start / stop, status streaming. output: exchange enable / disable, status enabled and blocked. A client's stop-all button switches the outputs off first, then the sources." },
         "inputs": { "type": "array", "items": { "$ref": "#/$defs/port" } },
         "outputs": { "type": "array", "items": { "$ref": "#/$defs/port" } }
       }

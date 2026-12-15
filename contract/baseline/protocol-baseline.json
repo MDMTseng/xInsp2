@@ -38,7 +38,7 @@
       }
     },
     "dispatch-stats.schema.json": {
-      "sha256": "7d1278146cff5b1637063c0a5a030ce1ac186e89ca2b7e8ce023ec06b266f36a",
+      "sha256": "59e296bd630e165dc62e33f013a335316ae991e2f10744491e688a9752e916b2",
       "shape": {
         "$defs": {
           "sourceStat": {
@@ -81,10 +81,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "idle": {
+                "type": "boolean"
+              },
               "last_emit_age_ms": {
                 "type": "integer"
               },
               "malformed_cmd_rejected_lifetime": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "not_ready_lifetime": {
                 "minimum": 0,
                 "type": "integer"
               },
@@ -108,6 +115,10 @@
                 "type": "integer"
               },
               "queue_depth_now": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running": {
                 "minimum": 0,
                 "type": "integer"
               },

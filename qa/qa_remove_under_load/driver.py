@@ -84,7 +84,6 @@ def main() -> int:
         # The victim: a real consumer the script chains into every frame.
         c.call("create_instance", {"name": "victim", "plugin": "blob_analysis"})
 
-        c.call("start", {"fps": 0})
         c.drain_binary()
         c.exchange_instance("cam", {"command": "start"})
         time.sleep(0.4)   # let the stream spin up so removes land under real load
@@ -111,7 +110,6 @@ def main() -> int:
             time.sleep(0.1)
 
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
 
         # Consistency: the backend answers, and the instance set is intact.
         c.ping()

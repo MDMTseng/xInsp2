@@ -84,7 +84,6 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         subscribe(c, ["qa"])              # gate the expose channel ON so frames push
 
-        c.call("start", {"fps": 0})       # enable the pipeline; the source drives it
         c.drain_binary()                  # zero the binary baseline
         drain_ok_verdicts(c)              # zero the event baseline
 
@@ -110,7 +109,6 @@ def main() -> int:
             time.sleep(0.1)
 
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
         ok_verdicts += drain_ok_verdicts(c)
 
         print(f"packs={len(seqs)} seqs={seqs[:20]} dims0={dims[0] if dims else None} ok_verdicts={ok_verdicts}")

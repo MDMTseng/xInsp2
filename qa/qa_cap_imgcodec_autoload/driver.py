@@ -98,7 +98,7 @@ def main() -> int:
                 time.sleep(0.05)
             else:
                 fails.append("missing frame injection verdict")
-        c.call("start", {"fps": 10})      # synthetic timer ticks drive the script
+        c.call("set_timer_fps", {"fps": 10})      # synthetic timer ticks drive the script
 
         oks: list[tuple] = []
         ngs: list[str] = []
@@ -116,7 +116,7 @@ def main() -> int:
                 break
             time.sleep(0.1)
 
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         print(f"ok_verdicts={len(oks)} ng={len(ngs)} "
               f"first_ok={oks[0] if oks else None}")
 

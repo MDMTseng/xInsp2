@@ -248,12 +248,12 @@ def run_sweep(c: Client, label: str, dispatch_threads: int, queue_depth: int) ->
         stats_before = {}
     print(f"  dispatch_stats BEFORE          : {stats_before}")
 
-    c.call("start", {"fps": DRIVER_FPS})
+    c.call("set_timer_fps", {"fps": DRIVER_FPS})
     t0 = time.time()
     schedule_surges(c, t0, SURGE_PLAN)
     finished, frames = collect_window(c, DURATION_S)
     elapsed = time.time() - t0
-    c.call("stop")
+    c.call("set_timer_fps", {"fps": 0})
 
     time.sleep(0.2)
     try:
@@ -309,7 +309,7 @@ def main() -> int:
         print("\n=========== HOT-RELOAD CHECK ===========\n")
         try:
             subscribe(c, ["runs"])
-            c.call("start", {"fps": DRIVER_FPS})
+            c.call("set_timer_fps", {"fps": DRIVER_FPS})
             time.sleep(0.4)
             t_reload = time.time()
             c.compile_and_load(str(INSPECT_CPP))
@@ -318,7 +318,7 @@ def main() -> int:
             subscribe(c, ["runs"])   # re-arm: compile may reset subscription
             drain(c)
             _finished, frames = collect_window(c, 1.0)
-            c.call("stop")
+            c.call("set_timer_fps", {"fps": 0})
             srcs_seen = Counter((fr.get("values") or {}).get("src")
                                 for fr in frames)
             print(f"  post-reload by_src: {dict(srcs_seen)}")

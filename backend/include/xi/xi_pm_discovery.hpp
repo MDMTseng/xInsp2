@@ -274,6 +274,7 @@ inline bool PluginManager::register_plugin_folder_locked_(const std::string& fol
             existing->second.pluginlets    = info.pluginlets;   // doc 37
             existing->second.readonly_commands = info.readonly_commands;
             existing->second.conn_events       = info.conn_events;
+            existing->second.machine_only      = info.machine_only;
         }
     } else {
         plugins_[info.name] = std::move(info);

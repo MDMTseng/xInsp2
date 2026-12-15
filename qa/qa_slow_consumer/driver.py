@@ -225,7 +225,7 @@ def setup_lane(ws: RawWS, fps: int) -> None:
     ws.call("compile_and_load", {"path": str(INSPECT)}, timeout=300)
     ws.call("exchange_instance", {"name": "expose",
                                   "cmd": {"command": "subscribe", "channels": ["a", "b"]}})
-    ws.call("start", {"fps": fps})
+    ws.call("set_timer_fps", {"fps": fps})
 
 
 def metrics_frames_total(ws: RawWS) -> int:
@@ -283,7 +283,7 @@ def phase1(fails: list[str]) -> None:
         # slow send path), even though the rsp itself arrives after we start
         # draining fast below.
         m1 = metrics_frames_total(ws)
-        ws.call("stop")
+        ws.call("set_timer_fps", {"fps": 0})
 
         delta = m1 - m0                       # backend inspections during the window
         client_ticks = recv_in_window / 2.0   # 2 channels/tick received by the slow client
@@ -391,7 +391,7 @@ def phase2(fails: list[str]) -> None:
                 fails.append(f"phase2: controller stream stalled after the observer drop on {ch!r}")
             if gaps:
                 fails.append(f"phase2: controller LOST/reordered frames on {ch!r} ({gaps} gaps)")
-        ctl.call("stop")
+        ctl.call("set_timer_fps", {"fps": 0})
         ctl.close(); mon.close(); obs.close()
     except Exception as e:
         fails.append(f"phase2: exception: {e!r}")

@@ -147,10 +147,8 @@ inline bool has_flag(int argc, char** argv, const char* flag) {
     return false;
 }
 
-// --autostart-fps=<N>  (default 0 = don't auto-start continuous mode; just
-// open+compile and wait for a client / triggers). N < 0 = autostart in
-// TRIGGER-ONLY mode (continuous on, lanes spawned, no synthetic timer tick —
-// the project's sources drive everything).
+// --autostart-fps=<N>: synthetic timer ticks with --project. 0 (default) = what
+// project.json says, N < 0 = none.
 inline int parse_autostart_fps(int argc, char** argv) {
     std::string v = parse_str_flag(argc, argv, "--autostart-fps");
     if (v.empty()) return 0;

@@ -64,7 +64,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})   # trigger-only
 
         # Collect the core each run landed on, per group. The multi-core-SPREAD
         # signal (a bound worker touching >1 of its 4 masked cores) requires TWO
@@ -96,7 +95,7 @@ def main() -> int:
                 break
 
         st = {g["name"]: g for g in (c.call("dispatch_stats").get("groups") or [])}
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
 
         aff = st.get("bound", {}).get("cpu_affinity")
         print(f"dispatch_stats bound.cpu_affinity = {aff}")

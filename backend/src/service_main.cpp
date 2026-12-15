@@ -732,7 +732,9 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"compile_and_load", cmd_compile_and_load_},
     {"run", cmd_run_},
     {"start", cmd_start_},
-    {"stop", cmd_stop_},
+    {"stop", cmd_start_},   // both: deprecated, do nothing
+    {"reset_dispatch_stats", cmd_reset_dispatch_stats_},
+    {"accept_partial_commit", cmd_accept_partial_commit_},
     {"list_params", cmd_list_params_},
     {"set_param", cmd_set_param_},
     {"list_instances", cmd_list_instances_},
@@ -958,7 +960,7 @@ int main(int argc, char** argv) {
                 "                       window, then exit for FE respawn (default 0 = off)\n"
                 "  --project=DIR        headless autostart: open this project at boot\n"
                 "  --script=PATH        script to compile for --project (default: project.json's)\n"
-                "  --autostart-fps=N    with --project, start continuous mode at N fps (0 = off)\n"
+                "  --autostart-fps=N    with --project, synthetic timer ticks at N fps (0 = project.json, <0 = none)\n"
                 "  --working-copy       edit a <project>/.xinsp_work scratch copy (transactional;\n"
                 "                       resumes on crash respawn). commit_working_copy to save\n"
                 "  --priority=CLASS     process priority: high|above|normal|below|realtime (Win)\n"
@@ -1278,6 +1280,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[xinsp2] watchdog enabled: %d ms per inspect\n", g_eng.watchdog_ms.load());
     }
     g_eng.srv_for_bp = &srv;   // status_cb + dropped-frame markers emit through it
+    install_trigger_sink_();
     // Health/state contract (docs/new_gen/04-health-contract.md): route the
     // registry's health_changed events to WS clients, and — when --health-file is
     // given (the FE passes it) — mirror the top-level state to that file so the FE
@@ -1584,8 +1587,8 @@ int main(int argc, char** argv) {
     std::fflush(stderr);
 
     // Headless autostart (--project). Drives the same WS command handlers a
-    // client would call — open_project, then compile_and_load, then (optional)
-    // start — by synthesizing wire-format frames and feeding handle_command.
+    // client would call — open_project, then compile_and_load — by synthesizing
+    // wire-format frames and feeding handle_command.
     // No client need ever connect: reply sends are no-ops while srv has no
     // client (xi_ws_server send_frame returns false at INVALID_SOCK). The WS
     // port stays open so an operator HMI / the VS Code extension can attach
@@ -1615,6 +1618,11 @@ int main(int argc, char** argv) {
                 "{\"type\":\"cmd\",\"id\":1,\"name\":\"open_project\",\"args\":{\"path\":"
                 + xp::json_escape(project)
                 + (working_copy ? ",\"working_copy\":true" : "") + "}}");
+
+            if (autostart_fps != 0) {   // else project.json runtime.timer_fps
+                set_timer_interval_(autostart_fps > 0 ? std::max(1, 1000 / autostart_fps) : 0);
+                std::fprintf(stderr, "[xinsp2] autostart: timer %d fps\n", std::max(autostart_fps, 0));
+            }
 
             // Resolve the script path: an explicit --script relative path is
             // relative to the PROJECT dir; otherwise project.json's script_path.
@@ -1650,18 +1658,6 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr,
                         "[xinsp2] autostart: degraded - script failed to compile/load; "
                         "line will NOT inspect (port stays up for an operator to recompile)\n");
-                } else if (autostart_fps != 0) {
-                    // >0 = timer at N fps; <0 = trigger-only (no timer). The fps
-                    // value passes through to cmd:start, which treats <=0 as
-                    // trigger-only. (Keep the ">0" wording as "start N fps" — qa_func
-                    // FE-E9 pins that line.)
-                    if (autostart_fps > 0)
-                        std::fprintf(stderr, "[xinsp2] autostart: start %d fps\n", autostart_fps);
-                    else
-                        std::fprintf(stderr, "[xinsp2] autostart: start (trigger-only, no timer)\n");
-                    handle_command(srv,
-                        "{\"type\":\"cmd\",\"id\":3,\"name\":\"start\",\"args\":{\"fps\":"
-                        + std::to_string(autostart_fps) + "}}");
                 }
             }
         }
@@ -1680,7 +1676,7 @@ int main(int argc, char** argv) {
         }
 
         // Readiness marker. The WS port binds in srv.start() ABOVE, but the
-        // open/compile/start sequence runs synchronously here before the accept
+        // open/compile sequence runs synchronously here before the accept
         // loop — so for several seconds the port is "up" (TCP connect succeeds)
         // while the backend isn't yet serving. A supervisor / operator HMI / a
         // test can wait for THIS line to know the line is actually ready, not

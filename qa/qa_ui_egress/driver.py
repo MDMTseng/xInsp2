@@ -109,7 +109,6 @@ def phase1(fails: list[str]) -> None:
         assert c, "phase1: no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(INSPECT), timeout=300)
-        c.call("start", {"fps": 0})           # enable the pipeline; the source drives it
         c.drain_binary()
         c.exchange_instance("cam", {"command": "start"})   # kick the capture thread
 
@@ -136,7 +135,6 @@ def phase1(fails: list[str]) -> None:
         got = collect_on(c, {"ui/cam"}, T)
         s1 = egress_stats(c)
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
 
         frames = got["ui/cam"]
         n = len(frames)
@@ -197,13 +195,11 @@ def phase2(fails: list[str]) -> None:
         c.call("open_project", {"path": str(proj)})
         c.compile_and_load(str(INSPECT), timeout=300)
         subscribe(c, ["cam", "ui/cam"])       # watch BOTH the product + the (absent) live plane
-        c.call("start", {"fps": 0})
         c.drain_binary()
         c.exchange_instance("cam", {"command": "start"})
 
         got = collect_on(c, {"cam", "ui/cam"}, 4.0)
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
 
         prod = got["cam"]
         live = got["ui/cam"]
@@ -265,14 +261,12 @@ def phase3(fails: list[str]) -> None:
         c.call("open_project", {"path": str(proj)})
         c.compile_and_load(str(INSPECT), timeout=300)
         subscribe(c, ["ui/cam"])
-        c.call("start", {"fps": 0})
         c.drain_binary()
         c.exchange_instance("cam", {"command": "start"})
 
         got = collect_on(c, {"ui/cam"}, 3.0)
         s = egress_stats(c)
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
 
         frames = got["ui/cam"]
         if len(frames) < 3:

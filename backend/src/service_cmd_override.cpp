@@ -72,6 +72,26 @@ static bool restore_override_(const std::string& name, const std::optional<ov::O
     return ok;
 }
 
+const std::vector<std::string>& machine_only_keys_(const std::string& plugin) {
+    static const std::vector<std::string> none;
+    auto* pi = g_eng.plugin_mgr().find_plugin(plugin);
+    return pi ? pi->machine_only : none;
+}
+
+bool machine_only_unchanged_(const std::string& name, const std::string& plugin, const std::string& def, std::string& err) {
+    const auto& keys = machine_only_keys_(plugin);
+    if (keys.empty() || ov::is_empty_object(ov::pick_keys(def, keys))) return true;
+    const std::string now = snapshot_def_(name).value_or("{}");
+    for (auto& k : keys) {
+        const std::string want = ov::pick_keys(def, {k});
+        if (ov::is_empty_object(want) || want == ov::pick_keys(now, {k})) continue;
+        err = "'" + k + "' of '" + name + "' belongs to this machine (machine_only in the plugin.json of '" + plugin +
+              "'): set it with layer \"machine\", not in the project";
+        return false;
+    }
+    return true;
+}
+
 bool override_plan_set_def_(const std::string& name, const std::string& plugin, const std::string& layer,
                             const std::string& requested, OverridePlan& plan, std::string& err) {
     auto& store = machine_overrides_();
@@ -101,11 +121,12 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
         plan.project = project;
         return true;
     }
+    if (!machine_only_unchanged_(name, plugin, requested, err)) return false;
     if (!applies) return true;   // project layer, no override: unchanged behaviour
     // Project layer under an override: the plugin still gets the merged def, and the
     // override's base follows the new project value (a local edit is no collision).
     const std::string old_project = store.project(name).value_or(plan.old->base);
-    auto project = ov::merge_patch(old_project, requested);
+    auto project = ov::merge_patch(old_project, ov::with_keys_of(requested, "{}", machine_only_keys_(plugin)));
     auto eff = ov::merge_patch(requested, plan.old->patch);
     if (!project || !eff) { err = "def is not JSON"; return false; }
     plan.apply = *eff;
@@ -150,7 +171,8 @@ std::string override_layers_json_(const std::string& name, const std::string& pl
     auto& store = machine_overrides_();
     auto o = store.get(name);
     const bool applies = o && o->plugin == plugin;
-    const std::string project = applies ? store.project_layer(name, plugin, effective) : effective;
+    const std::string project = ov::with_keys_of(applies ? store.project_layer(name, plugin, effective) : effective,
+                                                 "{}", machine_only_keys_(plugin));
     std::string out = "{\"project\":" + project + ",\"machine\":" + (applies ? o->patch : std::string("null")) +
                       ",\"effective\":" + effective;
     if (o && !applies) {
@@ -158,6 +180,11 @@ std::string override_layers_json_(const std::string& name, const std::string& pl
         auto j = xi::Json::object();
         j.set("plugin", o->plugin);
         out += j.dump();
+    }
+    if (const auto& keys = machine_only_keys_(plugin); !keys.empty()) {
+        out += ",\"machine_only\":[";
+        for (size_t i = 0; i < keys.size(); ++i) { if (i) out += ","; xp::json_escape_into(out, keys[i]); }
+        out += "]";
     }
     return out + "}";
 }

@@ -98,7 +98,6 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         subscribe(c, ["a", "b"])                 # live XEX1 stream for both channels
 
-        c.call("start", {"fps": 0})              # trigger-only; the cameras drive it
         drain_verdicts(c); c.drain_binary()      # zero the baselines
         c.exchange_instance("camA", {"command": "start"})
         c.exchange_instance("camB", {"command": "start"})
@@ -119,7 +118,7 @@ def main() -> int:
         frames += collect_frames(c)
 
         st = c.call("dispatch_stats")
-        c.call("stop"); c.call("close_project")
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project")
 
         # ---- 1. both lanes exist -------------------------------------------
         lanes = {g["name"] for g in (st.get("groups") or [])}

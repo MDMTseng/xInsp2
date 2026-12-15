@@ -76,7 +76,7 @@ test('continuous streaming survives a working-copy commit (DispatchPoolGuard res
         c.send({ type: 'cmd', id: 2, name: 'compile_and_load', args: { path: join(proj, 'inspect.cpp') } });
         assert.equal((await c.nextRsp()).ok, true, 'compile ok');
 
-        c.send({ type: 'cmd', id: 3, name: 'start', args: { fps: 20 } });
+        c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 20 } });
         assert.equal((await c.nextRsp()).ok, true, 'start ok');
 
         await sleep(800);
@@ -92,7 +92,7 @@ test('continuous streaming survives a working-copy commit (DispatchPoolGuard res
         await sleep(800);
         assert.ok(c.drainRuns().length >= 2, 'streaming RESUMED after the commit (regression: it stopped)');
 
-        c.send({ type: 'cmd', id: 5, name: 'stop' });
+        c.send({ type: 'cmd', id: 5, name: 'set_timer_fps', args: { fps: 0 } });
         assert.equal((await c.nextRsp()).ok, true, 'stop ok');
     });
 });

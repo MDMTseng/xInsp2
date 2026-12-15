@@ -153,7 +153,7 @@ async function bench(exe, [wf, workers, hog]) {
     };
     await cmd('open_project', { folder: dir });
     await cmd('compile_and_load', { path: dir + '/inspect.cpp', optimize: true });
-    await cmd('start', { fps: 0 });
+    await cmd('start', { fps: 0 });   // for older executables; does nothing now
     return {
         async run() {
             if (hog) await cmd('exchange_instance', { name: 'hogsrc', cmd: { command: 'go', n: 1 } });

@@ -86,11 +86,9 @@ console.log('--- start synced_stereo + 8 fps ---');
 await send('exchange_instance', { name: 'synced0', cmd: { command: 'set_fps', value: 8 } });
 await send('exchange_instance', { name: 'synced0', cmd: { command: 'start' } });
 
-console.log('--- start continuous → 2 seconds of bus-driven dispatches ---');
-await send('start', { fps: 8 });
+console.log('--- 2 seconds of bus-driven dispatches ---');
 await new Promise(r => setTimeout(r, 2200));
 await send('exchange_instance', { name: 'synced0', cmd: { command: 'stop' } });
-await send('stop');
 console.log(`captured ${resultEvents.length} run_result events`);
 if (resultEvents.length > 0) {
     console.log('first event:', JSON.stringify(resultEvents[0]).slice(0, 300));

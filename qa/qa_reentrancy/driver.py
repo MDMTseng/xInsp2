@@ -77,14 +77,14 @@ def main() -> int:
         with Client(url=f"ws://127.0.0.1:{PORT}/", timeout=60) as c:
             c.open_project(str(ROOT), timeout=300)
             c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=180)
-            c.call("start", {"fps": FPS})
+            c.call("set_timer_fps", {"fps": FPS})
 
             # Let frames flow through all three instances; each probe accumulates
             # its own max-concurrency counter internally. No per-frame wire read —
             # VAR/vars was removed; we pull the totals afterwards via exchange.
             time.sleep(COLLECT_S)
             try:
-                c.call("stop")
+                c.call("set_timer_fps", {"fps": 0})
             except Exception:
                 pass
 

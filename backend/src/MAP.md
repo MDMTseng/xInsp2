@@ -21,7 +21,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_cmd_plugin.cpp` | plugin-mgmt command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_project.cpp` | project-CRUD command handlers, split from service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp). |
 | `service_cmd_project_lc.cpp` | PROJECT + working-copy lifecycle command handlers: open/close/create/save/load_project and commit/discard_working_copy, plus the small session handlers cmd:ping / cmd:version / cmd:shutdown (generic… |
-| `service_cmd_script.cpp` | SCRIPT lifecycle command handler: cmd:compile_and_load (compile-or-load the script .dll, then the run_mu+script_mu hot-swap that makes it the active script) plus the cross-frame state carried across… |
+| `service_cmd_script.cpp` | SCRIPT lifecycle command handler: cmd:compile_and_load (compile-or-load the script .dll, then the script_mu hot-swap that makes it the active script) plus the cross-frame state carried across that… |
 | `service_dispatch.cpp` | per-group / per-workflow dispatch lanes, the immutable routing snapshot (publish_routing_), pool lifecycle, trigger sink, controlled teardown + host-tracked instance state. |
 | `service_events.cpp` | host event journal wiring (production-ready-core.md §4): the process journal, lifecycle records, cmd:subscribe_events / unsubscribe_events (one delivery thread per subscribed connection: catch-up… |
 | `service_health.cpp` | the core-owned health/state contract's service surface (adoption-map item 10 / triage Bucket E). |
@@ -83,7 +83,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_image_blob_mint.hpp` | the PRODUCER-side (write) helpers for the `xi/image` convention type carried in a self-describing Pack blob (spec 30, docs/new_gen/30-self-describing-blob-plane.md). |
 | `xi_image_dt.hpp` | the ONE `xi/image` "dt" element-size table (spec 30, doc 28 finding A②). |
 | `xi_image_pool.hpp` | host-side refcounted image pool (mostly lock-free). |
-| `xi_inflight_runs.hpp` | structural owner for detached one-shot / cmd:run inspect threads. |
+| `xi_inflight_runs.hpp` | structural owner for detached threads that call into plugins (today: the $conn_closed notices of service_seat.cpp; no inspection runs on one). |
 | `xi_ingress.hpp` | the domain edge for foreign msgpack (polaris2 wave-1, task 1c). |
 | `xi_instance.hpp` | persistent, UI-backed state for xInsp2 inspection routines. |
 | `xi_instance_folders.hpp` | name→folder lookup the host_api delegates to. |
@@ -137,6 +137,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_status_sink.hpp` | indirection so a plugin's host_api->set_status() can reach the backend's status registry without xi_core depending on the backend. |
 | `xi_step.hpp` | EXPERIMENTAL — API may change (Step Map P0 on feat/step-map). |
 | `xi_step_transport.hpp` | EXPERIMENTAL — Step Map transport, script side (work package P1; contract: docs/roadmap/step-map-ui/contract.md §2.5–§2.6 and §2.9). |
+| `xi_switch.hpp` | the two switches of the plugin conventions (docs/guides/plugin-conventions.md "Switches"). |
 | `xi_test.hpp` | a tiny test framework (~100 lines, zero dependencies). |
 | `xi_thread.hpp` | std::thread wrapper that installs SEH translation and catches stray exceptions at thread entry. |
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |
@@ -157,6 +158,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 
 | Command | Handler | Defined in |
 | --- | --- | --- |
+| `accept_partial_commit` | `cmd_accept_partial_commit_` | `backend/src/service_cmd_dispatch.cpp` |
 | `audit_tail` | `cmd_audit_tail_` | `backend/src/service_events.cpp` |
 | `claim_control` | `cmd_claim_control_` | `backend/src/service_seat.cpp` |
 | `clear_crash_reports` | `cmd_clear_crash_reports_` | `backend/src/service_cmd_observability.cpp` |
@@ -198,6 +200,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `remove_instance` | `cmd_remove_instance_` | `backend/src/service_cmd_project.cpp` |
 | `rename_instance` | `cmd_rename_instance_` | `backend/src/service_cmd_project.cpp` |
 | `rescan_plugins` | `cmd_rescan_plugins_` | `backend/src/service_cmd_plugin.cpp` |
+| `reset_dispatch_stats` | `cmd_reset_dispatch_stats_` | `backend/src/service_cmd_dispatch.cpp` |
 | `rollback` | `cmd_rollback_` | `backend/src/service_cmd_dispatch.cpp` |
 | `run` | `cmd_run_` | `backend/src/service_cmd_dispatch.cpp` |
 | `save_instance_config` | `cmd_save_instance_config_` | `backend/src/service_cmd_project.cpp` |
@@ -211,7 +214,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `shutdown` | `cmd_shutdown_` | `backend/src/service_cmd_project_lc.cpp` |
 | `start` | `cmd_start_` | `backend/src/service_cmd_dispatch.cpp` |
 | `status` | `cmd_status_` | `backend/src/service_cmd_observability.cpp` |
-| `stop` | `cmd_stop_` | `backend/src/service_cmd_dispatch.cpp` |
+| `stop` | `cmd_start_` | `backend/src/service_cmd_dispatch.cpp` |
 | `subscribe_events` | `cmd_subscribe_events_` | `backend/src/service_events.cpp` |
 | `toolchain_health` | `cmd_toolchain_health_` | `backend/src/service_cmd_plugin.cpp` |
 | `unsubscribe_events` | `cmd_unsubscribe_events_` | `backend/src/service_events.cpp` |

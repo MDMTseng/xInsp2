@@ -301,7 +301,6 @@ const SCENARIOS = {
             await d.cmd('exchange_instance', { name: 'link', cmd: { command: 'set_custom', token: 'retry_3' } });
             await d.cmd('exchange_instance', { name: 'link', cmd: { command: 'report', service: 3, reason: 'link_down', detail: 'No carrier on port 2' } });
             await d.cmd('run');
-            await d.cmd('start', { fps: 0 });
             await d.cmd('exchange_instance', { name: 'cam0', cmd: { command: 'start' } });
             await v.row('link, Unavailable: link_down', 'used by main').waitFor({ timeout: 10000 });
             check(await v.row('link, Unavailable', 'retry_3').count() === 1, 'custom token is shown');

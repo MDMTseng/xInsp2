@@ -93,7 +93,7 @@ test('commit_group while continuous: backend resumes and stays alive', { timeout
         await setup(c);
 
         // Arm continuous mode (free-running timer; no source needed for this check).
-        c.send({ type: 'cmd', id: 40, name: 'start', args: { fps: 5 } });
+        c.send({ type: 'cmd', id: 40, name: 'set_timer_fps', args: { fps: 5 } });
         await c.nextNonLog();
 
         c.send({ type: 'cmd', id: 41, name: 'prepare_instance',

@@ -138,7 +138,7 @@ test('workflow table, list_workflows, tags, use-trace, health propagation', { ti
             const main = wfs.find((w) => w.name === 'main');
             assert.deepEqual(main.used, ['hp']);
             assert.equal(main.health, 'ok');
-            assert.equal(main.state, 'ready');
+            assert.equal(main.state, 'running');
             assert.equal(wfs.find((w) => w.name === 'side').health, 'unknown');
             let h = parse((await s.cmd('get_health')).data);
             assert.deepEqual(h.components.find((x) => x.kind === 'instance' && x.name === 'hp').used_by, ['main']);
@@ -202,7 +202,7 @@ test('workflow table, list_workflows, tags, use-trace, health propagation', { ti
             assert.equal((await s.cmd('run')).ok, true);
             await s.pump(500);
             assert.equal(s.results.at(-1).code, 1, 'declared output written -> clean run');
-            assert.equal((await s.workflows())[0].state, 'ready');
+            assert.equal((await s.workflows())[0].state, 'running');
 
             // 5. both XI_WORKFLOW(main) and an entry -> load error; old script keeps running.
             comp = await s.compile(scr, [
@@ -318,11 +318,11 @@ test('parallel emission + overflow: wf_seq unique + gapless, journal == WS; depe
                 const comp = await s.compile(resolve(dir, 'inspect.cpp'), SLOW);
                 assert.equal(comp.ok, true, 'compile: ' + JSON.stringify(comp.error || ''));
                 const r0 = s.results.length, j0 = s.journal.length;
-                assert.equal((await s.cmd('start', { fps: 1000 })).ok, true);
+                assert.equal((await s.cmd('set_timer_fps', { fps: 1000 })).ok, true);
                 await s.pump(400);
                 assert.equal((await s.workflows())[0].state, 'running', 'main running while started');
                 await s.pump(1200);
-                assert.equal((await s.cmd('stop')).ok, true);
+                assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
                 await s.pump(800);
                 const ws = s.results.slice(r0).filter((r) => r.workflow === 'main');
                 const jr = s.journal.slice(j0).filter((e) => e.kind === 'run_result' && e.data.workflow === 'main')
@@ -341,12 +341,12 @@ test('parallel emission + overflow: wf_seq unique + gapless, journal == WS; depe
                 // Drops carry the decided generation (no swap here: the run's).
                 const gen = (await s.workflows())[0].wf_gen;
                 assert.ok(ws.filter((r) => r.class === 'dropped').every((r) => r.prov.wf_gen === gen), 'drop wf_gen');
-                assert.equal((await s.workflows())[0].state, 'ready', 'ready after stop');
+                assert.equal((await s.workflows())[0].state, 'running', 'lanes stay up');
             }
 
             // #6: continuous hot swap — after the recompile resumes dispatch, the
             // published state is `running` again (journal + list).
-            assert.equal((await s.cmd('start', { fps: 50 })).ok, true);
+            assert.equal((await s.cmd('set_timer_fps', { fps: 50 })).ok, true);
             await s.pump(500);
             const dir = resolve(root, 'drop_newest');
             const comp = await s.compile(resolve(dir, 'inspect.cpp'), SLOW.replace('"ok"', '"ok2"'));
@@ -355,7 +355,7 @@ test('parallel emission + overflow: wf_seq unique + gapless, journal == WS; depe
             const last = s.journal.filter((e) => e.kind === 'workflow_state' && e.data.workflow === 'main').at(-1);
             assert.equal(last.data.state, 'running', 'journal: running after a hot swap');
             assert.equal((await s.workflows())[0].state, 'running', 'list: running after a hot swap');
-            assert.equal((await s.cmd('stop')).ok, true);
+            assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
             await s.pump(300);
 
             // #2 / #15: removing a used instance degrades the workflow
@@ -433,7 +433,7 @@ test('shutdown under health churn exits cleanly (reconciler joined before the jo
             '    auto out = xi::use("hp").process(b.seal()); (void)out; xi::result(1, "ok"); }', ''].join('\n'));
         assert.equal(comp.ok, true);
         assert.equal((await s.cmd('subscribe_events', { kinds: ['workflow_state', 'instance_state'] })).ok, true);
-        assert.equal((await s.cmd('start', { fps: 200 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 200 })).ok, true);
         await s.pump(300);
         // A plugin thread reports non-stop: every report posts a workflow reconcile.
         await s.cmd('exchange_instance', { name: 'hp', cmd: { command: 'spam', on: true, flip: true } });

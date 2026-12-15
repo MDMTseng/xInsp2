@@ -578,8 +578,8 @@ than one instance use `prepare_instance` for each and one `commit_group`: one sh
 hold, and no frame sees half a recipe. Frames that arrive meanwhile queue under the
 lanes' `queue_depth`; what does not fit comes out as a `dropped` `run_result`, so size
 the queue for the hold times the frame rate. If the `commit_group` reply is
-`"status":"partial"` the line is **stopped** and `start` is refused: send the recipe
-again (or roll back the instances that took it), then `start`. Wait for the reply before
+`"status":"partial"` dispatch is **held**: send the recipe again, or roll back the
+instances that took it, and it goes on by itself. Wait for the reply before
 you tell the PLC that the recipe is active.
 
 ```cpp

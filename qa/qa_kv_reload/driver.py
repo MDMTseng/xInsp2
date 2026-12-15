@@ -107,7 +107,7 @@ def main() -> int:
         c.drain_binary()
         drain_events(c, events); events.clear()
 
-        c.call("start", {"fps": 20})
+        c.call("set_timer_fps", {"fps": 20})
 
         # phase A: v1 accumulates in kv["count"]
         collect(c, 2.0, v1_frames, events)
@@ -115,12 +115,11 @@ def main() -> int:
         # hot-swap to v2 (schema 2 + migrator); do NOT re-issue cmd:start
         shutil.copy2(V2, INSPECT)
         rsp = c.compile_and_load(str(INSPECT), timeout=300)
-        resumed = bool(rsp.get("resumed_continuous"))
 
         # phase B: v2 continues from the migrated store
         collect(c, 2.0, v2_frames, events)
 
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
 
         v1_counts = [f.get("values", {}).get("count") for f in v1_frames
                      if f.get("values", {}).get("version") == 1]
@@ -129,7 +128,7 @@ def main() -> int:
         v2_counts = [v.get("frames") for v in v2_vals]
         print(f"v1_frames={len(v1_counts)} v2_frames={len(v2_counts)} "
               f"last_v1={v1_counts[-1] if v1_counts else None} "
-              f"first_v2={v2_counts[0] if v2_counts else None} resumed={resumed}")
+              f"first_v2={v2_counts[0] if v2_counts else None}")
 
         # 1. v1 accumulated
         if len(v1_counts) < 10:
@@ -140,7 +139,7 @@ def main() -> int:
         # 2. the counter CARRIED across the reload (host get_kv -> migrate -> set_kv)
         if len(v2_counts) < 10:
             fails.append(f"too few v2 frames (got {len(v2_counts)}, want >=10)")
-        if not resumed:
+        if not v2_counts:   # dispatch is always on: v2 frames are the proof
             fails.append("continuous run did not auto-resume across the reload")
         if v1_counts and v2_counts:
             if v2_counts[0] <= v1_counts[-1] - 1:   # allow one in-flight frame skew

@@ -75,7 +75,7 @@ struct FeConfig {
     int         port           = 7823;
     std::string project;           // --project (required to be useful)
     std::string script;            // --script (optional; BE defaults from project.json)
-    int         autostart_fps  = 10;
+    int         autostart_fps  = 0;    // synthetic timer ticks; 0 = project.json
     std::vector<std::string> plugins_dirs;
     std::string be_log;            // where the BE's stdout/stderr is captured
     // Respawn policy: latch safe after `respawn_max` CONSECUTIVE failures; the
@@ -498,7 +498,7 @@ static std::string build_cmdline(const FeConfig& c) {
     cl += " --port=" + std::to_string(c.port);
     if (!c.project.empty()) cl += " --project=\"" + c.project + "\"";
     if (!c.script.empty())  cl += " --script=\"" + c.script + "\"";
-    if (c.autostart_fps > 0) cl += " --autostart-fps=" + std::to_string(c.autostart_fps);
+    if (c.autostart_fps != 0) cl += " --autostart-fps=" + std::to_string(c.autostart_fps);
     for (auto& d : c.plugins_dirs) cl += " --plugins-dir=\"" + d + "\"";
     if (c.heartbeat_stale_ms > 0 && !c.heartbeat_file.empty())
         cl += " --heartbeat-file=\"" + c.heartbeat_file + "\"";
@@ -1038,7 +1038,7 @@ static std::vector<std::string> build_argv(const FeConfig& c) {
     a.push_back("--port=" + std::to_string(c.port));
     if (!c.project.empty()) a.push_back("--project=" + c.project);
     if (!c.script.empty())  a.push_back("--script=" + c.script);
-    if (c.autostart_fps > 0) a.push_back("--autostart-fps=" + std::to_string(c.autostart_fps));
+    if (c.autostart_fps != 0) a.push_back("--autostart-fps=" + std::to_string(c.autostart_fps));
     for (auto& d : c.plugins_dirs) a.push_back("--plugins-dir=" + d);
     if (c.heartbeat_stale_ms > 0 && !c.heartbeat_file.empty())
         a.push_back("--heartbeat-file=" + c.heartbeat_file);
@@ -1377,7 +1377,7 @@ static void print_help() {
         "  --port=N             backend WS port (default 7823)\n"
         "  --project=DIR        project the backend should open + run headlessly\n"
         "  --script=PATH        script to compile (default: project.json's)\n"
-        "  --autostart-fps=N    continuous fps for the backend (default 10; 0=off)\n"
+        "  --autostart-fps=N    synthetic timer ticks (default: project.json runtime.timer_fps)\n"
         "  --plugins-dir=DIR    extra plugin folder (repeatable)\n"
         "  --be-log=PATH        where to capture the backend's stdout/stderr\n"
         "  --boot-timeout-ms=N  boot-hang budget: respawn if the backend never\n"

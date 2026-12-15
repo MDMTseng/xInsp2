@@ -613,8 +613,7 @@ class Client:
         """Compile an inspection script and hot-load the resulting DLL.
 
         On success returns the rsp data which the wire actually carries:
-        `{"dll": "<absolute_path>", "diagnostics": [...],
-          "resumed_continuous"?: true}`. The build log is delivered as a
+        `{"dll": "<absolute_path>", "diagnostics": [...], ...}`. The build log is delivered as a
         SEPARATE `log` text message during compile, not inside this
         return value. (Earlier versions of this docstring documented
         a `{build_log, instances, params}` shape that the backend never

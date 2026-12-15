@@ -95,29 +95,27 @@ test('run without loaded script returns a clean no-script error', async () => {
 // ---------------------------------------------------------------
 // 4. cmd:run rejected during continuous mode
 // ---------------------------------------------------------------
-test('cmd:run rejected while continuous mode active', async () => {
+test('cmd:run works while the timer ticks', async () => {
     await withBackend(async (c) => {
         await c.nextText();
         const cr = await compileScript(c, inlineScript());
         assert.equal(cr.ok, true);
 
         // Start continuous
-        c.send({ type: 'cmd', id: 2, name: 'start', args: { fps: 5 } });
+        c.send({ type: 'cmd', id: 2, name: 'set_timer_fps', args: { fps: 5 } });
         const sr = await c.nextNonLog();
         assert.equal(sr.ok, true);
 
         await sleep(500);
         c.drainText(); // clear any vars messages from continuous mode
 
-        // Try to run — should be rejected
         c.send({ type: 'cmd', id: 3, name: 'run' });
         const rr = await c.nextNonLog();
         assert.equal(rr.type, 'rsp', 'should get rsp not vars');
-        assert.equal(rr.ok, false, 'run should be rejected during continuous');
-        assert.ok(rr.error.includes('continuous'), 'error mentions continuous mode');
+        assert.equal(rr.ok, true, rr.error);
 
         // Stop
-        c.send({ type: 'cmd', id: 4, name: 'stop' });
+        c.send({ type: 'cmd', id: 4, name: 'set_timer_fps', args: { fps: 0 } });
         const stopr = await c.nextNonLog();
         assert.equal(stopr.ok, true);
     });
@@ -133,7 +131,7 @@ test('shutdown during continuous mode exits cleanly', async () => {
         assert.equal(cr.ok, true);
 
         // Start continuous
-        c.send({ type: 'cmd', id: 2, name: 'start', args: { fps: 10 } });
+        c.send({ type: 'cmd', id: 2, name: 'set_timer_fps', args: { fps: 10 } });
         const sr = await ackRsp(c);
         assert.equal(sr.ok, true);
 
@@ -164,7 +162,7 @@ test('compile_and_load during continuous mode stops worker safely', async () => 
         assert.equal(cr1.ok, true);
 
         // Start continuous
-        c.send({ type: 'cmd', id: 2, name: 'start', args: { fps: 10 } });
+        c.send({ type: 'cmd', id: 2, name: 'set_timer_fps', args: { fps: 10 } });
         const sr = await c.nextNonLog();
         assert.equal(sr.ok, true);
 

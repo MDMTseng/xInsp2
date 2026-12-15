@@ -36,7 +36,7 @@ inline constexpr const char* kManifestKeys[] = {
     "name", "version", "description", "dll", "factory", "abi_version",
     "build", "prebuilt", "native_deps", "pluginlets",
     "reentrant", "thread_safe", "sink", "role", "external", "lib", "autoload", "on_fault",
-    "readonly_commands", "conn_events", "json_fallback",
+    "readonly_commands", "conn_events", "machine_only", "json_fallback",
     "has_ui", "contributes", "provides", "requires", "optional", "contracts", "manifest",
 };
 
@@ -381,6 +381,7 @@ inline PluginInfo parse_manifest(const std::string& path, const std::string& fol
     // Multi-client seats: observer-safe exchange commands + connection-close events.
     pi.readonly_commands = parse_string_list(content, "readonly_commands");
     pi.conn_events       = json_flag_true(content, "conn_events");
+    pi.machine_only      = parse_string_list(content, "machine_only");
     // item 14: per-plugin post-fault policy DEFAULT ("on_fault"). An instance.json
     // "on_fault" overrides it per instance. Absent/unknown → Reuse (unchanged).
     pi.default_on_fault = parse_on_fault(extract_string(content, "on_fault").value_or(""),

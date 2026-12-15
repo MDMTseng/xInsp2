@@ -120,7 +120,6 @@ def main() -> int:
         # The machine value wins over the project's threshold in every run below.
         c.call("set_instance_def", {"name": "det", "def": {"threshold": OVERRIDE}, "layer": "machine"})
         c.call("set_instance_def", {"name": "rec", "def": {"enabled": True, "bundle_dir": str(bundle), "bundle_queue": 1000}})
-        c.call("start", {"fps": 0})
         cam = lambda what: c.call("exchange_instance", {"name": "cam", "cmd": {"command": what}})
 
         cam("start")

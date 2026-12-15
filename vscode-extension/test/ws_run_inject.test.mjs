@@ -97,7 +97,7 @@ XI_INSPECT_ENTRY(t, frame) {
 `);
             c.send({ type: 'cmd', id: 3, name: 'compile_and_load', args: { path: slash(path) } });
             assert.equal((await rsp(c, 3)).ok, true, 'compile');
-            c.send({ type: 'cmd', id: 4, name: 'start', args: { fps: 5 } });
+            c.send({ type: 'cmd', id: 4, name: 'set_timer_fps', args: { fps: 5 } });
             assert.equal((await rsp(c, 4)).ok, true, 'start');
             let timer, trigger;
             for (let i = 0; i < 6 && !(timer && trigger); ++i) {
@@ -105,7 +105,7 @@ XI_INSPECT_ENTRY(t, frame) {
                 if (result.msg === 'timer') timer = result;
                 if (result.msg === 'trigger') trigger = result;
             }
-            c.send({ type: 'cmd', id: 5, name: 'stop' });
+            c.send({ type: 'cmd', id: 5, name: 'set_timer_fps', args: { fps: 0 } });
             assert.equal((await rsp(c, 5)).ok, true, 'stop');
             assert.equal(trigger?.source, 'src');
             assert.equal(trigger.$origin, 'inject');

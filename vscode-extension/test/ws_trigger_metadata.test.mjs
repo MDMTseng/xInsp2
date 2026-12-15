@@ -112,7 +112,7 @@ test('source-emitted pack metadata reaches the script via t.pack()', { timeout: 
             assert.equal((await rsp(c, 2)).ok, true, 'compile ok');
 
             // Trigger-only continuous (fps<=0): the source is the only driver.
-            c.send({ type: 'cmd', id: 3, name: 'start', args: { fps: 0 } });
+            c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 0 } });
             assert.equal((await rsp(c, 3)).ok, true, 'start ok');
 
             // Start the source's emit loop.
@@ -134,7 +134,7 @@ test('source-emitted pack metadata reaches the script via t.pack()', { timeout: 
             c.send({ type: 'cmd', id: 5, name: 'exchange_instance',
                      args: { name: 'src', cmd: { command: 'stop' } } });
             await rsp(c, 5);
-            c.send({ type: 'cmd', id: 6, name: 'stop' });
+            c.send({ type: 'cmd', id: 6, name: 'set_timer_fps', args: { fps: 0 } });
             await rsp(c, 6);
 
             assert.ok(ok, 'a run_result carried the pack metadata (command=inspect_top, recipe=7)');

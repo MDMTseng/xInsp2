@@ -572,7 +572,6 @@ inline bool PluginManager::save_project_locked() {
     out += "  \"parallelism\": {";
     out += "\"dispatch_threads\":" + std::to_string(project_.dispatch_threads);
     out += ",\"queue_depth\":"     + std::to_string(project_.queue_depth);
-    out += ",\"max_inflight\":"    + std::to_string(project_.max_inflight);
     out += ",\"overflow\":";
     pm_json_escape(out, project_.overflow);
     out += ",\"result_order\":";
@@ -711,6 +710,8 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         std::string def = "{}";
         if (ii.instance && !get_def_quiet(*ii.instance, def)) return false;   // keep the file: the def is unknown
         if (overrides_ && ii.instance) def = overrides_->project_layer(ii.name, ii.plugin_name, def);
+        if (auto pit = plugins_.find(ii.plugin_name); pit != plugins_.end() && !pit->second.machine_only.empty())
+            def = override_::remove_keys(def, pit->second.machine_only).value_or(def);
         out += def;
     }
     out += "\n}\n";

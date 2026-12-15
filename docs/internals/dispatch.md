@@ -70,7 +70,7 @@ plugin (instance `buffer`) as the replay ring, with `cam` as the live source.
 ### Headless injection
 
 A test/tool drives dispatch without a live source two ways: `cmd:run` injects a
-one-shot sealed pack host-side (`frame_path` / `meta`), and `cmd:exchange_instance` drives a plugin directly (e.g. a
+sealed pack host-side (`frame_path` / `meta`), and `cmd:exchange_instance` drives a plugin directly (e.g. a
 source's `fire` command). See `reference/ws-protocol.md`.
 
 ---
@@ -135,9 +135,8 @@ replaces the template's masks, `[]` clears them), so a group IS a lane config.
 
 **Routing snapshot.** Every emit routes against ONE immutable `RoutingSnap`
 (`service_state.hpp`), published with an atomic `shared_ptr` swap by
-`publish_routing_()` at the quiescent points only: `install_trigger_sink_`
-(compile, start, stop), `spawn_lanes_` / `resume_lanes_` (bind the
-lanes) and `stop_dispatch_pool_` (drops them). It holds:
+`publish_routing_()` at the quiescent points only: `dispatch_up_` (binds the lanes),
+`stop_dispatch_pool_` (drops them) and a compile. It holds:
 
 - workflows mode: source name (and the generic timer source `$timer`) →
   `[{lane, workflow, decl, tags}]` + `any_filter`, for DECLARED workflows only. A
@@ -147,10 +146,11 @@ lanes) and `stop_dispatch_pool_` (drops them). It holds:
 - legacy: source instance → `{lane, group}` (its `group`, else `default_group`),
   plus the default route for unknown sources and timer ticks — the exact old
   `instance_group()` + `lane_for_` result, resolved once.
-- `has_lanes`: whether a lane set is bound. Lanes are bound before `continuous` becomes
-  true, so an emit never finds `continuous` without them.
+- `has_lanes`: whether dispatch is up. Without lanes a frame is counted (`not_ready_lifetime`:
+  no script yet), or marked `config_fault` when a partial commit holds dispatch.
+- `manual_lane`: the lane `cmd:run` goes to (`main`'s; legacy: the default route).
 
-The sink does one atomic load, then (continuous) `route_continuous_`: one hash
+The sink (installed once, at boot) does one atomic load, then `route_`: one hash
 lookup; the `$tag` probe (`xi::wf::frame_tag`) only when a subscription of that
 source filters; then `xi::wf::fan_out` (`xi_wf_subscribe.hpp`): **one
 `retain_n`** for the extra subscribers and one `enqueue_into_lane_` each, every
@@ -164,31 +164,34 @@ marker carries that lane's workflow); `block` on one lane parks the shared sourc
 thread, so it back-pressures every subscriber of that source. Workers call
 `run_one_inspection(..., lane->wf, &lane->decl)`.
 
-**One-shot (not started).** The same matching collects the subscribers; the frame goes
-into ONE FIFO (`g_eng.oneshot_q`, at most `max_inflight`), which one detached thread at a
-time empties: each entry runs all its subscribers in turn on the same event. So
-one-shots run, and reach ordered sinks, in arrival order; a full queue can never starve
-one subscriber of an isolated frame (the whole frame drops, one marker per subscriber);
-and a lifecycle op, which pauses the thread only between entries, never splits a frame
-over two script generations.
+**Always on.** There is no started / stopped state and no second path: the only state is
+"lanes up", which holds whenever a script is loaded and no partial commit holds it.
+`dispatch_up_()` is the one place lanes come up (or stay down); every lifecycle op ends
+there through its guard. The core is like an operating system: whether frames come is the
+source's business, whether a command reaches a device is the output plugin's
+([Switches](../guides/plugin-conventions.md#switches)).
 
-**Hand-over.** `continuous` changes from false to true only under `oneshot_mu`, after
-`start_dispatch_pool_` moved the one-shot backlog into the new lanes (past `queue_depth`
-if need be). A producer that saw `continuous` false takes the same mutex, looks again and
-routes to the lanes. On `stop` the launches are paused until the lanes' workers are
-joined, so one-shots follow everything the lanes delivered.
+**`cmd:run`** queues a `ManualRun` event on `manual_lane`; the worker builds its pack. The
+handler never waits for a slot: a full queue refuses the command.
 
-**Hold (every lifecycle op).** `quiesce_dispatch_for_lifecycle_op_` parks the lanes:
-workers finish the frame they have and are joined (a thread that outlived a DLL would
-strand its thread_locals); `continuous`, the lane objects, their queues and counters stay,
-and producers keep enqueueing under the lane's policy. `resume_lanes_` binds each lane to
-the active script's declaration and starts new workers. Since every taken frame runs to
+**Hold (every lifecycle op).** `quiesce_dispatch_for_lifecycle_op_` drains the lanes
+(`drain_lanes_`): workers finish the frame they have, then they are joined (a thread that
+outlived a DLL would strand its thread_locals); the lane objects, their queues and counters
+stay, and producers keep enqueueing under the lane's policy. `dispatch_up_` binds each lane
+to the active script's declaration and starts new workers. Since every taken frame runs to
 its end, each `EmitTurn` in an ordered lane comes; nothing finished is thrown away. The
 only lossy step is a full queue, which marks what it drops. Ops that replace the project
 (open / create / close / discard) stop the pool instead and drop its queue with
 `project_closed` markers. A dead lane (`GroupLane::stopped`) marks a straggler's frame.
 
-**Timer ticks** are the generic source `$timer`: with a block, every workflow
+**Partial commit.** `config_fault_*` keeps one `FaultGroup` per failed commit: for each
+target the def before it, and whether the target is now old, new or unknown.
+`config_fault_settle_` (called by `dispatch_up_`) compares the defs an operator touched and
+drops a group when all its targets are on one side. `accept_partial_commit` drops them all.
+
+**Timer ticks** exist only when configured (`runtime.timer_fps`, `set_timer_fps`,
+`--autostart-fps`, or a `$timer` subscription: 10 fps unless a rate is set); at 0 the
+thread sleeps. They are the generic source `$timer`: with a block, every workflow
 subscribing `$timer` gets them (none = discarded, not counted unrouted); without
 one, the default group's lane (legacy). With no block, routing is by source group
 exactly as below.
@@ -284,12 +287,11 @@ every instance, because a thread inside any plugin may call the capability. The 
 Not covered: a thread a *plugin* starts itself and that calls a capability. A waiting
 thread gives up after 50 s (its `use()` is refused): the commit may need a lock it
 holds. A failed commit refuses the waiting ones. After it they reach the half-applied
-group, as an operator's one-shot run does. Cost: two atomic adds per untraced use,
+group. Cost: two atomic adds per untraced use,
 none for a run.
 
 **Wait order.** The control thread takes gate mutex → workflow table mutex →
-registries, lane mutexes alone, and waits with none of them held: first for
-one-shots (gate still open), then for the runs of held lanes. A held run never waits
+registries, lane mutexes alone, and waits with none of them held for the runs of held lanes. A held run never waits
 at the gate. It may wait for its own async calls (an unstarted one runs on the
 waiter) or for a plugin's `CallScope`, whose holder is inside plugin code and so not
 at the gate. A waiting run holds no host lock. The one edge the host cannot see is a
@@ -300,11 +302,9 @@ makes no progress for 2 s, the barrier gives up and the global one is used.
 current in memory inside the barrier; the history and journal writes follow after the
 lanes run again (`ConfigBatch`).
 
-**A stuck run.** `quiesce_dispatch_for_lifecycle_op_` waits for one-shots as long as
-they keep finishing. When none finishes for 50 s it throws: the command fails,
-nothing was changed, dispatch resumes. (Shutdown hard-exits instead.) A one-shot
-binds its workflow at admission but takes the declaration together with the script
-module when it runs, so one that was admitted across a reload runs the new script.
+**A stuck run.** `quiesce_dispatch_for_lifecycle_op_` waits for the runs in progress as
+long as they keep finishing. When none finishes for 50 s it throws: the command fails,
+nothing was changed, dispatch goes on. (Shutdown hard-exits instead.)
 
 ## 4. Ordered output — `result_order` + staged sinks
 

@@ -20,7 +20,7 @@ not the core or the FE.
         │ CreateProcess + Job Object (kill-on-close)
         ▼
    xinsp-backend.exe  (compute core)
-     --project/--script/--autostart-fps → self open → compile → start; all plugins
+     --project/--script/--autostart-fps → self open → compile (dispatch is then on); all plugins
      in-process; fatal crash → minidump + JSON crash report, then exit
 ```
 
@@ -50,7 +50,7 @@ WS port, `service_main` synthesizes the same wire commands a client would send.
 |---|---|
 | `--project=DIR` | `open_project` at boot |
 | `--script=PATH` | script to `compile_and_load` (default: `project.json` `script`) |
-| `--autostart-fps=N` | N>0: `start` continuous mode at N fps; N<0: `start` trigger-only (no timer); 0 (default): open + compile only |
+| `--autostart-fps=N` | N>0: synthetic timer ticks at N fps; N<0: none; 0 (default): `runtime.timer_fps` of project.json. Dispatch is on either way |
 
 The WS port stays open so a UI can attach later; reply frames are no-ops while no
 client is connected.
@@ -70,7 +70,7 @@ independent budgets, each watching a different boundary:
   plugin's `process()` — so on an unattended line the inspection could silently
   stop while the FE shows healthy. The FE arms the BE's per-inspect watchdog
   (`--watchdog=N`, off in the bare BE), which times each inspect on the worker
-  itself (continuous workers + `cmd:run`); the watchdog is **one phase**:
+  itself (every run); the watchdog is **one phase**:
   overrun → grace window → hard `_Exit`, and the FE respawns. (The former
   cooperative soft-cancel phase — the ticket-epoch cancel the watchdog used to
   arm before exiting — was retired 2026-07-11, commit `93de38b`. Wire deltas: a

@@ -100,7 +100,6 @@ def main() -> int:
         c.compile_and_load(str(proj / "inspect.cpp"), timeout=300)
         c.call("set_instance_def", {"name": "gw", "def": {"line": line.as_posix()}})
         c.call("set_instance_def", {"name": "rec", "def": {"enabled": True, "bundle_dir": str(bundle), "bundle_queue": 2000}})
-        c.call("start", {"fps": 0})
         cam = lambda what: c.call("exchange_instance", {"name": "cam", "cmd": {"command": what}})
         gen = lambda w: {x["name"]: x["wf_gen"] for x in c.call("list_workflows")["workflows"]}[w]
 

@@ -77,7 +77,7 @@ def main() -> int:
         log(f"backend not built: {BACKEND}"); return 1
     project = Path(args[0]).resolve()
     out = Path(args[1]).resolve()
-    fps = int(opts.get("--fps", 10))
+    fps = int(opts.get("--fps", 0))
     port = int(opts.get("--port", 7920))
     if not (project / "project.json").exists():
         log(f"no project.json in {project}"); return 1

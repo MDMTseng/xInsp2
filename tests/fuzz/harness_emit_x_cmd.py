@@ -57,7 +57,7 @@ def main() -> int:
                 findings.append({"setup": "compile_and_load", "err": repr(e)[:300]})
 
             try:
-                c.call("start", {"fps": 200}, timeout=10)
+                c.call("set_timer_fps", {"fps": 200}, timeout=10)
             except Exception as e:
                 findings.append({"setup": "start", "err": repr(e)[:300]})
                 return _write(findings, fatal=True)
@@ -132,7 +132,7 @@ def main() -> int:
             tA.join(timeout=5); tB.join(timeout=5); tC.join(timeout=5)
 
             try:
-                c.call("stop", timeout=10)
+                c.call("set_timer_fps", {"fps": 0}, timeout=10)
             except Exception as e:
                 findings.append({"final": "stop", "exc": repr(e)[:300], "fatal": True})
             try:

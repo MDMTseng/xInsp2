@@ -62,7 +62,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})   # trigger-only: no timer, the burst_sources drive it
 
         peak = defaultdict(int)
         drop_seen = defaultdict(int)
@@ -96,7 +95,6 @@ def main() -> int:
             drain_events()
             time.sleep(0.01)
 
-        c.call("stop")   # steady-state already captured; the post-stop tail is intentionally unordered
         c.call("close_project"); c.close()
 
         names = [f"g{i}" for i in range(NGROUPS)]

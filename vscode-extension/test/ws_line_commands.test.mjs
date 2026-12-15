@@ -171,7 +171,6 @@ test('no frame is lost, no result out of order, while commands run', { timeout: 
         const s = session(c);
         await load(s, dir);
         const results = await follow(s);
-        await s.ok('start', { fps: 0 });
         await ex(s, 'cam', 'on');
         await sleep(200);
         const step = async (what, fn) => {
@@ -191,10 +190,9 @@ test('no frame is lost, no result out of order, while commands run', { timeout: 
         // The frames that queue during the compile (seconds) overflow: drop markers.
         writeFileSync(join(dir, 'inspect.cpp'), SCRIPT('b'));
         await step('compile_and_load', () => s.ok('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) }));
-        // The per-start counters went on counting through all of that.
+        // The counters went on counting through all of that.
         const lane = (await s.ok('dispatch_stats')).groups.find((g) => g.workflow === 'insp');
         assert.ok(lane.dropped > 0, 'the lane counted its drops: ' + JSON.stringify(lane));
-        for (let i = 0; i < 4; ++i) { await s.ok('stop'); await sleep(60); await s.ok('start', { fps: 0 }); await sleep(60); }
         await ex(s, 'cam', 'off');
         const { n } = await ex(s, 'cam', 'n');
         assert.equal(await settled(s, results, n), n, 'one run_result per emitted frame');
@@ -217,7 +215,6 @@ test('a frame queued before a script swap runs with the new script', { timeout: 
         const s = session(c);
         await load(s, dir);
         const results = await follow(s);
-        await s.ok('start', { fps: 0 });
         await ex(s, 'cam', 'on');
         await sleep(300);
         writeFileSync(join(dir, 'inspect.cpp'), SCRIPT('b'));
@@ -229,35 +226,41 @@ test('a frame queued before a script swap runs with the new script', { timeout: 
         assert.equal(res.filter((x) => x.class === 'dropped').length, 0, 'the queue was deep enough for all');
         const split = res.findIndex((x) => x.msg === 'b');
         assert.ok(split > 0 && res.slice(split).every((x) => x.msg === 'b' && x.script_generation === r.script_generation), 'old script, then new script');
-        // One worker is slower than the source: `stop` finds a queue and marks it.
-        await ex(s, 'cam', 'on');
-        await sleep(400);
-        await s.ok('stop');
-        await ex(s, 'cam', 'off');
-        const m = (await ex(s, 'cam', 'n')).n;
-        assert.equal(await settled(s, results, m, 60000), m);
-        assert.ok(results().some((x) => x.reason_code === 'dispatch_stopped'), 'queued at stop');
         assert.equal((await ex(s, 'sink', 'stat')).bad, 0);
     });
 });
 
-test('one-shots run in order, and a full one-shot queue marks what it drops', { timeout: 300000 }, async () => {
-    const dir = project('shots', { extra: { parallelism: { max_inflight: 5 } } });
+test('run next to a stream: one result each, refused when the queue is full, nothing before a script', { timeout: 300000 }, async () => {
+    const dir = project('run', { wf: { max_parallel: 1, queue_depth: 3, overflow: 'drop_newest' } });
     await withBackend(async (c) => {
         const s = session(c);
-        await load(s, dir);
-        const results = await follow(s);
-        await ex(s, 'cam', 'on');          // never started: every frame is a one-shot
-        await sleep(300);
-        await s.ok('set_instance_def', { name: 'op', def: { v: 3 } });
-        await sleep(100);
-        await s.ok('start', { fps: 0 });   // takes the backlog over
-        await sleep(100);
+        await s.ok('open_project', { folder: dir });
+        const early = (await s.ok('dispatch_stats')).not_ready_lifetime;
+        await ex(s, 'cam', 'on');
+        await sleep(200);
         await ex(s, 'cam', 'off');
-        const { n } = await ex(s, 'cam', 'n');
-        assert.equal(await settled(s, results, n), n);
+        const { n: n0 } = await ex(s, 'cam', 'n');
+        assert.equal((await s.ok('dispatch_stats')).not_ready_lifetime - early, n0, 'frames without a script are counted');
+        const none = await s.cmd('run');
+        assert.equal(none.ok, false);
+        await s.ok('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) });
+        const results = await follow(s);
+        await ex(s, 'cam', 'on');
+        await sleep(300);
+        for (const name of ['start', 'stop']) assert.deepEqual(await s.ok(name), { deprecated: true });
+        await ex(s, 'cam', 'off');
+        const n = (await ex(s, 'cam', 'n')).n - n0;
+        assert.equal(await settled(s, results, n), n, 'stop did not stop anything, start did not start anything twice');
         assert.ok(results().some((r) => r.class === 'dropped'), '4 ms frames, 6 ms runs: some must drop');
         assert.equal((await ex(s, 'sink', 'stat')).bad, 0);
+        const st = await s.ok('dispatch_stats');
+        assert.equal(st.idle, true);
+        assert.ok(st.dropped > 0);
+        await s.ok('set_instance_def', { name: 'op', def: { v: 3 } });
+        assert.equal((await s.ok('dispatch_stats')).dropped, st.dropped, 'a def change keeps the counters');
+        await s.ok('reset_dispatch_stats');
+        const zero = await s.ok('dispatch_stats');
+        assert.deepEqual([zero.dropped, zero.queue_depth_high_watermark, zero.dropped_lifetime], [0, 0, st.dropped_lifetime]);
     });
 });
 
@@ -324,10 +327,9 @@ test('instance commands on one project', { timeout: 300000 }, async (t) => {
             await ex(s, 'opi', 'x');
             assert.equal(JSON.stringify((await s.ok('get_instance_def', { name: 'opi' }))).includes('5'), true);
         });
-        await t.test('partial commit: stopped, said so, and start is refused until the group is consistent', async () => {
+        await t.test('partial commit: held, said so, until THAT group is consistent', async () => {
             const results = await follow(s);
             const n0 = (await ex(s, 'cam', 'n')).n;
-            await s.ok('start', { fps: 0 });
             await ex(s, 'cam', 'on');
             const breakIt = async () => {
                 await s.ok('prepare_instance', { name: 'op', def: { v: 7 } });
@@ -335,26 +337,43 @@ test('instance commands on one project', { timeout: 300000 }, async (t) => {
                 const r = await s.cmd('commit_group', { instances: ['op', 'op2'] });
                 assert.equal(r.ok, false);
             };
+            const life = async () => { await s.pump(200); return s.journal.filter((e) => e.kind === 'lifecycle').map((e) => e.data); };
+            const held = async (what) => {
+                assert.equal((await s.ok('get_health')).state, 'project_loaded', what);
+                const r = await s.cmd('run');
+                assert.equal(r.ok, false, what);
+                assert.match(r.error, /op2/);
+            };
+            const up = async (what) => assert.notEqual((await s.ok('get_health')).state, 'project_loaded', what);
             await breakIt();
-            assert.equal((await s.ok('get_health')).state, 'project_loaded');
-            await s.pump(200);
-            const life = s.journal.filter((e) => e.kind === 'lifecycle').map((e) => e.data);
-            assert.ok(life.some((e) => e.event === 'stop' && e.reason === 'partial_commit'), JSON.stringify(life));
+            assert.ok((await life()).some((e) => e.event === 'dispatch_held' && e.reason === 'partial_commit'));
             assert.ok(results().some((r) => r.reason_code === 'config_fault'), 'frames that arrive now are marked');
             const ran = (await ex(s, 'sink', 'stat')).got;
             await sleep(100);
             assert.equal((await ex(s, 'sink', 'stat')).got, ran, 'nothing runs on the half-applied group');
-            let r = await s.cmd('start', { fps: 0 });
-            assert.equal(r.ok, false);
-            assert.match(r.error, /op2/);
+            await held('after the failed commit');
+            // Unrelated work does not end it.
+            await s.ok('prepare_instance', { name: 'fresh', def: { v: 9 } });
+            await s.ok('commit_group', { instances: ['fresh'] });
+            await s.ok('set_instance_def', { name: 'fresh', def: { v: 8 } });
+            await held('a good commit of another instance');
+            await s.ok('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) });
+            await held('a script reload');
             await s.ok('set_instance_def', { name: 'op2', def: { v: 7 } });        // fix the failed one
-            await s.ok('start', { fps: 0 });
-            assert.equal((await s.ok('get_health')).state === 'project_loaded', false);
+            await up('all new');
+            for (const name of ['op', 'op2']) await s.ok('set_instance_def', { name, def: { v: 1 } });
             await breakIt();
-            await s.ok('rollback', { instance: 'op', to_gen: await firstGen(s, 'op') });                 // or undo the applied one
-            await s.ok('start', { fps: 0 });
+            await s.ok('set_instance_def', { name: 'op', def: { v: 9 } });
+            await held('op is new, op2 is not');
+            await s.ok('rollback', { instance: 'op', to_gen: await firstGen(s, 'op') });                 // v 1
+            await up('all as before');
             await breakIt();
-            await s.ok('start', { fps: 0, force: true });
+            await held('a second group');
+            const { instances } = await s.ok('accept_partial_commit');             // as it is
+            assert.match(instances, /op2/);
+            await up('accepted');
+            assert.ok((await life()).some((e) => e.event === 'partial_commit_accepted' && /op2/.test(e.instances)));
+            assert.equal((await s.cmd('accept_partial_commit')).ok, false, 'nothing to accept');
             await ex(s, 'cam', 'off');
             const { n } = await ex(s, 'cam', 'n');
             assert.equal(await settled(s, results, n - n0), n - n0, 'and still one run_result per frame');

@@ -347,11 +347,9 @@ XI_WORKFLOW(main, XI_IN(image, img)) {
   accepts is released at once and counted in `dispatch_stats.unrouted_lifetime`.
 - **What changes with the block.** Routing is by subscription only: the source
   `group` field and `default_group` are not used for routing (groups still serve
-  as lane templates). Timer ticks (`start {fps}` > 0) are the generic source
+  as lane templates). Timer ticks (`set_timer_fps`) are the generic source
   `$timer`: subscribe a workflow to `{"source": "$timer"}` to receive them (none
-  subscribed = ticks are discarded). Not started, each accepted emit runs every
-  subscribing workflow once, in turn, as one admission (one-shot; over
-  `max_inflight` the whole frame drops, one marker per subscriber). A
+  subscribed = ticks are discarded). A
   subscription to a workflow the active script does not declare is **not
   routed** (no lane, frames count in `unrouted_lifetime`); the names are listed
   in the `compile_and_load` reply (`unrouted_workflows`, plus a `warn` log) and
@@ -1120,15 +1118,11 @@ XI_INSPECT_ENTRY(t, frame) {
 }
 ```
 
-The `is_active()` guard is **required** in continuous mode
-(`cmd:start fps=N`). The host runs two dispatch sources side-by-side:
-each pack a source emits dispatches one inspect call AND a
-wall-clock timer dispatches one per frame regardless of whether a
-pack arrived. The timer-driven dispatches arrive with no pack
-attached (`is_active() == false`, and `t.pack()` is empty); without the guard
-your script would read a nullopt frame on those ticks. In single-shot
-mode (`cmd:run`) this distinction doesn't apply — there's exactly one
-dispatch per command.
+The `is_active()` guard matters for runs without a frame: a plain `cmd:run`, and
+the synthetic timer ticks when the project configures them
+(`runtime.timer_fps`, `$timer`). They arrive with no pack attached
+(`is_active() == false`, and `t.pack()` is empty); without the guard your script
+would read a nullopt frame.
 
 See the `synced_stereo` reference plugin for a worked gathering source.
 
@@ -1317,8 +1311,8 @@ with this instance appended to `$prov`. Runnable end to end in the
 
 ## Parallel dispatch (`parallelism.dispatch_threads`)
 
-By default `cmd:start` runs one dispatcher thread — every inspect call
-is serial. Add to `project.json`:
+Dispatch is on whenever the script is loaded. By default one dispatcher thread
+runs — every inspect call is serial. Add to `project.json`:
 
 ```json
 {
@@ -1359,20 +1353,6 @@ Any other value warns to stderr and falls back to `drop_oldest`
 (`backend/include/xi/xi_pm_project.hpp:481-498`). `queue_depth` is clamped to
 0–10000 and `dispatch_threads` to ≤ 32.
 
-`max_inflight` (default 64) bounds the **trigger-driven one-shot** path — the
-non-continuous dispatch a source drives before `cmd:start` and after `cmd:stop`: its
-frames wait in one queue and run one at a time, in arrival order. `queue_depth` bounds
-the *continuous* lane; `max_inflight` bounds this *other* path (waiting + running) so a
-source that out-runs it can't accumulate unbounded frames (each pinning image + meta
-refs). `start` moves what still waits into the lanes, ahead of every new frame. At the cap a new one-shot is **dropped-newest**, its
-frame refs released, and an `XI_SYS_DROPPED` marker emitted — same bounded
-semantics as the lane overflow above. `< 1`/absent → the default (**not**
-unlimited); capped at 10000.
-
-```json
-{ "parallelism": { "max_inflight": 64 } }
-```
-
 `result_order` controls how per-frame results land on the wire under N > 1:
 
 - **`completion`** (default): emit as each worker finishes — lowest latency,
@@ -1392,7 +1372,7 @@ Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
   "queue_depth_cap": 100,
   "queue_depth_high_watermark": 27,
   "overflow": "drop_oldest", "dispatch_threads": 4,
-  "dropped": 88,
+  "dropped": 88, "running": 1, "idle": False,
   "dropped_lifetime": 88, "queue_depth_high_watermark_lifetime": 27,
   # … plus last_emit_age_ms, per-source "sources", per-group "groups",
   # "routing" ("groups" | "workflows"), "unrouted_lifetime" and one
@@ -1403,18 +1383,18 @@ Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
 - `queue_depth_now` — current size.
 - `queue_depth_cap` — the configured `queue_depth` from project.json.
 - `queue_depth_high_watermark` — peak depth observed since the last
-  `cmd:start`. Counters reset on each `cmd:start`. **This is the
+  `cmd:reset_dispatch_stats`. **This is the
   real tuning signal**: if peak << cap you have headroom; if peak
   == cap you're saturating.
 - `dropped` — overflow drops (summed across lanes) since the last
-  `cmd:start`; `dropped_lifetime` / `queue_depth_high_watermark_lifetime` are the
+  `cmd:reset_dispatch_stats`; `dropped_lifetime` / `queue_depth_high_watermark_lifetime` are the
   process-uptime cumulatives that do **not** reset
   (`backend/src/service_cmd_observability.cpp:329-346`).
 
-> **Don't subtract a pre-`cmd:start` snapshot from a post-`cmd:stop`
-> one.** The counters and the high-watermark zero on every `cmd:start`,
-> so `after - before` will go negative across run boundaries. Snapshot
-> AFTER stop and treat the values as the per-run total.
+- `idle` — nothing queued, nothing running. Poll it to wait until a burst is
+  worked off.
+
+A def change or a script reload does not reset the counters.
 
 **Priority lanes (dispatch groups).** For "critical work must stay fast,
 best-effort may lag", give `parallelism.groups` instead of a single pool: each

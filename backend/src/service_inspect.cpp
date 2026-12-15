@@ -122,11 +122,9 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         out.s.reset           = g_eng.script().reset;
         // P2b-2 (review #20): a non-main lane run uses the decl resolved when its
         // lane was bound to this script generation (dispatch quiesces across every
-        // script swap) — no per-run string-keyed lookup. A one-shot (decl null) was
-        // not bound to a generation: it looks its workflow up here, under the same
-        // lock as the module it pins.
+        // script swap) — no per-run string-keyed lookup.
         out.s.wf_decl         = out.s.is_main ? wf_main_decl_locked_()
-                              : decl ? *decl : wf_decl_locked_(out.wf->name);
+                              : decl ? *decl : nullptr;
         // Snapshot the active-script generation under the SAME lock as the
         // script handle, so the reported generation is exactly the one that
         // owns the DLL this run will call. A swap to N+1 that happens mid-run

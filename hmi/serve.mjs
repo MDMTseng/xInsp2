@@ -40,7 +40,7 @@ const BE_URL = `ws://127.0.0.1:${WS_PORT}/`;
 const MIME = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript",
   ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
 
-// ---- spawn the backend headless (continuous via --autostart-fps) ------------
+// ---- spawn the backend headless (timer ticks via --autostart-fps) ------------
 const iso = join(process.env.LOCALAPPDATA || process.env.TEMP, "Temp", "xi_hmi_tunnel_tmp");
 await mkdir(iso, { recursive: true });   // Windows temp_directory_path() throws if TEMP is absent
 const be = spawn(BACKEND, [`--port=${WS_PORT}`, `--project=${DEMO}`, `--autostart-fps=${FPS}`],

@@ -86,7 +86,7 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
         drain_verdicts(c)                 # zero the event baseline
-        c.call("start", {"fps": 10})      # synthetic timer ticks drive the script
+        c.call("set_timer_fps", {"fps": 10})      # synthetic timer ticks drive the script
 
         oks: list[tuple] = []
         ngs: list[str] = []
@@ -109,7 +109,7 @@ def main() -> int:
             stats = c.exchange_instance("lut", {"command": "stats"}) or {}
         except Exception as e:
             fails.append(f"stats exchange failed: {e!r}")
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         print(f"ok_verdicts={len(oks)} ng={len(ngs)} "
               f"first_ok={oks[0] if oks else None} stats={stats}")
 

@@ -1064,11 +1064,11 @@ add_executable(test_qa_race tests/test_qa_race.cpp)
 target_link_libraries(test_qa_race PRIVATE xi_core xi_fe)
 add_test(NAME qa_race COMMAND test_qa_race)
 
-# F2 start/resume-window drop-accounting guard (fix/f2-start-resume-drop). Models
-# enqueue_to_lane_'s no-lane branch faithfully (the real path is file-local static
-# in xinsp-backend, not linkable — see the test's header). Pure stdlib, no libs.
-add_executable(test_start_resume_drop tests/test_start_resume_drop.cpp)
-add_test(NAME start_resume_drop COMMAND test_start_resume_drop)
+# xi_switch.hpp: the source / output switches of the plugin conventions.
+add_executable(test_switch tests/test_switch.cpp)
+target_link_libraries(test_switch PRIVATE xi_core)
+add_test(NAME switch COMMAND test_switch)
+set_tests_properties(switch PROPERTIES TIMEOUT 60)
 
 add_executable(test_qa_edge tests/test_qa_edge.cpp)
 target_link_libraries(test_qa_edge PRIVATE xi_core xi_fe)
