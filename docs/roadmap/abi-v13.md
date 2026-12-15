@@ -84,14 +84,18 @@ the natural time for plugins to adopt them:
 - `xi.health@1` — plugin self-report of service state (`self` / `report` /
   `set_custom`). **Shipped on v12 (P2a)**: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report) §6.4.
 - `xi.control@1` — in-process control commands through the WS command table
-  and role gate (`submit` / `call`).
-- `xi.events@1` — in-process subscription to the host event journal.
+  and role gate (`self` / `submit` / `call`). **Shipped on v12 (P3)**:
+  [`../reference/c-abi.md`](../reference/c-abi.md#65-xicontrol1--a-plugin-as-a-control-client) §6.5.
+- `xi.events@1` — in-process subscription to the host event journal, with the packs
+  attached by `xi::result_attach`. **Shipped on v12 (P3)**:
+  [`../reference/c-abi.md`](../reference/c-abi.md#66-xievents1--in-process-event-subscription) §6.6.
 - Contracts: `xi.health/1` row fields (instance rows shipped in P2a; `used_by` and `kind: workflow` shipped in P2b-1), `xi.run-outcome/1` `workflow` + `prov`
   + system code `XI_SYS_BAD_IO` (**shipped on v12, P2b-1**), `xi.frame/1` optional `acq`, reserved pack key
   `$tag`, new `xi.event/1`.
 - Script side (not the plugin ABI): an optional workflow-table export from
   `XI_WORKFLOW` (**shipped on v12, P2b-1**: `xi_script_workflows`,
-  [`../reference/c-abi.md`](../reference/c-abi.md#63-optional-script-dll-exports-polaris2) §6.3) plus host thunks for `xi::workflow(...).call` / `call_async` (**shipped on v12, P2b-3**: `xi_script_set_workflow_calls`).
+  [`../reference/c-abi.md`](../reference/c-abi.md#63-optional-script-dll-exports-polaris2) §6.3) plus host thunks for `xi::workflow(...).call` / `call_async` (**shipped on v12, P2b-3**: `xi_script_set_workflow_calls`), and
+  `xi_script_set_result_attach_callback` behind `xi::result_attach` (**shipped on v12, P3**).
   The workflow entry takes the same `int32_t frame` as `xi_inspect_entry`, so it
   widens with it at v13. Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
 

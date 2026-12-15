@@ -754,6 +754,92 @@ typedef struct xi_health_v1 {
     int32_t  (*set_custom)(uint64_t self, const char* token);
 } xi_health_v1;
 
+/* xi.control@1 — a plugin as a control client (production-ready-core §5.1).
+ * Resolved via host_api.get_interface("xi.control", 1); NULL on an older host.
+ * Additive host interface, no ABI bump.
+ *   A command is the WS command without its envelope:
+ *     {"name":"set_instance_def","args":{...}}
+ *   It enters the same dispatch shell as a WS command, on the control thread, in
+ *   submission order, with principal "plugin:<instance>" (audited the same way).
+ *   No control seat is needed. The reply is the whole WS reply object:
+ *     {"type":"rsp","id":N,"ok":true|false,"data":...,"error":"..."}
+ *   self()    token for the CALLING instance; call it inside a plugin entry point
+ *             (set_def/exchange/process/...). 0 outside one and inside the
+ *             factory and the destructor. Valid from any thread until the
+ *             instance is destroyed or rebuilt (on_fault=reinit), then stale.
+ *   submit()  queue a command and return at once; legal on every thread, also
+ *             inside process(). done() (may be NULL) runs once on a host thread,
+ *             never on the submitting one, concurrently with process():
+ *             ok = 1 (reply ok), 0 (reply error) or XI_CTRL_ECANCELLED (dropped
+ *             by a project switch before it ran). After the instance is
+ *             destroyed or rebuilt done() is never called: the plugin frees its
+ *             ctx in its destructor.
+ *   call()    blocking form for the plugin's OWN threads. Refused with
+ *             XI_CTRL_EDEADLK inside any plugin entry point or host callback:
+ *             the command may have to wait for that very call. on_reply runs on
+ *             the calling thread before call() returns. timeout_ms <= 0 = 10 s.
+ * submit returns 0 (accepted) or XI_CTRL_E*. call returns 1 (reply ok), 0
+ * (reply error) or XI_CTRL_E*; on_reply is called only for 1 and 0.
+ * Never wait inside process()/exchange()/set_def() for a done().
+ * Field order frozen forever; a change ships as xi_control_v2. */
+#define XI_CTRL_EINVAL      -1  /* not {"name":string,"args":object?}; null callback */
+#define XI_CTRL_ESTALE      -2  /* unknown token, or its instance is gone */
+#define XI_CTRL_EDEADLK     -3  /* call() on a thread that must not wait */
+#define XI_CTRL_EBUSY       -4  /* too many outstanding commands of this instance */
+#define XI_CTRL_ECANCELLED  -5  /* cancelled before it ran, or the instance went away */
+#define XI_CTRL_ETIMEDOUT   -6  /* call() timed out; the command never ran */
+#define XI_CTRL_EINPROGRESS -7  /* call() timed out while the command was running:
+                                   it completes, its reply is dropped */
+typedef void (*xi_control_done_fn)(void* ctx, int32_t ok, const char* rsp_json, int32_t len);
+typedef struct xi_control_v1 {
+    uint64_t (*self)(void);
+    int32_t  (*submit)(uint64_t self, const char* cmd_json,
+                       xi_control_done_fn done, void* ctx);
+    int32_t  (*call)(uint64_t self, const char* cmd_json,
+                     xi_control_done_fn on_reply, void* ctx, int32_t timeout_ms);
+} xi_control_v1;
+
+/* xi.events@1 — in-process subscription to the host event journal
+ * (production-ready-core §5.2). get_interface("xi.events", 1); NULL on an older
+ * host. Additive, no ABI bump.
+ *   self()         as xi.control@1 (the same token works for both).
+ *   subscribe()    from_boot NULL/"": from_seq 0 = live only, else from that seq
+ *                  of the running boot. from_boot = a boot_id: replay that boot
+ *                  from from_seq, then every later one, then live. kinds_csv =
+ *                  "run_result,config"; NULL/"" = all. *sub_id gets the id.
+ *   on_event()     one xi.event/1 envelope (JSON, also NUL-terminated), in seq
+ *                  order, on a host thread of this instance: callbacks of one
+ *                  instance never overlap each other (nor its done() calls), but
+ *                  do run concurrently with process(). `pack` = the pack the
+ *                  script attached (xi::result_attach), BORROWED for the call;
+ *                  retain it (xi.pack@1) to keep it. XI_PACK_NULL = none or
+ *                  expired (the envelope then says "pack":{"id":N,"expired":true}).
+ *                  Two kinds are notices, not journal records (no "seq"):
+ *                    events_lost {resume_from}  the subscriber fell behind its
+ *                       bound; the subscription has ENDED. Subscribe again from
+ *                       resume_from (allowed right there) to miss nothing.
+ *                    events_gap {from_boot_id}  the requested boot is no longer
+ *                       on disk; delivery starts at the oldest record kept.
+ *   unsubscribe()  no callback starts after it returns. It waits (bounded) for a
+ *                  running one; XI_EVENTS_EBUSY = that one is still running. Inside
+ *                  the subscription's own callback it returns at once.
+ * A callback that crashes ends its subscription and is charged to the instance.
+ * Field order frozen forever; a change ships as xi_events_v2. */
+#define XI_EVENTS_EINVAL -1   /* null callback / sub_id, or an unknown kind */
+#define XI_EVENTS_ESTALE -2   /* unknown token, or its instance is gone */
+#define XI_EVENTS_ENOENT -3   /* no such subscription (any more) */
+#define XI_EVENTS_EBUSY  -4   /* unsubscribed, but a callback is still running;
+                                 subscribe: too many subscriptions */
+#define XI_EVENTS_EHOST  -5   /* the host has no event journal / cannot start a thread */
+typedef void (*xi_event_fn)(void* ctx, const char* evt_json, int32_t len, xi_pack_handle pack);
+typedef struct xi_events_v1 {
+    uint64_t (*self)(void);
+    int32_t  (*subscribe)(uint64_t self, const char* from_boot, uint64_t from_seq,
+                          const char* kinds_csv, xi_event_fn on_event, void* ctx,
+                          uint64_t* sub_id);
+    int32_t  (*unsubscribe)(uint64_t self, uint64_t sub_id);
+} xi_events_v1;
+
 /* ------------------------------------------------------------------ */
 /* Host API — function table provided by the backend to every plugin  */
 /* ------------------------------------------------------------------ */
@@ -915,6 +1001,10 @@ typedef struct xi_host_api {
     /*       (the provider-side registration door; NULL likewise).        */
     /*   get_interface("xi.health", 1)  -> const xi_health_v1* (plugin    */
     /*       service self-report; NULL when the host did not install it). */
+    /*   get_interface("xi.control", 1) -> const xi_control_v1* (issue     */
+    /*       backend commands as plugin:<instance>; NULL likewise).        */
+    /*   get_interface("xi.events", 1)  -> const xi_events_v1* (in-process */
+    /*       event journal subscription; NULL likewise).                   */
     /* Null on a pre-v10 host — always null-check before calling; a       */
     /* caller then falls back to the legacy field (e.g. compress_image). */
     const void* (*get_interface)(const char* id, uint32_t version);

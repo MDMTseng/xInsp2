@@ -551,6 +551,23 @@ a `run_result` event per run (and one
 per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 [`../roadmap/run-result.md`](../roadmap/run-result.md).
 
+### `xi::result_attach(pack)` — hand the result pack to a saver
+
+```cpp
+auto out = xi::use("det0").process(t.pack());
+xi::result_attach(out);          // travels with this run's run_result event
+xi::ok(1, "clean");
+```
+
+A plugin subscribed through [`xi.events@1`](../reference/c-abi.md#66-xievents1--in-process-event-subscription)
+receives the pack with the `run_result` (zero copy) and can save its images or record
+its values without being called from the script. The last attach of a run wins; an
+empty pack detaches. The host holds the pack for a bounded window only (the last
+`ring_size` events, at most `pack_ref_bytes`, 256 MiB by default), so the saver must
+keep up. WS clients see only the pack id. It returns `false` off a run. In a called
+workflow it has no effect: return the pack to the caller instead. A run that does not
+call it pays nothing.
+
 ## Step markers (`XI_STEP`)
 
 > **Experimental — API may change.** Branch `feat/step-map` (Step Map P0 → P3);

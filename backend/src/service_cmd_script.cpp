@@ -468,6 +468,10 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             if (g_eng.script().set_result_callback) {
                 g_eng.script().set_result_callback((void*)result_cb);
             }
+            // xi::result_attach (§4.2c). Optional symbol.
+            if (g_eng.script().set_result_attach_callback) {
+                g_eng.script().set_result_attach_callback((void*)result_attach_cb);
+            }
             // Replay any param values the user set on the previous
             // DLL. The new DLL's xi::Param<T> file-scope ctors run on
             // load and seed registry slots with default values; we

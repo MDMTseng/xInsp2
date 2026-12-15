@@ -438,6 +438,19 @@ void note_command_run_id_(int64_t run_id);               // stops subscribers, r
 void events_on_conn_closed_(xi::ws::ConnId conn);
 void events_unsubscribe_all_();
 std::string journal_stats_json_();   // dispatch_stats "journal" block
+// Project switch / teardown: release every pack the journal window still holds (§4.2c).
+void journal_drop_packs_();
+// xi::result_attach: the triggered run's event takes a ref of `pack` (service_result.cpp).
+int32_t result_attach_cb(xi_pack_handle pack);
+
+// ---- plugins as control clients / event subscribers (§5; service_plugin_clients.cpp) ----
+void plugin_clients_install_();                    // publish xi.control@1 / xi.events@1 (before plugins load)
+void plugin_clients_open_(xi::ws::Server& srv);    // connect them to the server + journal
+using CommandShellFn = void (*)(xi::ws::Server&, std::string_view);
+bool plugin_clients_poll_(xi::ws::Server& srv, CommandShellFn shell);   // control thread; true = more queued
+void plugin_clients_project_switch_();             // cancel what is still queued
+bool plugin_clients_stop_();                       // end every callback; false = leak the journal
+std::string plugin_clients_stats_json_();          // the plugin part of the "journal" block
 void cmd_subscribe_events_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_unsubscribe_events_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

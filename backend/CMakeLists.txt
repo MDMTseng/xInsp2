@@ -1029,6 +1029,13 @@ target_link_libraries(test_event_journal PRIVATE xi_core)
 add_test(NAME event_journal COMMAND test_event_journal)
 set_tests_properties(event_journal PROPERTIES TIMEOUT 60)
 
+# P3: attached pack refs in the event window + the host side of xi.control@1 /
+# xi.events@1 (tokens, deadlock rule, cancellation, bounded close, delivery).
+add_executable(test_plugin_clients tests/test_plugin_clients.cpp)
+target_link_libraries(test_plugin_clients PRIVATE xi_core)
+add_test(NAME plugin_clients COMMAND test_plugin_clients)
+set_tests_properties(plugin_clients PROPERTIES TIMEOUT 90)
+
 # QA team-loop units (FE/BE split hardening). See docs/design/fe-test-rounds/.
 # qa_fault/qa_race pin the respawn cap + sliding-window math; qa_edge pins the
 # crash-report parser (xi_crash_report.hpp) against crafted fixtures.
@@ -1113,6 +1120,7 @@ add_executable(xinsp_backend
     src/service_cmd_override.cpp
     src/service_cmd_observability.cpp
     src/service_events.cpp
+    src/service_plugin_clients.cpp
     src/service_health.cpp
     src/service_workflows.cpp
     src/service_wf_call.cpp

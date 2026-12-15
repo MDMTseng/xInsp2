@@ -816,6 +816,7 @@ void controlled_shutdown_teardown_() {
     // op_, with no resume by design). Assert that explicitly instead of
     // constructing a resume-shaped guard inside teardown.
     g_eng.plugin_mgr().close_project(xi::QuiesceToken::assert_no_dispatch());
+    journal_drop_packs_();   // the event window's attached packs (§4.2c)
     // Ownership check for tests and field logs: everything queued, in flight or
     // held by script/plugins is gone now, so both counts should read 0.
     if (!g_eng.teardown_done.load())

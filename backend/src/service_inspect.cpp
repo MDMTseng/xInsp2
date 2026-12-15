@@ -375,6 +375,9 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
     // The turn was claimed BEFORE compute; its dtor (in the driver) is the backstop
     // if anything throws. No-op for emit_seq < 0 (completion mode).
     bool my_turn = turn.wait_turn();
+    // Every published outcome carries the attached pack (a crash after the attach
+    // too); whatever is not published releases it here.
+    AttachedPack attached = std::move(g_run_result.pack);
     if (out.inspect_ok && !out.bad_io.empty()) {
         // P2b-1: a workflow I/O violation — an explicit system outcome, never a
         // silent default. Same shape as the crash path: one run_result + run_error.
@@ -383,7 +386,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
         if (my_turn) {
             const uint64_t ws = emit_run_result(srv, XI_SYS_BAD_IO, "bad workflow I/O: " + out.bad_io, run_id, dt_ms,
                             out.rr_source, out.rr_group, out.rr_trigger_hex, "bad_io",
-                            out.bad_io.c_str(), out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen);
+                            out.bad_io.c_str(), out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen, &attached);
             std::string what = "\"what\":";
             xp::json_escape_into(what, "bad_io: " + out.bad_io);
             emit_run_event_(srv, run_id, "run_error", what);
@@ -416,7 +419,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
                             run_id, dt_ms, out.rr_source, out.rr_group,
                             out.rr_trigger_hex, nullptr, nullptr,
                             out.rr_script_gen, out.rr_origin,
-                            out.wf, out.wf_gen);   // class derived from code (ok/ng/na/no_verdict)
+                            out.wf, out.wf_gen, &attached);   // class derived from code (ok/ng/na/no_verdict)
             wf_after_run_(out.wf, ws, false);   // P2b-1: edge-only (clears a prior error, trace growth)
             // run_finished carries the run's INSPECT COMPUTE time. `ms` is the legacy
             // integer-ms field (kept, unchanged wire value) — it is inspect compute
@@ -442,7 +445,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
         const uint64_t ws = emit_run_result(srv, XI_SYS_CRASHED, "inspect error", run_id, dt_ms,
                         out.rr_source, out.rr_group,
                         out.rr_trigger_hex, "crashed", "inspect_error",
-                        out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen);
+                        out.rr_script_gen, out.rr_origin, out.wf, out.wf_gen, &attached);
         emit_run_event_(srv, run_id, "run_error", out.run_error_what);
         // P2b-1: workflow state -> error until a later (in wf_seq) clean result.
         // The crash result is always published (it is not gated on the turn).

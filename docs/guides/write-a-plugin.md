@@ -567,6 +567,56 @@ public:
 
 Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report).
 
+### Issuing commands and following events — `xi.control@1`, `xi.events@1` (optional)
+
+A gateway that switches recipes, or an image saver that follows every result, does not
+need a WebSocket client inside the plugin. `<xi/xi_control.hpp>` has a helper for each:
+
+```cpp
+#include <xi/xi_control.hpp>
+
+class Saver : public xi::Plugin {
+    xi::ControlClient     ctl_;       // members: they live as long as the plugin object
+    xi::EventSubscription results_;
+public:
+    using xi::Plugin::Plugin;
+    bool set_def(const std::string&) override {
+        ctl_.bind(host());                       // any entry point, not the constructor
+        if (!results_.active())
+            results_.subscribe(host(), "run_result", [this](const xi::HostEvent& e) { on_result(e); });
+        return true;
+    }
+    void on_result(const xi::HostEvent& e) {     // a host thread, concurrent with process()
+        if (e.pack == XI_PACK_NULL) return;      // nothing attached, or already expired
+        pack_iface()->retain(e.pack);            // ours now: hand it to a writer thread,
+        enqueue_for_writing(e.pack);             // which calls release() when it is on disk
+    }
+    void switch_recipe(const std::string& def) { // any thread, also from process()
+        ctl_.submit(xi::ControlClient::command("set_instance_def", "{\"name\":\"det0\",\"def\":" + def + "}"),
+                    [this](const xi::ControlReply& r) { if (!r.ok()) log_error(r.rsp); });
+    }
+};
+```
+
+- Any [WS command](../reference/ws-protocol.md) works. It is audited as
+  `plugin:<instance>` and needs no control seat.
+- **Never wait for a reply inside `process()`, `exchange()` or `set_def()`**, nor for
+  a thread that does: the command may be waiting for you. `ctl_.call(...)` blocks and is
+  for threads you started yourself; anywhere else it returns `XI_CTRL_EDEADLK`.
+- Callbacks of one instance never overlap each other, but run concurrently with
+  `process()`: lock what they share, and keep them short. A slow one delays only
+  your own events. If it falls too far behind you see an `events_lost` event and the
+  helper resumes from the right place, so no event is skipped; attached packs may have
+  expired by then.
+- Nothing is delivered once your destructor starts. Join your threads and release the
+  packs you retained there.
+- The helpers need a new `bind()` / `subscribe()` after a reload or an
+  `on_fault=reinit` rebuild; doing it in `set_def` covers both.
+
+Packs come from [`xi::result_attach`](./write-a-script.md#xiresult_attachpack--hand-the-result-pack-to-a-saver)
+in the script. Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#65-xicontrol1--a-plugin-as-a-control-client) §6.5, §6.6;
+working example: `toolbox/control_probe`.
+
 ### Image ops
 
 xInsp2 doesn't ship its own operator library — the plugin-dev force-include

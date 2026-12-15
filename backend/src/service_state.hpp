@@ -293,7 +293,22 @@ int  wd_arm(int64_t deadline);
 void wd_disarm(int slot);
 extern thread_local const xi::TriggerEvent* g_current_trigger;
 
-struct RunResult { int code = 0; std::string msg; bool set = false; };
+// The pack a run attached to its result (xi::result_attach): one owned ref, last
+// attach wins, set from any thread of the run. Empty (the normal case) = one word.
+class AttachedPack {
+    std::atomic<xi_pack_handle> h_{XI_PACK_NULL};
+public:
+    AttachedPack() = default;
+    AttachedPack(AttachedPack&& o) noexcept : h_(o.take()) {}
+    AttachedPack& operator=(AttachedPack&& o) noexcept { set(o.take()); return *this; }
+    ~AttachedPack() { set(XI_PACK_NULL); }
+    void set(xi_pack_handle owned);   // takes over one ref, releases the previous one
+    xi_pack_handle take() {
+        return h_.load(std::memory_order_relaxed) == XI_PACK_NULL ? XI_PACK_NULL : h_.exchange(XI_PACK_NULL);
+    }
+    bool empty() const { return h_.load(std::memory_order_relaxed) == XI_PACK_NULL; }
+};
+struct RunResult { int code = 0; std::string msg; bool set = false; AttachedPack pack; };
 extern thread_local RunResult g_run_result;
 
 // ---- A4 explicit per-run context -------------------------------------------
@@ -457,7 +472,8 @@ uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                      int64_t script_generation = 0,
                      const std::optional<std::string>& origin = std::nullopt,
                      xi::wf::WorkflowRt* wf = nullptr,   // P2b-1: adds `workflow` + `prov`
-                     uint64_t wf_gen = 0);
+                     uint64_t wf_gen = 0,
+                     AttachedPack* attached = nullptr);  // P3: xi::result_attach; its ref moves into the event
 
 // Release every host resource a finished trigger event owns (image + doc refs).
 void release_trigger_event_(xi::TriggerEvent& ev);

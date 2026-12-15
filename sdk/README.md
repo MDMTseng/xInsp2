@@ -183,6 +183,14 @@ On a host without the interface (the `xi_run_plugin` mock, older backends)
 [`docs/reference/c-abi.md`](../docs/reference/c-abi.md#64-xihealth1--plugin-service-self-report) §6.4;
 working example: `toolbox/health_probe`.
 
+### Issuing backend commands and following events (`xi_control.hpp`)
+
+`xi::ControlClient` runs any WS command from inside the plugin (`xi.control@1`,
+audited as `plugin:<instance>`); `xi::EventSubscription` receives the host event
+stream, with the packs a script attached to its results (`xi.events@1`). Guide:
+[`docs/guides/write-a-plugin.md`](../docs/guides/write-a-plugin.md#issuing-commands-and-following-events--xicontrol1-xievents1-optional);
+working example: `toolbox/control_probe`.
+
 ---
 
 ## `xi::Json` cheatsheet

@@ -215,7 +215,7 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
 | Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 field remains for binary compatibility. |
-| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
+| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4), `xi.control` @1 (plugin-issued backend commands, §6.5) and `xi.events` @1 (event subscription, §6.6); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
 `xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
@@ -698,6 +698,127 @@ hs_.set_custom("homing");
 
 `toolbox/health_probe` is the verification plugin the WS tests drive.
 
+### 6.5 `xi.control@1` — a plugin as a control client
+
+A recipe, gateway or PLC plugin issues backend commands from inside the process.
+Additive host interface (no ABI bump); NULL on an older host and in the headless
+runner.
+
+```c
+/* get_interface("xi.control", 1) */
+typedef void (*xi_control_done_fn)(void* ctx, int32_t ok, const char* rsp_json, int32_t len);
+typedef struct xi_control_v1 {
+    uint64_t (*self)(void);                 /* token for the calling instance */
+    int32_t  (*submit)(uint64_t self, const char* cmd_json, xi_control_done_fn done, void* ctx);
+    int32_t  (*call)(uint64_t self, const char* cmd_json, xi_control_done_fn on_reply, void* ctx,
+                     int32_t timeout_ms);
+} xi_control_v1;
+```
+
+A command is a [WS command](./ws-protocol.md) without its envelope:
+`{"name":"set_instance_def","args":{"name":"cam0","def":{...}}}`. It runs on the
+control thread between client messages, in submission order, through the **same
+command table, role check and audit** as a client's, as principal
+`plugin:<instance>` with role `control`. The reply is the whole WS reply object.
+
+- **No control seat is needed**, and a plugin cannot take it: `claim_control` is
+  refused. So are `subscribe_events` / `unsubscribe_events` (use `xi.events@1`).
+  Commands whose result is a separate broadcast (`list_instances`, `list_params`)
+  give the plugin only their empty `rsp`.
+- **`submit`** queues and returns; legal on every thread, also inside `process()`.
+  `done` (may be NULL) runs once, on the instance's own host thread, with `ok` =
+  `1` (reply ok), `0` (reply error) or `XI_CTRL_ECANCELLED`.
+- **`call`** blocks, and is only for threads the plugin started itself. Inside any
+  plugin entry point (`process`, `exchange`, `set_def`, constructor, destructor),
+  any host callback and any script run it returns `XI_CTRL_EDEADLK` at once: the
+  command may have to wait for exactly that call (`commit_group` drains dispatch,
+  `set_instance_def` waits for the instance's gate, and the control thread may be
+  the caller). `on_reply` runs on the calling thread before `call` returns.
+- **What the host cannot detect.** Waiting in `process()` for a `done()`, joining a
+  thread that is in `call()`, or calling while holding a lock `process()` needs
+  blocks the same way. `call` then ends with its timeout (default 10 s).
+- **Codes** (`submit` returns 0 when accepted; `call` returns 1 / 0 like `done`):
+
+  | Code | Meaning |
+  |---|---|
+  | `-1` `XI_CTRL_EINVAL` | not `{"name": string, "args"?: object}` |
+  | `-2` `XI_CTRL_ESTALE` | unknown token, or its instance is gone |
+  | `-3` `XI_CTRL_EDEADLK` | `call` on a thread that must not wait |
+  | `-4` `XI_CTRL_EBUSY` | more than 256 outstanding commands of this instance |
+  | `-5` `XI_CTRL_ECANCELLED` | dropped by a project switch before it ran, or (`call`) the instance is being destroyed |
+  | `-6` `XI_CTRL_ETIMEDOUT` | `call` timed out; the command was withdrawn and never ran |
+  | `-7` `XI_CTRL_EINPROGRESS` | `call` timed out while the command was running; it completes, its reply is dropped |
+
+- **Token and lifetime.** As `xi.health@1`: take the token in an entry point (it is
+  0 in the constructor and destructor), use it from any thread. It goes stale when
+  the instance is destroyed (remove, rename, reload, rebuild, project switch,
+  shutdown) **and on an `on_fault=reinit` rebuild**, since the object is a new one.
+  Before the plugin object is destroyed the host drops its outstanding commands,
+  wakes a blocked `call` and waits for a running callback; after that **no callback
+  reaches the object**, so free your `ctx`s in the destructor. A command already
+  running completes; its reply is dropped.
+- **A callback that never returns** delays the destroy by at most ~2 s. The host
+  then leaks the instance, keeps the DLL loaded and logs an error, because code in
+  it is still running. (A reinit is refused instead.)
+
+C++ helper: `xi::ControlClient` in `xi_control.hpp`
+([guide](../guides/write-a-plugin.md#issuing-commands-and-following-events--xicontrol1-xievents1-optional)).
+
+### 6.6 `xi.events@1` — in-process event subscription
+
+The host event journal ([`subscribe_events`](./ws-protocol.md#subscribe_events--unsubscribe_events))
+for a plugin: image saving, SPC, MES, a PLC handshake. NULL on an older host.
+
+```c
+/* get_interface("xi.events", 1) */
+typedef void (*xi_event_fn)(void* ctx, const char* evt_json, int32_t len, xi_pack_handle pack);
+typedef struct xi_events_v1 {
+    uint64_t (*self)(void);                 /* the same token as xi.control@1 */
+    int32_t  (*subscribe)(uint64_t self, const char* from_boot, uint64_t from_seq,
+                          const char* kinds_csv, xi_event_fn on_event, void* ctx, uint64_t* sub_id);
+    int32_t  (*unsubscribe)(uint64_t self, uint64_t sub_id);
+} xi_events_v1;
+```
+
+- **Start.** No `from_boot` and `from_seq` 0 = live only. `from_seq` N = from that
+  seq of the running boot. `from_boot` + `from_seq` = replay that boot from disk,
+  then every later one, then live; store `(boot_id, last seq + 1)` to resume
+  across a restart without a gap. `kinds_csv` filters (`"run_result,config"`; empty
+  = all, the audit kinds included).
+- **Delivery.** One envelope per call, in `seq` order, on a host thread that belongs
+  to the instance: its callbacks (events and `done()`) never overlap each other,
+  but they do run concurrently with `process()`. No dispatch or control thread ever
+  runs or waits for one. Attribution only: no per-instance gate is held.
+- **Falling behind.** The subscriber has no queue of its own; it reads the
+  journal. Once it has caught up, it may lag the head by at most
+  `subscriber.max_events` (`events.json`, default 4096; counted over all kinds). Past
+  that it gets one `{"boot_id":..,"kind":"events_lost","data":{"resume_from":N,"lag":M}}`
+  notice and the subscription **ends**. Subscribing again from `resume_from` (allowed
+  inside the callback; `xi::EventSubscription` does it) misses nothing that is on
+  disk. Catching up is not bounded.
+- **`events_gap {from_boot_id}`** is the other notice: the requested boot is no
+  longer on disk, delivery starts at the oldest record kept. Notices have no `seq`.
+- **Attached packs.** `pack` is the pack the script attached with
+  [`xi::result_attach`](../guides/write-a-script.md#xiresult_attachpack--hand-the-result-pack-to-a-saver),
+  **borrowed** for the call. Retain it (`xi.pack@1`) to keep it: your ref survives the
+  journal's. `XI_PACK_NULL` = nothing attached, or no longer held, in which case the
+  envelope says `"pack":{"id":N,"expired":true}`. Like every consumer ref, a retained
+  pack is not swept on destroy: release it in your destructor.
+- **`unsubscribe`**: no callback starts after it returns. It waits for a running one at
+  most ~2 s (`XI_EVENTS_EBUSY` = still running); inside the subscription's own callback
+  it returns at once. Destroy, reload and shutdown end subscriptions by themselves
+  (lifetime rules of §6.5).
+- **Codes:** `-1` `XI_EVENTS_EINVAL` (null callback, unknown kind), `-2`
+  `XI_EVENTS_ESTALE`, `-3` `XI_EVENTS_ENOENT`, `-4` `XI_EVENTS_EBUSY` (also: more than
+  32 subscriptions), `-5` `XI_EVENTS_EHOST`.
+
+A crash or exception in a `done()` / `on_event` callback is caught: the instance gets
+`plugin_fault` in its health row and a `recent_errors` entry, and the subscription
+ends. The `on_fault` policy is not applied (it belongs to calls the host makes into the
+data plane).
+
+`toolbox/control_probe` is the verification plugin for both.
+
 ### 6.3 Optional script-DLL exports (polaris2)
 
 The script DLL's optional exports grew alongside the pack plane. Like every
@@ -716,6 +837,7 @@ script lacks them and the host degrades as noted (canonical list:
 | `xi_script_kv_change` | Typed migration hook across a hot-reload (old bytes + schemas in, migrated bytes out, same `-needed` convention); declining (≤ 0) drops the prior store. | prior kv store dropped on schema mismatch |
 | `xi_script_workflows(void)` → `const xi_wf_table*` | The workflow table (P2b-1, `xi_workflow_abi.h`): one `xi_wf_desc {name, io[], n_io, fn}` per `XI_WORKFLOW`, each I/O row `{dir, type, key, default_json}` with the generic pack types (`image`/`json`/`str`/`i64`/`f64`/`bool`/`bytes`/`blob`). Emitted by `xi_workflow.hpp` itself (only scripts that include it). Validated ONCE at load, strictly (version, names, types, direction ∈ {in, out}, duplicate keys, no default on an output, an input default must be valid JSON of the declared kind, none for `image`/`blob`/`bytes`); an export that returns NULL is malformed (absent export ≠ null result). A malformed table, or a table with `main` **and** an `xi_inspect_entry[_tv]`, fails the load. The host activates exactly the validated snapshot (the export is not called again). A table with `main` is an entry on its own. Entry fn: `int32_t fn(const xi_trigger_view*, int32_t frame, xi_pack_handle* out)`, `*out` = a sealed reply the host owns. | the script is the single workflow `main` (its `xi_inspect_entry[_tv]`) |
 | `xi_script_set_workflow_calls(const xi_wf_calls*)` | Host hands over the table behind `xi::workflow(..).call` / `call_async` (P2b-3, `xi_workflow_abi.h`): `call`, `start`, `get`, `ready`, `cancel`, `release`, the `XI_WF_CALL_*` outcome codes and the result struct (`out` passes one pack ref to the sink). Emitted by `xi_workflow.hpp`. Process-stable pointer; later members are appended under `version`. | calls return `XI_WF_CALL_NO_RUN` `no_workflow_calls` |
+| `xi_script_set_result_attach_callback` | Host wires `xi::result_attach(pack)` (`int32_t(xi_pack_handle)`: 1 = attached). Emitted by `xi_script_support.hpp`. | `result_attach` returns `false` |
 | `xi_script_omp_warmup(void (*install)(void))` | OpenMP pool warmup (B2) — exported only by `/openmp` builds; the host calls it right after `LoadLibraryExA` returns (never from static init: a parallel region in `DllMain` deadlocks on the loader lock). Pre-spawns the team and runs the host-supplied `install` (the host's SEH translator, which outlives the script DLL) on each pool worker, skipping thread 0. | no warmup; first parallel region spawns the team |
 
 ---

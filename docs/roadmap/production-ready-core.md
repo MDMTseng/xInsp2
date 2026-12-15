@@ -1,6 +1,6 @@
 # Production-ready core — state, audit, overrides, event stream, plugin control
 
-> **Status:** P0a, P0b, P1, P4a and P2a (instance state rows + `xi.health@1`) shipped (2026-12-15; P0b without workflow provenance, which moved to P2b). The remaining phases are planned. This covers items
+> **Status:** P0a, P0b, P1, P2a, P2b, P3 and P4a shipped (2026-12-15; P0b without workflow provenance, which moved to P2b). The remaining phases are planned. This covers items
 > 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
@@ -657,6 +657,10 @@ a WS client against its own process, or use the exchange convention by hand.
 The command table (`g_cmd_table`, `service_main.cpp:281`) and the seat gate
 (`seat_allows_`, `service_seat.cpp`) apply only to WS connections.
 
+> **Shipped (P3)**; the reference is
+> [`c-abi.md` §6.5 / §6.6](../reference/c-abi.md#65-xicontrol1--a-plugin-as-a-control-client).
+> The shipped structs differ from the sketches below; see "P3 done".
+
 ### 5.1 The interface
 
 Host-published, `get_interface("xi.control", 1)`:
@@ -941,6 +945,31 @@ the next bump lists it); the scoped barrier falls back to the global one while n
 continuous or for script instances; a partial scoped commit stops all dispatch; the
 trace knows only executed branches; subscription `map` stays deferred.
 
+**P3 done** (`xi.control@1`, `xi.events@1`, pack refs). Host side
+`backend/include/xi/xi_plugin_clients.hpp` (tokens, command queue, delivery threads) +
+`backend/src/service_plugin_clients.cpp`; SDK helpers `xi_control.hpp`; verification
+plugin `toolbox/control_probe`. **Changes against §5 / §4.2c:** both interfaces carry a
+`self()` token like `xi.health@1`, because a plugin's own threads have no owner context;
+`call` takes a reply callback and a timeout instead of a fixed buffer (a truncated reply
+could not be asked for again) and is refused in **every** plugin entry point and host
+callback, not only on dispatch workers; `subscribe` also takes a `boot_id`, so a plugin
+can resume across a restart. **Lifetime:** one client per plugin *object* (a reinit gets
+a new token). The adapter closes it before destroying the object: queued commands
+dropped, a blocked `call` woken, a running callback waited for (~2 s); a wedged one
+leaks the object and pins its DLL instead of unmapping running code. Project switch
+cancels queued commands of surviving (machine) instances and drops the window's packs.
+**Threads:** commands run on the control thread, at most 8 per poll tick, woken through a
+loopback socket; replies and events are delivered by one thread per instance that uses
+them, so nothing of a plugin runs on the control or a dispatch thread. **Bounded queue:**
+the subscriber is a cursor over the journal (no copy); the bound is its lag in events
+once live. **Pack refs** are a side table next to the ring: no attach = one branch per
+run; attach = one retain/release, two short locks. A `run_result` with `"pack"` is
+published also for crashed and bad-I/O runs that attached before failing.
+**Deviations / deferred:** `instance.json` `control_role` is not read yet (permissions
+open, CT); `list_instances` / `list_params` give a plugin only their empty reply (their
+payload is a WS broadcast); the `on_fault` policy is not applied to a crashing callback
+(health + `recent_errors` only).
+
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
 quoting, wide exe path, refused `run` reported, audit writer loss reporting /
@@ -977,7 +1006,7 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
 | **P2a** — **shipped** | instance state rows + `xi.health@1` + core fill-ins + `fault_streak` + `instance_state` journal kind | P0, P1 |
 | **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); **P2b-2 shipped** (subscriptions + `$tag` + zero-copy fan-out + per-workflow lanes); **P2b-3 shipped** (`call`/`call_async`, workflow-scoped barrier, `wf_gen` on def change). Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
-| **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
+| **P3** — **shipped** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |
 

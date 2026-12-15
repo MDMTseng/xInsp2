@@ -90,6 +90,7 @@ struct LoadedScript {
     SetRunCtxCallbacksFn set_run_ctx_callbacks = nullptr;
     using SetResultCallbackFn = void (*)(void* fn);
     SetResultCallbackFn set_result_callback = nullptr;
+    SetResultCallbackFn set_result_attach_callback = nullptr;   // xi::result_attach; optional symbol
     // polaris2 Gate P2: xi::use() pack-door process callback. Optional symbol —
     // older scripts lack it and use(...).process(ScriptPack) yields an empty pack.
     using SetUsePackCallbackFn = void (*)(void* fn);
@@ -168,6 +169,7 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
     out.set_owner_callbacks = reinterpret_cast<LoadedScript::SetOwnerCallbacksFn>(GetProcAddress(h, "xi_script_set_owner_callbacks"));
     out.set_run_ctx_callbacks = reinterpret_cast<LoadedScript::SetRunCtxCallbacksFn>(GetProcAddress(h, "xi_script_set_run_ctx_callbacks"));
     out.set_result_callback = reinterpret_cast<LoadedScript::SetResultCallbackFn>(GetProcAddress(h, "xi_script_set_result_callback"));
+    out.set_result_attach_callback = reinterpret_cast<LoadedScript::SetResultCallbackFn>(GetProcAddress(h, "xi_script_set_result_attach_callback"));
     out.set_use_pack_callback = reinterpret_cast<LoadedScript::SetUsePackCallbackFn>(GetProcAddress(h, "xi_script_set_use_pack_callback"));
     out.get_kv               = reinterpret_cast<LoadedScript::GetKvFn>(GetProcAddress(h, "xi_script_kv_get"));
     out.set_kv               = reinterpret_cast<LoadedScript::SetKvFn>(GetProcAddress(h, "xi_script_kv_set"));

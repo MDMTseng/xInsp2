@@ -20,6 +20,7 @@
 #include <yyjson.h>
 #include <xi/xi_event_journal.hpp>
 #include <xi/xi_json.hpp>
+#include <xi/xi_pack_abi.hpp>
 #include <xi/xi_ws_server.hpp>
 
 #include "service_cmds.hpp"
@@ -135,8 +136,12 @@ void journal_open_(const std::filesystem::path& machine_dir, const std::string& 
     std::string err;
     if (!xi::journal::load_config(machine_dir / "events.json", cfg, err))
         std::fprintf(stderr, "[xinsp2] WARNING: %s; event journal uses its defaults\n", err.c_str());
+    cfg.packs = {[](uint64_t h) { return xi::PackRegistry::instance().retain_n(h, 1); },
+                 [](uint64_t h) { xi::PackRegistry::instance().release_as(h, 0); }};
     g_journal = std::make_unique<xi::journal::Journal>(std::move(cfg));
 }
+
+void journal_drop_packs_() { if (g_journal) g_journal->pack_refs().clear(); }
 
 xi::journal::Journal* journal_() { return g_journal.get(); }
 
@@ -151,10 +156,11 @@ void journal_lifecycle_(const char* event, const std::string& fields_json) {
 
 void journal_close_() {
     events_unsubscribe_all_();
+    const bool plugins_done = plugin_clients_stop_();
     if (g_journal) {
         journal_lifecycle_("shutdown");
         // A wedged writer or a detached delivery thread still uses it: leak until exit.
-        if (!g_journal->close() || g_detached.load()) (void)g_journal.release();
+        if (!g_journal->close() || g_detached.load() || !plugins_done) (void)g_journal.release();
     }
 }
 
@@ -203,7 +209,10 @@ std::string journal_stats_json_() {
            ",\"write_errors\":" + std::to_string(s.write_errors) +
            ",\"append_failures\":" + std::to_string(s.append_failures) +
            ",\"subscribers\":" + std::to_string(subs) +
-           ",\"subscriber_drops\":" + std::to_string(s.subscriber_drops) + "}";
+           ",\"subscriber_drops\":" + std::to_string(s.subscriber_drops) +
+           ",\"pack_refs\":" + std::to_string(s.pack_refs) +
+           ",\"pack_ref_bytes\":" + std::to_string(s.pack_ref_bytes) +
+           ",\"pack_refs_evicted\":" + std::to_string(s.pack_refs_evicted) + plugin_clients_stats_json_() + "}";
 }
 
 // subscribe_events {from?:{boot_id, seq}, kinds?:[...]}: replaces this connection's
