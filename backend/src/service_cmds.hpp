@@ -223,6 +223,7 @@ struct ConfigExtra {
     bool ok = true;
     std::string error;
     std::string from;        // rename: the old name
+    std::string key;         // InstanceInfo::key() of one that is gone; default: of the live one
     bool persisted = false;  // the change is already on disk in the canonical project
     bool keep_hash = false;  // no def snapshot: reuse the target's current hash
     std::string warning;     // live, with a caveat (e.g. a restore the plugin rejected)

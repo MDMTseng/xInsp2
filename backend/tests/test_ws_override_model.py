@@ -299,7 +299,7 @@ def run(seed, base):
         d.mkdir(parents=True)
         shutil.copy(A.plugin, d / (p + ".dll"))
         (d / "plugin.json").write_text(json.dumps(dict(name=p, dll=p + ".dll", factory="xi_plugin_create", has_ui=False,
-                                                       machine_only=["auto_enable", "switched_off"])))
+                                                       machine_only=["auto_enable"], manifest=dict(sticky=["switched_off"]))))
     (base / "machine").mkdir()
     for p in PROJECTS:
         (base / p / "instances").mkdir(parents=True)

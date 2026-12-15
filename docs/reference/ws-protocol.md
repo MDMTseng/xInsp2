@@ -2242,13 +2242,14 @@ tuning). Layout:
   'auto_enable' ...` until somebody sets the key there too (`set_instance_def
   {layer:"machine"}`, to any value). A `machine_only` key in `patch` itself (written by hand or
   by an older backend) belongs to no project and is ignored in the same way.
-- **What an operator switched off stays off**, until somebody enables it or the backend
-  restarts. The host keeps the `switched_off` state of each instance ([plugin
-  conventions](../guides/plugin-conventions.md#output-enabled--disabled)) by project and
-  instance, also under another name, and gives it to every new object: after a plugin rebuild,
-  `on_fault: "reinit"`, `discard_working_copy`, remove + create, and closing and opening the
-  project. If the old object could not be asked, or had another plugin, the new one is off.
-  `switched_off` is not configuration: it is never stored in this file, and ignored there.
+- **What somebody switched off stays off**, until somebody enables it or the backend
+  restarts. The host keeps the plugin's [sticky keys](c-abi.md#7-plugin-manifest--pluginjson)
+  (`switched_off` of an [output](../guides/plugin-conventions.md#output-enabled--disabled)) by
+  project and instance, also under another name, and gives them to every new object: after a
+  plugin rebuild, `on_fault: "reinit"`, `discard_working_copy`, remove + create, and closing and
+  opening the project. If the old object could not be asked, or had another plugin, the new one
+  gets the mark. A sticky key is not configuration: it is never stored in this file, and
+  ignored there.
 - **Effective def = merge(project def, patch)**, computed on `open_project` /
   `discard_working_copy`, `set_instance_def`, `load_project` recipe defs,
   `create_instance` (a waiting override of the same plugin is adopted),
@@ -2280,7 +2281,10 @@ tuning). Layout:
 oldest first] }`. The newest `limit` index lines for the target (also
 `$param:<name>`, `$script`) in the open project, or in `project` when given. Only
 those lines are read (the backend keeps a per-target line index). Control seat;
-like `audit_tail` it is not on the observer list.
+like `audit_tail` it is not on the observer list. The entries are those of the instance, also
+from before a rename: they say its name then in `instance`, and in `key` the name it was
+created with when that differs ([`override_key`](instances.md#instancejson-schema)). `get_history_def` and `rollback` reach them
+too. Entries without `key`, from an older backend, belong to the instance created with that name.
 
 ### `get_history_def`
 `args: { "instance": "cam0", "gen": 17 }` → `data: { "instance", "gen", "plugin",

@@ -335,6 +335,19 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         ok(ws, "set_instance_def", name="other", **{"def": {"v": 6}})
         assert ok(ws, "rollback", instance="other", to_gen=g)["layer"] == "project"
         assert not (ovdir / "other.json").exists() and eff(ws, "other") == {"v": 5}
+        # The history goes with the instance: also the generations from before a rename.
+        ok(ws, "set_instance_def", name="other", **{"def": {"v": 7}})
+        ok(ws, "rename_instance", name="other", new_name="other2")
+        h = ok(ws, "history", instance="other2")["entries"]
+        assert {"other", "other2"} == {e["instance"] for e in h} and g in [e["def_gen"] for e in h], h
+        assert h[-1]["key"] == "other" and [e["def_gen"] for e in h] == sorted(e["def_gen"] for e in h)
+        ok(ws, "rollback", instance="other2", to_gen=g)
+        assert eff(ws, "other2") == {"v": 5} and ok(ws, "get_history_def", instance="other2", gen=g)["def"] == {"v": 5}
+        ok(ws, "create_instance", name="other", plugin="defstore")     # another instance: not its history
+        assert g not in [e["def_gen"] for e in ok(ws, "history", instance="other")["entries"]]
+        assert not cmd(ws, "rollback", instance="other", to_gen=g)["ok"]
+        ok(ws, "remove_instance", name="other", delete_folder=True)
+        ok(ws, "rename_instance", name="other2", new_name="other")
         # A staged plugin: the same split through prepare -> commit.
         ok(ws, "create_instance", name="st", plugin="config_swap_probe")
         g = ok(ws, "set_instance_def", name="st", layer="machine", **{"def": {"value": 4}})["def_gen"]

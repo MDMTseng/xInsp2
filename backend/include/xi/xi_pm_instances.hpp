@@ -101,7 +101,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
     // reinstated when the project instance is removed (remove_instance) or the
     // project closes (close_project).
     evict_machine_provider_locked_(plugin_name);
-    if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only);
+    if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only, pi.sticky);
 
     ImagePoolOwnerId created_owner = 0;   // for a later sweep if a save fails
     {
@@ -138,7 +138,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
         ii.on_fault = pi.default_on_fault;
         adapter->set_on_fault(ii.on_fault);
         adapter->set_fault_streak(ii.fault_streak);
-        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);
+        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);
         ii.instance = std::move(adapter);
     }
     InstanceRegistry::instance().add(ii.instance);
@@ -341,9 +341,9 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->adopt_owner_id(owner.release());   // ctor images now belong to the live adapter
     adapter->set_on_fault(ii.on_fault);
     adapter->set_fault_streak(ii.fault_streak);   // P2a
-    adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);
+    adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);
     ii.instance = std::move(adapter);
-    if (!saved_def.empty()) set_first_def(*ii.instance, saved_def, pi.machine_only);
+    if (!saved_def.empty()) set_first_def(*ii.instance, saved_def, pi.sticky);
     InstanceRegistry::instance().add(ii.instance);
 
     project_.instances.erase(old_name);

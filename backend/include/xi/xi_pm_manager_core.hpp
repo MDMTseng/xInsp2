@@ -405,7 +405,7 @@ private:
         pi.autoload      = json_flag_true(mc, "autoload");
         pi.readonly_commands = parse_string_list(mc, "readonly_commands");
         pi.conn_events       = json_flag_true(mc, "conn_events");
-        pi.machine_only      = parse_string_list(mc, "machine_only");
+        parse_machine_keys(mc, pi);
         // item 14: per-plugin post-fault policy DEFAULT (an instance.json
         // "on_fault" overrides it). Unknown/absent → Reuse (today's behavior).
         pi.default_on_fault = parse_on_fault(extract_string(mc, "on_fault").value_or(""),
@@ -622,9 +622,9 @@ private:
     struct Remembered {
         std::string plugin;
         bool known = true;    // false: it could not be asked
-        std::string mark;     // its override_::kSwitchedOff. off_mark() holds for as long as this
-                              // process runs, until an object says that it was enabled since;
-                              // anything else until the project is closed
+        std::map<std::string, std::string> sticky;   // what it said for each sticky key. A
+                              // sticky_mark() holds for as long as this process runs, until an
+                              // object says ""; anything else until the project is closed
     };
     std::unordered_map<std::string, Remembered> remembered_;
     std::string project_id_;               // override_::project_id of the open (canonical) folder

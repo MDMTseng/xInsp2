@@ -39,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef RECORD_SAVE_DLL_PATH
@@ -344,6 +345,22 @@ int main() {
         }
         drain();
         CHECK(cmd((outdir / "nothing.xex1").generic_string()).find("\"emitted\":false") != std::string::npos);
+        CHECK(cmd((outdir / "nothing.xex1").generic_string()).find("the file is missing") != std::string::npos);
+#ifdef _WIN32   // a folder stands for a file in use. TODO(linux): it can be opened there
+        // There but not to be opened is something else than missing, and is waited for.
+        std::filesystem::create_directories(outdir / "busy.xex1");
+        CHECK(cmd((outdir / "busy.xex1").generic_string()).find("cannot be opened") != std::string::npos);
+        std::thread free_it([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::filesystem::remove(outdir / "busy.xex1");
+            std::filesystem::copy_file(file, outdir / "busy.tmp");
+            std::filesystem::rename(outdir / "busy.tmp", outdir / "busy.xex1");
+        });
+        CHECK(cmd((outdir / "busy.xex1").generic_string()).find("\"emitted\":true") != std::string::npos);
+        free_it.join();
+        std::filesystem::remove(outdir / "busy.xex1");
+        drain();
+#endif
         CHECK(cmd("").find("\"emitted\":false") != std::string::npos);
         CHECK(replayer.ad->get_def() == position);
         // All or nothing: a wrong hash, or an image that cannot be allocated, emits no pack,

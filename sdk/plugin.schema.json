@@ -62,6 +62,7 @@
       "required": ["inputs", "outputs"],
       "properties": {
         "switch": { "enum": ["source", "output"], "description": "The plugin has the on/off switch of the plugin conventions. source: exchange start / stop, status streaming. output: exchange enable / disable, status enabled and blocked. A client's stop-all button switches the outputs off first, then the sources." },
+        "sticky": { "type": "array", "items": { "$ref": "#/$defs/nonblank" }, "uniqueItems": true, "description": "Def keys with which the plugin reports what somebody decided while the backend runs, for example switched_off. The host keeps a mark for each instance and puts it in the first def of every new object of it. They are machine_only without being listed there." },
         "inputs": { "type": "array", "items": { "$ref": "#/$defs/port" } },
         "outputs": { "type": "array", "items": { "$ref": "#/$defs/port" } }
       }

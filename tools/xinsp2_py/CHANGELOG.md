@@ -7,6 +7,8 @@
   the backend granted (`None` against a pre-seat backend). `client.claim_control(force=False)`
   takes the seat (`force=True` demotes the current controller). Observers may run only
   read-only commands; see `docs/reference/ws-protocol.md` "Seats".
+- A command that is silent for longer than the client's `timeout` (a long compile) no longer
+  ends as `ConnectionLostError`; its own timeout counts.
 
 ## 0.3.0 — handshake auth + contract-type tie-in
 
