@@ -135,9 +135,9 @@ codes: **D** = discussed / accepted, **T** = tentatively agreed. Item 1's instan
 | 3 | Machine base override + per-frame actual settings + save bundle | core, contract, tools | D | P4a (machine override) shipped; actual settings (§3.2) and save bundle (P4b) open. Core merge of a per-machine override of **any** instance def; program updates don't overwrite it. Actual settings = optional `xi.frame/1` metadata filled by the source. Acceptance = offline verdict reproduction. |
 | 4 | Host event stream (seq + `boot_id`, persisted, pack refs, N+1 catch-up) | core | D | P1 shipped: journal, segments + retention, `subscribe_events`, backpressure. Pack refs (§4.2c) and `xi.events@1` are P3. |
 | 5 | `xi.control@1` — plugins issue control commands in-process | core | D | Same command table + seat/role allow-list + audit. Permissions: open all now, tighten later. |
-| 6 | Project asset read/write entry + `xi.model/1`, `xi.template/1`; assets switch with prepare/commit | core, contract | T | `get_dashboard` in core is the symptom of the missing entry. |
-| 7 | Runtime-only deploy: precompiled script, encrypted assets, licence-check hook | core hook, tools | T | Two modes: `export` (no compiler) and `production mode` on the dev box (behaves like export, keeps dev ability). `xinsp-runner.exe` is a candidate base. |
-| 8 | Plets into the SDK + version negotiation; third-party UI renderers loaded at runtime | SDK, clients | D | Plets ship in a **package** and load at runtime; core/clients know only "plets a package brought". |
+| 6 | Project asset read/write entry + `xi.model/1`, `xi.template/1`; assets switch with prepare/commit | core, contract | T ([design](./project-assets.md)) | `get_dashboard` in core is the symptom of the missing entry. |
+| 7 | Runtime-only deploy: precompiled script, encrypted assets, licence-check hook | core hook, tools | T ([design](./export-and-production-mode.md)) | Two modes: `export` (no compiler) and `production mode` on the dev box (behaves like export, keeps dev ability). `xinsp-runner.exe` is a candidate base. |
+| 8 | Plets into the SDK + version negotiation; third-party UI renderers loaded at runtime | SDK, clients | D ([design](./plets-in-packages.md)) | Plets ship in a **package** and load at runtime; core/clients know only "plets a package brought". |
 | 9 | Shared native DLL rules (ORT, OpenCV, camera SDKs) + lint | SDK, tools | T | Same-name/different-version DLLs silently share → ABI mismatch. |
 | 10 | Schema completion, reject unknown keys; split SDK headers from core headers | SDK, tools | T | `plugin.schema.json` lacks `reentrant`, `sink`, `build`, `pluginlets`. |
 | 11 | External plugin migration (contracts, `xi.pose/1`, overlay off the result image, manifests) | plugin | T | Do it with the [v13](./abi-v13.md) port, so plugins port once. |
@@ -215,6 +215,9 @@ sealed pack; FR-7 mostly via the instance docs).
   production-readiness supplement: instance state table + workflows (subscribe
   fan-out on the dispatch-lane machinery, `call`), auth + audit + config history, machine override, host event
   stream, `xi.control@1`. Phased P0–P4.
+- [`project-assets.md`](./project-assets.md) — item 6: generic asset read/write entry (hash + media type), `$asset` def refs switched by prepare/commit, `xi.model/1` / `xi.template/1`; replaces `get_dashboard`.
+- [`export-and-production-mode.md`](./export-and-production-mode.md) — item 7: `export` bundle + `bundle.json`, `--mode=production` command refusal, decode/licence capability hooks, `export --verify`.
+- [`plets-in-packages.md`](./plets-in-packages.md) — item 8: plets ship prebuilt in packages, runtime `import()` in clients, `xi.plet-host/1` version negotiation.
 
 **Not scheduled (design settled, need-driven)**
 
