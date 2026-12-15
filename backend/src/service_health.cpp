@@ -223,7 +223,9 @@ void health_open_warnings_() {
 const char* instance_fault_reason_(const std::string& name) {
     const auto inst = xi::InstanceRegistry::instance().find(name);
     const auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get());
-    return a && a->refused() && !a->asset_error().empty() ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed;
+    if (!a) return xi::kReasonPrepareFailed;
+    return a->refused() ? (a->asset_error().empty() ? xi::kReasonPrepareFailed : xi::kReasonAssetMissing)
+                        : a->unconfirmed().empty() ? xi::kReasonPrepareFailed : xi::kReasonAssetMissing;
 }
 
 // The project was replaced (open / create / discard-working-copy). `ok`: the PM

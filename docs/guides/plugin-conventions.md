@@ -112,7 +112,9 @@ configuration.) Rules:
 - Once somebody has switched the output off, **only `enable` turns it on again**. Not a def
   change, a recipe, a rollback, a commit, a rename, a discarded working copy, a plugin rebuild, a
   fault reinit, a script reload, closing and opening the project, or a restart of the backend.
-  Where nobody switched it off, `auto_enable` turns it on at each open. The helper reports the
+  Where nobody switched it off, `auto_enable` turns it on at each open. (A script that switches
+  it off has [a few ms](../reference/ws-protocol.md#machine-base-overrides) in which a dying
+  backend forgets it.) The helper reports the
   state in the def as `switched_off`, named in `manifest.sticky`; the host keeps it, [also on
   disk](../reference/ws-protocol.md#machine-base-overrides), and puts it in the first def of
   each new object. If you write your own switch, do the same: the id of this process = switched

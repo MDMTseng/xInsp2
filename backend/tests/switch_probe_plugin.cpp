@@ -1,7 +1,10 @@
 // switch_probe_plugin.cpp — an output plugin (xi::OutputSwitch) for test_switch_rebuild.cpp.
 // get_def() can be held at a latch, and made to crash. "t" may be an asset reference: the
 // status has the text of that file as "asset". n = 13 is refused. With PROBE_STAGED it stages
-// n and t (XI_PLUGIN_STAGED).
+// n and t (XI_PLUGIN_STAGED). exchange can make it misbehave: "drop_commits": the next commits
+// do nothing and say nothing; "teach": the next def it takes comes with this "t" instead, as if
+// it had taught itself an asset; "t": the same, now. "call" in a def: the capability that set_def()
+// calls.
 #include <xi/xi_abi.hpp>
 #include <xi/xi_asset.hpp>
 #include <xi/xi_json.hpp>
@@ -14,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 static std::atomic<int> g_hold{0}, g_waiting{0};   // hold: get_def() number `hold` waits while it is set
 #ifdef _WIN32
@@ -31,6 +35,7 @@ public:
         if (crash_) { volatile int* p = nullptr; *p = 1; }
         auto d = xi::Json::object().set("n", conf_.n).set("t", xi::Json::parse(conf_.t));
         out_.write_def(d);
+        if (!call_.empty()) d.set("call", call_);
         if (g_hold > 0 && --g_hold == 0) {
             g_waiting = 1;
             while (g_waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -43,6 +48,16 @@ public:
         Conf c = conf_;
         if (!read_(d, c)) return false;
         conf_ = c;
+        taught_();
+        if (d["call"].is_string() && !(call_ = d["call"].as_string()).empty()) {
+            const auto* cap = static_cast<const xi_cap_v1*>(host()->get_interface("xi.cap", 1));
+            const auto* pk = pack_iface();
+            const xi_pack_handle in = pk->builder_seal(pk->builder_new());
+            xi_pack_handle out = XI_PACK_NULL;
+            (void)cap->call(call_.c_str(), in, &out);
+            pk->release(in);
+            if (out != XI_PACK_NULL) pk->release(out);
+        }
         out_.read_def(d);
         return true;
     }
@@ -57,7 +72,8 @@ public:
     }
     void commit() override {
         std::lock_guard<std::mutex> g(mu_);
-        if (staged_) { conf_ = *staged_; out_.read_def(xi::Json::parse(staged_def_)); }
+        if (drop_commits_ > 0) { --drop_commits_; staged_.reset(); return; }
+        if (staged_) { conf_ = *staged_; taught_(); out_.read_def(xi::Json::parse(staged_def_)); }
         staged_.reset();
     }
 #endif
@@ -67,6 +83,9 @@ public:
         if (c["crash"].as_bool()) { volatile int* p = nullptr; *p = 1; }
         conf_.n = c["n"].as_int(conf_.n);
         reject_ = c["reject"].as_int(reject_);   // the next N defs
+        drop_commits_ = c["drop_commits"].as_int(drop_commits_);
+        if (c["teach"].valid()) teach_ = c["teach"].dump();
+        if (c["t"].valid()) conf_.t = c["t"].dump();
         crash_ = c["crash_get_def"].as_bool(crash_);
         auto s = xi::Json::object().set("n", conf_.n).set("asset", conf_.asset);
         return out_.write_status(s).dump();
@@ -74,6 +93,7 @@ public:
 
 private:
     struct Conf { int n = 0; std::string t = "\"\"", asset; };
+    void taught_() { if (!teach_.empty()) conf_.t = std::exchange(teach_, {}); }
     // A part of a def: what it does not have stays as it is in `c`.
     bool read_(const xi::Json& d, Conf& c) {
         if (d["t"].valid()) {
@@ -95,7 +115,8 @@ private:
     std::mutex mu_;
     std::optional<Conf> staged_;
     std::string staged_def_;
-    int reject_ = 0;
+    std::string teach_, call_;
+    int reject_ = 0, drop_commits_ = 0;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;
 };

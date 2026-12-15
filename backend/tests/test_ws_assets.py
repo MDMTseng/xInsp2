@@ -668,6 +668,129 @@ def test_rebuild_beside_the_line(root):
         assert row["health"] == "ok", row
 
 
+KNOB = """#include <xi/xi.hpp>
+#include <xi/xi_use.hpp>
+#include <xi/xi_result.hpp>
+// A script's own instance: it keeps any def, and takes part in prepare / commit.
+struct Knob : xi::InstanceBase {
+    std::string n_, p_ = "knob", def_ = "{}", staged_;
+    explicit Knob(std::string_view n) : n_(n) {}
+    const std::string& name() const override { return n_; }
+    const std::string& plugin_name() const override { return p_; }
+    std::string get_def() const override { return def_; }
+    bool set_def(const std::string& j) override { def_ = j; return true; }
+    std::string exchange(const std::string& c) override {
+        const auto at = c.find("\\"def\\":");
+        if (c.find("\\"prepare\\"") != std::string::npos && at != std::string::npos) staged_ = c.substr(at + 6, c.size() - at - 7);
+        else if (c.find("\\"commit\\"") != std::string::npos && !staged_.empty()) def_ = staged_;
+        return "{}";
+    }
+};
+namespace xi {
+template <> std::shared_ptr<Knob> make_plugin_instance<Knob>(std::string_view n) { return std::make_shared<Knob>(n); }
+}
+static xi::Instance<Knob> knob{"knob"};
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; xi::ok(1, "ok"); }
+"""
+
+
+def test_script_instance(root):
+    """A script's own instance is refused a def without its assets, like a plugin instance."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    (proj / "inspect.cpp").write_text(KNOB, "utf8")
+    v1, v2 = pgm(1), pgm(2)
+    good, better, lost = ({"t": tpl("a.pgm", v)} for v in (v1, v2, pgm(3)))
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        put(ws, "a.pgm", v1)
+        put(ws, "a.pgm", v2)
+        ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
+        gen = ok(ws, "set_instance_def", name="knob", **{"def": good})["def_gen"]
+        ok(ws, "set_instance_def", name="knob", **{"def": better})
+        no(ws, "a.pgm", "set_instance_def", name="knob", **{"def": lost})
+        no(ws, "a.pgm", "prepare_instance", name="knob", **{"def": lost})
+        recipe = root / "recipe.json"
+        recipe.write_text(json.dumps({"instances": [{"name": "knob", "def": lost}]}))
+        r = cmd(ws, "load_project", path=str(recipe))
+        assert not r["ok"] and "a.pgm" in r["data"]["instance_warnings"][0] and "dispatch" not in r["data"], r
+        assert get_def(ws, "knob") == better
+        ok(ws, "commit_group", instances=["knob"])                        # nothing was prepared
+        assert get_def(ws, "knob") == better
+        ok(ws, "prepare_instance", name="knob", **{"def": good})
+        ok(ws, "commit_group", instances=["knob"])
+        assert get_def(ws, "knob") == good
+        ok(ws, "set_instance_def", name="knob", **{"def": better})
+        # The stored def names bytes that are gone by now: not rolled back to.
+        ok(ws, "list_assets")                                             # the project's copy went after the last command
+        assert not list(proj.rglob(sha(v1)))
+        f = machine / "history" / "assets" / sha(v1)
+        os.chmod(f, stat.S_IWRITE)
+        f.unlink()
+        no(ws, "a.pgm", "rollback", instance="knob", to_gen=gen)
+        assert get_def(ws, "knob") == better
+
+
+def test_old_commit(root):
+    """A commit that a backend before the snapshots did not finish: the working copy is the only
+    whole copy of the project, so nobody throws it away before it is committed again."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    v1, v2 = pgm(1), pgm(2)
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj), working_copy=True)
+        put(ws, "a.pgm", v1)
+        (proj / ".xinsp_commit_pending").write_text("")
+        no(ws, "older backend", "discard_working_copy")
+        assert files(proj / ".xinsp_work") == {"a.pgm": v1}
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj), working_copy=True)
+        no(ws, "Commit it", "discard_working_copy")
+        ok(ws, "commit_working_copy")
+        assert files(proj) == {"a.pgm": v1} and not (proj / ".xinsp_commit_pending").exists()
+        put(ws, "a.pgm", v2)
+        ok(ws, "discard_working_copy")
+        assert files(proj / ".xinsp_work") == {"a.pgm": v1}
+
+
+def test_commit_killed(root):
+    """Killed at any point of a commit: the next open has the project from before it or the
+    committed one, whole, and no journal."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    rnd = random.Random(1)
+    names = [f"f{i}.pgm" for i in range(40)]
+    before, cut = {}, 0
+    for n in range(1, 25):
+        with backend(machine) as ws:
+            ok(ws, "open_project", path=str(proj), working_copy=True)
+            scratch = proj / ".xinsp_work" / "assets"
+            scratch.mkdir(exist_ok=True)
+            after = {x: pgm(n, 16, 16) for x in names if rnd.random() < .9}
+            for x in names:                      # (files that no def names: the commit carries them all the same)
+                (scratch / x).unlink(missing_ok=True)
+            for x, b in after.items():
+                (scratch / x).write_bytes(b)
+            _id[0] += 1
+            ws.send(json.dumps(dict(type="cmd", name="commit_working_copy", id=_id[0], args={})))
+            time.sleep(rnd.uniform(0, .25))
+            ws.proc.kill()
+            ws.proc.wait()
+        snapshot = (proj / ".xinsp_committed").exists()
+        cut += snapshot
+        if snapshot:                             # power gone too: what was being written is torn
+            some = [f for f in (proj / "assets").glob("*.pgm")][:3]
+            for f in some:
+                f.write_bytes(b"")
+        with backend(machine) as ws:
+            ok(ws, "open_project", path=str(proj))
+            got = files(proj)
+            assert got == after or (got == before and not snapshot), (n, snapshot, len(got), len(after), len(before))
+            assert not (proj / ".xinsp_committed").exists()
+            before = got
+    print(f"  {cut} of 24 commits were cut short")     # (how many is luck; test_commit_fails cuts one for certain)
+
+
 def test_commit_fails(root):
     """A commit that cannot write says so, and the next one or the next open finishes it."""
     if os.name != "nt":

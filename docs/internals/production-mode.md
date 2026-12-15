@@ -10,14 +10,17 @@ neither is refused, and `tools/test_production_mode.py` fails until it is in one
 
 **Second line.** In production mode the plugin manager never builds (`set_prebuilt_only`), so an
 allowed command cannot start a compiler by a detour. A commit of a working copy, and whatever would
-finish an interrupted one from its snapshot (`.xinsp_committed`), compare it with the project
-(`code_changes`): anything other than instance files, assets and params refuses it. `save_project` takes only a `project.json`-like
+finish an interrupted one from its snapshot (`.xinsp_committed`), check it first (`strange_in_`): in a
+bundle against the manifest, like the project itself (`deploy::check` with `copy`: the same instances
+with the same plugins), in a source project against the project (`code_changes`). Anything other than
+config refuses it. `save_project` takes only a `project.json`-like
 file that is not code or a listed file of the bundle. A plugin can read the mode, not set it.
 
 **Start of a bundle.** `bundle_start_` looks for `../deploy.json` from the exe, before the plugin
 scan, and checks `bin/`, `plugins/` and `hmi/`. Damaged: no plugin folder is scanned. Whole: only
-the bundle's `plugins/` is, and `--plugins-dir` is ignored. `bundle_may_open_` checks `project/`
-at each open. The [contract](../contracts/deploy.md) has the rules. Files are hashed in parallel;
+the bundle's `plugins/` is, and `--plugins-dir` is ignored. `bundle_may_open_` checks what
+each open will load: it checks the snapshot of an interrupted commit, finishes that commit, then checks
+`project/` and the working copy, if one is opened. Never the torn files before. The [contract](../contracts/deploy.md) has the rules. Files are hashed in parallel;
 100 MB take a fraction of a second.
 
 **Outputs are off.** An export takes no machine folder with it, so no `auto_enable` either. The
@@ -31,7 +34,8 @@ rest runs. An export refuses such a project, because it opens a copy of the fini
 
 **Licence.** `license_begin_` asks on the control thread at open and at `set_mode production`.
 `license_poll_`, in the main loop, starts the timed checks on a `g_eng.inflight` thread and takes
-their answers on the control thread, where no commit is under way. A change goes through the
+their answers on the control thread, where no commit is under way. Each answer carries the project
+session it was asked in (`g_session`); one from before an open or a close is thrown away. A change goes through the
 lifecycle quiesce: running frames end, and `dispatch_up_`, the one place where lanes come up, stays
 down while the hold lasts. The hold is a bit beside the one of a
 [partial commit](../reference/ws-protocol.md#commit_group), in the word that dispatch reads anyway
@@ -44,7 +48,9 @@ stands for. The store calls the provider when it imports that version and checks
 decoded bytes. From then on it is a blob like any other: each acquire verifies the decoded bytes, and
 a damaged blob is decoded again from the bundle. A
 provider can be called inside `open_project`, where the plugin manager already holds its lock on
-this thread; what a capability call needs of the manager there uses `lock_unless_loading_()`.
+this thread; what a capability call needs of the manager there uses `lock_unless_loading_()`. Everything
+in the manager that makes, configures or destroys instances takes its lock as `Building`, which marks
+the thread.
 
 **The mode is not kept.** A dev backend that restarts is in dev mode again, unless it is started
 with `--mode=production`. A bundle is always in production mode.

@@ -142,10 +142,10 @@ a project that has moved on since the export although no verdict changed. The re
 |---|---|
 | 0 | the same |
 | 1 | something differs |
-| 3 | nothing differs, but a frame did not run, or ran without an instance the script needs: not verified |
+| 3 | nothing differs, but a frame did not run, or ran without an instance the script calls or pushes to that is not a sink: not verified |
 | 2 | nothing was run |
 
-No output is ever on. Sinks are not created, nor are instances whose plugin declares
+No output is ever on. Sinks are not created, and what the script pushes to them is not compared; nor are instances whose plugin declares
 `"external": true` in `plugin.json`, as with [`xi_repro.py`](save-bundle.md). `--create NAME` runs the
 real one after all, twice. `--allow-undeclared PLUGIN` accepts a plugin that does not say.
 Measurements that the script only pushes to `expose` are not compared; put what matters in the message.
@@ -214,8 +214,8 @@ aren't lost.
 | Action | Command | Effect |
 |---|---|---|
 | **Open** | `open_project { "path": DIR, "working_copy": true }` | If `.xinsp_work` exists → **resume** it (crash recovery / unsaved session). Else → **seed** it from the canonical project. The BE then runs entirely on the scratch. **If the seed copy fails** (disk full, a locked/permission-denied file), the open is **aborted** with an error and the partial scratch is **removed** — a torn seed that merely happens to carry `project.json` must never be accepted as authoritative, because the eventual `commit_working_copy` mirror would then **prune** the canonical files that only failed to copy in (silent data loss). Removing the partial scratch also stops a later crash-resume from adopting it. |
-| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — it writes files the workers are reading). Copies the scratch to `.xinsp_committed`, writes the canonical project from that copy — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates) — and deletes the copy. If a crash, a power loss or a file in use cuts that short, the copy is still there, and the next commit, discard or `open_project` finishes the commit from it, without the edits made since. When a version of an [asset](../reference/assets.md) that a def names cannot be stored in the project, nothing is committed. |
-| **Discard changes** | `discard_working_copy` | Delete the scratch, re-seed from the canonical project, reopen. Throws away uncommitted edits. A commit that was cut short is not uncommitted: it is finished first, and when that is not possible nothing is discarded. The scratch goes as a whole or not at all: when a file in it is in use, the command fails and nothing is discarded. |
+| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — it writes files the workers are reading). Copies the scratch to `.xinsp_committed`, writes the canonical project from that copy — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates) — and deletes the copy once every file it wrote is on disk. If a crash, a power loss or a file in use cuts that short, the copy is still there, and the next commit, discard or `open_project` finishes the commit from it, without the edits made since. When a version of an [asset](../reference/assets.md) that a def names cannot be stored in the project, nothing is committed. |
+| **Discard changes** | `discard_working_copy` | Delete the scratch, re-seed from the canonical project, reopen. Throws away uncommitted edits. A commit that was cut short is not uncommitted: it is finished first, and when that is not possible nothing is discarded. The scratch goes as a whole or not at all: when a file in it is in use, the command fails and nothing is discarded. After an update of a backend that was interrupted in a commit (`.xinsp_commit_pending`) it is refused until the working copy is committed: that is the only whole copy then. |
 
 `open_project`'s response carries `"working_copy": true`, `"canonical_path"`, and
 `"working_dir"` so a client (the VS Code extension) can target the scratch for

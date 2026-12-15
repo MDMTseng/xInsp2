@@ -149,23 +149,39 @@ struct Check {
     std::vector<std::string> tuned;    // config that is no longer as exported
 };
 
-// `project_only`: without bin/, hmi/ and plugins/ (checked when the process started).
-inline Check check(const Manifest& m, bool project_only) {
+// In a copy of a project: not its content, and nobody's change.
+inline bool is_by_the_way_(const fs::path& rel) {
+    const auto first = assets::u8(*rel.begin());
+    if (first.starts_with(".")) return true;             // the host's own, .git, an editor's
+    if (first != "plugins" && first != "packages") return false;
+    return std::any_of(rel.begin(), rel.end(), [](const fs::path& x) { return x == "build"; });   // compiled here
+}
+
+// The program: all but project/, checked when the process starts. The project: checked at each
+// open, when an interrupted commit has been finished; until then its files may be torn.
+enum class Part { Program, Project };
+
+// `copy`: a working copy or an unfinished commit, checked as the project in place of
+// project/. Its config may differ, and it may have no file but config that the bundle has not.
+inline Check check(const Manifest& m, Part part, const fs::path& copy = {}) {
     Check out;
-    if (m.abi != XI_ABI_VERSION)
+    const auto project = copy.empty() ? m.root / "project" : copy;
+    if (part == Part::Program && m.abi != XI_ABI_VERSION)
         out.errors.push_back("built for plugin ABI " + std::to_string(m.abi) + ", this backend has " + std::to_string(XI_ABI_VERSION));
     std::error_code ec;
     const bool opened = fs::exists(m.root / kOpened, ec);
     const auto in_project = [](const std::string& p) { return p.rfind("project/", 0) == 0; };
     struct Item { const std::string* path; const std::string* want; std::string have; bool busy = false; };
     std::vector<Item> items;
-    for (auto& [p, sha] : m.files) if (!project_only || in_project(p)) items.push_back({&p, &sha, {}});
+    for (auto& [p, sha] : m.files)
+        if (in_project(p) == (part == Part::Project))
+            if (copy.empty() || !is_config(assets::path_of(p.substr(8)))) items.push_back({&p, &sha, {}});
     // Reading and hashing some hundred MB: use the cores, the line is waiting.
     std::atomic<size_t> next{0};
     const auto work = [&] {
         for (size_t i; (i = next++) < items.size();) {
             auto& it = items[i];
-            const auto f = m.root / assets::path_of(*it.path);
+            const auto f = in_project(*it.path) ? project / assets::path_of(it.path->substr(8)) : m.root / assets::path_of(*it.path);
             if (std::FILE* h = assets::detail::open_read(f, &it.busy)) {
                 sha256::detail::State s;
                 std::vector<char> buf(1u << 20);
@@ -192,16 +208,21 @@ inline Check check(const Manifest& m, bool project_only) {
     }
     // Code nobody exported.
     for (const char* top : {"bin", "plugins", "project"}) {
-        if (project_only && std::string_view(top) != "project") continue;
-        for (fs::recursive_directory_iterator it(m.root / top, ec), end; !ec && it != end; it.increment(ec)) {
-            const auto rel = it->path().lexically_relative(m.root);
-            if (it.depth() == 0 && assets::u8(it->path().filename()).starts_with(".xinsp_")) { it.disable_recursion_pending(); continue; }   // code_changes()
+        const bool of_project = std::string_view(top) == "project";
+        if (of_project != (part == Part::Project)) continue;
+        const auto dir = of_project ? project : m.root / top;
+        for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const auto in = it->path().lexically_relative(dir);
+            // The host's own trees in project/ are checked as copies.
+            if (copy.empty() ? it.depth() == 0 && assets::u8(in).starts_with(".xinsp_") : is_by_the_way_(in)) { it.disable_recursion_pending(); continue; }
+            const auto rel = fs::path(top) / in;
             std::error_code e2;
-            if (it->is_regular_file(e2) && is_code(rel) && !m.files.count(assets::u8(rel))) out.errors.push_back(assets::u8(rel) + " is not part of the bundle");
+            if (it->is_regular_file(e2) && (copy.empty() ? is_code(rel) : !is_config(in)) && !m.files.count(assets::u8(rel)))
+                out.errors.push_back(assets::u8(rel) + " is not part of the bundle");
         }
     }
+    if (part == Part::Program) return out;
     // The instance set, and what project.json says beside values.
-    const auto project = m.root / "project";
     std::set<std::string> have;
     for (fs::directory_iterator it(project / "instances", ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
@@ -216,30 +237,25 @@ inline Check check(const Manifest& m, bool project_only) {
             out.errors.push_back("instance '" + name + "' has another plugin than '" + want->second + "'");
     }
     for (auto& [name, plugin] : m.instances)
-        if (!have.count(name) && opened) out.errors.push_back("instance '" + name + "' is missing");   // else: its file was reported
+        if (!have.count(name) && (opened || !copy.empty())) out.errors.push_back("instance '" + name + "' is missing");   // else: its file was reported
     const auto pj = parse(read_text(project / "project.json"));
     if (!pj || !same_project_(yyjson_obj_get(m.root_val(), "project"), yyjson_doc_get_root(pj.get())))
         out.errors.push_back("project/project.json: more than params and values was changed");
     return out;
 }
 
-// Files in which a working copy differs from its project other than in config. In production
-// mode it must not bring in code that way. `limit`: enough to name.
+// Files in which a working copy, or an unfinished commit, differs from its project other than
+// in config: in production mode a source project must not get code that way. (A bundle has a
+// manifest to compare with: check().) `limit`: enough to name.
 inline std::vector<std::string> code_changes(const fs::path& scratch, const fs::path& canon, size_t limit = 5) {
     std::vector<std::string> out;
-    const auto skip = [](const fs::path& rel) {
-        const auto first = assets::u8(*rel.begin());
-        if (first.starts_with(".")) return true;             // the host's own, .git, an editor's
-        if (first != "plugins" && first != "packages") return false;
-        return std::any_of(rel.begin(), rel.end(), [](const fs::path& x) { return x == "build"; });   // compiled here
-    };
     const auto walk = [&](const fs::path& a, const fs::path& b, bool compare) {
         std::error_code ec;
         for (fs::recursive_directory_iterator it(a, ec), end; !ec && it != end; it.increment(ec)) {
             if (out.size() >= limit) return;
             const auto rel = it->path().lexically_relative(a);
             std::error_code e2;
-            if (skip(rel)) { it.disable_recursion_pending(); continue; }
+            if (is_by_the_way_(rel)) { it.disable_recursion_pending(); continue; }
             if (!it->is_regular_file(e2) || is_config(rel)) continue;
             const bool same = fs::exists(b / rel, e2) &&
                 (!compare || (fs::file_size(b / rel, e2) == it->file_size(e2) && read_text(b / rel) == read_text(it->path())));
@@ -250,7 +266,8 @@ inline std::vector<std::string> code_changes(const fs::path& scratch, const fs::
     walk(canon, scratch, false);
     if (out.size() < limit) {
         const auto a = parse(read_text(scratch / "project.json")), b = parse(read_text(canon / "project.json"));
-        if (!a || !b || !same_project_(yyjson_doc_get_root(a.get()), yyjson_doc_get_root(b.get()))) out.push_back("project.json");
+        // The project's own may be torn: a commit that was cut short was writing it.
+        if (!a || (b && !same_project_(yyjson_doc_get_root(a.get()), yyjson_doc_get_root(b.get())))) out.push_back("project.json");
     }
     return out;
 }

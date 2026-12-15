@@ -48,7 +48,8 @@ bool override_guarded_set_def_(const std::string& name, const std::string& def, 
             if (adapter->refused()) set_inst_state(name, InstState::Faulted, err);
             return false;
         }
-        err = "set_def returned false";
+        if (adapter) err = adapter->unconfirmed();
+        if (err.empty()) err = "set_def returned false";
         break;
     case PluginCallResult::Kind::Crashed: {
         char msg[256];
@@ -133,6 +134,9 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
         plan.next.plugin = plugin;
         plan.next.patch = *patch;
         plan.next.base = project;
+        // Whatever becomes of a rollback that is not saved, what is set now holds.
+        for (auto& [_, b] : plan.next.unsaved)
+            b.patch = ov::diff_patch(b.project, ov::without_keys(requested, machine_only_keys_(plugin)), b.patch).value_or(b.patch);
         plan.project = project;
         return true;
     }
@@ -170,6 +174,7 @@ bool override_plan_rollback_(const std::string& name, const std::string& plugin,
     plan.next.patch = l->patch;
     plan.next.base = l->project;
     plan.project = l->project;
+    store.note_rollback(plan.next, *plan.old, g_eng.plugin_mgr().saved_def(name));
     return true;
 }
 
@@ -285,6 +290,7 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         if (!p) return send_rsp_err(srv, id, "clear_override: override patch is not an object");
         next.patch = *p;
         next.unplaced = ov::without_keys(old->unplaced, names);
+        for (auto& [_, b] : next.unsaved) b.patch = ov::remove_keys(b.patch, paths).value_or(b.patch);
     } else {
         next = ov::Override{old->plugin, "{}", old->base};
     }

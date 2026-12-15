@@ -278,11 +278,9 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // worker is mid-deref, matching the other lifecycle ops (create/remove/...).
         // Assets it names are looked up (and hashed, once) before, not while dispatch is held.
         xi::assets::Hold warm;
-        {
-            std::string d, why;
-            if (xp::detail::find_key(parsed->args_json.data(), parsed->args_json.data() + parsed->args_json.size(), "def", d))
-                (void)xi::assets::store().hold(d, warm, why);
-        }
+        std::string no_asset;
+        if (std::string d; xp::detail::find_key(parsed->args_json.data(), parsed->args_json.data() + parsed->args_json.size(), "def", d))
+            (void)xi::assets::store().hold(d, warm, no_asset);
         auto _def_guard = quiesce_dispatch_for_lifecycle_op_("set_instance_def", &srv);
         // Extract the def object as a raw JSON substring
         std::string def_str;
@@ -348,9 +346,11 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                     set_inst_state(*iname, InstState::Active);
                     send_rsp_ok(srv, id, with_def_gen_("{}", record(true, "")));
                 } else {
-                    set_inst_state(*iname, InstState::Faulted, "set_def returned false");
-                    record(false, "set_def returned false");
-                    send_rsp_err(srv, id, "set_def returned false");
+                    std::string why = adapter ? adapter->unconfirmed() : std::string();
+                    if (why.empty()) why = "set_def returned false";
+                    set_inst_state(*iname, InstState::Faulted, why);
+                    record(false, why);
+                    send_rsp_err(srv, id, why);
                 }
                 break;
             case PluginCallResult::Kind::Quarantined:   // unreachable (ungated)
@@ -381,6 +381,10 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             // released (snapshot_def_ takes it).
             enum { NotFound, Applied, Failed } outcome = NotFound;
             std::string em;
+            if (!no_asset.empty() && old_def) {   // like a plugin instance: it is not asked, and keeps its def
+                record(false, no_asset);
+                return send_rsp_err(srv, id, "set_instance_def: " + no_asset);
+            }
             {
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().set_instance_def) {

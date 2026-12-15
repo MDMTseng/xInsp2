@@ -36,7 +36,8 @@ the folder is a damaged bundle, not "no bundle".
 | When | What |
 |---|---|
 | backend start | all of `bin/`, `plugins/` and `hmi/`, before any plugin is loaded |
-| each project open | `project/` |
+| each project open | `project/`, and the working copy that is opened in its place |
+| before an interrupted [commit](../guides/deploy.md#lifecycle) is finished, and before a commit or a discard | its snapshot, the working copy |
 
 | Found | Result |
 |---|---|
@@ -46,13 +47,17 @@ the folder is a damaged bundle, not "no bundle".
 | an instance more or fewer, or with another plugin; another `project` part in `project.json` | damage |
 | after the first open: other bytes in `project/instances/`, `project/assets/`, or other params in `project.json` | tuned, reported by name |
 | `fe.json`, `run.bat`, `README.txt` differ | tuned, at any time |
-| any other file that is not listed | ignored |
+| any other file that is not listed | ignored in the folders of the bundle; damage in a working copy or a snapshot |
+
+An open finishes an interrupted commit first and then checks the result, so a project that a power cut
+left half written opens. The snapshot of that commit is checked before: the same instances with the same
+plugins, the same program. In a working copy and a snapshot config may always differ.
 
 The first open that succeeds writes `.opened`. Until then config must be as exported too: a
 difference is a bad copy, because nobody has tuned anything yet. Afterwards it is what the
 operators did, and the history and audit in `machine/` say who.
 
-Damage means: no plugin is loaded, `open_project` fails with `bundle_mismatch` and the first
+Damage found at the start means that no plugin is loaded. In both cases `open_project` fails with `bundle_mismatch` and the first
 five files, and health has a `host` / `bundle` component with `reason_code: bundle_mismatch`.
 
 **It is not signed.** The check finds a torn copy, a mixed-up DLL or a hand-edited file. It does

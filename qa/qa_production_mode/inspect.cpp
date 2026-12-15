@@ -25,7 +25,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (kCallsLine) {
         xi::ScriptPackBuilder b;
         b.add_i64("n", 1);
-        (void)xi::use("line").process(b.seal());
+        (void)xi::use("line").push(b.seal());   // it is no sink: this would run it, and waits for no answer
     }
     xi::ScriptPackBuilder out;
     out.add_i64("$seq", 1);

@@ -1,14 +1,16 @@
 // TEST ONLY: the smallest provider of xi.license.check (docs/contracts/license-check.md).
 // The answer is a file in the instance folder: {"ok": true, "detail": "..", "check_again_s": 1}.
-// No such file: yes, and no timed check. {"fault": true}: no answer.
+// "delay_ms": it takes that long to say it. No such file: yes, and no timed check. {"fault": true}: no answer.
 #include <xi/xi_abi.hpp>
 #include <xi/xi_json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 
 class LicenseFile : public xi::Plugin {
 public:
@@ -25,6 +27,8 @@ private:
         ++me->asked_;
         std::ifstream f(std::filesystem::path(me->folder_path()) / "answer.json", std::ios::binary);
         const auto j = xi::Json::parse(f ? std::string(std::istreambuf_iterator<char>(f), {}) : std::string("{\"ok\":true}"));
+        f.close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(j["delay_ms"].as_int(0)));
         const std::string detail = j["detail"].as_string();
         const auto* pk = me->pack_iface();
         xi_pack_builder b = pk->builder_new();

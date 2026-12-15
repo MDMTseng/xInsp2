@@ -28,6 +28,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <string>
 
 #ifndef CAP_TEST_PLUGIN_DLL
@@ -95,6 +98,14 @@ static void write_manifest(const fs::path& folder) {
          "  \"requires\": [ \"xi.pack@1\", \"test.echo@1\", \"missing.test@1\", { \"iface\": \"xi.pack\", \"min\": 1 },\n"
          "                  { \"iface\": \"xi.cap.provider\", \"min\": 1 } ]\n"
          "}\n";
+}
+
+// The host looks up who is called, in the manager (service_toolchain.cpp stamp_culprit_).
+static xi::PluginManager* g_pm = nullptr;
+static int g_looked = 0;
+static void look_up(const char*, const char* plugin) {
+    std::string folder, dll;
+    if (g_pm && g_pm->plugin_location(plugin, folder, dll)) ++g_looked;
 }
 
 static bool has(const std::vector<std::string>& v, const std::string& s) {
@@ -188,6 +199,37 @@ int main() {
               "machine provider reinstated once the project instance is gone");
         CHECK(CAP()->available("test.echo") == 1,
               "capability stays available across the project->machine handoff");
+
+        // ---- 2b. an instance that calls a capability in its set_def, where the manager itself
+        //          gives it the def: that call must not wait for the manager --------
+        {
+            g_pm = &pm;
+            xi::set_cap_precall(&look_up);
+            const auto q = xi::QuiesceToken::assert_no_dispatch();
+            fs::create_directories(plugdir / "caller", ec);
+            fs::copy_file(SWITCH_PROBE_DLL, plugdir / "caller" / "caller.dll", fs::copy_options::overwrite_existing, ec);
+            std::ofstream(plugdir / "caller" / "plugin.json") << R"({"name":"caller","dll":"caller.dll","factory":"xi_plugin_create"})";
+            std::promise<bool> done;
+            auto ok = done.get_future();
+            std::thread([&] {
+                xi::install_seh_translator();
+                pm.scan_plugins(q, plugdir.string());
+                bool good = pm.load_plugin("caller", &err) && pm.create_instance(q, "c1", "caller", &err);
+                const auto inst = xi::InstanceRegistry::instance().find("c1");
+                good = good && inst && inst->set_def(R"({"call":"test.echo"})") && g_looked == 1;
+                good = good && pm.rename_instance(q, "c1", "c2") == xi::PluginManager::RenameResult::Ok && g_looked == 2;
+                pm.refuse_def("c2", R"({"call":"test.echo"})");
+                done.set_value(good && g_looked == 3 && pm.open_project(q, projdir.string()) && g_looked == 4);
+            }).detach();
+            if (ok.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+                std::fprintf(stderr, "FAIL: a capability call in set_def waits for the manager lock (%d calls came through)\n", g_looked);
+                std::_Exit(1);
+            }
+            CHECK(ok.get(), ("create, rename and open with a capability call in set_def: " + err).c_str());
+            CHECK(pm.remove_instance(q, "c2", true), "remove it again");
+            xi::set_cap_precall(nullptr);
+            g_pm = nullptr;
+        }
 
         // ---- 3. close_project reinstates a displaced machine provider --------
         // Re-declare a project instance, then close: the machine provider (whose

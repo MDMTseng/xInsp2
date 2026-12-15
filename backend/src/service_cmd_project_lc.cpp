@@ -207,6 +207,10 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
             send_rsp_err(srv, id, "no working copy active");
             return;
         }
+        if (xi::wc::only_copy(g_eng.plugin_mgr().canonical_path()))
+            return send_rsp_err(srv, id, "nothing was discarded: an older backend was interrupted while it committed this working copy, so "
+                                         "the project may be half written and the working copy is the only complete one. Commit it "
+                                         "(commit_working_copy); after that it can be discarded");
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv, /*keep_frames=*/false);  // starts again at block end
         health_instances_stopping_();
         using D = xi::PluginManager::Discard;
@@ -384,24 +388,28 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             const bool ok = xi::set_def_quiet(*inst, plan.apply);
                             override_finish_plan_(iname, plan, ok);
                             auto* ad = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-                            const std::string why = ad && !ok ? ad->asset_error() : std::string();
+                            std::string why = ad && !ok ? ad->asset_error() : std::string();
+                            if (ad && !ok && why.empty()) why = ad->unconfirmed();
                             if (!ok) instance_warnings.push_back(std::string(iname) + ": " + (why.empty() ? "set_def failed" : why));
                             else applied = true;
                         }
                     } else {
                         // Not a backend plugin-manager instance — try the script DLL's
                         // own registry (where script-declared instances live).
+                        xi::assets::Hold assets;
+                        std::string why;
+                        const bool whole = xi::assets::store().hold(def_str, assets, why);
                         std::lock_guard<std::mutex> lk(g_eng.script_mu);
                         if (g_eng.script().ok() && g_eng.script().set_instance_def) {
                             exists = ibefore.has_value();
-                            int rc = g_eng.script().set_instance_def(iname, def_str);
+                            int rc = !whole && exists ? -2 : g_eng.script().set_instance_def(iname, def_str);
                             // Mirror the param path above: write g_eng.instance_def_cache so a
                             // later compile_and_load replays THIS recipe's def, not a stale
                             // pre-load value — else editing the script + recompiling reverts
                             // the just-loaded instance to the source default.
                             if (rc == 0) { g_eng.instance_def_cache[iname] = def_str; applied = true; }
                             else
-                                instance_warnings.push_back(std::string(iname) + ": set_instance_def failed");
+                                instance_warnings.push_back(std::string(iname) + ": " + (rc == -2 && !whole ? why : "set_instance_def failed"));
                         } else {
                             instance_warnings.push_back(std::string(iname) + ": instance not found");
                         }

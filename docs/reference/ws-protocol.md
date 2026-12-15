@@ -907,7 +907,8 @@ A refused command replies `ok: false`, `error: "mode_refused: …"`, `data: { "c
 `create_instance`, `remove_instance`, `rename_instance` and `discard_working_copy`. In a bundle
 its own project, its own script DLL and `discard_working_copy` are allowed. Everything else works
 as in dev mode: params, defs, `prepare` / `commit`, rollback, overrides, `put_asset`, switches. A
-`commit_working_copy` is refused when the working copy has more than config.
+`commit_working_copy` is refused when the working copy has more than config, in a bundle also when it
+has other instances than the bundle.
 
 `set_mode` changes nothing that runs. It needs the control seat, and a plugin cannot send it. The mode
 is not kept over a restart; `--mode=production` starts in it. A change is in the lifecycle journal
@@ -948,7 +949,7 @@ Read-only (observers may call it).
 | `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result`. `wf_gen` advances on every script swap and whenever an instance in `used` gets a new `def_gen` (any command that records a config change; a `commit_group` that changes several used instances advances it once). It is current before the new def can be used by a new run, except for an `exchange_instance` that changes the def: the host only learns of that when the exchange returns |
 | `used` | its runtime use-trace (instances `use()`d by its runs, including through workflows it called; reset on script swap and project open/close) |
 | `used_complete` | `false`: more instances than the trace can hold; `used` is a part |
-| `missing` | instances its runs reached for that do not exist (the call got "no such instance"), since the last script swap, at most 64. `push_only`: only `push()`ed to, so the script got no reply it could use |
+| `missing` | instances its runs reached for that do not exist (the call got "no such instance"), since the last script swap, at most 64. `push_only`: only `push()`ed to, so the script got no reply it could use. The instance need not be a sink: `push()` runs any other one in place |
 
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
@@ -1419,6 +1420,11 @@ script-loaded ones.
 > field: `"committed"` (all targets committed) or `"partial"` (any target
 > faulted). The all-or-none commit **semantics** (sequential, no rollback) are unchanged.
 
+**What counts as committed.** After `commit()` the host reads the def back. A target failed when its
+def is unchanged and not the prepared one; when its def names an [asset](assets.md) that cannot be
+kept (the plugin runs it, a recovery goes to the def before it); or when an instance that was out of
+service reports the plugin's defaults instead of what was prepared: it stays out of service.
+
 **Partial commit.** When any target failed (also a `rollback` that could not put the old
 def back) dispatch is **held**: `get_health` says `project_loaded`, the journal has
 `dispatch_held {reason:"partial_commit"}`, and a sticky `@commit` status is set. No frame
@@ -1647,7 +1653,9 @@ later crash-resume from adopting it. The reply data then carries `"working_copy"
   finishes it first; when that fails, nothing of the new one is taken. It is never
   `no working copy active`.
 - `discard_working_copy` `args: {}` → delete the scratch, re-seed from canonical,
-  reopen. Reply is the project JSON (same shape as `open_project`). When a file in the scratch
+  reopen. Refused while the project has the mark of a backend before `.xinsp_committed`
+  (`.xinsp_commit_pending`: it was interrupted in a commit): the project may be half written and the
+  working copy is its only whole copy. Commit it, then it can be discarded. Reply is the project JSON (same shape as `open_project`). When a file in the scratch
   is in use, so that it cannot go as a whole, the reply is an error: nothing was discarded, and
   the project is open again with what had been saved in the working copy.
 
@@ -2264,7 +2272,7 @@ tuning). Layout:
 
 | Path | Content |
 |---|---|
-| `<machine-dir>/overrides/<instance>.json` (the name the instance was created with) | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}}` |
+| `<machine-dir>/overrides/<instance>.json` (the name the instance was created with) | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}, "before_rollback": {"<project folder>": {"patch", "project", "becomes"}}}` (the last one only while a [rollback](#rollback) is not saved) |
 
 - **Keyed by instance name, machine-wide, on purpose**: one calibration spans
   recipes and projects. It applies only when `plugin` matches the instance's
@@ -2288,7 +2296,11 @@ tuning). Layout:
   (`{"schema":"xi.sticky/1", "project", "instance", "plugin", "keys"}`). The file is there = it is
   off; one that cannot be read counts as off. `exchange_instance` replies to the command that
   switched it off after that file is written, and with an error when it could not be. When a
-  script sends the command, the file follows within about 0.1 s.
+  script sends the command, its run does not wait for a disk: the control thread is woken and
+  writes the file at once, in a few ms when it is idle, else after the command it works on (a
+  compile or a project open takes seconds). A backend that dies before that does not know of it
+  after the restart, and `auto_enable` turns the output on again. Where that may not be, switch
+  it off with `exchange_instance`, or leave `auto_enable` out.
 - **Taking a key out** (`null` in a machine-layer def, `clear_override` of a key the project does
   not have, `rollback` to a def without it) sets it back to the plugin's default. The plugin gets
   the default it reported when it was made, or `null` if it reported none. So what runs is what
@@ -2427,10 +2439,15 @@ layer. The project value of an overridden key does not change. An overridden key
 generation does not have becomes `null` in the patch, or leaves it when the project has
 no value either. A value a merge patch cannot hold (a `null` inside it) moves to the
 project layer. So `merge(project, machine)` is the stored def now and after the next save and open. The
-reply and the record say `layer:"both"` (else `"project"`). The override file is on
-disk at once; the project layer is live and written by the next save, like any other
-project edit. The file is written before the def is applied and put back when a later
-step fails. A file that cannot be read or written refuses the rollback: unreadable is
+reply and the record say `layer:"both"` (else `"project"`). Both layers are live at once; the
+project layer is written by the next save, like any other project edit. The override file is
+written before the def is applied and put back when a later step fails.
+
+Until that save the override file also has the machine layer from before the rollback
+(`before_rollback`). A backend that ends before it, at any point, or a `discard_working_copy`,
+leaves the project as it was on disk, and the next open then takes the old machine layer too:
+the two layers are always both from before the rollback or both from after it. An override set or
+cleared after the rollback holds either way. A file that cannot be read or written refuses the rollback: unreadable is
 not "no override".
 
 **Both layers or none.** The rollback succeeds only when the def was read back and moved.

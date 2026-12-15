@@ -111,18 +111,40 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     }
 }
 
+// The plugin runs a def that a recovery cannot go back to, or no longer does. It comes from
+// commands, from an exchange in a script and from a rebuild: health is told in one place.
+static void unconfirmed_health_(const std::string& name, xi::CAbiInstanceAdapter* a) {
+    const std::string why = a->unconfirmed();
+    const std::string told = std::exchange(a->unconfirmed_told, why);
+    InstState st; std::string err;
+    const bool known = g_eng.plugin_mgr().get_instance_state(name, st, err);
+    if (!why.empty()) {
+        set_inst_state(name, InstState::Faulted, why);
+        xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
+        push_recent_error(name, why);
+    } else if (known && st == InstState::Faulted && err == told && !told.empty()) {
+        set_inst_state(name, InstState::Active);
+    }
+}
+
 void control_tick_() {
     if (!xi::CAbiInstanceAdapter::control_due.exchange(false, std::memory_order_acq_rel)) return;
-    for (auto& inst : xi::InstanceRegistry::instance().list()) {
+    const auto all = xi::InstanceRegistry::instance().list();
+    // The switches first: until this is on disk, a process that dies forgets what a script
+    // switched off, and a rebuild below can take its time.
+    for (auto& inst : all) {
+        auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        if (!a || !a->take_switch_used()) continue;
+        std::optional<std::string> def;
+        std::string err;
+        xi::quiet_plugin_call(*a, "get_def()", [&] { def = a->read_def(); return true; });
+        g_eng.plugin_mgr().keep_switch(a->name(), def, err);   // logs
+    }
+    for (auto& inst : all) {
         auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
         if (!a) continue;
         if (a->reinit_pending()) apply_pending_reinit_(a->name().c_str(), a);
-        if (a->take_switch_used()) {
-            std::optional<std::string> def;
-            std::string err;
-            xi::quiet_plugin_call(*a, "get_def()", [&] { def = a->read_def(); return true; });
-            g_eng.plugin_mgr().keep_switch(a->name(), def, err);   // logs
-        }
+        if (a->take_unconfirmed_news()) unconfirmed_health_(a->name(), a);
     }
     assets_sync_();
 }
@@ -280,7 +302,9 @@ int use_exchange_cb(const char* name, const char* cmd,
         n = need;
     });
     if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
-    if (adapter && !adapter->sticky().empty()) adapter->note_switch_used();   // recorded by control_tick_: no file work here
+    // Recorded by control_tick_, at once: no file work on this thread.
+    if (adapter && !adapter->sticky().empty() && adapter->note_switch_used())
+        if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire)) s->wake();
     if (!r.ok()) return -1;   // crash/throw stays -1 — see the retry note above
     return n;
 }

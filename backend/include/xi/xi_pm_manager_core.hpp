@@ -191,6 +191,7 @@ public:
                                   const std::string& plugin_name,
                                   std::string* err = nullptr);
     bool save_instance(const std::string& instance_name);
+    std::string saved_def(const std::string& name);
     // DESTRUCTIVE: destroys a DLL-backed runtime adapter (finding 5).
     bool remove_instance(const QuiesceToken& quiesced,
                          const std::string& instance_name, bool delete_folder,
@@ -294,7 +295,7 @@ public:
     }
     // The def a new instance must have, and did not take: it does not run.
     void refuse_def(const std::string& name, const std::string& def) {
-        std::lock_guard<std::mutex> lk(mu_);
+        Building lk(*this);
         auto it = project_.instances.find(name);
         if (it == project_.instances.end() || !it->second.instance) return;
         (void)load_def_locked_(*it->second.instance, name, it->second.plugin_name, def);
@@ -615,13 +616,15 @@ private:
     }
 
     std::mutex mu_;
-    // open_project holds mu_ while plugins get their def, and one of them may call a
-    // capability there: what the host notes about that call comes back here, on this thread.
+    // The lock of everything that makes, configures or destroys instances. Plugin code runs under
+    // it, and may call a capability there: what the host notes about that call comes back here,
+    // on this thread, and must not wait for mu_ (lock_unless_loading_).
     std::atomic<std::thread::id> loading_on_{};
-    struct LoadingHere {
-        std::atomic<std::thread::id>& t;
-        explicit LoadingHere(std::atomic<std::thread::id>& x) : t(x) { t = std::this_thread::get_id(); }
-        ~LoadingHere() { t = std::thread::id(); }
+    struct Building {
+        PluginManager& m;
+        std::lock_guard<std::mutex> lk;
+        explicit Building(PluginManager& pm) : m(pm), lk(pm.mu_) { m.loading_on_ = std::this_thread::get_id(); }
+        ~Building() { m.loading_on_ = std::thread::id(); }   // before the lock goes
     };
     std::unique_lock<std::mutex> lock_unless_loading_() {
         std::unique_lock<std::mutex> lk(mu_, std::defer_lock);

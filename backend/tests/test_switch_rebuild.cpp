@@ -18,7 +18,21 @@ static const std::vector<std::string> kSticky = {"switched_off"};
     do { if (!(expr)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); ++fails; } } while (0)
 using namespace std::chrono_literals;
 
+// What counts as proof that a def was taken.
+static void shows() {
+    const std::string dflt = R"({"n":0,"r":1.5,"o":{"a":1}})";
+    const auto s = [&](const char* want, const char* have, bool told = false) { return xi::override_::shows(want, have, dflt, kSticky, told); };
+    CHECK(s(R"({"n":3})", R"({"n":3,"r":1.5})") && s(R"({"n":0})", R"({"n":0})") && s("{}", dflt.c_str()));
+    CHECK(!s(R"({"n":3})", R"({"n":0,"r":1.5})") && !s(R"({"n":3})", R"({"n":0})", true));
+    CHECK(s(R"({"n":300})", R"({"n":255})"));                        // clamped: it took it
+    CHECK(s(R"({"r":2})", R"({"r":2.0})") && !s(R"({"o":{"a":2}})", R"({"o":{"a":1}})"));
+    CHECK(!s(R"({"x":3})", R"({"n":0})") && s(R"({"x":3})", R"({"n":0})", true));   // a key it does not report
+    CHECK(s(R"({"switched_off":"1"})", R"({"n":0})") && !s(R"({"n":3})", "{}", true));
+    CHECK(xi::override_::shows(R"({"n":3})", "{}", "{}", kSticky, false));          // it never reports anything
+}
+
 int main() {
+    shows();
     xi::install_seh_translator();
     xi::crash::reserve_fault_stack();
     xi::install_pack_abi();
@@ -105,6 +119,43 @@ int main() {
         CHECK(!xi::Json::parse(off.get())["enabled"].as_bool(true) && re.get());
         CHECK(!status(*a)["enabled"].as_bool(true) && status(*a)["n"].as_int() == 3);
     }
+    const std::string lost = R"({"$asset":"gone.bin","sha256":")" + std::string(64, '0') + "\"}";
+    auto refs = [&](const xi::CAbiInstanceAdapter& a) { return xi::assets::refs_of(a.committed_def()).size(); };
+    {   // It takes the def and adds an asset that nobody has: not a def to go back to.
+        auto a = make();
+        CHECK(a->set_def(on) && a->unconfirmed().empty());
+        a->exchange("{\"teach\":" + lost + "}");
+        CHECK(!a->set_def(R"({"n":5})") && a->unconfirmed().find("gone.bin") != std::string::npos && a->take_unconfirmed_news());
+        CHECK(status(*a)["n"].as_int() == 5 && xi::Json::parse(a->committed_def())["n"].as_int() == 1 && refs(*a) == 0);
+        CHECK(a->reinit() && a->last_restore_ok() && status(*a)["n"].as_int() == 1 && a->unconfirmed().empty());
+        // The same by a command; a later def without it is fine again.
+        a->exchange("{\"t\":" + lost + "}", span);
+        CHECK(refs(*a) == 0 && !a->unconfirmed().empty());
+        CHECK(a->set_def(R"({"t":"","n":6})") && a->unconfirmed().empty() && xi::Json::parse(a->committed_def())["n"].as_int() == 6);
+    }
+    if (HMODULE staged = LoadLibraryA(SWITCH_PROBE_STAGED_DLL)) {
+        auto make2 = reinterpret_cast<xi::PluginInfo::CFactoryFn>(GetProcAddress(staged, "xi_plugin_create"));
+        {   // A commit() that does nothing does not bring a refused instance back with its defaults.
+            auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc", "switch_probe", staged, make2(&host, "plc"));
+            a->arm_reinit(make2, &host, {"auto_enable", "switched_off"}, kSticky);
+            const std::string bad = R"({"n":13,"auto_enable":true})";
+            CHECK(!a->set_def(bad));
+            a->refuse_until_set(bad, "why");
+            a->exchange(R"({"drop_commits":1})");
+            CHECK(a->prepare(R"({"n":3})", "") && a->refused());
+            a->commit();
+            CHECK(a->refused() && a->quarantined() && a->get_def() == bad && a->refused_why().find("defaults") != std::string::npos);
+            CHECK(a->prepare(R"({"n":3})", ""));
+            a->commit();
+            CHECK(!a->refused() && !a->quarantined() && a->unconfirmed().empty() && xi::Json::parse(a->get_def())["n"].as_int() == 3);
+            // Prepared and committed, with an asset nobody has.
+            a->exchange("{\"teach\":" + lost + "}");
+            CHECK(a->prepare(R"({"n":4})", ""));
+            a->commit();
+            CHECK(a->unconfirmed().find("gone.bin") != std::string::npos && xi::Json::parse(a->committed_def())["n"].as_int() == 3 && refs(*a) == 0);
+        }
+        FreeLibrary(staged);
+    } else CHECK(!"the staged probe");
     {   // Commands, reads of the accepted def and reinits from several threads.
         auto a = make();
         CHECK(a->set_def(on));
