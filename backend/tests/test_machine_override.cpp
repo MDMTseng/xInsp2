@@ -194,14 +194,15 @@ int main() {
     {   // The state of a switch is no configuration: no file holds it, and none that does counts.
         ov::Store s;
         s.set_dir(root / "switch");
-        s.set_machine_only("plc", {"auto", "switched_off"});
+        s.set_machine_only("plc", {"auto", "switched_off"}, {"switched_off"});
         s.set_project_folder((root / "A").string());
         std::string err;
         CHECK(s.put("o", {"plc", R"({"auto":true,"switched_off":"1"})", "{}"}, err) && C(s.get("o")->patch) == C(R"({"auto":true})"));
         { std::ofstream f(root / "switch" / "h.json"); f << R"({"plugin":"plc","patch":{"switched_off":"1","ms":1},"base":{}})"; }
         CHECK(C(s.get("h")->patch) == C(R"({"ms":1})") && s.get("h")->ignored.empty());
-        CHECK(ov::says_off(ov::off_def({"switched_off"})) && !ov::says_off("{}") && ov::off_def({"auto"}) == "{}");
-        CHECK(ov::switch_state(R"({"switched_off":""})") == "" && !ov::switch_state("{}"));
+        const std::vector<std::string> two = {"switched_off", "held"};
+        CHECK(ov::is_marked(ov::all_marked(two), {"held"}) && !ov::is_marked("{}", two) && ov::all_marked({}) == "{}");
+        CHECK(ov::sticky_value(R"({"held":""})", "held") == "" && !ov::sticky_value("{}", "held"));
     }
     {   // Whose override is whose.
         std::vector<std::string> lost;

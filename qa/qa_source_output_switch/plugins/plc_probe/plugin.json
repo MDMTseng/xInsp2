@@ -7,9 +7,10 @@
   "sink": true,
   "external": false,
   "readonly_commands": ["get_status"],
-  "machine_only": ["auto_enable", "switched_off"],
+  "machine_only": ["auto_enable"],
   "manifest": {
     "switch": "output",
+    "sticky": ["switched_off"],
     "inputs": [{ "key": "$seq", "type": "int" }],
     "outputs": []
   }

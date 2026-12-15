@@ -52,7 +52,7 @@ inline std::shared_ptr<CAbiInstanceAdapter> PluginManager::make_adapter_guarded_
         inst_name, plugin_name, pi.handle, raw, pi.reentrant, max_concurrency, pi.is_sink);
     inst->adopt_owner_id(owner.release());
     inst->set_on_fault(on_fault);            // item 14: carry the per-instance policy
-    inst->arm_reinit(pi.c_factory, &host, pi.machine_only);   // enable in-place reinit on this DLL
+    inst->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);   // enable in-place reinit on this DLL
     return inst;
 }
 
@@ -300,7 +300,7 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
         auto oit = project_plugin_origin_.find(plugin_name);
         apply_manifest_flags_(pi, oit != project_plugin_origin_.end()
                                       ? oit->second : pi.folder_path);
-        if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only);
+        if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only, pi.sticky);
     }
     // Fail-check, BEFORE reloading: if the old module is still mapped, the
     // FreeLibrary in detach didn't drop its last ref (a lingering worker
@@ -354,7 +354,7 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
         auto inst = make_adapter_guarded_(pi, plugin_name, p.name, p.max_concurrency, p.on_fault);
         if (!inst) continue;
         inst->set_fault_streak(p.fault_streak);   // P2a
-        if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi.machine_only))
+        if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi.sticky))
             std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                          "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
         project_.instances[p.name].instance = inst;
@@ -739,7 +739,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
             auto inst = make_adapter_guarded_(pi_old, plugin_name, p.name, p.max_concurrency, p.on_fault);
             if (!inst) continue;
             inst->set_fault_streak(p.fault_streak);   // P2a (review #21)
-            if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi_old.machine_only))
+            if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi_old.sticky))
                 std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                              "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
             project_.instances[p.name].instance = inst;
@@ -792,7 +792,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
                 auto inst = make_adapter_guarded_(pi_it->second, plugin_name, p.name, p.max_concurrency, p.on_fault);
                 if (!inst) continue;
                 inst->set_fault_streak(p.fault_streak);   // P2a (review #21)
-                if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi_it->second.machine_only))
+                if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi_it->second.sticky))
                     std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                                  "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
                 project_.instances[p.name].instance = inst;
@@ -855,7 +855,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
     // code reused the stale `pi` flags. Shared helper → agrees with full build +
     // cmake reattach.
     apply_manifest_flags_(pi, source_dir);
-    if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only);
+    if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only, pi.sticky);
     // Search the plugin's own folder for its dependency DLLs (see
     // load_plugin_dll_ for the rationale).
     pi.handle = load_plugin_dll_(pi, cres.dll_path);
@@ -898,7 +898,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
         auto inst = make_adapter_guarded_(pi, plugin_name, p.name, p.max_concurrency, p.on_fault);
         if (!inst) continue;
         inst->set_fault_streak(p.fault_streak);   // P2a (review #21)
-        if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi.machine_only))
+        if (!p.def_json.empty() && !set_first_def(*inst, p.def_json, pi.sticky))
             std::fprintf(stderr, "[xinsp2] WARNING: instance '%s' rejected its restored def after "
                          "the plugin reload; it runs the plugin's defaults\n", p.name.c_str());
         project_.instances[p.name].instance = inst;

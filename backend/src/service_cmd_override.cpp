@@ -216,7 +216,8 @@ void override_apply_on_create_(const std::string& name, const std::string& plugi
     if ((def && *eff == *def && mo.empty()) || override_guarded_set_def_(name, *eff, err)) return;
     std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
                  name.c_str(), err.c_str());
-    if (ov::says_off(*eff)) override_guarded_set_def_(name, ov::off_def(mo), err);
+    if (const auto* pi = g_eng.plugin_mgr().find_plugin(plugin); pi && ov::is_marked(*eff, pi->sticky))
+        override_guarded_set_def_(name, ov::pick_keys(*eff, pi->sticky), err);
 }
 
 // clear_override {instance, keys?}: drop keys (dotted paths) — or the whole patch —

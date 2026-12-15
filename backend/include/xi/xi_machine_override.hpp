@@ -46,20 +46,19 @@
 
 namespace xi::override_ {
 
-// ---- "somebody switched this output off" (xi_switch.hpp OutputSwitch) ---------------
-// A plugin that declares this key machine_only reports in its def: off_mark() = switched
-// off (by an operator, or nobody knows any more), "" = switched on. Anything else says
-// nothing about that. State of this process, never configuration: no file here holds it.
-inline constexpr const char* kSwitchedOff = "switched_off";
-inline std::string off_mark() {
+// ---- sticky keys --------------------------------------------------------------------
+// A def key that says "somebody decided this while this process runs" (an operator switched
+// an output off). The plugin names them in plugin.json `manifest.sticky` and reports a string:
+// sticky_mark() = decided (or nobody knows any more), "" = taken back. Any other text, or no
+// such key, says nothing about that. The host keeps a mark and puts it in the first def of each
+// new object of the instance. State, never configuration: no file here holds it. What a key
+// means is the plugin's business; doubt is always a mark.
+inline std::string sticky_mark() {
 #ifdef _WIN32
     return std::to_string(_getpid());
 #else
     return std::to_string(getpid());
 #endif
-}
-inline bool has_switch(const std::vector<std::string>& machine_only) {
-    return std::find(machine_only.begin(), machine_only.end(), kSwitchedOff) != machine_only.end();
 }
 
 // File names: the same key on Windows whatever the case, so everywhere.
@@ -411,21 +410,29 @@ inline bool is_empty_object(const std::string& json) {
     return e;
 }
 
-// The switch state a def holds (see kSwitchedOff), or none.
-inline std::optional<std::string> switch_state(const std::string& def) {
+// What `def` says for a sticky key, or nothing.
+inline std::optional<std::string> sticky_value(const std::string& def, const std::string& key) {
     yyjson_doc* d = yyjson_read(def.data(), def.size(), 0);
-    yyjson_val* s = yyjson_obj_get(d ? yyjson_doc_get_root(d) : nullptr, kSwitchedOff);
+    yyjson_val* s = yyjson_obj_getn(d ? yyjson_doc_get_root(d) : nullptr, key.data(), key.size());
     auto out = yyjson_is_str(s) ? std::optional(std::string(yyjson_get_str(s), yyjson_get_len(s))) : std::nullopt;
     if (d) yyjson_doc_free(d);
     return out;
 }
-inline bool says_off(const std::string& def) { return switch_state(def) == off_mark(); }
-inline std::string with_switch_state(const std::string& def, const std::string& mark) {
-    return overlay(def, std::string("{\"") + kSwitchedOff + "\":\"" + mark + "\"}");   // a mark is digits, or ":idle"
+inline bool is_marked(const std::string& def, const std::vector<std::string>& sticky) {
+    return std::any_of(sticky.begin(), sticky.end(), [&](auto& k) { return sticky_value(def, k) == sticky_mark(); });
 }
-// The def that says "off" to a plugin with such a switch; "{}" for any other.
-inline std::string off_def(const std::vector<std::string>& machine_only) {
-    return has_switch(machine_only) ? with_switch_state("{}", off_mark()) : "{}";
+inline std::string with_sticky(const std::string& def, const std::string& key, const std::string& value) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto o = detail::parse(d, def);
+        if (yyjson_mut_is_obj(o)) detail::put(d, o, key.data(), key.size(), yyjson_mut_strncpy(d, value.data(), value.size()));
+        return o;
+    }).value_or(def);
+}
+// The def that has nothing but a mark for each sticky key.
+inline std::string all_marked(const std::vector<std::string>& sticky) {
+    std::string def = "{}";
+    for (auto& k : sticky) def = with_sticky(def, k, sticky_mark());
+    return def;
 }
 
 // ---- whose override is whose ----------------------------------------------
@@ -488,9 +495,11 @@ public:
 
     // The open project, and what its plugins declare machine_only.
     void set_project_folder(const std::string& folder) { std::lock_guard lk(mu_); project_id_ = override_::project_id(folder); }
-    void set_machine_only(const std::string& plugin, const std::vector<std::string>& keys) {
+    // `sticky`: those of them that are no configuration.
+    void set_machine_only(const std::string& plugin, const std::vector<std::string>& keys, const std::vector<std::string>& sticky = {}) {
         std::lock_guard lk(mu_);
         machine_only_[plugin] = keys;
+        sticky_[plugin] = sticky;
     }
 
     // Instance names are already validated by the core (no separators / dots-only),
@@ -517,7 +526,7 @@ public:
         if (!valid_name(name)) { err = "invalid instance name"; return false; }
         auto by_project = o.by_project;
         auto keys = machine_only_keys_(o.plugin);
-        const std::string patch = has_switch(keys) ? without_keys(o.patch, {kSwitchedOff}) : o.patch;
+        const std::string patch = without_keys(o.patch, of_(sticky_, o.plugin));
         if (auto it = by_project.find(project_id_); it != by_project.end()) {
             const auto had = key_names(it->second);
             keys.insert(keys.end(), had.begin(), had.end());
@@ -616,10 +625,12 @@ public:
 
 private:
     static std::string u8_(const std::filesystem::path& p) { auto s = p.u8string(); return std::string(s.begin(), s.end()); }
-    std::vector<std::string> machine_only_keys_(const std::string& plugin) const {
-        auto it = machine_only_.find(plugin);
-        return it != machine_only_.end() ? it->second : std::vector<std::string>{};
+    using KeysOf = std::unordered_map<std::string, std::vector<std::string>>;   // by plugin
+    static std::vector<std::string> of_(const KeysOf& m, const std::string& plugin) {
+        auto it = m.find(plugin);
+        return it != m.end() ? it->second : std::vector<std::string>{};
     }
+    std::vector<std::string> machine_only_keys_(const std::string& plugin) const { return of_(machine_only_, plugin); }
     std::string key_(const std::string& name) const {
         auto it = keys_.find(name);
         return it == keys_.end() ? name : it->second;
@@ -675,9 +686,9 @@ private:
             if (id == project_id_) { here = names; o.patch = overlay(o.patch, part); }
             else elsewhere.insert(elsewhere.end(), names.begin(), names.end());
         }
-        if (has_switch(keys)) {   // written by hand or by an older backend
-            o.patch = without_keys(o.patch, {kSwitchedOff});
-            std::erase(elsewhere, kSwitchedOff);
+        for (auto& k : of_(sticky_, o.plugin)) {   // written by hand or by an older backend
+            o.patch = without_keys(o.patch, {k});
+            std::erase(elsewhere, k);
         }
         for (auto& e : elsewhere)
             if (std::find(here.begin(), here.end(), e) == here.end() &&
@@ -690,7 +701,7 @@ private:
     std::unordered_map<std::string, std::string> project_;   // by key
     std::unordered_map<std::string, std::string> keys_;      // instance -> key, where they differ
     std::string project_id_;
-    std::unordered_map<std::string, std::vector<std::string>> machine_only_;   // by plugin
+    KeysOf machine_only_, sticky_;
 };
 
 } // namespace xi::override_

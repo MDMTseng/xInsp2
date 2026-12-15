@@ -13,6 +13,7 @@
 #include <thread>
 
 static int fails = 0;
+static const std::vector<std::string> kSticky = {"switched_off"};
 #define CHECK(expr) \
     do { if (!(expr)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); ++fails; } } while (0)
 using namespace std::chrono_literals;
@@ -29,7 +30,7 @@ int main() {
     static xi_host_api host = xi::ImagePool::make_host_api();
     auto make = [&] {
         auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc", "switch_probe", dll, create(&host, "plc"));
-        a->arm_reinit(create, &host, {"auto_enable", "switched_off"});
+        a->arm_reinit(create, &host, {"auto_enable", "switched_off"}, kSticky);
         return a;
     };
     auto status = [](xi::CAbiInstanceAdapter& a) { return xi::Json::parse(a.exchange("{}")); };
@@ -58,7 +59,7 @@ int main() {
         const auto carry = xi::Json::parse(xi::def_to_carry(*a));
         CHECK(carry["n"].as_int() == 7 && !carry["auto_enable"].is_bool());
         CHECK(a->reinit() && !status(*a)["enabled"].as_bool(true) && status(*a)["n"].as_int() == 7);
-        CHECK(xi::override_::says_off(a->get_def()));   // in doubt: until somebody enables it
+        CHECK(xi::override_::is_marked(a->get_def(), kSticky));   // in doubt: until somebody enables it
     }
     {   // The successor does not take the def: it knows at least that it is off.
         auto old = make();
@@ -67,8 +68,8 @@ int main() {
         const auto carry = xi::def_to_carry(*old);
         auto a = make();
         a->exchange(R"({"reject":1})");
-        CHECK(!xi::set_first_def(*a, carry, {"auto_enable", "switched_off"}));
-        CHECK(a->set_def(on) && !status(*a)["enabled"].as_bool(true) && xi::override_::says_off(a->get_def()));
+        CHECK(!xi::set_first_def(*a, carry, kSticky));
+        CHECK(a->set_def(on) && !status(*a)["enabled"].as_bool(true) && xi::override_::is_marked(a->get_def(), kSticky));
     }
     {   // disabled before any def: the first def does not switch it on
         auto a = make();

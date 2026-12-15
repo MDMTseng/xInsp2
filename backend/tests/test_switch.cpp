@@ -175,7 +175,7 @@ static void output_rebuild() {
 
     // What the def says about it, which is all the host knows.
     const auto said = [](const Out& x) { return xi::Json::parse(def_of(x))["switched_off"].as_string("nothing"); };
-    const std::string off = xi::override_::off_mark();
+    const std::string off = xi::override_::sticky_mark();
     CHECK(said(manual) == "nothing" && said(live) == off + ":idle");
     manual.set_enabled(false);    // also without auto_enable: it may be set before the next open
     CHECK(said(manual) == off);

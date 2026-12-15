@@ -111,9 +111,10 @@ def lint_manifest(path, schema):
     # Plugin conventions "Switches": what turns an output on by itself is the machine's.
     manifest = doc.get("manifest") if isinstance(doc, dict) else None
     auto = isinstance(manifest, dict) and manifest.get("switch") == "output" or uses_auto_enable(path.parent)
-    missing = [k for k in ("auto_enable", "switched_off") if k not in (doc.get("machine_only") or [])] if auto else []
-    if missing:
-        yield 1, f"an output with auto_enable must declare machine_only: {', '.join(missing)} is missing"
+    if auto and "auto_enable" not in (doc.get("machine_only") or []):
+        yield 1, "an output with auto_enable must declare it machine_only"
+    if auto and "switched_off" not in ((manifest if isinstance(manifest, dict) else {}).get("sticky") or []):
+        yield 1, "an output with auto_enable must name switched_off in manifest.sticky: else a reload switches it on again"
 
 
 def uses_auto_enable(folder):

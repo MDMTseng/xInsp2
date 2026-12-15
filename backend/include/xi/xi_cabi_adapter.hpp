@@ -178,7 +178,11 @@ struct PluginInfo {
     // plugin.json `"machine_only": ["auto_enable", ...]`: def keys that belong to the
     // deployment. The core ignores them in the project layer (instance.json, recipes),
     // refuses a project-layer set that changes one, and accepts them in the machine layer.
+    // The sticky ones (below) are always among them.
     std::vector<std::string> machine_only;
+    // plugin.json `"manifest": {"sticky": ["switched_off", ...]}`: def keys whose mark the host
+    // keeps for as long as it runs (xi_machine_override.hpp "sticky keys").
+    std::vector<std::string> sticky;
     // Informational lib-plugin marker (plugin.json `"lib": true`, doc 14): a
     // capability provider with NO data plane — never wired as a pipeline input/
     // output. Parsed for documentation + as a sanity signal; the autoload gate
@@ -640,7 +644,7 @@ public:
     // no longer be asked. The machine_only keys hold live state too (an operator switched an
     // output off): without knowing it they are left out, and the output is off.
     std::string fallback_def() const {
-        return override_::overlay(override_::without_keys(committed_def(), machine_only_), override_::off_def(machine_only_));
+        return override_::overlay(override_::without_keys(committed_def(), machine_only_), override_::all_marked(sticky_));
     }
     bool reentrant() const { return reentrant_; }
     bool is_sink()   const { return is_sink_; }   // ordered output sink (see PluginInfo::is_sink)
@@ -719,8 +723,11 @@ public:
     // (re)construction site (it owns the factory pointer). If never armed, an
     // on_fault=reinit degrades to reuse (documented) — a safe fallback.
     // `machine_only`: the plugin.json keys whose LIVE value a rebuild keeps.
-    void arm_reinit(PluginInfo::CFactoryFn factory, const xi_host_api* host, std::vector<std::string> machine_only = {}) {
-        reinit_factory_ = factory; reinit_host_ = host; machine_only_ = std::move(machine_only);
+    void arm_reinit(PluginInfo::CFactoryFn factory, const xi_host_api* host, std::vector<std::string> machine_only = {},
+                    std::vector<std::string> sticky = {}) {
+        reinit_factory_ = factory; reinit_host_ = host;
+        machine_only_ = std::move(machine_only);
+        sticky_ = std::move(sticky);
     }
 
     // A1/A2 (redteam doc 21) — the reinit gate. The capability funnel runs the
@@ -770,7 +777,7 @@ public:
         // since, by whatever command. Read in this CallScope, so no command can slip in.
         std::string restore = committed_def();
         if (!machine_only_.empty()) {
-            const std::string live = def_in_call_().value_or(override_::off_def(machine_only_));
+            const std::string live = def_in_call_().value_or(override_::all_marked(sticky_));
             restore = override_::with_keys_of(restore.empty() ? "{}" : restore, live, machine_only_);
         }
         // Capability plane (doc 14 pilot): the registry's handler/self pointers
@@ -835,8 +842,8 @@ public:
             if (!restore_ok_) {
                 if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
                     std::fprintf(stderr, "[xinsp2] reinit '%s': set_def %s\n", name_.c_str(), why.c_str());
-                if (override_::says_off(restore)) {   // see set_first_def()
-                    try { set_def_fn_(inst_, override_::off_def(machine_only_).c_str()); } catch (...) {}
+                if (override_::is_marked(restore, sticky_)) {   // see set_first_def()
+                    try { set_def_fn_(inst_, override_::pick_keys(restore, sticky_).c_str()); } catch (...) {}
                     (void)take_plugin_fault_text(take_fault_fn_);
                 }
             }
@@ -964,7 +971,7 @@ private:
     bool                   restore_ok_ = true;                // last reinit() restored committed_def_
     mutable std::mutex     def_mu_;                      // committed_def_ only
     std::string            committed_def_;               // last accepted config (for reinit)
-    std::vector<std::string> machine_only_;              // armed by the PM
+    std::vector<std::string> machine_only_, sticky_;     // armed by the PM
     // A1/A2 reinit gate: cap calls take it SHARED, reinit's destroy takes it
     // EXCLUSIVE (see cap_reinit_gate()).
     mutable std::shared_mutex cap_gate_;
@@ -991,11 +998,11 @@ inline bool set_def_quiet(InstanceBase& inst, const std::string& def) {
     return quiet_plugin_call(inst, "set_def()", [&] { return inst.set_def(def); });
 }
 // The first def of an object that replaces another one. When the plugin does not take it, it
-// runs its defaults, but still has to know that it is switched off: a later def would be
-// its first and could switch it on.
-inline bool set_first_def(InstanceBase& inst, const std::string& def, const std::vector<std::string>& machine_only) {
+// runs its defaults, but still has to get the marks of its sticky keys (an output that is
+// switched off): a later def would be its first and could switch it on.
+inline bool set_first_def(InstanceBase& inst, const std::string& def, const std::vector<std::string>& sticky) {
     if (set_def_quiet(inst, def)) return true;
-    if (override_::says_off(def)) set_def_quiet(inst, override_::off_def(machine_only));
+    if (override_::is_marked(def, sticky)) set_def_quiet(inst, override_::pick_keys(def, sticky));
     return false;
 }
 inline bool get_def_quiet(const InstanceBase& inst, std::string& out) {
