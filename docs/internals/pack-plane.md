@@ -289,6 +289,7 @@ inline code is correct on every side). Implementation of
 | `$origin` | [Run origin](../contracts/origin.md), forwarded on fault propagation |
 | `$seq` | ordering identity (copied forward on propagation so a fault stays correlatable with its frame) |
 | `$channel` | routing channel — the established expose/XEX1 sink-lane convention (`pack_contract::kChannel`; the v12 replacement for the deleted `xi::Record::kChannelKey`). **Copied forward on propagation** (like `$seq`/`$stream`) so a short-circuited fault keeps routing to its display/record lane (round-1 doc 28) |
+| `$tag` | str frame tag stamped by a **source** (e.g. the light channel of a two-light camera). Read by the host only to filter workflow subscriptions that list `tag`/`tags` (P2b-2, [`../guides/write-a-script.md`](../guides/write-a-script.md#workflows-block--subscriptions-and-tag)); exact match; a non-str `$tag` counts as untagged. Not forwarded on fault propagation (it is a routing input at the source edge, not a downstream lane) |
 
 A **fault is a normal sealed pack** carrying `$fault` — never `XI_PACK_NULL`,
 which stays reserved for hard internal failure — so the caller always gets a

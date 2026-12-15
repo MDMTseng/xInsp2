@@ -152,6 +152,23 @@ public:
         if (it == frames_.end()) return;
         ++it->second.rc;
     }
+    // Fan-out (P2b-2): `n` more untracked refs in ONE exclusive acquisition —
+    // one source emit handed to n+1 subscribing workflows shares the same sealed
+    // pack (no copy). Returns false on a dead handle (nothing taken).
+    bool retain_n(xi_pack_handle f, uint32_t n) {
+        if (n == 0) return true;
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        auto it = frames_.find(f);
+        if (it == frames_.end()) return false;
+        it->second.rc += (int)n;
+        return true;
+    }
+    // Diagnostics / tests: the live refcount of a handle (0 = not live).
+    uint64_t refcount(xi_pack_handle f) {
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        auto it = frames_.find(f);
+        return it == frames_.end() ? 0 : (uint64_t)it->second.rc;
+    }
     void release(xi_pack_handle f) { release_as(f, ImagePool::current_owner()); }
     void release_as(xi_pack_handle f, ImagePoolOwnerId owner) {
         Pack dropped;   // destroy OUTSIDE the lock (releases pool handles)

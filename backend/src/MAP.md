@@ -136,6 +136,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |
 | `xi_trigger_bus.hpp` | the host-side dispatch funnel for emit_pack. |
 | `xi_use.hpp` | script-side proxy to access backend-managed instances. |
+| `xi_wf_subscribe.hpp` | HOST side of workflow subscriptions (P2b-2, production-ready-core.md §1.2 "Two ways in"): the `$tag` filter and the zero-copy fan-out of one source emit to every subscribing workflow. |
 | `xi_workflow.hpp` |  |
 | `xi_workflow_table.hpp` | HOST side of script workflows (production-ready-core.md §1.2 / §1.3, P2b-1): the parsed workflow table, the once-per-run I/O check, the per-workflow runtime record (wf_seq, wf_gen, use-trace, error… |
 | `xi_working_copy.hpp` | filesystem mechanics for transactional working-copy edits (the <project>/.xinsp_work scratch model). |

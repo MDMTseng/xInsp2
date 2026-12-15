@@ -25,6 +25,7 @@
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_health.hpp>
+#include <xi/xi_workflow_table.hpp>   // P2b-2: lane workflow name
 
 // Read a file with a hard size cap (review 09 finding 4). Peeks the on-disk size
 // first so an oversized file is refused BEFORE the allocation — the whole point
@@ -352,6 +353,7 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
                 size_t lq; { std::lock_guard<std::mutex> lk(l.mu); lq = l.q.size(); }
                 if (i) data += ",";
                 data += "{\"name\":"; xp::json_escape_into(data, l.cfg.name);
+                data += ",\"workflow\":"; xp::json_escape_into(data, l.wf ? l.wf->name : std::string("main"));   // P2b-2
                 data += ",\"max_parallel\":" + std::to_string(l.cfg.max_parallel);
                 data += ",\"thread_priority\":\"" + l.cfg.thread_priority + "\"";
                 data += ",\"min_interval_ms\":" + std::to_string(l.cfg.min_interval_ms);
@@ -370,6 +372,41 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
                     data += "]";
                 }
                 data += "]}";
+            }
+            data += "]";
+        }
+        // P2b-2: one block per workflow lane set (a workflows-block project has one
+        // lane per workflow; a legacy project's group lanes all run `main`).
+        // Drops here are that workflow's own (a slow subscriber never charges a
+        // fast one). unrouted_lifetime: frames no subscription accepted.
+        {
+            struct Agg { size_t q = 0; uint64_t hw = 0, dropped = 0, running = 0; int lanes = 0, workers = 0; };
+            std::vector<std::pair<std::string, Agg>> wfs;
+            for (auto& lp : lanes) {
+                const std::string n = lp->wf ? lp->wf->name : std::string("main");
+                Agg* a = nullptr;
+                for (auto& [k, v] : wfs) if (k == n) a = &v;
+                if (!a) { wfs.emplace_back(n, Agg{}); a = &wfs.back().second; }
+                { std::lock_guard<std::mutex> lk(lp->mu); a->q += lp->q.size(); }
+                a->hw = std::max<uint64_t>(a->hw, lp->high_watermark.load());
+                a->dropped += lp->dropped.load();
+                a->running += lp->running.load();
+                a->lanes += 1;
+                a->workers += lp->cfg.queue_depth == 0 ? 1 : std::max(1, lp->cfg.max_parallel);
+            }
+            data += ",\"routing\":"; data += g_eng.plugin_mgr().project().has_workflows ? "\"workflows\"" : "\"groups\"";
+            data += ",\"unrouted_lifetime\":" + std::to_string(g_eng.unrouted_lifetime.load());
+            data += ",\"workflows\":[";
+            for (size_t i = 0; i < wfs.size(); ++i) {
+                const auto& [n, a] = wfs[i];
+                if (i) data += ",";
+                data += "{\"workflow\":"; xp::json_escape_into(data, n);
+                data += ",\"lanes\":" + std::to_string(a.lanes);
+                data += ",\"workers\":" + std::to_string(a.workers);
+                data += ",\"queue_now\":" + std::to_string(a.q);
+                data += ",\"running\":" + std::to_string(a.running);
+                data += ",\"high_watermark\":" + std::to_string(a.hw);
+                data += ",\"dropped\":" + std::to_string(a.dropped) + "}";
             }
             data += "]";
         }

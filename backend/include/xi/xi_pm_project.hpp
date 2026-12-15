@@ -18,6 +18,7 @@
 #include <algorithm>          // std::min/std::max (group clamps)
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -351,6 +352,8 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     project_.result_order      = "completion";
     project_.groups.clear();
     project_.default_group.clear();
+    project_.has_workflows = false;
+    project_.workflows.clear();
     project_.runtime_priority.clear();
     project_.runtime_timer_fps = -1;
     // Reset surfaced warnings here (before the project.json parse) so group
@@ -455,6 +458,83 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             if (yyjson_val* k = yyjson_obj_get(rt, "timer_fps"); k && yyjson_is_num(k))
                 project_.runtime_timer_fps = (int)yyjson_get_num(k);
         }
+        // One lane's knobs (a parallelism.groups entry or a `workflows` entry —
+        // P2b-2: a workflow's lane IS a dispatch group, parsed by the same code).
+        // Only the keys present override `grp`; `who` names it in warnings.
+        // `dispatch_threads` is accepted as an alias of max_parallel (the
+        // project-level spelling) for workflow lanes.
+        auto parse_lane_fields = [&](yyjson_val* g, ProjectInfo::DispatchGroup& grp, const std::string& who,
+                                     const std::function<void(const std::string&, const std::string&)>& warn) {
+            if (yyjson_val* k = yyjson_obj_get(g, "dispatch_threads"); k && yyjson_is_num(k))
+                grp.max_parallel = std::min(32, std::max(1, (int)yyjson_get_num(k)));
+            if (yyjson_val* k = yyjson_obj_get(g, "max_parallel"); k && yyjson_is_num(k))
+                grp.max_parallel = std::min(32, std::max(1, (int)yyjson_get_num(k)));   // #4 clamp [1,32]
+            if (yyjson_val* k = yyjson_obj_get(g, "thread_priority"); k && yyjson_is_str(k) && yyjson_get_str(k)) {
+                grp.thread_priority = yyjson_get_str(k);
+                if (grp.thread_priority != "high" && grp.thread_priority != "normal" && grp.thread_priority != "low") {
+                    warn(who, "unknown thread_priority '" + grp.thread_priority + "' — using normal");
+                    grp.thread_priority = "normal";
+                }
+            }
+            if (yyjson_val* k = yyjson_obj_get(g, "queue_depth"); k && yyjson_is_num(k))
+                grp.queue_depth = std::min(10000, std::max(0, (int)yyjson_get_num(k)));  // 0 = rendezvous (block only)
+            if (yyjson_val* k = yyjson_obj_get(g, "overflow"); k && yyjson_is_str(k) && yyjson_get_str(k)) {
+                grp.overflow = yyjson_get_str(k);
+                // "block" supported again (interruptible back-pressure; opt-in;
+                // back-pressure-tolerant sources ONLY — deadlock risk on a self-
+                // feeding worker lane or a camera-callback thread; see project-
+                // level note above).
+                if (grp.overflow != "drop_oldest" && grp.overflow != "drop_newest" && grp.overflow != "block") {
+                    warn(who, "unknown overflow '" + grp.overflow + "' — using drop_oldest");
+                    grp.overflow = "drop_oldest";
+                }
+            }
+            if (yyjson_val* k = yyjson_obj_get(g, "result_order"); k && yyjson_is_str(k) && yyjson_get_str(k)) {
+                grp.result_order = yyjson_get_str(k);
+                if (grp.result_order != "completion" && grp.result_order != "arrival") {
+                    warn(who, "unknown result_order '" + grp.result_order + "' — using completion");
+                    grp.result_order = "completion";
+                }
+            }
+            if (yyjson_val* k = yyjson_obj_get(g, "min_interval_ms"); k && yyjson_is_num(k))
+                grp.min_interval_ms = std::min(3600000, std::max(0, (int)yyjson_get_num(k)));
+            // cpu_affinity: flat [0,1,..] = one shared mask; nested
+            // [[..],[..]] = per-worker masks. Empty/invalid → unbound.
+            if (yyjson_val* k = yyjson_obj_get(g, "cpu_affinity"); k && yyjson_is_arr(k)) {
+                auto parse_set = [&](yyjson_val* arr) {
+                    std::vector<int> s;
+                    size_t _ei, _en; yyjson_val* e;
+                    yyjson_arr_foreach(arr, _ei, _en, e) {
+                        if (!yyjson_is_num(e)) continue;
+                        int c = (int)yyjson_get_num(e);
+                        if (c >= 0 && c < 1024) s.push_back(c);
+                        else warn(who, "cpu_affinity core " + std::to_string(c) + " out of range — ignored");
+                    }
+                    return s;
+                };
+                yyjson_val* first = yyjson_arr_get(k, 0);
+                if (first && yyjson_is_arr(first)) {          // nested: per-worker
+                    size_t _ri, _rn; yyjson_val* row;
+                    yyjson_arr_foreach(k, _ri, _rn, row)
+                        if (yyjson_is_arr(row)) { auto s = parse_set(row); if (!s.empty()) grp.cpu_affinity.push_back(std::move(s)); }
+                } else {                                       // flat: one shared mask
+                    auto s = parse_set(k);
+                    if (!s.empty()) grp.cpu_affinity.push_back(std::move(s));
+                }
+            }
+            // depth=0 (rendezvous) requires overflow:block (both fields now
+            // parsed for this group, in either order) — else clamp to 1 + warn.
+            // Keeps the depth==0 dispatch branch's "never front()-on-empty"
+            // invariant true by construction (see enqueue_to_lane_).
+            if (grp.queue_depth == 0 && grp.overflow != "block") {
+                warn(who, "queue_depth:0 (rendezvous) requires overflow:block — clamping depth to 1");
+                grp.queue_depth = 1;
+            }
+            // Advisory (honoured, not clamped): rendezvous is strict 1-in-flight,
+            // so the pool clamps it to a single worker at spawn (RB2, doc 25).
+            if (grp.queue_depth == 0 && grp.max_parallel > 1)
+                warn(who, "queue_depth:0 (rendezvous) runs a SINGLE worker — max_parallel is clamped to 1 at spawn (strict serial; use the plugin-semaphore path for multi-threaded admission)");
+        };
         // parallelism block.
         if (yyjson_val* par = yyjson_obj_get(root, "parallelism");
             par && yyjson_is_obj(par)) {
@@ -552,73 +632,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     if (yyjson_val* k = yyjson_obj_get(g, "name"); k && yyjson_is_str(k) && yyjson_get_str(k)) grp.name = yyjson_get_str(k);
                     if (grp.name.empty()) { warn("(unnamed)", "group missing 'name' — skipped"); continue; }
                     if (project_.find_group(grp.name)) { warn(grp.name, "duplicate group name — skipped"); continue; }  // #7
-                    if (yyjson_val* k = yyjson_obj_get(g, "max_parallel"); k && yyjson_is_num(k))
-                        grp.max_parallel = std::min(32, std::max(1, (int)yyjson_get_num(k)));   // #4 clamp [1,32]
-                    if (yyjson_val* k = yyjson_obj_get(g, "thread_priority"); k && yyjson_is_str(k) && yyjson_get_str(k)) {
-                        grp.thread_priority = yyjson_get_str(k);
-                        if (grp.thread_priority != "high" && grp.thread_priority != "normal" && grp.thread_priority != "low") {
-                            warn(grp.name, "unknown thread_priority '" + grp.thread_priority + "' — using normal");
-                            grp.thread_priority = "normal";
-                        }
-                    }
-                    if (yyjson_val* k = yyjson_obj_get(g, "queue_depth"); k && yyjson_is_num(k))
-                        grp.queue_depth = std::min(10000, std::max(0, (int)yyjson_get_num(k)));  // 0 = rendezvous (block only)
-                    if (yyjson_val* k = yyjson_obj_get(g, "overflow"); k && yyjson_is_str(k) && yyjson_get_str(k)) {
-                        grp.overflow = yyjson_get_str(k);
-                        // "block" supported again (interruptible back-pressure; opt-in;
-                        // back-pressure-tolerant sources ONLY — deadlock risk on a self-
-                        // feeding worker lane or a camera-callback thread; see project-
-                        // level note above).
-                        if (grp.overflow != "drop_oldest" && grp.overflow != "drop_newest" && grp.overflow != "block") {
-                            warn(grp.name, "unknown overflow '" + grp.overflow + "' — using drop_oldest");
-                            grp.overflow = "drop_oldest";
-                        }
-                    }
-                    if (yyjson_val* k = yyjson_obj_get(g, "result_order"); k && yyjson_is_str(k) && yyjson_get_str(k)) {
-                        grp.result_order = yyjson_get_str(k);
-                        if (grp.result_order != "completion" && grp.result_order != "arrival") {
-                            warn(grp.name, "unknown result_order '" + grp.result_order + "' — using completion");
-                            grp.result_order = "completion";
-                        }
-                    }
-                    if (yyjson_val* k = yyjson_obj_get(g, "min_interval_ms"); k && yyjson_is_num(k))
-                        grp.min_interval_ms = std::min(3600000, std::max(0, (int)yyjson_get_num(k)));
-                    // cpu_affinity: flat [0,1,..] = one shared mask; nested
-                    // [[..],[..]] = per-worker masks. Empty/invalid → unbound.
-                    if (yyjson_val* k = yyjson_obj_get(g, "cpu_affinity"); k && yyjson_is_arr(k)) {
-                        auto parse_set = [&](yyjson_val* arr) {
-                            std::vector<int> s;
-                            size_t _ei, _en; yyjson_val* e;
-                            yyjson_arr_foreach(arr, _ei, _en, e) {
-                                if (!yyjson_is_num(e)) continue;
-                                int c = (int)yyjson_get_num(e);
-                                if (c >= 0 && c < 1024) s.push_back(c);
-                                else warn(grp.name, "cpu_affinity core " + std::to_string(c) + " out of range — ignored");
-                            }
-                            return s;
-                        };
-                        yyjson_val* first = yyjson_arr_get(k, 0);
-                        if (first && yyjson_is_arr(first)) {          // nested: per-worker
-                            size_t _ri, _rn; yyjson_val* row;
-                            yyjson_arr_foreach(k, _ri, _rn, row)
-                                if (yyjson_is_arr(row)) { auto s = parse_set(row); if (!s.empty()) grp.cpu_affinity.push_back(std::move(s)); }
-                        } else {                                       // flat: one shared mask
-                            auto s = parse_set(k);
-                            if (!s.empty()) grp.cpu_affinity.push_back(std::move(s));
-                        }
-                    }
-                    // depth=0 (rendezvous) requires overflow:block (both fields now
-                    // parsed for this group, in either order) — else clamp to 1 + warn.
-                    // Keeps the depth==0 dispatch branch's "never front()-on-empty"
-                    // invariant true by construction (see enqueue_to_lane_).
-                    if (grp.queue_depth == 0 && grp.overflow != "block") {
-                        warn(grp.name, "queue_depth:0 (rendezvous) requires overflow:block — clamping depth to 1");
-                        grp.queue_depth = 1;
-                    }
-                    // Advisory (honoured, not clamped): rendezvous is strict 1-in-flight,
-                    // so the pool clamps it to a single worker at spawn (RB2, doc 25).
-                    if (grp.queue_depth == 0 && grp.max_parallel > 1)
-                        warn(grp.name, "queue_depth:0 (rendezvous) runs a SINGLE worker — max_parallel is clamped to 1 at spawn (strict serial; use the plugin-semaphore path for multi-threaded admission)");
+                    parse_lane_fields(g, grp, grp.name, warn);
                     project_.groups.push_back(std::move(grp));
                 }
                 if (yyjson_val* k = yyjson_obj_get(par, "default_group"); k && yyjson_is_str(k) && yyjson_get_str(k))
@@ -628,6 +642,69 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 if (!project_.default_group.empty() && !project_.find_group(project_.default_group))  // #6
                     warn(project_.default_group, "default_group names no declared group — falling back to '" +
                          (project_.groups.empty() ? std::string("(none)") : project_.groups.front().name) + "'");
+            }
+        }
+        // P2b-2 `workflows` block (production-ready-core.md §1.2 "Two ways in"):
+        //   "workflows": { "<name>": { "subscribe": [{"source": "cam0", "tag": "top"}],
+        //                              "group"?: "<parallelism.groups name>",
+        //                              <lane fields, as a group> } }
+        // Present (even empty) = subscription routing; absent = legacy routing.
+        // Each workflow's lane starts from the project parallelism defaults, then
+        // the named group's lane config (a group IS a lane), then its own fields.
+        if (yyjson_val* wfs = yyjson_obj_get(root, "workflows"); wfs) {
+            auto warn = [&](const std::string& who, const std::string& msg) {
+                last_open_warnings_.push_back({who, "", msg});
+                std::fprintf(stderr, "[xinsp2] workflows: %s — %s\n", who.c_str(), msg.c_str());
+            };
+            if (!yyjson_is_obj(wfs)) {
+                warn("(workflows)", "the workflows block must be an object keyed by workflow name — ignored (legacy routing)");
+            } else {
+                project_.has_workflows = true;
+                size_t _wi, _wn; yyjson_val *wk, *wv;
+                yyjson_obj_foreach(wfs, _wi, _wn, wk, wv) {
+                    ProjectInfo::WorkflowCfg wc;
+                    wc.name = yyjson_get_str(wk) ? yyjson_get_str(wk) : "";
+                    if (wc.name.empty() || !yyjson_is_obj(wv)) { warn(wc.name.empty() ? "(unnamed)" : wc.name, "workflow entry must be a named object — skipped"); continue; }
+                    wc.lane.max_parallel = project_.dispatch_threads;
+                    wc.lane.queue_depth  = project_.queue_depth;
+                    wc.lane.overflow     = project_.overflow;
+                    wc.lane.result_order = project_.result_order;
+                    if (yyjson_val* g = yyjson_obj_get(wv, "group"); g && yyjson_is_str(g) && yyjson_get_str(g)) {
+                        if (const auto* grp = project_.find_group(yyjson_get_str(g))) wc.lane = *grp;
+                        else warn(wc.name, std::string("group '") + yyjson_get_str(g) + "' is not declared in parallelism.groups — using the project defaults");
+                    } else {
+                        wc.lane.name.clear();
+                    }
+                    parse_lane_fields(wv, wc.lane, wc.name, warn);
+                    if (yyjson_val* m = yyjson_obj_get(wv, "map"); m)
+                        warn(wc.name, "subscription `map` is not supported yet — ignored (inputs read the source pack's keys as-is)");
+                    if (yyjson_val* subs = yyjson_obj_get(wv, "subscribe"); subs && yyjson_is_arr(subs)) {
+                        size_t _si, _sn; yyjson_val* sv;
+                        yyjson_arr_foreach(subs, _si, _sn, sv) {
+                            ProjectInfo::WorkflowSub sub;
+                            yyjson_val* src = yyjson_is_obj(sv) ? yyjson_obj_get(sv, "source") : nullptr;
+                            if (!src || !yyjson_is_str(src) || !*yyjson_get_str(src)) {
+                                warn(wc.name, "subscription without a `source` — skipped");
+                                continue;
+                            }
+                            sub.source = yyjson_get_str(src);
+                            if (yyjson_val* t = yyjson_obj_get(sv, "tag"); t && yyjson_is_str(t))
+                                sub.tags.emplace_back(yyjson_get_str(t));
+                            if (yyjson_val* ts = yyjson_obj_get(sv, "tags"); ts && yyjson_is_arr(ts)) {
+                                size_t _ti, _tn; yyjson_val* tv;
+                                yyjson_arr_foreach(ts, _ti, _tn, tv)
+                                    if (yyjson_is_str(tv)) sub.tags.emplace_back(yyjson_get_str(tv));
+                            }
+                            bool dup = false;
+                            for (auto& o : wc.subscribe) if (o.source == sub.source) dup = true;
+                            if (dup) { warn(wc.name, "duplicate subscription to '" + sub.source + "' — skipped (list its tags in one entry)"); continue; }
+                            wc.subscribe.push_back(std::move(sub));
+                        }
+                    } else if (yyjson_obj_get(wv, "subscribe")) {
+                        warn(wc.name, "`subscribe` must be an array — the workflow receives no triggered frames");
+                    }
+                    project_.workflows.push_back(std::move(wc));
+                }
             }
         }
         yyjson_doc_free(doc);

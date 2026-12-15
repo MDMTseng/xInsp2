@@ -44,6 +44,12 @@ emitted frame is also pushed to the `xi.ui.egress` capability on channel
 `ui/<instance>` (the live-UI egress plane, docs/new_gen/31); a no-op when no
 `ui_egress` provider is loaded.
 
+Also not in the decl: config `tags` (array of strings, default `[]`) — when
+non-empty, frame N carries the reserved pack key `$tag` = `tags[N % len]` (str),
+e.g. `["top","side"]` simulates a two-light camera whose frames alternate. A
+workflow subscription with `tag` / `tags` receives only matching frames
+(docs/guides/write-a-script.md "Workflows block").
+
 Schema version: `xi::mock_camera::kSchemaVersion` (currently **1**). A config
 built against a different version is rejected by `set_def` with a precise error
 naming both versions. A config with no `_schema` stamp (e.g. a legacy persisted

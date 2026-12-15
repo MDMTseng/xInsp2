@@ -254,7 +254,10 @@ ended). A number that is merely late arrives out of order. `wf_gen` is the
 workflow's generation when the run started, or for a drop when the drop was
 decided (from `history/workflows.jsonl`; omitted when 0 = no config history).
 Workflow `state` follows the same order: it reflects the published result with
-the highest `wf_seq` (see [`list_workflows`](#list_workflows)). In P2b-1 every triggered frame runs `main`. A
+the highest `wf_seq` (see [`list_workflows`](#list_workflows)). Without a project
+`workflows` block every triggered frame runs `main`; with one (P2b-2) each
+subscribing workflow runs and reports its own `run_result` for the same frame
+(its own `wf_seq`; `group` = the workflow lane's group, if any). A
 workflow whose declared I/O is violated (missing required input, wrong entry
 type, unset declared output) emits `code: -999006` `XI_SYS_BAD_IO`,
 `class: "bad_io"`, `reason_code` `missing_input:<key>` / `bad_type:<key>` /
@@ -732,7 +735,10 @@ health since the most recent `cmd:start`:
 | `queue_depth_high_watermark_lifetime` | peak single-lane queue depth over the whole **process uptime** — does NOT reset on `cmd:start` |
 | `malformed_cmd_rejected_lifetime` | malformed / unparseable command envelopes rejected by the dispatch shell over the whole **process uptime** — does NOT reset on `cmd:start` (see *Error handling*) |
 | `last_emit_age_ms` | ms since ANY source last emitted a record (monotonic); `-1` if none yet. The "is the line still getting frames" signal — a stalled camera otherwise stops the line silently |
-| `groups` | per-lane detail (always ≥1 — the synthesized `default` lane when no groups are declared): `[{ name, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
+| `groups` | per-lane detail (≥1 while started — the synthesized `default` lane when no groups are declared; one lane per workflow with a `workflows` block): `[{ name, workflow, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; `workflow` = the workflow the lane runs (`main` for every legacy lane); the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
+| `routing` | `groups` (no `workflows` block: legacy routing by source group, all lanes run `main`) \| `workflows` (P2b-2 subscription routing) |
+| `workflows` | per-workflow blocks (P2b-2): `[{ workflow, lanes, workers, queue_now, running, high_watermark, dropped }]` aggregated over the lanes that run it — a slow subscriber's drops are charged to it alone. Per-run like `groups` |
+| `unrouted_lifetime` | frames a `workflows`-block project accepted on no subscription (source not subscribed, or no `tag` matched) and released at once — process-uptime cumulative, not a drop |
 | `journal` | event journal health: `{boot_id, head_seq, persisted_seq, gap_events, lost_events, write_errors, append_failures, subscribers, subscriber_drops}` (process cumulatives; see `subscribe_events`) |
 | `sources` | `[{ source, last_emit_age_ms }]` — per-source emit age, to spot WHICH of N cameras stalled. Scoped to the current project: the per-source list is pruned on a project/script-reload boundary (so source names from a closed project don't linger), then repopulates as the new project's sources emit |
 
@@ -852,27 +858,32 @@ authoring guide (`docs/guides/write-a-plugin.md`) and
 `docs/new_gen/04-health-contract.md`.
 
 ### `list_workflows`
-`args: {}` → the active script's workflows (production-ready-core.md §1.2, P2b-1).
+`args: {}` → the active script's workflows (production-ready-core.md §1.2, P2b-1/P2b-2).
 Read-only (observers may call it).
 
 ```json
 { "script_generation": 3, "workflows": [
-  { "name": "main", "legacy": true, "inputs": [], "outputs": [], "subscriptions": [],
+  { "name": "main", "legacy": true, "inputs": [], "outputs": [],
+    "subscriptions": [ {"source":"*","tags":[]} ], "lanes": [],
     "state": "ready", "health": "degraded", "reason_code": "hp:link_down",
     "wf_gen": 41, "wf_seq": 1207, "used": ["hp"] },
   { "name": "top_insp", "legacy": false,
     "inputs":  [ {"key":"img","type":"image","required":true},
                  {"key":"cfg","type":"json","required":false,"default":"{}"} ],
-    "outputs": [ {"key":"report","type":"json"} ], "subscriptions": [],
-    "state": "ready", "health": "unknown", "reason_code": "", "wf_gen": 42, "wf_seq": 0, "used": [] } ] }
+    "outputs": [ {"key":"report","type":"json"} ],
+    "subscriptions": [ {"source":"cam0","tags":["top"]} ],
+    "lanes": [ {"group":"","max_parallel":2,"queue_depth":8,"overflow":"drop_oldest",
+                "result_order":"arrival","queue_now":0,"running":1,"high_watermark":3,"dropped":0} ],
+    "state": "running", "health": "unknown", "reason_code": "", "wf_gen": 42, "wf_seq": 0, "used": [] } ] }
 ```
 
 | Field | Meaning |
 |---|---|
 | `legacy` | `main` driven by `XI_INSPECT_ENTRY` / `xi_inspect_entry` (a script with no workflow table, or a table without `main`) |
 | `inputs` / `outputs` | the declared I/O; types are the generic pack types `image` / `json` / `str` / `i64` / `f64` / `bool` / `bytes` / `blob` |
-| `subscriptions` | always `[]` in P2b-1 (every triggered frame runs `main`; routing is P2b-2) |
-| `state` | `error` (its latest PUBLISHED `run_result`, in `wf_seq` order, was a system failure: crash, `XI_SYS_BAD_IO`; until a later clean result — a result suppressed by `stop` changes nothing) \| `running` (frames are routed to it and `start` is active; in P2b-1 that is `main` only — a declared workflow nothing routes to stays `ready` until P2b-2) \| `ready` |
+| `subscriptions` | from the project `workflows` block: `[{source, tags}]` (`tags: []` = every frame). Without a block, `main` shows `[{"source":"*","tags":[]}]` (legacy: subscribed to every source) and the other workflows `[]`. A workflow not listed in a block has `[]` |
+| `lanes` | its active dispatch lanes (`[]` when not started or not routed): `[{group, max_parallel, queue_depth, overflow, result_order, queue_now, running, high_watermark, dropped}]` — one per workflow with a block; a legacy `main` has one per `parallelism.groups` lane (or the default lane). Counters are per run (reset on `start`) |
+| `state` | `error` (its latest PUBLISHED `run_result`, in `wf_seq` order, was a system failure: crash, `XI_SYS_BAD_IO`; until a later clean result — a result suppressed by `stop` changes nothing) \| `running` (its own lane is active: listed in the `workflows` block — or `main` without a block — and `start` is active) \| `ready` |
 | `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`, `reason_code` = `<instance>:<reason>`; or it was removed / renamed since it was used, `reason_code` = `<instance>:dependency_missing`, until the trace is rebuilt by the next script swap or project open), `ok` |
 | `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result` |
 | `used` | its runtime use-trace (instances `use()`d by its runs; reset on script swap and project open/close) |
@@ -880,9 +891,15 @@ Read-only (observers may call it).
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
 **Ordering vs. replies:** like `cmd:run`, the reply comes first — the
-`workflow` / `workflow_state` events a `compile_and_load`, `start` or `stop`
-causes are journaled only after that command's reply was sent, so a client that
-maps generations from the reply never sees them before it. Workflow `health` is
+`workflow` / `workflow_state` events a `compile_and_load`, `start`, `stop`,
+`open_project`, `close_project`, `create_project`, `discard_working_copy` or
+`load_project` causes are journaled only after that command's reply was sent
+(the project commands hold workflow reconciles across the reply and publish one
+coalesced reconcile after it), so a client that maps generations from the reply
+never sees them before it. `used` lists each instance name once: after an
+instance is removed and recreated under the same name, the name appears once
+(the live instance wins; a name whose only entry is the removed one stays
+`<name>:dependency_missing`). Workflow `health` is
 not folded into the top-level system state (that is derived from instance and
 core rows only — [health contract](../new_gen/04-health-contract.md)).
 

@@ -64,12 +64,14 @@ struct ScriptSnap {
     xi::script::LoadedScript::InspectFn   inspect    = nullptr;
     xi::script::LoadedScript::InspectTvFn inspect_tv = nullptr;
     xi::script::LoadedScript::ResetFn     reset      = nullptr;
-    // P2b-1: `main` declared with XI_WORKFLOW (null = legacy entry). One shared_ptr
-    // copy per run only for such scripts; a legacy script copies a null.
-    std::shared_ptr<const xi::wf::Decl>   wf_main;
+    // P2b-1: the run's workflow declared with XI_WORKFLOW (null = legacy `main`
+    // entry, or — P2b-2, a non-main lane — not declared by the active script).
+    // One shared_ptr copy per run only for table workflows.
+    std::shared_ptr<const xi::wf::Decl>   wf_decl;
+    bool                                  is_main = true;   // P2b-2: the run is `main`
     // Same truth as LoadedScript::ok(): module_lifetime is set iff load_script
     // succeeded (alongside handle), and one entry export must be present.
-    bool ok() const { return module_lifetime && (inspect || inspect_tv || (wf_main && wf_main->fn)); }
+    bool ok() const { return module_lifetime && (inspect || inspect_tv || (wf_decl && wf_decl->fn)); }
 };
 
 struct RunOutcome {
@@ -81,7 +83,7 @@ struct RunOutcome {
     std::optional<std::string> rr_origin;
     std::string rr_trigger_hex;      // this run's 128-bit trigger id as hex (additive; empty if none)
     int64_t     rr_script_gen = 0;   // active-script generation snapshotted at run start (0 = unknown)
-    xi::wf::WorkflowRt* wf = nullptr; // P2b-1: the workflow this run executes (always `main` here)
+    xi::wf::WorkflowRt* wf = nullptr; // the workflow this run executes (P2b-2: the lane's)
     uint64_t    wf_gen = 0;          // its wf_gen at run start (§1.3)
     std::string bad_io;              // P2b-1: non-empty = XI_SYS_BAD_IO, the reason_code
 };
@@ -99,7 +101,10 @@ struct RunOutcome {
 // dtors run, unchanged).
 static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                                     int64_t run_id, const std::string& frame_path,
-                                    RunOutcome& out) {
+                                    RunOutcome& out, xi::wf::WorkflowRt* wf) {
+    // P2b-2: the lane's workflow (null / `main` = the unchanged legacy path).
+    out.wf = wf ? wf : wf_main_rt_();
+    out.s.is_main = out.wf == wf_main_rt_();
     {
         std::lock_guard<std::mutex> lk(g_eng.script_mu);
         // B7: field-wise snapshot — no `path` string copy per frame. The
@@ -109,7 +114,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         out.s.inspect         = g_eng.script().inspect;
         out.s.inspect_tv      = g_eng.script().inspect_tv;
         out.s.reset           = g_eng.script().reset;
-        out.s.wf_main         = wf_main_decl_locked_();
+        out.s.wf_decl         = out.s.is_main ? wf_main_decl_locked_() : wf_decl_locked_(out.wf->name);
         // Snapshot the active-script generation under the SAME lock as the
         // script handle, so the reported generation is exactly the one that
         // owns the DLL this run will call. A swap to N+1 that happens mid-run
@@ -117,9 +122,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         // emit). 0 stays 0 when no script has ever loaded.
         out.rr_script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
     }
-    // P2b-1: every triggered frame runs `main` (routing is P2b-2). wf_gen is read
-    // at run start (one relaxed load).
-    out.wf     = wf_main_rt_();
+    // wf_gen is read at run start (one relaxed load).
     out.wf_gen = out.wf->gen.load(std::memory_order_relaxed);
     ScriptSnap& s = out.s;
 
@@ -222,7 +225,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         // the SDK Trigger addref's/retains its own before this call returns.
         // g_current_trigger == nullptr (plain cmd:run / timer tick) ⇒ an inactive
         // view, mirroring current_trigger().is_active() == false on the old path.
-        if (s.inspect_tv || s.wf_main) {
+        if (s.inspect_tv || s.wf_decl || !s.is_main) {
             xi_trigger_view view{};
             std::string leader;
             // A4 explicit per-run context on the view — so a captured Trigger copy
@@ -247,7 +250,10 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                 view.pack        = g_current_trigger->pack;
             }
             view.host = script_host_api_();
-            if (s.wf_main) {
+            if (!s.wf_decl && !s.is_main) {
+                // P2b-2: a subscribed workflow the active script does not declare.
+                out.bad_io = "workflow_not_declared";
+            } else if (s.wf_decl) {
                 // P2b-1: XI_WORKFLOW(main). Declared inputs are checked ONCE against
                 // the input pack (the trigger's) before the body runs, declared
                 // outputs once against the reply after; a violation is
@@ -257,14 +263,14 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                 // borrowed view — one registry lookup per boundary, not per key.
                 auto& packs = xi::PackRegistry::instance();
                 const xi::Pack* in_p = view.pack != XI_PACK_NULL ? packs.pack(view.pack) : nullptr;
-                out.bad_io = xi::wf::check_inputs(in_p, *s.wf_main);
+                out.bad_io = xi::wf::check_inputs(in_p, *s.wf_decl);
                 if (out.bad_io.empty()) {
                     xi_pack_handle reply = XI_PACK_NULL;
-                    s.wf_main->fn(&view, frame_hint, &reply);
+                    s.wf_decl->fn(&view, frame_hint, &reply);
                     if (reply == XI_PACK_NULL) {
-                        out.bad_io = xi::wf::check_outputs(nullptr, *s.wf_main);   // "" when none declared
+                        out.bad_io = xi::wf::check_outputs(nullptr, *s.wf_decl);   // "" when none declared
                     } else {
-                        out.bad_io = xi::wf::check_outputs(packs.pack(reply), *s.wf_main);
+                        out.bad_io = xi::wf::check_outputs(packs.pack(reply), *s.wf_decl);
                         // No consumer of a triggered run's reply yet (call() is P2b-3).
                         packs.release(reply);
                     }
@@ -433,7 +439,8 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
 // then calls compute → emission. Deliberately holds no inspect logic of its own.
 void run_one_inspection(xi::ws::Server& srv, int frame_hint,
                                int64_t run_id, const std::string& frame_path,
-                               int64_t emit_seq, EmitGate* gate) {
+                               int64_t emit_seq, EmitGate* gate,
+                               xi::wf::WorkflowRt* wf) {
     if (run_id == 0) run_id = ++g_eng.run_id;
 
     // INVARIANT 1: claim the ordered-emit turn NOW — BEFORE compute — so claim order ==
@@ -451,7 +458,7 @@ void run_one_inspection(xi::ws::Server& srv, int frame_hint,
     StagedEmitGuard staged_guard;
 
     RunOutcome out;
-    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out))
+    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf))
         return;   // no script loaded — turn + staged_guard dtors run (unchanged early-out)
 
     emit_run_outcome_(srv, run_id, turn, out);

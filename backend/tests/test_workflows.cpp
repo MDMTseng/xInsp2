@@ -6,8 +6,10 @@
 #include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_pack_abi.hpp>
 #include <xi/xi_workflow_table.hpp>
+#include <xi/xi_wf_subscribe.hpp>
 
 #include <atomic>
+#include <deque>
 #include <cstdio>
 #include <set>
 #include <thread>
@@ -295,6 +297,107 @@ static void test_published_state_order() {
     CHECK(c.error() == ((last % 3) == 0));
 }
 
+// ---- P2b-2: subscriptions, $tag filter, zero-copy fan-out -------------------
+static void test_subscriptions() {
+    SECTION("P2b-2 tag_matches: no tags = every frame; tags = exact match of one");
+    using xi::wf::tag_matches;
+    const std::vector<std::string> none, top{"top"}, two{"top", "side"};
+    CHECK(tag_matches(none, std::nullopt));
+    CHECK(tag_matches(none, std::string_view("anything")));
+    CHECK(!tag_matches(top, std::nullopt));               // untagged frame: filtered out
+    CHECK(tag_matches(top, std::string_view("top")));
+    CHECK(!tag_matches(top, std::string_view("side")));
+    CHECK(!tag_matches(top, std::string_view("TOP")));    // exact, case-sensitive
+    CHECK(!tag_matches(top, std::string_view("to")));
+    CHECK(tag_matches(two, std::string_view("side")));
+
+    SECTION("P2b-2 frame_tag: reads the reserved `$tag` str key on the borrowed pack");
+    xi::install_pack_abi();
+    const xi_pack_v1* fi = xi::pack_v1_iface();
+    auto& reg = xi::PackRegistry::instance();
+    xi_pack_builder b = fi->builder_new();
+    fi->builder_add_str(b, "$tag", "top", 3);
+    fi->builder_add_i64(b, "seq", 1);
+    xi_pack_handle tagged = fi->builder_seal(b);
+    b = fi->builder_new();
+    fi->builder_add_i64(b, "seq", 2);
+    xi_pack_handle untagged = fi->builder_seal(b);
+    b = fi->builder_new();
+    fi->builder_add_i64(b, "$tag", 7);                    // not a str: no tag
+    xi_pack_handle badtag = fi->builder_seal(b);
+    CHECK(xi::wf::frame_tag(tagged) && *xi::wf::frame_tag(tagged) == "top");
+    CHECK(!xi::wf::frame_tag(untagged));
+    CHECK(!xi::wf::frame_tag(badtag));
+    CHECK(!xi::wf::frame_tag(XI_PACK_NULL));
+
+    SECTION("P2b-2 fan_out: N subscribers share ONE pack handle, one ref each (no copy)");
+    const size_t live0 = reg.live_frames();
+    std::vector<std::vector<uint8_t>> px(1, std::vector<uint8_t>(64 * 48 * 3, 9));
+    b = fi->builder_new();
+    xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 64, 48, 3, px[0].data());
+    xi_pack_handle frame = fi->builder_seal(b);            // rc 1 = the bus's event ref
+    CHECK(reg.refcount(frame) == 1);
+    const xi::Pack* before = reg.pack(frame);
+    xi::TriggerEvent ev;
+    ev.leader_source = "cam0";
+    ev.pack = frame;
+    std::vector<xi::TriggerEvent> got;
+    xi::wf::fan_out(std::move(ev), 3, [&](size_t i, xi::TriggerEvent&& e) {
+        CHECK(i == got.size());
+        got.push_back(std::move(e));
+    });
+    CHECK(got.size() == 3);
+    for (auto& e : got) CHECK(e.pack == frame && e.leader_source == "cam0");   // same blob handle
+    CHECK(ev.pack == XI_PACK_NULL);                        // the original ref moved into the last
+    CHECK(reg.refcount(frame) == 3);                       // one ref per subscriber
+    CHECK(reg.pack(frame) == before);                      // the same sealed pack object
+    CHECK(reg.live_frames() == live0 + 1);                 // no new pack was created
+    for (auto& e : got) { reg.release(e.pack); e.pack = XI_PACK_NULL; }
+    CHECK(reg.refcount(frame) == 0 && reg.live_frames() == live0);   // freed exactly once
+
+    SECTION("P2b-2 fan_out: a single subscriber takes NO extra ref (legacy cost)");
+    b = fi->builder_new();
+    fi->builder_add_i64(b, "seq", 3);
+    xi_pack_handle one = fi->builder_seal(b);
+    xi::TriggerEvent e1; e1.pack = one;
+    int calls = 0;
+    xi::wf::fan_out(std::move(e1), 1, [&](size_t, xi::TriggerEvent&& e) {
+        ++calls;
+        CHECK(reg.refcount(one) == 1);
+        reg.release(e.pack);
+    });
+    CHECK(calls == 1 && reg.refcount(one) == 0);
+
+    SECTION("P2b-2 per-subscriber overflow is independent: a slow subscriber drops, a fast one keeps all");
+    // Two bounded drop_oldest queues fed by fan_out (the lane enqueue rule): the
+    // slow one (depth 2, never drained) sheds its OWN oldest frames; the fast one
+    // (drained every frame) receives every frame. Refs balance exactly.
+    std::deque<xi::TriggerEvent> slow;
+    std::vector<int64_t> fast_seen;
+    uint64_t slow_drops = 0;
+    const size_t live1 = reg.live_frames();
+    for (int i = 0; i < 20; ++i) {
+        b = fi->builder_new();
+        fi->builder_add_i64(b, "seq", i);
+        xi::TriggerEvent e; e.pack = fi->builder_seal(b); e.arrival_id = i;
+        xi::wf::fan_out(std::move(e), 2, [&](size_t sub, xi::TriggerEvent&& x) {
+            if (sub == 0) {                                // slow: depth 2, drop_oldest
+                if (slow.size() >= 2) { reg.release(slow.front().pack); slow.pop_front(); ++slow_drops; }
+                slow.push_back(std::move(x));
+            } else {                                       // fast: consumes at once
+                fast_seen.push_back(x.arrival_id);
+                reg.release(x.pack);
+            }
+        });
+    }
+    CHECK(fast_seen.size() == 20 && slow_drops == 18 && slow.size() == 2);
+    CHECK(slow.back().arrival_id == 19);
+    for (auto& e : slow) reg.release(e.pack);
+    CHECK(reg.live_frames() == live1);
+
+    reg.release(tagged); reg.release(untagged); reg.release(badtag);
+}
+
 int main() {
     test_parse();
     test_io_check();
@@ -302,6 +405,7 @@ int main() {
     test_trace();
     test_trace_lifecycle();
     test_published_state_order();
+    test_subscriptions();
     if (fails) { std::fprintf(stderr, "\n%d failure(s)\n", fails); return 1; }
     std::fprintf(stderr, "\nall workflow tests passed\n");
     return 0;

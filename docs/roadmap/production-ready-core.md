@@ -837,8 +837,8 @@ at run end; `bench_hotpath` carries the delta (gated p50 2 µs, 6/6 runs, same a
 before). **Deviations / deferred:** `wf_gen` bumps only on script swap (trace
 growth and a used instance's `def_gen` change do not bump it yet, because that
 needs a history write off the control plane; `used` in `workflows.jsonl` stays
-`[]`); `state: running` only for `main` while the engine is started (other declared
-workflows stay `ready` until P2b-2 routes frames to them); the top-level `xi.health/1` state is not driven by workflow health (an
+`[]`); `state: running` only for `main` while the engine is started (resolved in
+P2b-2: each workflow's own lane); the top-level `xi.health/1` state is not driven by workflow health (an
 unhealthy used instance already drives it); `used_by` changes surface in
 `get_health` and `workflow_state`, not as `instance_state` records; a detached
 `spawn_worker`'s `use()` calls are not traced; the headless runner drives only the
@@ -859,6 +859,39 @@ validated snapshot is what activates; `wf_gen` reserved before the history
 appends; drop markers carry the `wf_gen` of the drop decision; `get_health`
 derives from one snapshot; workflow events follow the command reply; lazy
 `wf.out` + trampoline bound to its registration.
+
+**P2b-2 done** (triggered path: subscriptions, fan-out, per-workflow lanes,
+`$tag`). `project.json` `workflows` block (object keyed by workflow name):
+`subscribe: [{source, tag | tags}]` + lane fields. **Lanes:** one `GroupLane` per
+listed workflow, configured by the same parser as `parallelism.groups`
+(project defaults → optional `"group"` template → own fields; `dispatch_threads`
+is an alias of `max_parallel`), so a group IS a lane config. Without the block
+nothing changes: `main` takes every frame and `parallelism.groups` + the source
+`group` route exactly as before (every legacy lane runs `main`). **Fan-out:** the
+sink looks up the source in a route table built at spawn, probes `$tag` only if
+a subscription of that source filters, and hands the one sealed pack to every
+match through `xi::wf::fan_out` (`xi_wf_subscribe.hpp`: one `retain_n` for all
+extra refs + one enqueue each; one subscriber = no extra ref). Each lane keeps
+its own queue/overflow; drops are charged to and tagged with that workflow.
+Every run emits its own `run_result` (`workflow`, `prov.wf_seq`). `state:
+running` = that workflow's lane is active. `list_workflows` gains
+`subscriptions` + `lanes`; `dispatch_stats` gains `routing`, per-workflow
+`workflows` blocks, `unrouted_lifetime` and `groups[].workflow`. Not started,
+each accepted emit runs once per subscriber (one-shot). Timer ticks feed `main`'s
+lane only. Reply-before-events now also covers `open_project`, `close_project`,
+`create_project`, `discard_working_copy` and `load_project` (workflow reconciles
+held across the reply, one coalesced reconcile after it); `used` lists a name
+once after remove+recreate (live entry wins). **Hot path:** the legacy path gains
+one `wf_mode` check under the `lanes_mu` it already takes (and no longer resolves
+the source group in workflows mode); `bench_hotpath --gate` p50 2 µs unchanged
+(5/5 isolated `perf_hotpath` runs); fan-out informational p50 per result 2 µs (1
+subscriber) vs 10 µs (3 subscribers, closed-loop inflight=1 on the pinned single
+physical core — 3 lanes' workers time-share it; the fan-out itself is one
+`retain_n` + 2 copies). **Deviations / deferred:** subscription `map` (input
+key renaming) is warned and ignored; the block is read at project open (no live
+edit command); a listed workflow the script does not declare keeps its lane and
+reports `XI_SYS_BAD_IO` `workflow_not_declared`; a workflow-scoped drain barrier
+and `call`/`call_async` are P2b-3.
 
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`
@@ -895,7 +928,7 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 | **P0** | machine dir; `auth.json` principals and roles; command-audit hook at the dispatch shell; `apply_config_change_` choke point + `def_gen`; content-addressed history + `workflows.jsonl` + script archive; `rollback` | — |
 | **P1** | `xi.event/1` journal: ring, writer, segments, retention (§4.2a), `subscribe_events` with catch-up, backpressure (§4.2b); WS events fed from the journal; audit records move onto it | P0 |
 | **P2a** — **shipped** | instance state rows + `xi.health@1` + core fill-ins + `fault_streak` + `instance_state` journal kind | P0, P1 |
-| **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); pending: P2b-2 subscriptions + fan-out + per-workflow lanes, P2b-3 `call`/`call_async` + workflow-scoped barrier. Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
+| **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); **P2b-2 shipped** (subscriptions + `$tag` + zero-copy fan-out + per-workflow lanes); pending: P2b-3 `call`/`call_async` + workflow-scoped barrier. Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
 | **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |

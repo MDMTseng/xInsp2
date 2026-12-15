@@ -207,10 +207,11 @@ XI_WORKFLOW(top_insp,
   declared output is the run outcome `XI_SYS_BAD_IO` (`-999006`, class `bad_io`)
   with `reason_code` `missing_input:<key>` / `bad_type:<key>` /
   `missing_output:<key>` — never a silent default.
-- **`main`.** Every triggered frame runs the workflow `main` (P2b-1; routing other
-  workflows to sources is P2b-2, `xi::workflow(...).call` is P2b-3). A script
-  without `XI_WORKFLOW(main)` keeps its `XI_INSPECT_ENTRY` / `xi_inspect_entry`
-  as `main`, so existing scripts are unchanged. `XI_WORKFLOW(main, …)` replaces
+- **`main`.** Without a project [`workflows` block](#workflows-block--subscriptions-and-tag)
+  every triggered frame runs the workflow `main`; with one, frames go to the
+  workflows that subscribe to their source (`xi::workflow(...).call` is P2b-3).
+  A script without `XI_WORKFLOW(main)` keeps its `XI_INSPECT_ENTRY` /
+  `xi_inspect_entry` as `main`, so existing scripts are unchanged. `XI_WORKFLOW(main, …)` replaces
   the entry (its input pack is the trigger's; `cmd:run` has none). Declaring both
   fails the load.
 - **Discovery.** `xi::workflows()` lists the script's own table (name, inputs,
@@ -227,6 +228,59 @@ XI_WORKFLOW(top_insp,
 - **Runner.** `xinsp-runner` drives the legacy `xi_inspect_entry(int)` only; a
   valid `XI_WORKFLOW(main)` / `XI_INSPECT_ENTRY` script is refused there with
   `unsupported_in_runner` (run it on the backend), not `compile_error`.
+
+### Workflows block — subscriptions and `$tag`
+
+`project.json` may route triggered frames to workflows by **subscription**
+([production-ready-core §1.2 "Two ways in"](../roadmap/production-ready-core.md#two-ways-in)):
+
+```json
+"workflows": {
+  "top_insp":  { "subscribe": [{ "source": "cam0", "tag": "top" }],
+                 "max_parallel": 2, "queue_depth": 8, "overflow": "drop_oldest",
+                 "result_order": "arrival", "thread_priority": "high" },
+  "side_insp": { "subscribe": [{ "source": "cam0", "tags": ["side"] }], "group": "bulk" },
+  "audit":     { "subscribe": [{ "source": "cam0" }, { "source": "cam1" }] }
+}
+```
+
+- **Fan-out without copy.** One emit from `cam0` goes to every workflow whose
+  subscription accepts it. Each gets a reference to the **same** sealed pack
+  (one `retain` per extra subscriber), never a copy. One physical camera = one
+  source instance subscribed by many workflows.
+- **One lane per workflow.** Each listed workflow gets its own dispatch lane:
+  bounded queue, overflow policy, workers. The lane fields are the
+  [dispatch-group fields](#parallel-dispatch-parallelismdispatch_threads)
+  (`max_parallel` — alias `dispatch_threads` — `queue_depth`, `overflow`,
+  `result_order`, `thread_priority`, `min_interval_ms`, `cpu_affinity`). A lane
+  starts from the project `parallelism` defaults; `"group": "<name>"` copies that
+  `parallelism.groups` entry (a group **is** a lane config); then the workflow's
+  own fields override. A slow workflow drops (or, with `block`, back-pressures
+  the shared source — and so every other subscriber of it) on its own lane only;
+  a fast one keeps every frame. Drops are `XI_SYS_DROPPED` results tagged with
+  that workflow and its `wf_seq`.
+- **`$tag` filter.** A source may stamp the reserved pack key `$tag` (a `str`)
+  on each frame, e.g. the light channel of a two-light camera (`mock_camera`'s
+  `tags` config cycles one). A subscription with `tag` / `tags` receives only
+  frames whose `$tag` equals one of them (exact, case-sensitive; untagged frames
+  never match); no `tag` = every frame. The host reads `$tag` only when a
+  subscription of that source filters.
+- **Every subscriber reports.** Each workflow run emits its own `run_result`
+  (`workflow` + `prov.wf_seq`, gapless per workflow); `state: running` means that
+  workflow's lane is active (the engine is started). A frame no subscription
+  accepts is released at once and counted in `dispatch_stats.unrouted_lifetime`.
+- **What changes with the block.** Routing is by subscription only: the source
+  `group` field and `default_group` are not used for routing (groups still serve
+  as lane templates). Timer ticks (`start {fps}` > 0) feed `main`'s lane if `main`
+  is listed, else nothing. Not started, each accepted emit runs once per
+  subscribing workflow (one-shot), with the same matching. A listed workflow the
+  active script does not declare gets its lane, but its frames report
+  `XI_SYS_BAD_IO` `workflow_not_declared`. `map` (input key renaming) is not
+  supported yet (warned at open). The block is read at project open; edit it and
+  reopen.
+- **No block = legacy, unchanged.** `main` is subscribed to every source;
+  `parallelism.groups` + the source `group` field keep routing exactly as before
+  (each group lane runs `main`).
 
 ---
 
@@ -1227,7 +1281,9 @@ Probe live state with `cmd:dispatch_stats` (Python: `c.call("dispatch_stats")`):
   "overflow": "drop_oldest", "dispatch_threads": 4,
   "dropped": 88,
   "dropped_lifetime": 88, "queue_depth_high_watermark_lifetime": 27,
-  # … plus last_emit_age_ms, per-source "sources", per-group "groups"
+  # … plus last_emit_age_ms, per-source "sources", per-group "groups",
+  # "routing" ("groups" | "workflows"), "unrouted_lifetime" and one
+  # "workflows" block per workflow lane set (P2b-2: its own dropped/queue)
 }
 ```
 

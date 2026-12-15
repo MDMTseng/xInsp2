@@ -183,6 +183,7 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
 }
 
 void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2: workflow_state events follow this reply
         // Blow away the scratch + re-seed from canonical, then reopen. Same
         // teardown constraint as open_project — drain the dispatch pool first.
         if (!g_eng.plugin_mgr().has_working_copy()) {
@@ -203,6 +204,7 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
 }
 
 void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2: workflow_state events follow this reply
         // BEST-EFFORT / NON-ATOMIC import (review 04 #2/#3, P0-honesty). This handler
         // applies the recipe's params then its instance defs SEQUENTIALLY and does NOT
         // quiesce dispatch around the whole operation — it is not a transaction and does
@@ -399,6 +401,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
 }
 
 void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2: workflow_state events follow this reply
         auto folder = xp::get_string_field(parsed->args_json, "folder");
         auto pname  = xp::get_string_field(parsed->args_json, "name");
         if (!folder || !pname) { send_rsp_err(srv, id, "missing folder or name"); return; }
@@ -431,6 +434,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
 }
 
 void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2: workflow_state events follow this reply
         // Accept either `folder` (historical) or `path` (matches what
         // the protocol doc + Python SDK / load_project use). Same arg,
         // different name; this defuses the inconsistency the AI agent
@@ -548,6 +552,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
 }
 
 void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2: workflow_state events follow this reply
         // P0-AB-3: must drain dispatch pool BEFORE close_project tears
         // down instances and FreeLibrary's plugin DLLs. (PR #33 fixed
         // the in-PluginManager teardown order; this fixes the
