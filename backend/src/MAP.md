@@ -173,6 +173,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `export_project_plugin` | `cmd_export_project_plugin_` | `backend/src/service_cmd_plugin.cpp` |
 | `get_dashboard` | `cmd_get_dashboard_` | `backend/src/service_cmd_project.cpp` |
 | `get_health` | `cmd_get_health_` | `backend/src/service_health.cpp` |
+| `get_history_def` | `cmd_get_history_def_` | `backend/src/service_main.cpp` |
 | `get_instance_def` | `cmd_get_instance_def_` | `backend/src/service_cmd_project.cpp` |
 | `get_plugin_ui` | `cmd_get_plugin_ui_` | `backend/src/service_cmd_plugin.cpp` |
 | `get_state` | `cmd_get_state_` | `backend/src/service_cmd_observability.cpp` |

@@ -133,7 +133,7 @@ export interface HistoryRow {
     ts: number;               // Unix ms
     who: string;
     action: string;
-    layer: string;
+    layer: string;            // project | machine | both (a rollback with an override)
     persisted: boolean;
     hash: string | null;
     current: boolean;
@@ -184,6 +184,22 @@ export function historyRows(data: unknown, plugin: string): HistoryRow[] {
             : p && plugin && p !== plugin ? `Recorded for plugin "${p}".`
             : r.hash === headHash ? 'Same settings as the current generation.' : '',
     }));
+}
+
+/** The rollback question. `bothLayers` false = an older backend, whose rollback
+ *  leaves the machine override as it is. */
+export function rollbackDetail(overridden: boolean, bothLayers: boolean): string {
+    return 'The settings of that generation go live now and become a new generation.'
+        + (!overridden ? '' : bothLayers
+            ? '\n\nThis instance has machine overrides. Overridden settings go back in the override of this machine, all others in the project.'
+            : '\n\nThe machine override of this instance is not rolled back: it applies again the next time the project opens or the settings are saved.');
+}
+
+/** What the user reads after a rollback; `layer` is from the reply. */
+export function rollbackDone(gen: number, layer: unknown): string {
+    return `Rolled back to generation ${gen}. ${layer === 'both'
+        ? 'It is live. The machine override is on disk, the project settings are not yet.'
+        : 'It is live, but not on disk yet.'}`;
 }
 
 export interface DiffRow { label: string; then?: Json; now?: Json }

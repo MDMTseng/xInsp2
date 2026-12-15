@@ -536,6 +536,23 @@ static void cmd_history_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* c
     send_rsp_ok(srv, id, head + out.substr(1));
 }
 
+// get_history_def {instance, gen}: the stored def of one generation in the open
+// project, verified against its hash.
+static void cmd_get_history_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
+    auto name = xp::get_string_field(cmd->args_json, "instance");
+    auto gen = xp::get_number_field(cmd->args_json, "gen");
+    if (!name || !gen || !(*gen >= 1)) return send_rsp_err(srv, id, "get_history_def: expected {instance, gen >= 1}");
+    std::string err, plugin;
+    auto def = config_def_at_(*name, (uint64_t)*gen, err, &plugin);
+    if (def && !xi::config::canonical(*def)) { def.reset(); err = "the stored def is not JSON"; }
+    if (!def) return send_rsp_err(srv, id, "get_history_def: " + err);
+    std::string out = "{\"instance\":";
+    xp::json_escape_into(out, *name);
+    out += ",\"gen\":" + std::to_string((uint64_t)*gen) + ",\"plugin\":";
+    xp::json_escape_into(out, plugin);
+    send_rsp_ok(srv, id, out + ",\"def\":" + *def + "}");
+}
+
 using HandlerFn = void(*)(xi::ws::Server&, int64_t, const xp::ParsedCmd*);
 static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"ping", cmd_ping_},
@@ -545,6 +562,7 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"subscribe_events", cmd_subscribe_events_},
     {"unsubscribe_events", cmd_unsubscribe_events_},
     {"history", cmd_history_},
+    {"get_history_def", cmd_get_history_def_},
     {"rollback", cmd_rollback_},
     {"crash_reports", cmd_crash_reports_},
     {"clear_crash_reports", cmd_clear_crash_reports_},
@@ -1114,6 +1132,11 @@ int main(int argc, char** argv) {
     try {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;
+        xi::config::Retention keep;
+        std::string rerr;
+        if (!xi::config::load_retention(machine_dir / "events.json", keep, rerr))
+            std::fprintf(stderr, "[xinsp2] WARNING: %s; config history retention uses its defaults\n", rerr.c_str());
+        config_history.start_retention(keep);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[xinsp2] WARNING: ============================================================\n"
                              "[xinsp2] WARNING: CONFIG HISTORY DISABLED: %s\n"

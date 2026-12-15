@@ -494,10 +494,10 @@ instance settings page. Texts and icons come from the `vscode`-free
 - **Settings and history page** (`instanceConfigPanel.ts` +
   `media/instance-config/`, opened by `xinsp2.openInstanceConfig`). The host sends
   plain state, the webview draws it; every confirm is a VS Code modal. `history`
-  returns hashes only, so a generation's def is read from
-  `<machine_dir>/history/defs/<hash>.json` (hash checked) or, when that folder is
-  not reachable, from the `config` records of `audit_tail` (defs above 2048 bytes
-  are truncated there and cannot be compared).
+  returns hashes only; a generation's def comes from `get_history_def`. On a backend
+  without that command it is read from `<machine_dir>/history/defs/<hash>.json` (hash
+  checked) or, when that folder is not reachable, from the `config` records of
+  `audit_tail` (defs above 2048 bytes are truncated there and cannot be compared).
 - **Open warnings** stay in `open_project_warnings` until the next open. A
   warning the user resolved is hidden here until then.
 - **Read-only.** `xinsp2.readOnly` is true while another client holds the control
@@ -524,7 +524,7 @@ clients classify verdicts identically) and unit-tested in
 | Event | UX |
 |---|---|
 | `hello` | Extension↔backend **version-skew** check. The `hello` data carries the backend `version` string and the WS `abi` stamp; `src/versionCompat.ts` (pure, `vscode`-free, unit-tested in `test/version_compat.test.mjs`) classifies it against the extension's declared expectations. **Compatible → silence.** Newer backend / unrecognized version → one output-channel line. Older backend or a differing `abi` stamp → a **warning notification** naming both versions + what to do, plus a persistent warning chip in the status bar while connected. It **never blocks** (pre-1.0, first-party — inform, don't lock out). Chip + one-shot warning clear on disconnect. |
-| `run_result` | Rolling ok/ng/na/crashed tally in a status-bar item (reddens on crashed/dropped/`bad_io`, which have their own buckets — `bad_io` counts into the `cr` error figure; warning colour on ng); verdict lines in the **xInsp2** output channel (OK lines rate-limited to avoid flooding a fast continuous stream). Reset on `cmd:start` and on disconnect; click the item to reset. |
+| `run_result` | Rolling ok/ng/na/crashed tally in a status-bar item (`crashed`, `bad I/O` and `dropped` follow when not 0, each with its own count; error colour on a crash or bad I/O, warning colour on ng or a drop); verdict lines in the **xInsp2** output channel (OK lines rate-limited to avoid flooding a fast continuous stream). Reset on `cmd:start` and on disconnect; click the item to reset. |
 | `run_error` | Distinct `ERROR` line in the output channel (fires *instead of* `run_finished` when inspect throws). |
 | `run_finished` | Debug line with the inspect **compute** time (not cycle latency). |
 | `state_dropped` | A **warning notification** — the developer must see that hot-reload dropped their persisted `xi::kv()` store on a kv-schema change (the event's `data` carries `"store":"kv"` plus the old→new schema versions). |

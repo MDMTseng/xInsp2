@@ -24,6 +24,7 @@
 #include <xi/xi_pack_abi.hpp>   // v12: cmd:run injects a sealed pack (pack_v1_iface)
 
 #include "service_cmds.hpp"
+#include "service_override.hpp"       // both layers of a rollback
 #include "service_guard.hpp"          // guarded_plugin_call + script_grow_retry (fault boundaries)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -1027,6 +1028,10 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
 //  - A snapshot recorded for a different plugin than the instance now runs is
 //    refused (#9).
 //  - The record is this operation's own, never inferred from gen movement (#10).
+//  - With a machine override in place both layers move: the keys it overrides go to the
+//    override file, the rest to the project layer, so merge(project, machine) is the
+//    stored def after a save and reopen too. The file is written first and put back
+//    when any later step fails; the one record says layer "both".
 void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         auto iname = xp::get_string_field(parsed->args_json, "instance");
         auto to = xp::get_number_field(parsed->args_json, "to_gen");
@@ -1048,11 +1053,19 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         const uint64_t from_gen = config_gen_(*iname);
         std::vector<std::string> targets{*iname};
         std::vector<std::optional<std::string>> before{snapshot_def_(*iname)};
+        OverridePlan plan;
+        bool plan_written = false;
+        const auto layer = [&] { return plan.write ? "both" : "project"; };
         auto fail = [&](const std::string& e) {
-            ConfigExtra extra; extra.ok = false; extra.error = e;
+            if (plan_written) override_finish_plan_(*iname, plan, false);
+            ConfigExtra extra; extra.ok = false; extra.error = e; extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], *def, extra);
             send_rsp_err(srv, id, "rollback: " + e);
         };
+        if (inst && (!override_plan_rollback_(*iname, current_plugin, *def, plan, err) ||
+                     !override_commit_plan_(*iname, plan, err)))
+            return fail(err);
+        plan_written = plan.write;
         std::string data;
         if (staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) return fail(err);
         auto guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv);
@@ -1086,16 +1099,20 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             outs[0].ok = false;
             outs[0].result = "{\"error\":\"effective def unreadable after rollback\"}";
         }
+        if (plan_written) override_finish_plan_(*iname, plan, outs[0].ok);
         if (outs[0].ok) {
             refresh_script_def_cache_(*iname, outs[0].after);
-            outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], outs[0].after);
+            ConfigExtra extra; extra.layer = layer();
+            outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], outs[0].after, extra);
         } else {
             ConfigExtra extra; extra.ok = false; extra.error = "rollback commit failed: " + outs[0].result;
+            extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
         }
         finish_commit_(srv, id, guard, targets, outs, nullptr,
                        ",\"instance\":" + [&] { std::string q; xp::json_escape_into(q, *iname); return q; }() +
                        ",\"to_gen\":" + std::to_string((uint64_t)*to) +
                        ",\"from_gen\":" + std::to_string(from_gen) +
+                       ",\"layer\":\"" + layer() + "\"" +
                        ",\"def_gen\":" + std::to_string(outs[0].def_gen));
 }

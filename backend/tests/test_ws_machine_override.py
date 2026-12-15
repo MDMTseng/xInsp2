@@ -4,7 +4,8 @@ plugin sees the merged (effective) def; get_instance_def {layers:true}; saving t
 project (save_instance_config, commit_working_copy) writes the PROJECT layer only;
 a program update that changes an overridden key warns (machine wins); orphaned and
 plugin-mismatched overrides are reported and not applied; rename_instance moves the
-override; clear_override (keys / all); history + audit records carry the layer."""
+override; clear_override (keys / all); history + audit records carry the layer; a rollback writes
+both layers, so it survives save + reopen, and a failed one leaves both as they were."""
 import json
 import os
 from pathlib import Path
@@ -103,12 +104,23 @@ PLUGIN = r"""#include <xi/xi_abi.hpp>
 class DefStore : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
-    bool set_def(const std::string& j) override { std::lock_guard lk(mu_); def_ = j; return true; }
+    bool set_def(const std::string& j) override {
+        std::lock_guard lk(mu_);
+        if (reject_) return false;
+        def_ = j;
+        return true;
+    }
+    std::string exchange(const std::string& cmd) override {
+        std::lock_guard lk(mu_);
+        reject_ = cmd.find("reject_on") != std::string::npos;
+        return "{}";
+    }
     std::string get_def() const override { std::lock_guard lk(mu_); return def_; }
     void process(xi::PackIn&, xi::PackOut&) override {}
 private:
     mutable std::mutex mu_;
     std::string def_ = "{}";
+    bool reject_ = false;
 };
 XI_PLUGIN_IMPL(DefStore)
 XI_PLUGIN_PACK_DOOR(DefStore)
@@ -229,5 +241,77 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert eff(ws, "fresh").get("k") == 1
         ok(ws, "clear_override", instance="fresh")
         ok(ws, "clear_override", instance="other")
+
+    # ---- rollback writes both layers ----
+    def layers(ws, name):
+        return ok(ws, "get_instance_def", name=name, layers=True)
+
+    def patch(name):
+        return json.loads((ovdir / f"{name}.json").read_text("utf8"))["patch"]
+
+    A = {"thr": 1, "cam": {"exp": 1, "gain": 1}, "gone": 1}
+    with backend(machine) as ws:
+        ok(ws, "open_project", folder=str(proj))
+        ok(ws, "create_instance", name="rb", plugin="defstore")
+        ok(ws, "set_instance_def", name="rb", **{"def": A})
+        ga = ok(ws, "set_instance_def", name="rb", layer="machine", **{"def": {"thr": 10, "cam": {"gain": 10}}})["def_gen"]
+        old = eff(ws, "rb")
+        assert old == {"thr": 10, "cam": {"exp": 1, "gain": 10}, "gone": 1}
+        B = {"thr": 2, "cam": {"exp": 2, "gain": 2}, "new": True}
+        ok(ws, "set_instance_def", name="rb", **{"def": B})
+        ok(ws, "set_instance_def", name="rb", layer="machine", **{"def": {"thr": 20, "cam": {"gain": 20}}})
+        ok(ws, "save_instance_config", name="rb")
+
+        # A rollback that fails leaves the file, the project layer and the live def alone.
+        before = (layers(ws, "rb"), (ovdir / "rb.json").read_bytes())
+        n_cfg, n_idx = len(configs(ws)), len(index(machine))
+
+        def failed_rollback(text):
+            global n_cfg
+            r = cmd(ws, "rollback", instance="rb", to_gen=ga)
+            assert not r["ok"] and text in r["error"], r
+            assert (layers(ws, "rb"), (ovdir / "rb.json").read_bytes()) == before
+            recs = configs(ws)
+            assert len(recs) == n_cfg + 1 and recs[-1]["ok"] is False and recs[-1]["op"] == "rollback"
+            n_cfg = len(recs)
+            assert len(index(machine)) == n_idx
+
+        ok(ws, "exchange_instance", name="rb", cmd=dict(command="reject_on"))
+        failed_rollback("prepare returned false")           # the machine file was written: put back
+        ok(ws, "exchange_instance", name="rb", cmd=dict(command="reject_off"))
+        (ovdir / "rb.json.tmp").mkdir()                     # the machine file cannot be written
+        failed_rollback("write failed")
+        (ovdir / "rb.json.tmp").rmdir()
+
+        r = ok(ws, "rollback", instance="rb", to_gen=ga)
+        assert r["layer"] == "both" and eff(ws, "rb") == old
+        lay = layers(ws, "rb")
+        assert lay["machine"] == {"thr": 10, "cam": {"gain": 10}} == patch("rb")
+        assert lay["project"] == {"thr": 2, "cam": {"exp": 1, "gain": 2}, "gone": 1}, lay
+        recs = configs(ws)
+        assert len(recs) == n_cfg + 1 and len(index(machine)) == n_idx + 1      # one rollback
+        assert (recs[-1]["op"], recs[-1]["layer"], recs[-1]["def_gen"]) == ("rollback", "both", r["def_gen"])
+        assert index(machine)[-1]["layer"] == "both"
+        ok(ws, "save_instance_config", name="rb")
+        assert disk(proj, "rb") == lay["project"]
+        # Without an override a rollback is a project change, as before.
+        ok(ws, "set_instance_def", name="other", **{"def": {"v": 5}})
+        g = index(machine)[-1]["def_gen"]
+        ok(ws, "set_instance_def", name="other", **{"def": {"v": 6}})
+        assert ok(ws, "rollback", instance="other", to_gen=g)["layer"] == "project"
+        assert not (ovdir / "other.json").exists() and eff(ws, "other") == {"v": 5}
+        # A staged plugin: the same split through prepare -> commit.
+        ok(ws, "create_instance", name="st", plugin="config_swap_probe")
+        g = ok(ws, "set_instance_def", name="st", layer="machine", **{"def": {"value": 4}})["def_gen"]
+        ok(ws, "set_instance_def", name="st", layer="machine", **{"def": {"value": 5}})
+        assert ok(ws, "rollback", instance="st", to_gen=g)["layer"] == "both"
+        assert patch("st") == {"value": 4} and eff(ws, "st")["value"] == 4
+        ok(ws, "save_instance_config", name="st")
+
+    with backend(machine) as ws:
+        ok(ws, "open_project", folder=str(proj))
+        assert eff(ws, "rb") == old and eff(ws, "st")["value"] == 4            # survives save + reopen
+        assert not [w for w in warnings(ws) if "collision" in w["reason"]], warnings(ws)
+        assert disk(proj, "st") == {"value": 0}
 
 print("test_ws_machine_override: all checks passed")

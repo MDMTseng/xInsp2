@@ -123,6 +123,62 @@ inline yyjson_mut_val* unmerge(yyjson_mut_doc* doc, yyjson_mut_val* effective, y
     return out;
 }
 
+// The patch value `v` with merge(project value `p`, v) == `want`, or null when RFC
+// 7386 cannot say it (a null inside an object means "delete").
+inline yyjson_mut_val* exact(yyjson_mut_doc* doc, yyjson_mut_val* p, yyjson_mut_val* want) {
+    if (yyjson_mut_is_null(want)) return nullptr;
+    if (!yyjson_mut_is_obj(want)) return yyjson_mut_val_mut_copy(doc, want);
+    yyjson_mut_val* out = yyjson_mut_obj(doc);
+    size_t idx, max; yyjson_mut_val *k, *w;
+    yyjson_mut_obj_foreach(want, idx, max, k, w) {
+        const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+        yyjson_mut_val* pv = get(p, ks, kn);
+        if (pv && yyjson_mut_equals(pv, w)) continue;
+        yyjson_mut_val* v = exact(doc, pv, w);
+        if (!v) return nullptr;
+        put(doc, out, ks, kn, v);
+    }
+    if (yyjson_mut_is_obj(p)) {
+        yyjson_mut_obj_foreach(p, idx, max, k, w) {
+            const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+            if (!get(want, ks, kn)) put(doc, out, ks, kn, yyjson_mut_null(doc));
+        }
+    }
+    return out;
+}
+
+// Split the effective def `want` over the two layers: the keys `patch` overrides
+// get their value in `new_patch` and keep their `project` value in `new_project`;
+// every other key goes to `new_project`. A value a patch cannot express goes to
+// `new_project` and leaves the patch.
+inline void split(yyjson_mut_doc* doc, yyjson_mut_val* want, yyjson_mut_val* patch, yyjson_mut_val* project,
+                  yyjson_mut_val*& new_project, yyjson_mut_val*& new_patch) {
+    new_project = yyjson_mut_val_mut_copy(doc, want);
+    new_patch = yyjson_mut_obj(doc);
+    size_t idx, max; yyjson_mut_val *k, *pv;
+    yyjson_mut_obj_foreach(patch, idx, max, k, pv) {
+        const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
+        yyjson_mut_val* w = get(want, ks, kn);
+        yyjson_mut_val* p = get(project, ks, kn);
+        yyjson_mut_val* v = nullptr;
+        if (!w) {
+            if (!p) continue;
+            v = yyjson_mut_null(doc);
+        } else if (yyjson_mut_is_obj(pv) && yyjson_mut_is_obj(w) && yyjson_mut_is_obj(p)) {
+            yyjson_mut_val* sub = nullptr;
+            split(doc, w, pv, p, sub, v);
+            put(doc, new_project, ks, kn, sub);
+            if (yyjson_mut_obj_size(v)) put(doc, new_patch, ks, kn, v);
+            continue;
+        } else if (!(v = exact(doc, p, w))) {
+            continue;
+        }
+        put(doc, new_patch, ks, kn, v);
+        if (p) put(doc, new_project, ks, kn, yyjson_mut_val_mut_copy(doc, p));
+        else yyjson_mut_obj_remove_keyn(new_project, ks, kn);
+    }
+}
+
 // Key paths the patch overrides whose project value differs between `base` and
 // `now` (a program update changed an overridden key).
 inline void collisions(yyjson_mut_val* base, yyjson_mut_val* now, yyjson_mut_val* patch,
@@ -180,6 +236,26 @@ inline std::optional<std::string> unmerge(const std::string& effective, const st
         if (!e || !pt || !p) return nullptr;
         return detail::unmerge(d, e, pt, p);
     });
+}
+
+// The layers that give `effective` while the machine layer keeps the keys `patch`
+// overrides: merge_patch(project, patch) of the result == `effective`.
+struct Layers { std::string project, patch; };
+inline std::optional<Layers> split_layers(const std::string& effective, const std::string& patch,
+                                          const std::string& project) {
+    Layers out;
+    bool same = false;
+    detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto e = detail::parse(d, effective), pt = detail::parse(d, patch), p = detail::parse(d, project);
+        if (!yyjson_mut_is_obj(e) || !yyjson_mut_is_obj(pt) || !p) return nullptr;
+        yyjson_mut_val *np = nullptr, *npt = nullptr;
+        detail::split(d, e, pt, p, np, npt);
+        out = {detail::write(d, np), detail::write(d, npt)};
+        same = yyjson_mut_equals(detail::merge(d, np, npt), e);
+        return nullptr;
+    });
+    if (!same) return std::nullopt;
+    return out;
 }
 
 inline std::vector<std::string> collisions(const std::string& base, const std::string& now,

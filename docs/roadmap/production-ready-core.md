@@ -478,6 +478,9 @@ survives crashes ([`../reference/ws-protocol.md`](../reference/ws-protocol.md)
 - **Persistence boundary:** history records the *live* config, whether or not
   it has been saved. Each entry is marked `persisted: false` until a working-copy
   commit or save writes it to the project.
+- **Retention (shipped):** 365 days and 1 GiB by default, set in `events.json`; what is
+  always kept is listed in
+  [the reference](../reference/ws-protocol.md#config-history-and-rollback).
 
 ---
 
@@ -491,7 +494,8 @@ survives crashes ([`../reference/ws-protocol.md`](../reference/ws-protocol.md)
 > `set_instance_def` keep their override); `base` is rewritten only by
 > override/def writes, not on open, so a collision warning repeats until
 > re-confirmed; machine layer covers plugin instances (script-declared
-> instances: deferred); `rollback` restores the stored effective def as-is.
+> instances: deferred); `rollback` writes both layers (overridden keys to the
+> machine patch, the rest to the project), so it holds after a save and reopen.
 
 **CT:** the core merges a per-machine override of **any** instance def, and
 a program update does not overwrite the machine values.
@@ -822,8 +826,8 @@ writer timer plus age rotation of the open segment, main deletion errors retried
 startup reads only each family's newest-segment tail (#19). `bench_hotpath` now
 appends a realistic run_result body with one live subscriber thread (gated p50
 back at 2 µs, 5/5 runs).
-Not in P1: retention of the config history store (`history/`, P0b) stays
-unbounded; observers never receive `control`/`config` events (scoping by
+Not in P1: retention of the config history store (`history/`, P0b; added
+later, §2.3); observers never receive `control`/`config` events (scoping by
 principal remains open, as for #13).
 
 **P2b-1 done** (workflow definition, discovery, state, result tags). Script side:

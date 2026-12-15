@@ -1,10 +1,12 @@
 // test_config_history.cpp — xi::config::History (service_config.hpp): def_gen
 // counter, (project, target) identity, content-addressed dedup + integrity,
 // persisted flips, rollback lookup, script archive of the pre-compile snapshot,
-// torn-tail repair + restart resume, the ownership lock, and the config audit
-// record shape.
+// torn-tail repair + restart resume, the ownership lock, the config audit record
+// shape, and retention (what is kept, size cap, a change during a pass, a crash at
+// every step of a pass).
 #include "../src/service_config.hpp"
 #include <random>
+#include <regex>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "FAIL line %d: %s\n", \
     __LINE__, #expr); return 1; } } while (0)
@@ -25,8 +27,240 @@ static size_t count_files(const fs::path& dir) {
     return n;
 }
 
-int main() {
+// ---- retention ---------------------------------------------------------------
+static constexpr int64_t kDay = 86400000;
+
+// Make every line written so far `days` older.
+static void age(const fs::path& dir, int days) {
+    for (auto name : {"index.jsonl", "workflows.jsonl", "scripts.jsonl"}) {
+        std::string out;
+        for (auto& l : lines(dir / name)) {
+            std::smatch m;
+            if (std::regex_search(l, m, std::regex(R"("ts":(\d+))")))
+                l = m.prefix().str() + "\"ts\":" + std::to_string(std::stoll(m[1]) - days * kDay) + m.suffix().str();
+            out += l + '\n';
+        }
+        std::ofstream(dir / name, std::ios::binary | std::ios::trunc) << out;
+    }
+}
+
+static std::string def_n(int n) { return "{\"n\":" + std::to_string(n) + ",\"pad\":\"" + std::string(1000, 'x') + "\"}"; }
+static bool blob(const fs::path& dir, const std::string& def) {
+    return fs::exists(dir / "defs" / (xi::sha256::sha256_bytes(def.data(), def.size()) + ".json"));
+}
+
+// Every def a kept line names is on disk and intact. `exact`: and nothing else is.
+static bool store_ok(const fs::path& dir, bool exact) {
+    std::set<std::string> want, have;
+    for (auto name : {"index.jsonl", "workflows.jsonl"})
+        for (auto& l : lines(dir / name)) {
+            if (!xi::config::canonical(l)) { std::fprintf(stderr, "bad line %s\n", l.c_str()); return false; }
+            const std::regex re("\"hash\":\"([0-9a-f]{64})\"");
+            for (std::sregex_iterator it(l.begin(), l.end(), re), end; it != end; ++it) want.insert((*it)[1]);
+        }
+    for (auto& e : fs::directory_iterator(dir / "defs")) have.insert(e.path().filename().string());
+    for (auto& h : want) {
+        auto b = xi::config::detail::read_file(dir / "defs" / (h + ".json"));
+        if (!b || xi::sha256::sha256_bytes(b->data(), b->size()) != h) { std::fprintf(stderr, "lost def %s\n", h.c_str()); return false; }
+    }
+    return !exact || have.size() == want.size();
+}
+
+static const std::string P = "c:/proj/a", Q = "c:/proj/b";
+static xi::config::SourceSnapshot source(const std::string& text) {
+    xi::config::SourceSnapshot s;
+    s.source = "inspect.cpp";
+    s.files = {{"inspect.cpp", text}};
+    s.hash = xi::sha256::sha256_bytes(text.data(), text.size());
+    return s;
+}
+
+// cam: gens 1-3 old, 5 new. idle: gen 4 old (its newest). side: last line old, names cam
+// gen 1 and script 1. Script 2 is old and only in an old line of main.
+static void fill(const fs::path& dir) {
     using namespace xi::config;
+    auto set = [](History& h, const std::string& project, const std::string& name, int n) {
+        return h.commit(project, name, "probe", "set_instance_def", "a", def_n(n), false).gen;
+    };
+    {
+        History h;
+        h.open(dir, "boot-old");
+        set(h, P, "cam", 1);
+        h.record_script(P, 1, source("one"), {}, "a", {"main", "side"});
+        h.append_workflows(h.reserve_workflows(P, 1, {{"side", {{"cam"}}}}, {{"cam", 1}}));
+        set(h, P, "cam", 2);
+        h.record_script(P, 2, source("two"), {}, "a", {"main"});
+        h.append_workflows(h.reserve_workflows(P, 2, {{"main", {{"cam"}}}}, {{"cam", 2}}));
+        set(h, P, "cam", 3);
+        set(h, Q, "idle", 4);
+        h.close();
+    }
+    age(dir, 400);
+    History h;
+    h.open(dir, "boot-new");
+    h.mark_persisted(P, {"cam"});   // a save today does not make gen 3 younger
+    set(h, P, "cam", 5);
+    h.record_script(P, 1, source("three"), {}, "a", {"main"});
+    h.close();
+}
+
+static int retention(const fs::path& root, const std::string& self) {
+    using namespace xi::config;
+    std::string err;
+    const auto one = source("one").hash, two = source("two").hash, three = source("three").hash;
+    {
+        const auto dir = root / "keep";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        CHECK(h.prune({0, 0}).entries == 0 && h.prune({500, 0}).entries == 0);
+        const auto p = h.prune({});
+        CHECK(p.entries == 4 && p.workflows == 4 && p.scripts == 1);   // gens 1, 2, 3 + the flip of 3
+        CHECK(blob(dir, def_n(1)));                                    // side's last line
+        CHECK(!blob(dir, def_n(2)) && !blob(dir, def_n(3)));
+        CHECK(h.def_at(Q, "idle", 4, err) == def_n(4));                // newest of its target
+        CHECK(h.def_at(P, "cam", 5, err) == def_n(5));
+        CHECK(fs::exists(dir / "scripts" / one / "inspect.cpp") && fs::exists(dir / "scripts" / three));
+        CHECK(!fs::exists(dir / "scripts" / two) && count_files(dir / "scripts") == 2);
+        CHECK(store_ok(dir, true));
+        for (uint64_t g : {1, 2, 3}) {
+            CHECK(!h.def_at(P, "cam", g, err) && err.find("no longer in the history") != std::string::npos);
+        }
+        CHECK(!h.def_at(P, "cam", 99, err) && err.find("no generation 99") != std::string::npos);
+        // The line offsets moved: reads and appends still hit the right lines.
+        CHECK(h.commit(P, "cam", "probe", "set_instance_def", "a", def_n(6), false).gen == 6);
+        CHECK(h.def_at(P, "cam", 6, err) == def_n(6) && h.entry_at(Q, "idle", 4, err)->instance == "idle");
+        CHECK(canonical(h.entries_json(P, "cam", 50)) && h.entries_json(P, "cam", 50).find("pruned") == std::string::npos);
+        const auto size = fs::file_size(dir / "index.jsonl");
+        CHECK(h.prune({}).files == 0 && fs::file_size(dir / "index.jsonl") == size);   // nothing left to do
+        h.close();
+        History h2;
+        h2.open(dir, "boot-4");
+        CHECK(!h2.def_at(P, "cam", 2, err) && err.find("up to generation 3 were removed") != std::string::npos);
+        CHECK(h2.def_at(P, "cam", 5, err) == def_n(5) && h2.gen(P, "cam") == 6 && h2.gen(Q, "idle") == 4);
+        // A later pass keeps one line per target, with the newest removed generation.
+        CHECK(h2.prune({}, xi::wall_ms() + 800 * kDay).entries == 1);
+        CHECK(!h2.def_at(P, "cam", 5, err) && err.find("up to generation 5") != std::string::npos);
+        CHECK(h2.def_at(P, "cam", 6, err) && lines(dir / "index.jsonl").size() == 3);
+        h2.close();
+    }
+    {   // Changes made while a pass runs.
+        const auto dir = root / "race";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        int n = 0;
+        h.on_prune_step = [&](const char* s) {
+            if (std::string(s) == "file") return;
+            h.commit(P, "cam", "probe", "set_instance_def", "a", def_n(100 + n), false);   // into the file being replaced
+            h.commit(P, "other", "probe", "set_instance_def", "a", def_n(++n % 2 ? 2 : 3), false);   // a def about to go
+        };
+        CHECK(h.prune({}).entries == 4 && n == 6);
+        h.on_prune_step = nullptr;
+        CHECK(blob(dir, def_n(2)) && blob(dir, def_n(3)) && store_ok(dir, true));
+        CHECK(h.def_at(P, "other", h.gen(P, "other"), err) == def_n(3));
+        for (int i = 0; i < n; ++i) CHECK(h.def_at(P, "cam", 6 + 2 * i, err) == def_n(100 + i));
+        h.close();
+    }
+    {   // Size cap: oldest first, the last minutes and the newest of each target stay.
+        const auto dir = root / "cap";
+        {
+            History h;
+            h.open(dir, "b");
+            for (int i = 0; i < 50; ++i) h.commit(P, i ? "cam" : "idle", "probe", "set_instance_def", "a", def_n(i), false);
+            CHECK(h.prune({0, 20000}).entries == 0);   // all younger than the last minutes
+            h.close();
+        }
+        // One day apart.
+        std::string out;
+        int i = 0;
+        for (auto l : lines(dir / "index.jsonl"))
+            out += std::regex_replace(l, std::regex(R"("ts":\d+)"),
+                                      "\"ts\":" + std::to_string(xi::wall_ms() - (60 - i++) * kDay)) + '\n';
+        std::ofstream(dir / "index.jsonl", std::ios::binary | std::ios::trunc) << out;
+        History h;
+        h.open(dir, "b2");
+        CHECK(h.prune({0, 20000}).entries > 30);
+        uint64_t bytes = fs::file_size(dir / "index.jsonl");
+        for (auto& e : fs::directory_iterator(dir / "defs")) bytes += e.file_size();
+        CHECK(bytes <= 20000 && bytes > 14000 && store_ok(dir, true));
+        CHECK(h.def_at(P, "idle", 1, err) == def_n(0) && h.def_at(P, "cam", 50, err) && h.def_at(P, "cam", 45, err));
+        CHECK(!h.def_at(P, "cam", 10, err));
+        CHECK(h.prune({0, 10}).entries > 0 && h.def_at(P, "idle", 1, err) && h.def_at(P, "cam", 50, err));   // cap out of reach
+        h.close();
+    }
+    // A process killed after any step: the next start reads everything that is named,
+    // and the next pass finishes the job.
+    int crashes = 0;
+    for (int step = 1;; ++step) {
+        const auto dir = root / ("crash" + std::to_string(step));
+        fill(dir);
+        std::ofstream(dir / "index.jsonl.prune.tmp") << "{\"half";   // an earlier crash mid-write
+        std::ofstream(dir / "defs" / "x.boot-x-1.tmp") << "half";
+#ifdef _WIN32
+        const std::string cmd = "\"\"" + self + "\" --crash " + std::to_string(step) + " \"" + dir.string() + "\"\"";
+#else
+        const std::string cmd = "\"" + self + "\" --crash " + std::to_string(step) + " \"" + dir.string() + "\"";
+#endif
+        const bool crashed = std::system(cmd.c_str()) != 0;
+        History h;
+        h.open(dir, "boot-5");
+        CHECK(store_ok(dir, false));
+        CHECK(h.def_at(P, "cam", 5, err) == def_n(5) && h.def_at(Q, "idle", 4, err) == def_n(4));
+        auto g2 = h.def_at(P, "cam", 2, err);
+        CHECK(g2 ? *g2 == def_n(2) : err.find("no longer in the history") != std::string::npos);
+        CHECK(h.commit(P, "cam", "probe", "set_instance_def", "a", def_n(7), false).gen > 5);
+        h.prune({});
+        CHECK(store_ok(dir, true) && blob(dir, def_n(1)) && !blob(dir, def_n(2)));
+        CHECK(count_files(dir / "scripts") == 2 && !h.def_at(P, "cam", 2, err));
+        CHECK(!fs::exists(dir / "index.jsonl.prune.tmp"));
+        h.close();
+        if (!crashed) break;
+        ++crashes;
+    }
+    CHECK(crashes == 9);   // 3 files x (written, swapped) + 2 defs + 1 archive
+    {   // The background thread: a pass at start, then on the timer; close() ends it.
+        const auto dir = root / "thread";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        h.start_retention({}, std::chrono::milliseconds(20));
+        auto gone = [&](uint64_t g) {
+            for (int i = 0; i < 500; ++i) {
+                if (!h.def_at(P, "cam", g, err) && err.find("no longer") != std::string::npos) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        CHECK(gone(2));
+        for (int i = 0; i < 200; ++i) h.commit(P, "cam", "probe", "set_instance_def", "a", def_n(i), false);
+        h.close();
+        CHECK(store_ok(dir, false) && lines(dir / "index.jsonl").size() == 203);   // 1 mark, idle 4, cam 5, 200 new
+    }
+    {   // events.json
+        const auto f = root / "events.json";
+        Retention r;
+        CHECK(load_retention(f, r, err) && r.max_age_days == 365 && r.max_bytes == (1ull << 30));
+        auto load = [&](const char* text) { std::ofstream(f, std::ios::trunc) << text; return load_retention(f, r, err); };
+        CHECK(load(R"({"audit":{"max_age_days":3}})") && r.max_age_days == 365);
+        CHECK(load(R"({"history":{"max_age_days":730}})") && r.max_age_days == 730 && r.max_bytes == (1ull << 30));
+        for (auto bad : {R"({"history":{"max_age_days":-1}})", R"({"history":{"max_bytes":"1"}})",
+                         R"({"history":{"max_age_days":0.5}})", R"({"history":5})", "{"})
+            CHECK(!load(bad) && !err.empty() && r.max_age_days == 730);
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    using namespace xi::config;
+    if (argc == 4 && std::string(argv[1]) == "--crash") {
+        History h;
+        h.open(argv[3], "boot-crash");
+        int n = std::stoi(argv[2]);
+        h.on_prune_step = [&](const char*) { if (--n == 0) std::_Exit(42); };
+        h.prune({});
+        std::_Exit(0);
+    }
     auto root = fs::current_path() / ("config-history-test-" + std::to_string(std::random_device{}()));
     fs::create_directories(root);
     const auto dir = root / "history";
@@ -37,7 +271,6 @@ int main() {
               std::string(R"({"a":{"x":[3,{"c":2,"d":1}],"y":2},"b":1})"));
         CHECK(!canonical("{"));
 
-        const std::string P = "c:/proj/a", Q = "c:/proj/b";
         const auto d1 = *canonical(R"({"value":1})");
         const auto d2 = *canonical(R"({"value":2})");
         std::string err;
@@ -273,7 +506,7 @@ int main() {
         CHECK(r.line().find("\"history_error\":\"index: disk full\"") != std::string::npos);
         r.old_def.reset();
         CHECK(r.line().find("\"old\":null") != std::string::npos);
-        return 0;
+        return retention(root, fs::absolute(argv[0]).string());
     }();
     std::error_code ec;
     fs::remove_all(root, ec);

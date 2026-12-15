@@ -18,6 +18,10 @@ struct OverridePlan {
 // Plan a set_instance_def. False (with err) = refuse the request.
 bool override_plan_set_def_(const std::string& name, const std::string& plugin, const std::string& layer,
                             const std::string& requested, OverridePlan& plan, std::string& err);
+// Plan a rollback to the effective def `target`: the keys the machine override has go
+// to its patch, all others to the project layer. `write` false = no override applies.
+bool override_plan_rollback_(const std::string& name, const std::string& plugin, const std::string& target,
+                             OverridePlan& plan, std::string& err);
 // Write the planned override file (before set_def). False = refuse.
 bool override_commit_plan_(const std::string& name, const OverridePlan& plan, std::string& err);
 // After set_def: remember the project layer, or restore the old file on failure.
