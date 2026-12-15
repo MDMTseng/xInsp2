@@ -124,7 +124,8 @@ Checked before a frame counts as `reproduced`: the hashes of the image (unpacked
 plugin DLLs; every def and param, read back from the running backend; that no setting was
 changed while the recorded frame ran; that the script calls no instance that is missing
 here; that the result belongs to this very frame (its trigger id). A script that uses
-`xi::kv` is never more than `same_code_unverified`.
+`xi::kv`, or whose source does not rule that out (see below), is never more than
+`same_code_unverified`.
 
 The report is printed and written to `repro-<time>.json` (`xi.repro/1`), with one line per
 frame in `repro-<time>.frames.jsonl`. Exit code: `0` every frame reproduced **and** the
@@ -175,7 +176,9 @@ To check a new script or setting against recorded images, see
 ## What a bundle does not hold
 
 - **State across frames.** `xi::kv()`, `static` variables and memory inside a plugin start
-  empty. The tool finds `xi::kv` in the source and says so; it cannot see the rest. When a
+  empty. The tool looks for `xi::kv` in the source and, when in doubt, takes it as used: any
+  name or comment with `kv` in it, `##` in a macro, or an include from outside the script's
+  folder. It cannot see the rest. When a
   result depends on earlier frames, put what it reads into the pack you attach. Frames
   replay in the recorded order, one at a time.
 - **Files.** A def that names a file (a model, a template) holds the path, not the file.

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plets demo</title>
+  <!--
+    The settings card with the example package's plet loaded at run time
+    (docs/reference/plet-host.md), without a backend. Serve the REPO ROOT
+    (e2e/plets.spec.mjs does) and open /ui-components/demo/plets.html.
+    Query: theme=light|dark|hc, observer=1, refuse=1 (settings are not saved) and
+    state=package | duplicate | api | throws | controls | nosource | empty
+  -->
+  <style>
+    :root { color-scheme:light; --page:#edf2f7; --xi-bg:#fff; --xi-fg:#172536; --xi-muted:#506176; --xi-border:#cad4e0; --xi-accent:#155aa2; --xi-warn:#955000; }
+    [data-theme=dark] { color-scheme:dark; --page:#11161d; --xi-bg:#1e232b; --xi-fg:#edf2fa; --xi-muted:#adb9ca; --xi-border:#39424f; --xi-accent:#99caff; --xi-warn:#ffb454; }
+    [data-theme=hc] { color-scheme:dark; --page:#000; --xi-bg:#000; --xi-fg:#fff; --xi-muted:#fff; --xi-border:#fff; --xi-accent:cyan; --xi-warn:yellow; }
+    body { margin:0; padding:16px; background:var(--page); }
+    xi-card-settings { height:420px; max-width:760px; }
+  </style>
+</head>
+<body>
+  <script type="module">
+    import { listPletSource, backendPletSource } from "/ui-components/dist/xi-components.esm.js";
+    const q = new URLSearchParams(location.search), state = q.get("state") || "package";
+    document.documentElement.dataset.theme = q.get("theme") || "light";
+
+    const url = "/toolbox/_packages/example_pkg/plets/min_size/dist/min_size.mjs";
+    const plet = (over) => ({ name: "min_size", version: "1.0.0", pletApi: "^1.0", package: "example_pkg", url, ...over });
+    const sources = {
+      package: [plet()], controls: [plet()],
+      duplicate: [plet(), plet({ version: "1.1.0", package: "line_tools" })],
+      api: [plet({ version: "2.0.0", pletApi: "^2.0" })],
+      throws: [plet({ url: "data:text/javascript," + encodeURIComponent('export function mount() { throw new Error("no canvas"); }') })],
+    };
+    const ctl = (widget, key, label, more) => ({ type: "control", widget, key, label, ...more });
+    let def = { min_width: 1280, min_height: 960 };
+    if (state === "empty") def = {};
+    if (state === "controls") def = { threshold: 120, invert: false, mode: "dark", gain: 1.5, $v: 1, $rev: 1, $schema: { type: "root", children: [
+      { type: "tabs", children: [
+        { type: "tab", title: "Detection", children: [{ type: "grid", columns: 2, children: [
+          ctl("slider", "threshold", "Threshold", { min: 0, max: 255 }), ctl("numpad", "gain", "Gain", { min: 0, max: 8, step: 0.1 }),
+          ctl("toggle", "invert", "Invert"), ctl("dropdown", "mode", "Objects", { options: ["dark", "bright"] })] },
+          { type: "control", widget: "button", label: "Teach background", command: "teach" }] },
+        { type: "tab", title: "Output", children: [] }] }] } };
+    const client = {
+      onInstances(cb) { this.cb = cb; return () => {}; },
+      async listInstances() { this.cb({ instances: [{ name: "probe0", plugin: "package_probe" }] }); },
+      async cmd() { return [{ name: "package_probe", pluginlets: state === "controls" ? ["controls", "min_size"] : ["min_size"] }]; },
+      async getInstanceDef() { return { ...def }; },
+      async setInstanceDef(_n, d) { if (q.get("refuse")) throw new Error("another client is in control"); def = d; },
+      async exchange() { return {}; },
+    };
+    const card = document.createElement("xi-card-settings");
+    card.lang = "en";
+    card.binding = { instance: "probe0" };
+    card.config = { title: "probe0" };
+    card.pletSource = sources[state] ? listPletSource(sources[state]) : backendPletSource();
+    card.readOnly = !!q.get("observer");
+    document.body.append(card);
+    card.client = client;
+  </script>
+</body>
+</html>

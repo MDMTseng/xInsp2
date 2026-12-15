@@ -66,6 +66,52 @@ class PluginLintTest(unittest.TestCase):
         for key in ("empty/plugin.json", "outside", "controls", "samples"):
             self.assertIn(key, result)
 
+    def plet(self, code="export { m as mount };\n", **changes):
+        folder = self.root / "plets" / "gauge"
+        (folder / "dist").mkdir(parents=True, exist_ok=True)
+        (folder / "dist" / "gauge.mjs").write_text(code, encoding="utf8")
+        doc = dict(name="gauge", version="1.0.0", pletApi="^1.0", ui=dict(artifact="dist/gauge.mjs"))
+        doc.update(changes)
+        (folder / "pluginlet.json").write_text(
+            json.dumps({k: v for k, v in doc.items() if v is not None}, indent=2), encoding="utf8")
+        self.package(plets=["plets/gauge"])
+
+    def test_plet(self):
+        self.plet()
+        self.check(0, "--strict")
+        self.plet(code="export async function mount(el, ctx) {}\n", note="free text")
+        self.check(0, "--strict")
+        for expected, changes in (
+            ("ui.artifact needs pletApi", dict(pletApi=None)),
+            ("$.pletApi must match", dict(pletApi="latest")),
+            ("$.version must match", dict(version="1.0")),
+            ("$.ui.artefact is not allowed (did you mean 'artifact'?)", dict(ui=dict(artefact="x.mjs"))),
+            ("ui.artifact dist/x.mjs does not exist", dict(ui=dict(artifact="dist/x.mjs"))),
+            ("ui.artifact must stay inside the plet", dict(ui=dict(artifact="../../x.mjs"))),
+            ("build.ui: missing file ui/gone.mjs", dict(build=dict(ui=dict(entry="ui/gone.mjs")))),
+            ("needs ui.artifact", dict(ui=None, halves=dict(ui=dict(symbol="m")))),
+            ("does not export mount", dict(code="export { m as show };")),
+            ("is not self-contained: it imports svelte", dict(code='import { a } from "svelte";\nexport { a as mount };')),
+        ):
+            with self.subTest(expected):
+                self.plet(**changes)
+                self.assertIn(expected, self.check(1, "--strict"))
+        (self.root / "plets" / "gauge" / "pluginlet.json").unlink()
+        self.assertIn("missing pluginlet.json", self.check(1, "--strict"))
+
+    def test_native_only_plet(self):
+        self.plet(ui=None, pletApi=None, halves=dict(native=dict(entry="gauge.hpp")))
+        self.check(0, "--strict")
+
+    def test_repository_plets(self):
+        repo = SCHEMA_PATH.parents[1]
+        schema = json.loads(SCHEMA_PATH.with_name("pluginlet.schema.json").read_text(encoding="utf8"))
+        found = [*repo.glob("toolbox/pluginlets/*/pluginlet.json"), *repo.glob("toolbox/_packages/*/plets/*/pluginlet.json")]
+        self.assertGreater(len(found), 3)
+        for path in found:
+            with self.subTest(str(path.relative_to(repo))):
+                self.assertEqual([], list(validate(json.loads(path.read_text(encoding="utf-8-sig")), schema, {})))
+
     def test_package_contract_docs(self):
         self.package(abi="12", contracts=dict(produces=["xi.widget/1"], consumes=[]))
         self.assertIn("widget.md", self.check(1, "--strict"))

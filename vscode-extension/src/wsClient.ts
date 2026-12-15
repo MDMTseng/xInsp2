@@ -141,8 +141,8 @@ export class WsClient extends EventEmitter {
     // id + correlation; the caller's `id` is a purely local dispatch token.
     sendCmd(id: number, name: string, args?: Record<string, unknown>): void {
         if (!this.connected) return;   // mirror the original no-op-when-down
-        this.xi!.cmd(name, args)
-            .then((data) => this.emit('json', { type: 'rsp', id, ok: true, data }))
+        this.xi!.reply(name, args)
+            .then((rsp) => this.emit('json', { ...rsp, id }))
             .catch((err) => this.emit('json', {
                 type: 'rsp', id, ok: false,
                 error: err && err.message ? err.message : String(err),

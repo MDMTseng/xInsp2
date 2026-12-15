@@ -76,7 +76,7 @@ SKIP_TEXT = {
                       "record_save on this folder, on the machine it ran on: it is taken from the config history",
     "low_disk": "frame skipped: the disk was almost full",
 }
-KV_RE = re.compile(rb"\bxi::kv\s*\(|\bxi_kv\.hpp|\bXI_KV_SCHEMA\b|\bxi::set_kv_migrate\b")
+INCLUDE_RE = re.compile(rb"^[ \t]*#[ \t]*include\b[ \t]*(.*)", re.M)
 
 
 class BundleError(ValueError):
@@ -97,6 +97,29 @@ def file_sha256(path: Path) -> str:
         while block := f.read(1 << 20):
             h.update(block)
     return h.hexdigest()
+
+
+def may_use_kv(src: Path) -> bool:
+    """May the script keep state in xi::kv()? Only a clear no counts as one: any mention of it
+    in any spelling (`using namespace xi`, an alias, a macro, a comment), code put together by
+    the preprocessor, or an include of a file that is not in the bundle is a yes."""
+    root = src.resolve()
+    for p in src.rglob("*"):
+        if not p.is_file():
+            continue
+        text = re.sub(rb"\\[ \t]*\r?\n", b"", p.read_bytes())
+        if re.search(rb"(?i)kv|##|\?\?/", text):
+            return True
+        for inc in INCLUDE_RE.findall(text):
+            name = re.match(rb'["<]([^">]+)[">]', inc)
+            if not name:
+                return True
+            # One that is simply not found here comes from the platform or the toolchain, else
+            # the script would not build from the bundle.
+            path = name[1].decode("utf-8", "replace").replace("\\", "/")
+            if path.startswith("/") or ":" in path or not (p.parent / path).resolve().is_relative_to(root):
+                return True
+    return False
 
 
 def tree_hash(root: Path) -> str:
@@ -432,7 +455,7 @@ class Bundle:
         if tree_hash(src) != script["source_hash"]:
             self.mismatch("the script source does not match its hash (torn or changed)", bad)
         c["source_dir"] = src
-        c["uses_kv"] = any(KV_RE.search(p.read_bytes()) for p in src.rglob("*") if p.is_file())
+        c["uses_kv"] = may_use_kv(src)
         c["bad"] = bad
         return c
 
@@ -903,7 +926,7 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                         invalid = [x for x in (
                             f"the image was kept as JPEG (quality {lossy}), its pixels are not the recorded ones" if lossy else "",
                             t.overlap(workflow, item["wf_gen"] or 0, item["seq"] or 0),
-                            "the script uses xi::kv state, which the bundle does not hold" if cfg["uses_kv"] else "",
+                            "the script uses xi::kv state (or may: the source does not rule it out), which the bundle does not hold" if cfg["uses_kv"] else "",
                             s.reached(workflow, plan)) if x]
                         judge(item, invalid, relaxed + ["changed bundle file: " + x for x in changed])
                         rep.add(item)

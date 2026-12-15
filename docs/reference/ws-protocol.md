@@ -1156,8 +1156,8 @@ the **effective** def (project layer merged with the machine patch):
   effective def. Keys absent from `def` keep their current override. Refused when
   an override for this name exists for a different plugin (`clear_override` it
   first). The override file is written (atomic, read back) before `set_def` and
-  restored if `set_def` fails. Setting a `machine_only` key here also confirms it
-  for the open project.
+  restored if `set_def` fails. A `machine_only` key is always stored, also with the
+  value the plugin has now: it is a decision for the open project.
 
 ### `get_instance_def`
 Symmetric read of `set_instance_def` — returns an instance's full def JSON.
@@ -1174,7 +1174,8 @@ instances.
 `instance.json` gets on save), the machine merge patch (`null` when none
 applies) and the def the plugin runs. An override file for a different plugin
 adds `"machine_mismatch": {"plugin": "<name>"}`. `machine_only` keys the file has for another
-project only are not applied and listed in `"machine_ignored": ["auto_enable"]`. Script
+project only are not applied and listed in `"machine_ignored": ["auto_enable"]`. After a rename
+`"machine_file"` names the override file. Script
 instances return `machine: null`.
 
 ### `clear_override`
@@ -1187,7 +1188,8 @@ not paths, and with `keys` only this project's value goes; without `keys` the wh
 what other projects set included. For a live instance of the override's plugin the
 new effective def is applied (inside the dispatch drain, like
 `set_instance_def`); for an orphaned or plugin-mismatched override only the file
-changes (`applied:false`). Error when there is no override. Recorded as a config
+changes (`applied:false`). Error when there is no override, or when the one of that name belongs
+to an instance that was renamed. Recorded as a config
 change with `op:"clear_override"`, `layer:"machine"`. Mutating: control seat + role.
 
 ### `exchange_instance`
@@ -1603,8 +1605,12 @@ later crash-resume from adopting it. The reply data then carries `"working_copy"
   The commit is journaled with a `.xinsp_commit_pending` marker written (durably)
   before the mirror and cleared after it, so an interruption (crash / power loss
   mid-mirror) leaves a torn canonical that is detectable and recoverable.
+  When a file of the project cannot be written the reply is an error that says so (not `no working
+  copy active`); the working copy has everything, and the next commit or open finishes it.
 - `discard_working_copy` `args: {}` → delete the scratch, re-seed from canonical,
-  reopen. Reply is the project JSON (same shape as `open_project`).
+  reopen. Reply is the project JSON (same shape as `open_project`). When a file in the scratch
+  is in use, so that it cannot go as a whole, the reply is an error: nothing was discarded, and
+  the project is open again with what had been saved in the working copy.
 
 **Crash recovery + Discard.** A surviving `.xinsp_commit_pending` marker means a
 prior commit was interrupted: the canonical tree may be torn, and the intact
@@ -1926,8 +1932,8 @@ in full detail above. One-line purpose per entry; args follow the same
 | `create_project` `args: { "folder": "...", "name": "..." }` | Create a new empty project folder with a stub `project.json` and `inspect.cpp`. |
 | `close_project` | Tear down all instances and the dispatch lanes. Does not unload script or plugin DLLs. |
 | `create_instance` `args: { "plugin": "blob_analysis", "name": "det0" }` | Add a new instance to the open project (creates folder, calls `xi_plugin_create`, writes `instance.json`). The reply (the project JSON) gains `def_gen`; so do `remove_instance` and `rename_instance`. |
-| `remove_instance` `args: { "name": "det0", "delete_folder"?: bool }` | Remove an instance from the registry and call `xi_plugin_destroy`. `"delete_folder": true` deletes the on-disk folder. Default (`false`) keeps the folder but moves its `instance.json` aside to `instance.json.removed` — open_project discovers instances by folder scan, so the removal still has to persist or the instance would resurrect on reopen; the tombstone keeps the config/assets recoverable. A folder holding only a tombstone, or left empty (an instance never saved — then removed outright), is skipped silently by `open_project`: no `open_project_warnings` entry and no `load_failed` health row. |
-| `rename_instance` `args: { "name": "det0", "new_name": "detector" }` | Rename an instance (moves its folder, updates the registry). Refused when a [machine override](#machine-base-overrides) of another instance has the new name. On a disk-save failure the runtime is still renamed; the reply is an error noting it may revert on restart (not "rename failed"). |
+| `remove_instance` `args: { "name": "det0", "delete_folder"?: bool }` | Remove an instance from the registry and call `xi_plugin_destroy`. `"delete_folder": true` deletes the on-disk folder. Default (`false`) keeps the folder but moves its `instance.json` aside to `instance.json.removed` — open_project discovers instances by folder scan, so the removal still has to persist or the instance would resurrect on reopen; the tombstone keeps the config/assets recoverable. When that file cannot be moved, the command fails and the instance stays. A folder holding only a tombstone, or left empty (an instance never saved — then removed outright), is skipped silently by `open_project`: no `open_project_warnings` entry and no `load_failed` health row. |
+| `rename_instance` `args: { "name": "det0", "new_name": "detector" }` | Rename an instance (moves its folder, updates the registry). It keeps its [machine override](#machine-base-overrides), and an output that was switched off stays off. Refused, with nothing changed, when its files cannot be written or moved. On a later disk-save failure the runtime is still renamed; the reply is an error noting it may revert on restart (not "rename failed"). |
 | `save_instance_config` `args: { "name": "det0" }` | Write the current `get_def()` output for one instance to `instance.json` without a full `save_project`. Without a working copy this flips the instance's history head to `persisted:true`. |
 | `get_plugin_ui` `args: { "plugin": "blob_analysis" }` | Returns `ui_path` (the source folder's `ui` directory) for plugins with `has_ui` or `contributes`. Resolve `contributes.panel.entry` from its parent. If the reply includes `has_ui: false`, only an explicit panel may open. Otherwise the fallback is `ui/index.html`. |
 
@@ -2143,7 +2149,7 @@ name of the instance (`""` for script instances and `$` targets).
 | `create_instance` / `remove_instance` | same name | instance |
 | `rename_instance` | `rename_instance` | two entries: the old name (`new:null`, no def from here on), then the new one |
 | any command that makes, changes or drops a machine capability provider; `open_project` | `machine_provider` | `@auto:<plugin>`, with the def it really runs |
-| `open_project` / `discard_working_copy` | same name | each loaded instance |
+| `open_project` / `discard_working_copy` | same name | each loaded instance; and with `new:null` each one that existed only in the discarded working copy |
 | `load_project` | `load_project` | each param / instance, recorded as it is applied (a target named twice gets two generations) |
 | `set_param` | `set_param` | `$param:<name>`; old/new are the values the DLL reports (a ranged param clamps) |
 | `compile_and_load` | `compile_and_load` | `$script`; before it each `$param:` and script instance whose value in the new DLL is not the recorded one (a range that clamps, a def it refused, a new or a removed declaration, a saved value applied after `open_project`) |
@@ -2228,7 +2234,7 @@ tuning). Layout:
 
 | Path | Content |
 |---|---|
-| `<machine-dir>/overrides/<instance>.json` | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}}` |
+| `<machine-dir>/overrides/<instance>.json` (the name the instance was created with) | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}}` |
 
 - **Keyed by instance name, machine-wide, on purpose**: one calibration spans
   recipes and projects. It applies only when `plugin` matches the instance's
@@ -2241,10 +2247,13 @@ tuning). Layout:
   'auto_enable' ...` until somebody sets the key there too (`set_instance_def
   {layer:"machine"}`, to any value). A `machine_only` key in `patch` itself (written by hand or
   by an older backend) belongs to no project and is ignored in the same way.
-- **What an operator switched off stays off.** When the host replaces an instance in the same
-  session (plugin rebuild, `on_fault: "reinit"`, `discard_working_copy`, remove + create), the
-  new object gets the live `machine_only` keys of the old one on top of the configuration. If
-  the old one cannot be asked, the new one gets none and starts with the plugin's defaults.
+- **What an operator switched off stays off**, until somebody enables it or the backend
+  restarts. The host keeps the `switched_off` state of each instance ([plugin
+  conventions](../guides/plugin-conventions.md#output-enabled--disabled)) by project and
+  instance, also under another name, and gives it to every new object: after a plugin rebuild,
+  `on_fault: "reinit"`, `discard_working_copy`, remove + create, and closing and opening the
+  project. If the old object could not be asked, or had another plugin, the new one is off.
+  `switched_off` is not configuration: it is never stored in this file, and ignored there.
 - **Effective def = merge(project def, patch)**, computed on `open_project` /
   `discard_working_copy`, `set_instance_def`, `load_project` recipe defs,
   `create_instance` (a waiting override of the same plugin is adopted),
@@ -2261,15 +2270,13 @@ tuning). Layout:
   so the warning repeats on every open until an operator re-confirms.
 - **Orphans.** An override whose instance is not in the open project is kept and
   reported (`orphaned machine override`). `remove_instance` leaves it in place.
-- **Rename.** The override follows the instance: `rename_instance` moves `<old>.json` to
-  `<new>.json`. When another project has `machine_only` keys in `<old>.json`, only the open
-  project's entry moves. The other entries stay, and so does `patch`, which belongs to every
-  project; the new name gets a copy of it. (A project that only uses the shared `patch` is not
-known here: without such an entry the file moves whole.) An override the new name already has refuses the
-  rename, and nothing is renamed, unless it says the same for this project. A
-  `discard_working_copy` takes the renames since the last commit back, together with the
-  override and an output's switched-off state. (Not those from before a backend restart: the
-  override then stays under the new name, reported as an orphan.)
+- **Rename.** No override file is ever moved. An instance uses the file of the name it was
+  created with; after a rename its `instance.json` says so ([`override_key`](instances.md#instancejson-schema)),
+  and so the key is saved, committed and discarded together with the instance. The shared
+  `patch` stays shared with the instances of that name in other projects. A new instance
+  that takes the old name is another instance: it gets a file of its own, `<name>~<hash of the
+  project folder>.json`. `get_instance_def {layers:true}` says `machine_file` when the file does
+  not have the name of the instance.
 - Writes are atomic (temp + rename) and read back. Nothing here runs per frame.
 
 ### `history`

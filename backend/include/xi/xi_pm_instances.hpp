@@ -44,8 +44,12 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
                                const std::string& instance_name,
                                const std::string& plugin_name,
                                std::string* err) {
-    auto fail = [&](std::string msg) -> InstanceInfo* { if (err) *err = std::move(msg); return nullptr; };
     std::lock_guard<std::mutex> lk(mu_);
+    auto fail = [&](std::string msg) -> InstanceInfo* {
+        bind_override_keys_locked_();
+        if (err) *err = std::move(msg);
+        return nullptr;
+    };
     if (project_.folder_path.empty())
         return fail("no project open — open_project before creating an instance");
     if (!is_valid_instance_name(instance_name))
@@ -76,6 +80,16 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
     ii.name = instance_name;
     ii.plugin_name = plugin_name;
     ii.folder_path = inst_folder.string();
+    {   // Its machine override is the file of its name, unless an instance renamed away from it has that.
+        auto said = override_keys_on_disk_(inst_folder.parent_path());
+        for (auto& [n, o] : project_.instances) said[n] = o.override_key;
+        said.erase(instance_name);
+        std::vector<std::string> lost;
+        std::map<std::string, std::string> owner;
+        for (auto& [n, k] : override_::assign_keys(said, project_id_, lost)) owner[override_::fold(k)] = n;
+        if (auto k = override_::new_key(instance_name, project_id_, owner); k != instance_name) ii.override_key = k;
+        bind_override_keys_locked_(&ii);
+    }
 
     // Register the folder BEFORE the factory runs so the plugin can
     // call host->instance_folder() from inside its constructor.
@@ -134,6 +148,8 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
     // make the next open_project silently lose the user's config. Sweep the
     // registries + folder and report the failure. (commit_working_copy applies
     // the same check on its pre-commit saves.)
+    // No override is applied to it yet: what it reports is the project layer.
+    if (std::string d; overrides_ && get_def_quiet(*ii.instance, d)) overrides_->set_project(instance_name, d);
     if (!save_instance_json(ii)) {
         InstanceRegistry::instance().remove(instance_name);
         InstanceFolderRegistry::instance().clear(instance_name);
@@ -160,34 +176,37 @@ inline bool PluginManager::save_instance(const std::string& instance_name) {
 // Remove an instance: destroys the runtime object + unregisters from
 // both registries. Optionally deletes the on-disk folder.
 inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
-                                           const std::string& instance_name, bool delete_folder) {
+                                           const std::string& instance_name, bool delete_folder, std::string* err) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = project_.instances.find(instance_name);
     if (it == project_.instances.end()) return false;
+    const std::string folder = it->second.folder_path;
+    // The disk first: open_project makes an instance of every instances/<name>/instance.json
+    // (the project.json list is write-only), so one that stays would come back. Moved aside
+    // it is skipped, while the config and any assets can still be recovered by hand, which is
+    // what "keep folder" means. (A later create_instance of the same name writes a new one.)
+    if (!folder.empty()) {
+        std::error_code ec;
+        const auto ij = std::filesystem::path(folder) / "instance.json";
+        if (std::filesystem::exists(ij, ec)) std::filesystem::rename(ij, std::filesystem::path(folder) / "instance.json.removed", ec);
+        if (ec) {
+            if (err) *err = "cannot remove instance '" + instance_name + "' from the project folder: " + ec.message();
+            return false;
+        }
+    }
     InstanceRegistry::instance().remove(instance_name);
     InstanceFolderRegistry::instance().clear(instance_name);
     inst_state_.erase(instance_name);   // lifecycle state dies with the instance
-    keep_live_keys_locked_(it->second);
-    std::string folder = it->second.folder_path;
+    remember_switch_locked_(it->second);
     project_.instances.erase(it);
-    if (delete_folder && !folder.empty()) {
+    bind_override_keys_locked_();
+    if (!folder.empty()) {
         std::error_code ec;
-        std::filesystem::remove_all(folder, ec);
-    } else if (!folder.empty()) {
-        // "keep folder" must still PERSIST the removal. open_project discovers
-        // instances by scanning instances/<name>/instance.json (the project.json
-        // list is write-only / ignored on load), so leaving instance.json in
-        // place would resurrect this instance on the next open. Move it aside to
-        // instance.json.removed: the scan skips a folder with no instance.json,
-        // yet the config + any assets stay on disk for manual recovery, which is
-        // what "keep folder" means. (A later create_instance of the same name
-        // writes a fresh instance.json, shadowing the tombstone.)
-        std::error_code ec;
-        auto ij = std::filesystem::path(folder) / "instance.json";
-        if (std::filesystem::exists(ij, ec))
-            std::filesystem::rename(ij, std::filesystem::path(folder) / "instance.json.removed", ec);
-        // Nothing worth keeping (never saved): drop the empty folder.
-        if (std::filesystem::is_empty(folder, ec)) std::filesystem::remove(folder, ec);
+        if (delete_folder) {
+            std::filesystem::remove_all(folder, ec);
+            if (ec) std::fprintf(stderr, "[xinsp2] instance '%s' is removed, its folder is not: %s\n",
+                                 instance_name.c_str(), ec.message().c_str());
+        } else if (std::filesystem::is_empty(folder, ec)) std::filesystem::remove(folder, ec);   // never saved
     }
     save_project_locked();
     // V3: if that was the last project instance of an autoload lib plugin, the
@@ -197,6 +216,30 @@ inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof
     return true;
 }
 
+// Put `override_key` into an instance.json, everything else as it is.
+inline bool PluginManager::write_override_key_(const std::filesystem::path& folder, const std::string& key) {
+    const auto path = folder / "instance.json";
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string text = ss.str();
+    f.close();
+    yyjson_doc* in = yyjson_read(text.data(), text.size(), 0);
+    yyjson_mut_doc* d = in ? yyjson_doc_mut_copy(in, nullptr) : nullptr;
+    yyjson_doc_free(in);
+    bool ok = false;
+    if (auto root = d ? yyjson_mut_doc_get_root(d) : nullptr; yyjson_mut_is_obj(root)) {
+        override_::detail::put(d, root, "override_key", 12, yyjson_mut_strncpy(d, key.data(), key.size()));
+        size_t n = 0;
+        if (char* s = yyjson_mut_write(d, YYJSON_WRITE_PRETTY_TWO_SPACES, &n)) {
+            ok = xi::atomic_write(path, std::string(s, n) + "\n");
+            std::free(s);
+        }
+    }
+    yyjson_mut_doc_free(d);
+    return ok;
+}
+
 // Rename an instance. Moves the on-disk folder and re-registers under the new
 // name. Rejected if the new name is invalid / in use / the instance is missing
 // (no side effects); Ok on full success; NotPersisted if the runtime renamed
@@ -204,7 +247,7 @@ inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof
 inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                                                   const std::string& old_name, const std::string& new_name) {
     std::lock_guard<std::mutex> lk(mu_);
-    override_rename_error_.clear();
+    rename_error_.clear();
     if (old_name == new_name) return RenameResult::Ok;
     if (!is_valid_instance_name(new_name)) return RenameResult::Rejected;   // no path escape via the name
     auto it = project_.instances.find(old_name);
@@ -229,29 +272,25 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     const std::string old_group         = it->second.group;
     const OnFault     old_on_fault      = it->second.on_fault;   // item 14
     const int         old_fault_streak  = it->second.fault_streak;   // P2a
+    const std::string key               = it->second.key();
     std::string saved_def;
     if (it->second.instance) saved_def = def_to_carry(*it->second.instance);
 
-    // P4a: the machine override goes first: an instance and its override never end up under
-    // different names. A refusal (another override has the name) is a refused rename.
-    if (overrides_ && !overrides_->rename(old_name, new_name, plugin_name, override_rename_error_))
+    // P4a: the machine override is not touched. The instance says from now on which one it
+    // has, and does so before its folder moves: no crash can separate the two.
+    if (!write_override_key_(old_folder, key)) {
+        rename_error_ = "cannot write its instance.json";
         return RenameResult::Rejected;
+    }
 
     // Move the folder. From here, any failure must roll this back so the OLD
     // instance (still fully registered, untouched below until success) keeps
     // working.
     std::error_code ec;
-    auto rollback_override = [&]() {
-        std::string oerr;
-        if (overrides_ && !overrides_->rename(new_name, old_name, plugin_name, oerr))
-            std::fprintf(stderr, "[xinsp2] WARNING: rename '%s' -> '%s' failed and its machine override stayed under "
-                         "the new name: %s\n", old_name.c_str(), new_name.c_str(), oerr.c_str());
-    };
     std::filesystem::rename(old_folder, new_folder, ec);
-    if (ec) { rollback_override(); return RenameResult::Rejected; }
+    if (ec) { rename_error_ = "cannot move its folder: " + ec.message(); return RenameResult::Rejected; }
     auto rollback_folder = [&]() {
         std::error_code re; std::filesystem::rename(new_folder, old_folder, re);
-        rollback_override();
     };
 
     // InstanceBase::name() is immutable, so recreate under the new name via
@@ -296,6 +335,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     ii.group           = old_group;
     ii.on_fault        = old_on_fault;   // item 14: rename preserves the policy
     ii.fault_streak    = old_fault_streak;   // P2a
+    if (key != new_name) ii.override_key = key;
     auto adapter = std::make_shared<CAbiInstanceAdapter>(
         new_name, plugin_name, pi.handle, raw, pi.reentrant, ii.max_concurrency, pi.is_sink);
     adapter->adopt_owner_id(owner.release());   // ctor images now belong to the live adapter
@@ -303,12 +343,6 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->set_fault_streak(ii.fault_streak);   // P2a
     adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);
     ii.instance = std::move(adapter);
-    if (!saved_def.empty()) load_def_locked_(*ii.instance, new_name, plugin_name, saved_def);
-    InstanceRegistry::instance().add(ii.instance);
-
-    project_.instances.erase(old_name);
-    if (!canonical_path_.empty()) renames_.push_back({old_name, new_name, plugin_name});   // a discard takes it back
-    project_.instances[new_name] = std::move(ii);
     // Carry the host-tracked lifecycle state across the rename in the SAME
     // locked op as the registries (old_name != new_name is guaranteed above).
     // This is why the WS handler no longer needs a separate rename_inst_state
@@ -317,8 +351,12 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
         inst_state_[new_name] = sit->second;
         inst_state_.erase(sit);
     }
-    // BEFORE the save below, so instance.json is written as the project layer.
-    if (overrides_) overrides_->rename_project(old_name, new_name);
+    if (!saved_def.empty()) load_def_locked_(*ii.instance, new_name, plugin_name, saved_def, pi.machine_only);
+    InstanceRegistry::instance().add(ii.instance);
+
+    project_.instances.erase(old_name);
+    project_.instances[new_name] = std::move(ii);
+    bind_override_keys_locked_();
     // Surface a write failure: the runtime + folder are already renamed, so if
     // project.json/instance.json don't persist the new name the next open is
     // inconsistent. Return NotPersisted (NOT Rejected) so the caller still
@@ -693,6 +731,7 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
     if (!ii.group.empty()) {
         out += "  \"group\": "; pm_json_escape(out, ii.group); out += ",\n";
     }
+    if (!ii.override_key.empty()) { out += "  \"override_key\": "; pm_json_escape(out, ii.override_key); out += ",\n"; }
     // item 14: round-trip a per-instance on_fault OVERRIDE — only when it differs
     // from the plugin default (so a save doesn't drop a user's override, nor bake
     // the plugin default into every instance.json).
@@ -715,7 +754,16 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
     {
         std::string def = "{}";
         if (ii.instance && !get_def_quiet(*ii.instance, def)) return false;   // keep the file: the def is unknown
-        if (overrides_ && ii.instance) def = overrides_->project_layer(ii.name, ii.plugin_name, def);
+        if (overrides_ && ii.instance) {
+            std::string oerr;
+            auto o = overrides_->get(ii.name, &oerr);
+            // It was applied and cannot be read now: which values are the machine's is unknown.
+            if (!oerr.empty() && overrides_->project(ii.name)) {
+                std::fprintf(stderr, "[xinsp2] '%s' not saved: %s\n", ii.name.c_str(), oerr.c_str());
+                return false;
+            }
+            if (o) def = overrides_->project_layer(ii.name, ii.plugin_name, def, *o);
+        }
         if (auto pit = plugins_.find(ii.plugin_name); pit != plugins_.end() && !pit->second.machine_only.empty())
             def = override_::without_keys(def, pit->second.machine_only);
         out += def;

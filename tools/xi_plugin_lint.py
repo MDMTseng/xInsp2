@@ -100,12 +100,14 @@ def lint_manifest(path, schema):
     except json.JSONDecodeError as exc:
         yield exc.lineno, exc.msg
         return
-    for field, msg in validate(doc, schema, schema["$defs"]):
+    for field, msg in validate(doc, schema, schema.get("$defs", {})):
         top_level = re.match(r"\$\.([^.\[]+)", field)
         key = top_level[1] if top_level else ""
         match = re.search(re.escape(json.dumps(key)) + r"\s*:", source)
         line = source.count("\n", 0, match.start()) + 1 if match else 1
         yield line, f"{field} {msg}"
+    if path.name != "plugin.json":
+        return
     # Plugin conventions "Switches": what turns an output on by itself is the machine's.
     manifest = doc.get("manifest") if isinstance(doc, dict) else None
     auto = isinstance(manifest, dict) and manifest.get("switch") == "output" or uses_auto_enable(path.parent)
@@ -158,6 +160,54 @@ def lint_source(path):
                 yield number, "imencode inside get_preview"
 
 
+def inside(root, rel):
+    """The path of `rel` in folder `root`, or None when it leads out of it."""
+    if "\0" in rel or Path(rel).anchor:
+        return None
+    target = root / rel
+    return target if target.resolve().is_relative_to(root.resolve()) else None
+
+
+def lint_plet(folder):
+    """One plet folder of a package: pluginlet.json and the files it names."""
+    path = folder / "pluginlet.json"
+    if not path.is_file():
+        yield folder, 1, "missing pluginlet.json"
+        return
+    schema = json.loads(SCHEMA_PATH.with_name("pluginlet.schema.json").read_text(encoding="utf-8"))
+    errors = list(lint_manifest(path, schema))
+    for line, message in errors:
+        yield path, line, message
+    if errors:
+        return
+    doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    source = doc.get("build", {}).get("ui", {})
+    for rel in [source["entry"], *source.get("widgets", [])] if source else []:
+        target = inside(folder, rel)
+        if target is None:
+            yield path, 1, f"build.ui: path must stay inside the plet: {rel}"
+        elif not target.is_file():
+            yield path, 1, f"build.ui: missing file {rel}"
+    artifact = doc.get("ui", {}).get("artifact")
+    if artifact is None:
+        if source or "ui" in doc.get("halves", {}):
+            yield path, 1, "clients cannot load this UI: a plet in a package needs ui.artifact"
+        return
+    if "pletApi" not in doc:
+        yield path, 1, 'ui.artifact needs pletApi (the xi.plet-host versions it runs on, e.g. "^1.0")'
+    target = inside(folder, artifact)
+    if target is None:
+        yield path, 1, f"ui.artifact must stay inside the plet: {artifact}"
+    elif not target.is_file():
+        yield path, 1, f"ui.artifact {artifact} does not exist; build it with ui-components/scripts/build-plet.mjs"
+    else:
+        code = target.read_text(encoding="utf-8-sig")
+        if not re.search(r"\bexport\b[^;]*\bmount\b", code):
+            yield target, 1, "does not export mount(el, ctx)"
+        if match := re.search(r"^\s*import\b[^;(]*[\"']([^\"']+)[\"']", code, re.M):
+            yield target, code.count("\n", 0, match.start(1)) + 1, f"is not self-contained: it imports {match[1]}"
+
+
 def lint_package(root):
     path = root / "package.json"
     schema = json.loads(SCHEMA_PATH.with_name("package.schema.json").read_text(encoding="utf-8"))
@@ -173,8 +223,8 @@ def lint_package(root):
         return
     for key in ("plugins", "plets", "assets"):
         for rel in doc.get(key, []):
-            target = root / rel
-            if "\0" in rel or Path(rel).anchor or not target.resolve().is_relative_to(root.resolve()):
+            target = inside(root, rel)
+            if target is None:
                 yield path, 1, f"{key}: path must stay inside the package: {rel}"
             elif not target.exists():
                 yield path, 1, f"{key}: missing path {rel}"
@@ -183,6 +233,8 @@ def lint_package(root):
                     yield path, 1, f"missing {rel}/plugin.json"
                 else:
                     yield from lint_plugins(target)
+            elif key == "plets":
+                yield from lint_plet(target)
 
     contracts = doc.get("contracts", {})
     for contract in sorted(set(contracts.get("produces", []) + contracts.get("consumes", []))):

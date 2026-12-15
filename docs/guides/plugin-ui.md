@@ -34,6 +34,7 @@ Then open, against that backend:
 |---|---|
 | `demo/index.html` | a single `<xi-slider>` — properties + `change`/`input` events |
 | `demo/poc.html?ws=ws://127.0.0.1:7823/` | connect, a slider bound to an instance via `set_instance_def`, the image viewer (zoom/pan/pixel-probe) |
+| `demo/plets.html?state=package` | the settings card with a package's plet loaded at run time, and its fallbacks (no backend; serve the repository root) |
 | `demo/dashboard.html?ws=ws://127.0.0.1:7823/` | a whole HMI dashboard via `mountDashboard` |
 
 Edit the HTML, refresh, see the change. These are your sandbox.
@@ -56,7 +57,8 @@ Higher-level helpers (also exported from `ui-components/src/index.js`):
 `mountPanel` / `mountParamPanel` (auto-UI from a descriptor / the manifest
 params), `mountDashboard` (the whole dashboard), `mountSchema` +
 `registerWidget` (the controls-pluginlet layout), `mountLiveView`,
-`mountPluginlets`, `renderDescriptor` (declarative renderers), `XiClient` (the WS
+`mountPluginlets` / `mountInstancePanel` (a plugin's declared plets, from its package or
+bundled: [plet host API](../reference/plet-host.md)), `renderDescriptor` (declarative renderers), `XiClient` (the WS
 client) and `installVsCodeShim` (run a webview `ui/index.html` unchanged over WS).
 
 ---

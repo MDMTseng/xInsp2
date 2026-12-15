@@ -1,0 +1,6 @@
+body { margin: 0; padding: 16px 20px 24px; color: var(--vscode-foreground); background: var(--vscode-editor-background);
+    font: var(--vscode-font-size, 13px)/1.45 var(--vscode-font-family, system-ui, sans-serif); }
+h1 { margin: 0 0 2px; font-size: 1.35em; font-weight: 600; overflow-wrap: anywhere; }
+#plugin { margin: 0 0 18px; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
+#panel { max-width: 720px; }
+.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light) { color-scheme: dark; }

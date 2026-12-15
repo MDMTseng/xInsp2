@@ -545,6 +545,18 @@ void config_sync_providers_(const std::string& principal) {
     }
 }
 
+void config_drop_gone_(const std::string& principal, const char* op) {
+    if (!config_history_open.load()) return;
+    const auto& have = g_eng.plugin_mgr().project().instances;
+    for (auto& [t, plugin] : config_history.live_targets(config_project_())) {
+        if (plugin.empty() || t.starts_with("@") || have.count(t)) continue;
+        ConfigExtra extra;
+        extra.plugin = plugin;
+        extra.persisted = true;   // a working copy had it, the project never did
+        apply_config_change_(principal, t, op, std::nullopt, std::nullopt, extra);
+    }
+}
+
 void config_sync_script_(const std::string& principal) {
     if (!config_history_open.load()) return;
     const auto project = config_project_();

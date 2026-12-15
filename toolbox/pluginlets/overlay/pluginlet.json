@@ -1,6 +1,8 @@
 {
   "name": "overlay",
   "version": "0.1.0",
+  "pletApi": "^1.0",
+  "ui": { "artifact": "dist/overlay.mjs" },
   "doc": "docs/contracts/overlay.md",
   "summary": "Result geometry (xi.overlay/1) for an image in the same UI pack: a demand-gated native builder writing plet/xi.overlay/{$v,meta,draw}, and a canvas renderer + <xi-overlay-layer> with layer/role toggles, NG-only, labels and hit-test. Parasitic (doc 37) — no owner identity, no cap registration; bills the host plugin.",
   "halves": {
@@ -33,7 +35,7 @@
       "widgets": [
         "ui/widgets/xi-overlay-layer.mjs"
       ],
-      "note": "SOURCE form — the webui build compiles these; the plet ships no artifact."
+      "note": "SOURCE form — the webui build compiles these; `npm run build:plets` makes ui.artifact from the same files."
     }
   },
   "tests": {

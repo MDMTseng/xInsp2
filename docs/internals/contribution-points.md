@@ -9,7 +9,8 @@ Only the instance settings panel opens plugin-authored HTML. It uses the
 existing webview and instance exchange bridge. Shared surfaces select a
 built-in renderer by name and pass it parameters. Bundle new renderers into
 `ui-components` at build time. Never load renderer modules from plugin
-folders at runtime.
+folders at runtime. The settings page of one instance is different: it can
+load the [plets](../reference/plet-host.md) a package brings.
 
 The [three-way rule](../new_gen/31-ui-egress-and-plugin-ui.md#the-three-way-rule)
 still applies. Return product data in the process result pack, push live

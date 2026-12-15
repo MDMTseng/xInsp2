@@ -283,6 +283,8 @@ void seed_saved_script_values_(const std::string& project_json);
 // Record every machine capability provider ("@auto:<plugin>") that is new in this project
 // session, changed or gone. After anything that can make, replace or drop one.
 void config_sync_providers_(const std::string& principal);
+// After a (re)load: what the history still has as an instance of the project, and is none any more.
+void config_drop_gone_(const std::string& principal, const char* op);
 // After a script swap: record the values the NEW script really has (a param it clamped, a
 // def it refused) and drop the params / script instances it does not declare any more.
 // Part of config_record_script_: the entries belong to the generations the swap gave out.

@@ -9,6 +9,8 @@ import { InstanceTreeProvider } from './instanceTree';
 import { CoreViews, instanceNameOf } from './coreViews';
 import { InstanceCodeLensProvider } from './instanceCodeLens';
 import { instancePanel } from './contributions';
+import { openPletPanel } from './pletPanel';
+import { declaredPluginlets } from '../../ui-components/src/plet-files.mjs';
 import { PluginRegistry, PluginInfo } from './pluginRegistry';
 import { TEMPLATE_CHOICES, TemplateId, locateSdkRoot, renderPluginFiles,
          listExamplePlugins, renderExamplePluginFiles }
@@ -2502,6 +2504,20 @@ export function activate(context: vscode.ExtensionContext) {
             // Get the plugin UI path from the backend
             const uiRsp = await sendCmd('get_plugin_ui', { plugin: pluginName });
             const page = uiRsp.ok && instancePanel(uiRsp.data);
+
+            // No page of its own: the plugin's pluginlets make one.
+            const fs = require('fs');
+            if (!page || !fs.existsSync(page.htmlPath)) {
+                const list = await sendCmd('list_plugins');
+                const pluginlets = declaredPluginlets(list.ok ? list.data.find((p: any) => p.name === pluginName) : undefined);
+                if (pluginlets.length) {
+                    const panel = openPletPanel(context, { instance: instanceName, plugin: pluginName, pluginlets,
+                        packages: list.packages ?? [], sendCmd, log: (line) => output.appendLine(line) });
+                    pluginUIPanels.set(instanceName, panel);
+                    panel.onDidDispose(() => pluginUIPanels.delete(instanceName));
+                    return;
+                }
+            }
             if (!page) {
                 vscode.window.showWarningMessage(`No UI for plugin ${pluginName}`);
                 return;
@@ -2509,7 +2525,6 @@ export function activate(context: vscode.ExtensionContext) {
             const { htmlPath } = page;
 
             // Read the UI HTML
-            const fs = require('fs');
             if (!fs.existsSync(htmlPath)) {
                 vscode.window.showWarningMessage(`UI not found: ${htmlPath}`);
                 return;

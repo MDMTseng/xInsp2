@@ -3,7 +3,7 @@
 // xi_machine_override.hpp — per-machine base override of instance defs
 // (production-ready-core.md §3.1, phase P4a).
 //
-//   <machine-dir>/overrides/<instance>.json
+//   <machine-dir>/overrides/<key>.json
 //     {"schema":"xi.machine-override/1", "instance":..., "plugin":...,
 //      "patch":{...},   // RFC 7386 JSON merge patch over the project def
 //      "base":{...},    // the project-layer def the patch was last written against
@@ -13,10 +13,12 @@
 // and on every def change; the plugin only ever sees the effective def. Keyed by
 // instance name MACHINE-WIDE on purpose (a calibration outlives recipes); applied
 // only when `plugin` matches the instance's plugin.
+// <key> is the name the instance was created with. A rename keeps it (instance.json
+// `override_key`), so it never touches a file here: the key is saved, committed and
+// discarded together with the instance it belongs to. See assign_keys().
 // Exception: the keys a plugin declares machine_only (they arm equipment) apply only in
 // the project they were set in. Another project with an instance of that name does not get
-// them; Override::ignored names them until somebody sets them there too. A rename moves
-// the open project's entry only (Store::rename).
+// them; Override::ignored names them until somebody sets them there too.
 //
 // Control plane only: nothing here runs per frame. All JSON goes through yyjson.
 //
@@ -36,7 +38,35 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#  include <process.h>
+#else
+#  include <unistd.h>
+#endif
+
 namespace xi::override_ {
+
+// ---- "somebody switched this output off" (xi_switch.hpp OutputSwitch) ---------------
+// A plugin that declares this key machine_only reports in its def: off_mark() = switched
+// off (by an operator, or nobody knows any more), "" = switched on. Anything else says
+// nothing about that. State of this process, never configuration: no file here holds it.
+inline constexpr const char* kSwitchedOff = "switched_off";
+inline std::string off_mark() {
+#ifdef _WIN32
+    return std::to_string(_getpid());
+#else
+    return std::to_string(getpid());
+#endif
+}
+inline bool has_switch(const std::vector<std::string>& machine_only) {
+    return std::find(machine_only.begin(), machine_only.end(), kSwitchedOff) != machine_only.end();
+}
+
+// File names: the same key on Windows whatever the case, so everywhere.
+inline std::string fold(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return s;
+}
 
 // The identity of a project on this machine: its normalized folder ("" = none).
 inline std::string project_id(const std::string& folder) {
@@ -381,20 +411,65 @@ inline std::vector<std::string> key_names(const std::string& json) {
     return out;
 }
 
-// The same value, whatever the order of the keys.
-inline bool same_json(const std::string& a, const std::string& b) {
-    yyjson_doc *x = yyjson_read(a.data(), a.size(), 0), *y = yyjson_read(b.data(), b.size(), 0);
-    const bool same = x && y && yyjson_equals(yyjson_doc_get_root(x), yyjson_doc_get_root(y));
-    yyjson_doc_free(x);
-    yyjson_doc_free(y);
-    return same;
-}
-
 inline bool is_empty_object(const std::string& json) {
     yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
     bool e = d && yyjson_is_obj(yyjson_doc_get_root(d)) && yyjson_obj_size(yyjson_doc_get_root(d)) == 0;
     if (d) yyjson_doc_free(d);
     return e;
+}
+
+// The switch state a def holds (see kSwitchedOff), or none.
+inline std::optional<std::string> switch_state(const std::string& def) {
+    yyjson_doc* d = yyjson_read(def.data(), def.size(), 0);
+    yyjson_val* s = yyjson_obj_get(d ? yyjson_doc_get_root(d) : nullptr, kSwitchedOff);
+    auto out = yyjson_is_str(s) ? std::optional(std::string(yyjson_get_str(s), yyjson_get_len(s))) : std::nullopt;
+    if (d) yyjson_doc_free(d);
+    return out;
+}
+inline bool says_off(const std::string& def) { return switch_state(def) == off_mark(); }
+inline std::string with_switch_state(const std::string& def, const std::string& mark) {
+    return overlay(def, std::string("{\"") + kSwitchedOff + "\":\"" + mark + "\"}");   // a mark is digits, or ":idle"
+}
+// The def that says "off" to a plugin with such a switch; "{}" for any other.
+inline std::string off_def(const std::vector<std::string>& machine_only) {
+    return has_switch(machine_only) ? with_switch_state("{}", off_mark()) : "{}";
+}
+
+// ---- whose override is whose ----------------------------------------------
+
+// A key for a new instance `name`: its name, unless another instance (one renamed away
+// from that name) has it. `~` is in no instance name, so nothing else can want that key.
+inline std::string new_key(const std::string& name, const std::string& project, const std::map<std::string, std::string>& owner) {
+    if (!owner.count(fold(name))) return name;
+    uint32_t h = 2166136261u;
+    for (unsigned char c : project) h = (h ^ c) * 16777619u;
+    char hex[12];
+    std::snprintf(hex, sizeof hex, "~%08x", h);
+    std::string key = name + hex;
+    for (int n = 2; owner.count(fold(key)); ++n) key = name + hex + "." + std::to_string(n);
+    return key;
+}
+
+// The keys of a project's instances. `said`: name -> `override_key` of its instance.json
+// ("" = none: its name). No two get the same. One that was said (by a rename) goes first;
+// `lost` gets the names whose key another one has: files copied by hand.
+inline std::map<std::string, std::string> assign_keys(const std::map<std::string, std::string>& said,
+                                                      const std::string& project, std::vector<std::string>& lost) {
+    std::map<std::string, std::string> out, owner;
+    for (const bool was_said : {true, false})
+        for (auto& [name, key] : said) {
+            if (key.empty() == was_said) continue;
+            const std::string& want = key.empty() ? name : key;
+            if (owner.emplace(fold(want), name).second) out[name] = want;
+            else lost.push_back(name);
+        }
+    for (auto& name : lost) {
+        // Never its plain name, also if that is free: it is not the one that override was for.
+        auto taken = owner;
+        taken.emplace(fold(name), "");
+        owner[fold(out[name] = new_key(name, project, taken))] = name;
+    }
+    return out;
 }
 
 // ---- the on-disk store ---------------------------------------------------
@@ -413,6 +488,10 @@ public:
     // `dir` = <machine-dir>/overrides (created on first write).
     void set_dir(std::filesystem::path dir) { std::lock_guard lk(mu_); dir_ = std::move(dir); }
     bool enabled() const { std::lock_guard lk(mu_); return !dir_.empty(); }
+
+    // The override file of each instance that does not have the one of its own name.
+    void set_keys(std::unordered_map<std::string, std::string> keys) { std::lock_guard lk(mu_); keys_ = std::move(keys); }
+    std::string key(const std::string& name) const { std::lock_guard lk(mu_); return key_(name); }
 
     // The open project, and what its plugins declare machine_only.
     void set_project_folder(const std::string& folder) { std::lock_guard lk(mu_); project_id_ = override_::project_id(folder); }
@@ -445,14 +524,15 @@ public:
         if (!valid_name(name)) { err = "invalid instance name"; return false; }
         auto by_project = o.by_project;
         auto keys = machine_only_keys_(o.plugin);
+        const std::string patch = has_switch(keys) ? without_keys(o.patch, {kSwitchedOff}) : o.patch;
         if (auto it = by_project.find(project_id_); it != by_project.end()) {
             const auto had = key_names(it->second);
             keys.insert(keys.end(), had.begin(), had.end());
         }
-        if (!project_id_.empty()) by_project[project_id_] = pick_keys(o.patch, keys);
+        if (!project_id_.empty()) by_project[project_id_] = pick_keys(patch, keys);
         for (auto it = by_project.begin(); it != by_project.end();)
             it = is_empty_object(it->second) ? by_project.erase(it) : std::next(it);
-        const std::string shared = overlay(project_id_.empty() ? o.patch : without_keys(o.patch, keys), o.unplaced);
+        const std::string shared = overlay(project_id_.empty() ? patch : without_keys(patch, keys), o.unplaced);
         if (by_project.empty() && is_empty_object(shared)) return remove_(name, err);
         std::string text;
         {
@@ -480,11 +560,15 @@ public:
             text += "\n";
         }
         const auto path = path_(name);
+        const auto before = bytes_(path);
         if (!xi::atomic_write(path, text)) { err = "write failed: " + u8_(path); return false; }
-        std::string rerr;
-        auto back = read_(name, &rerr);
-        if (!back || back->plugin != o.plugin) { err = "read-back check failed: " + (rerr.empty() ? u8_(path) : rerr); return false; }
-        return true;
+        if (bytes_(path) == text) return true;
+        // Not what was written, or not readable: the caller goes on as if nothing had been.
+        err = "read-back check failed: " + u8_(path);
+        std::error_code ec;
+        if (before ? !xi::atomic_write(path, *before) : (std::filesystem::remove(path, ec), (bool)ec))
+            err += " (and the file before it could not be restored)";
+        return false;
     }
 
     bool remove(const std::string& name, std::string& err) {
@@ -497,52 +581,6 @@ public:
         std::filesystem::remove(path_(name), ec);
         if (ec) { err = "remove failed: " + ec.message(); return false; }
         return true;
-    }
-
-    // The override follows the instance `from` (of `plugin`) of the open project to the name
-    // `to`: what applies to it there is afterwards what applied before. False (with `err`) =
-    // nothing changed. No override that applies = nothing to move.
-    //
-    // Only this project's machine_only entry moves; the other projects' stay under `from`,
-    // where their instance still is. The shared keys are theirs as well: while an entry of
-    // another project remains they stay AND go along, as a copy; else the file moves whole.
-    //
-    // A file `to` already has is another instance's. It is in the way unless it says the same
-    // for this project (no entry of it, equal shared keys): a rename and back leaves that.
-    bool rename(const std::string& from, const std::string& to, const std::string& plugin, std::string& err) {
-        std::lock_guard lk(mu_);
-        if (dir_.empty() || !valid_name(from) || !valid_name(to)) return true;
-        std::string rerr;
-        auto src = read_(from, &rerr);
-        if (rerr.empty() && src && src->plugin != plugin) src.reset();   // not of this instance
-        auto dst = rerr.empty() ? read_(to, &rerr) : std::nullopt;
-        if (!rerr.empty()) { err = rerr; return false; }
-        const auto mine = [&](const Override& o) {
-            auto it = o.by_project.find(project_id_);
-            return it == o.by_project.end() ? std::string("{}") : it->second;
-        };
-        const auto shared = [&](const Override& o) { return without_keys(o.patch, key_names(mine(o))); };
-        const Override none{plugin};
-        const Override& s = src ? *src : none;
-        if (dst && (dst->plugin != plugin || !is_empty_object(mine(*dst)) || !same_json(shared(*dst), shared(s)) ||
-                    !same_json(dst->unplaced, s.unplaced))) {
-            err = "a machine override for '" + to + "' already exists; clear_override it or choose another name";
-            return false;
-        }
-        if (!src) return true;
-        // First the new file, then the old one: between the two steps both say the same.
-        Override next = dst ? *dst : *src;
-        if (!dst) next.by_project.clear();
-        next.patch = src->patch;
-        next.base = src->base;
-        if (!put_(to, next, err)) return false;
-        Override rest = *src;
-        rest.by_project.erase(project_id_);
-        rest.patch = shared(*src);
-        if (rest.by_project.empty() ? remove_(from, err) : put_(from, rest, err)) return true;
-        std::string undo;
-        (void)(dst ? put_(to, *dst, undo) : remove_(to, undo));
-        return false;
     }
 
     std::vector<std::string> names() const {
@@ -560,21 +598,13 @@ public:
 
     // ---- project-layer memory (the project def behind each overridden instance) ----
     void clear_project() { std::lock_guard lk(mu_); project_.clear(); }
-    void set_project(const std::string& name, std::string def) { std::lock_guard lk(mu_); project_[name] = std::move(def); }
+    void set_project(const std::string& name, std::string def) { std::lock_guard lk(mu_); project_[key_(name)] = std::move(def); }
     std::optional<std::string> project(const std::string& name) const {
         std::lock_guard lk(mu_);
-        auto it = project_.find(name);
+        auto it = project_.find(key_(name));
         if (it == project_.end()) return std::nullopt;
         return it->second;
     }
-    void rename_project(const std::string& from, const std::string& to) {
-        std::lock_guard lk(mu_);
-        auto it = project_.find(from);
-        if (it == project_.end()) return;
-        project_[to] = std::move(it->second);
-        project_.erase(from);
-    }
-
     // The def to write into instance.json for `name`, whose plugin reports
     // `effective`: the machine-patched keys restored from the project layer.
     // `effective` unchanged when there is no applicable override.
@@ -597,7 +627,18 @@ private:
         auto it = machine_only_.find(plugin);
         return it != machine_only_.end() ? it->second : std::vector<std::string>{};
     }
-    std::filesystem::path path_(const std::string& name) const { return dir_ / std::filesystem::u8path(name + ".json"); }
+    std::string key_(const std::string& name) const {
+        auto it = keys_.find(name);
+        return it == keys_.end() ? name : it->second;
+    }
+    std::filesystem::path path_(const std::string& name) const { return dir_ / std::filesystem::u8path(key_(name) + ".json"); }
+    static std::optional<std::string> bytes_(const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return std::nullopt;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    }
 
     std::optional<Override> read_(const std::string& name, std::string* err) const {
         if (dir_.empty() || !valid_name(name)) return std::nullopt;
@@ -607,9 +648,7 @@ private:
             if (ec && err) *err = "cannot read override file " + u8_(path) + ": " + ec.message();
             return std::nullopt;
         }
-        std::ifstream f(path, std::ios::binary);
-        std::stringstream ss; ss << f.rdbuf();
-        const std::string text = ss.str();
+        const std::string text = bytes_(path).value_or("");
         yyjson_doc* d = yyjson_read(text.data(), text.size(), 0);
         auto root = d ? yyjson_doc_get_root(d) : nullptr;
         auto plugin = yyjson_obj_get(root, "plugin");
@@ -643,6 +682,10 @@ private:
             if (id == project_id_) { here = names; o.patch = overlay(o.patch, part); }
             else elsewhere.insert(elsewhere.end(), names.begin(), names.end());
         }
+        if (has_switch(keys)) {   // written by hand or by an older backend
+            o.patch = without_keys(o.patch, {kSwitchedOff});
+            std::erase(elsewhere, kSwitchedOff);
+        }
         for (auto& e : elsewhere)
             if (std::find(here.begin(), here.end(), e) == here.end() &&
                 std::find(o.ignored.begin(), o.ignored.end(), e) == o.ignored.end()) o.ignored.push_back(e);
@@ -651,7 +694,8 @@ private:
 
     mutable std::mutex mu_;
     std::filesystem::path dir_;
-    std::unordered_map<std::string, std::string> project_;
+    std::unordered_map<std::string, std::string> project_;   // by key
+    std::unordered_map<std::string, std::string> keys_;      // instance -> key, where they differ
     std::string project_id_;
     std::unordered_map<std::string, std::vector<std::string>> machine_only_;   // by plugin
 };

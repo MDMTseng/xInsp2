@@ -1,8 +1,8 @@
 """Dispatch is always on: stopping inspection is the SOURCE's job, protecting equipment
 the OUTPUT plugin's (docs/guides/plugin-conventions.md "Switches"). Checks both switches
 of xi_switch.hpp, the machine_only keys they need, and that no frame vanishes uncounted.
-And the invariant of an output: once an operator switched it off, nothing but `enable`, or
-opening the project on a machine configured for auto_enable, turns it on again.
+And the invariant of an output: once an operator switched it off, nothing but `enable` turns
+it on again while the backend runs.
 """
 import json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -179,22 +179,26 @@ try:
         plc("enable")
         rename("plc", "plc9")
         c.exchange_instance("plc9", {"command": "disable"})
+        c.call("create_instance", {"name": "plc", "plugin": "plc_probe"})   # another one, of the old name
+        auto()
         discard()
-        check(ovfile("plc").exists() and not ovfile("plc9").exists(), "a discard gives the override its old name back")
 
-    def rename_refused():
+    def rename_onto_an_override():
         ovfile("taken").write_text(json.dumps({"plugin": "plc_probe", "patch": {"send_ms": 1}, "base": {}}))
         before = ovfile("plc").read_bytes()
-        why = refused(lambda: rename("plc", "taken"))
-        check("override" in why and plc()["enabled"] is False and ovfile("plc").read_bytes() == before,
-              f"a name that has another override is refused, nothing is renamed: {why}")
+        rename("plc", "taken")
+        lay = c.call("get_instance_def", {"name": "taken", "layers": True})
+        check(lay["machine_file"] == "plc.json" and lay["machine"].get("send_ms") != 1 and ovfile("plc").read_bytes() == before,
+              f"a renamed instance keeps its override, whatever the new name has: {lay['machine']}")
         ovfile("taken").unlink()
 
     ij = PROJ / "instances/plc/instance.json"
     ij.write_text(json.dumps({"plugin": "plc_probe", "config": {"send_ms": 5}, "on_fault": "reinit"}))
     writecfg("eager", "eager_source", {"fps": 0})
     auto(); opwc()
-    check(plc()["enabled"], "opening the project enables it")
+    check(not plc()["enabled"], "it was switched off before: opening the project does not enable it")
+    plc("enable"); opwc()
+    check(plc()["enabled"], "after an enable it does")
     reinit(); check(plc()["enabled"], "a fault reinit does not switch it off")
     plc("disable")
     for what, fn in [
@@ -211,8 +215,11 @@ try:
             ("a renamed instance and back", lambda: [c.call("rename_instance", {"name": a, "new_name": b}) for a, b in (("plc", "plc9"), ("plc9", "plc"))]),
             ("clearing and setting auto_enable", lambda: (auto(False), auto())),
             ("discard_working_copy", discard),
-            ("a refused rename + discard", lambda: (rename_refused(), discard())),
-            ("a rename, off, discard", renamed_then_off),
+            ("a rename onto another override + discard", lambda: (rename_onto_an_override(), discard())),
+            ("a rename, off, a new one of the old name, discard", renamed_then_off),
+            ("a second discard", discard),
+            ("closing and opening the project", lambda: (c.call("close_project"), opwc())),
+            ("another project and back", lambda: (c.open_project(str(REPO / "qa/qa_kv_reload"), timeout=300), opwc())),
             ("remove + create", recreate),
             ("remove + discard", lambda: (c.call("remove_instance", {"name": "plc"}), discard())),
     ]:
@@ -226,7 +233,7 @@ try:
         check(not a and not b, f"off after {what}" + (", and after a reinit" if not a else ""))
     plc("enable"); reinit(); check(plc()["enabled"], "enable does switch it on, for good")
     discard(); check(plc()["enabled"], "a discard restarts an output that was on")
-    plc("disable"); op(); comp(); check(plc()["enabled"], "and so does opening the project")
+    op(); comp(); check(plc()["enabled"], "and so does opening the project")
 
     print("[another project] the same instance name does not inherit auto_enable")
     P2 = TMP / "proj2"
@@ -248,8 +255,9 @@ try:
     check(plc()["enabled"], "renamed there: here it keeps its name and its decision")
     c.open_project(str(P2), timeout=300)
     check(c.exchange_instance("plc2", {"command": "get_status"})["enabled"], "and there the decision follows the instance")
+    check(not ovfile("plc2").exists() and list(json.loads(ovfile("plc").read_text())["by_project"].values()) == [{"auto_enable": True}] * 2,
+          "in one file all along")
     rename("plc2", "plc")
-    check(not ovfile("plc2").exists(), "renamed back: one file again")
     c.call("clear_override", {"instance": "plc"}); op(); comp()
     check(not plc()["enabled"], "cleared: off in both")
 

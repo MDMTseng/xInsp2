@@ -472,6 +472,76 @@ def test_machine_layer(root):
         no(ws, "no asset", "get_asset", name="cal/a.pgm")
 
 
+def test_missing_and_renamed(root):
+    """What has no asset stays out of service under a new name, and as a new instance that a
+    waiting override gives a reference; a reference an override hides is checked as well."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    v1, v2 = pgm(1), pgm(2)
+
+    def row(ws, name):
+        r = next(x for x in ok(ws, "get_health")["components"] if x.get("name") == name)
+        return r["health"], r["reason_code"]
+
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "create_instance", name="tp", plugin="template_probe")
+        put(ws, "a.pgm", v1)
+        put(ws, "m.pgm", v2, layer="machine")
+        ok(ws, "set_instance_def", name="tp", layer="machine", **{"def": {"template": tpl("m.pgm", v2)}})
+        no(ws, "not available", "set_instance_def", name="tp", **{"def": {"template": tpl("a.pgm", pgm(9))}})
+        ok(ws, "set_instance_def", name="tp", **{"def": {"template": tpl("a.pgm", v1)}})
+        ok(ws, "save_instance_config", name="tp")
+        no(ws, "no working copy", "commit_working_copy")
+    rmtree(machine / "history")                                              # the store and the machine's file
+    shutil.rmtree(machine / "assets")
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
+        assert row(ws, "tp") == ("failed", "asset_missing")
+        ok(ws, "rename_instance", name="tp", new_name="other")
+        assert row(ws, "other") == ("failed", "asset_missing")
+        assert get_def(ws, "other")["template"]["image"]["sha256"] == sha(v2)
+        ok(ws, "save_instance_config", name="other")
+        assert disk(proj, "other")["template"]["image"]["sha256"] == sha(v1)  # the project's own
+        ok(ws, "rename_instance", name="other", new_name="tp")
+        ok(ws, "remove_instance", name="tp", delete_folder=True)
+        ok(ws, "create_instance", name="tp", plugin="template_probe")         # its override waits
+        assert row(ws, "tp") == ("failed", "asset_missing")
+        assert result(ws) == "no answer from tp"                              # not the defaults
+        put(ws, "m.pgm", v2, layer="machine")                                 # the bytes are back
+        ok(ws, "rename_instance", name="tp", new_name="x")                    # a new object: it loads
+        assert row(ws, "x")[0] == "ok"
+        ok(ws, "rename_instance", name="x", new_name="tp")
+        assert result(ws) == "sum=128"
+
+
+def test_commit_fails(root):
+    """A commit that cannot write says so, and the next one or the next open finishes it."""
+    if os.name != "nt":
+        return
+    import ctypes
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    v1, v2 = pgm(1), pgm(2)
+    k = ctypes.windll.kernel32
+    k.CreateFileW.restype = ctypes.c_void_p
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        put(ws, "a.pgm", v1)
+        ok(ws, "open_project", path=str(proj), working_copy=True)
+        put(ws, "a.pgm", v2)
+        held = k.CreateFileW(str(proj / "assets" / "a.pgm"), 0x80000000, 1, None, 3, 0, None)   # nobody may write
+        e = no(ws, "could not be written", "commit_working_copy")
+        assert "no working copy" not in e, e
+        assert files(proj)["a.pgm"] == v1 and not index(machine)[-1]["persisted"]
+        k.CloseHandle(ctypes.c_void_p(held))
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        assert files(proj)["a.pgm"] == v2
+        assert [e["persisted"] for e in index(machine) if e["instance"] == "$asset:a.pgm"][-1]
+
+
 def test_folder_edits(root):
     machine, proj = root / "m1", project(root)
     machine.mkdir()

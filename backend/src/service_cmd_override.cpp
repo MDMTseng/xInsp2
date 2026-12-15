@@ -93,12 +93,16 @@ bool machine_only_unchanged_(const std::string& name, const std::string& plugin,
 
 bool override_plan_set_def_(const std::string& name, const std::string& plugin, const std::string& layer,
                             const std::string& requested, OverridePlan& plan, std::string& err) {
+    // Checked on its own: an override can hide a reference of the project from the plugin.
+    xi::assets::Hold assets;
+    if (!xi::assets::store().hold(requested, assets, err)) return false;
     auto& store = machine_overrides_();
     plan = OverridePlan{};
     plan.apply = requested;
     std::string rerr;
     plan.old = store.get(name, &rerr);
     const bool applies = plan.old && plan.old->plugin == plugin;
+    if (!rerr.empty() && store.project(name)) { err = rerr; return false; }   // it was applied: not absent, unknown
     if (layer == "machine") {
         if (!store.enabled()) { err = "machine overrides unavailable"; return false; }
         if (!rerr.empty()) { err = rerr; return false; }
@@ -110,11 +114,10 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
         auto eff_now = snapshot_def_(name);
         if (!eff_now) { err = "cannot read the current def of '" + name + "'"; return false; }
         const std::string project = applies ? store.project_layer(name, plugin, *eff_now) : *eff_now;
-        auto patch = ov::diff_patch(project, requested, applies ? plan.old->patch : "{}");
+        // The project says nothing about a machine_only key: setting it is a decision, also to
+        // the value the plugin has now.
+        auto patch = ov::diff_patch(ov::without_keys(project, machine_only_keys_(plugin)), requested, applies ? plan.old->patch : "{}");
         if (!patch) { err = "machine layer: def must be a JSON object"; return false; }
-        // A machine_only key another project has is confirmed here by setting it, also to the
-        // plugin's default.
-        if (applies) patch = ov::overlay(*patch, ov::pick_keys(requested, plan.old->ignored));
         auto eff = ov::merge_patch(project, *patch);
         if (!eff) { err = "machine layer: merge failed"; return false; }
         plan.apply = *eff;
@@ -182,6 +185,10 @@ std::string override_layers_json_(const std::string& name, const std::string& pl
                                                  "{}", machine_only_keys_(plugin));
     std::string out = "{\"project\":" + project + ",\"machine\":" + (applies ? o->patch : std::string("null")) +
                       ",\"effective\":" + effective;
+    if (const auto key = store.key(name); key != name) {   // it was renamed
+        out += ",\"machine_file\":";
+        xp::json_escape_into(out, key + ".json");
+    }
     if (o && !applies) {
         out += ",\"machine_mismatch\":";
         auto j = xi::Json::object();
@@ -203,19 +210,26 @@ std::string override_layers_json_(const std::string& name, const std::string& pl
 
 void override_apply_on_create_(const std::string& name, const std::string& plugin) {
     auto& store = machine_overrides_();
-    auto o = store.get(name);
-    const bool applies = o && o->plugin == plugin;
-    if (!applies && machine_only_keys_(plugin).empty()) return;
-    auto def = snapshot_def_(name);
-    if (!def) return;
-    if (applies) store.set_project(name, *def);
-    auto eff = applies ? ov::merge_patch(*def, o->patch) : def;
-    if (eff) eff = g_eng.plugin_mgr().with_live_keys(name, plugin, *eff);   // removed in this session: still off
     std::string err;
+    auto o = store.get(name, &err);
+    if (!err.empty()) std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n", name.c_str(), err.c_str());
+    const bool applies = o && o->plugin == plugin;
+    const auto& mo = machine_only_keys_(plugin);
+    if (!applies && mo.empty()) return;
+    const auto def = snapshot_def_(name);
+    if (applies && def) store.set_project(name, *def);
+    auto eff = applies && def ? ov::merge_patch(*def, o->patch) : def;
+    eff = g_eng.plugin_mgr().with_remembered(name, plugin, eff.value_or("{}"));   // removed before: still off
     // A plugin with machine_only keys always gets a first def, so that a later edit is not its first.
-    if (eff && (*eff != *def || !machine_only_keys_(plugin).empty()) && !override_guarded_set_def_(name, *eff, err))
-        std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
-                     name.c_str(), err.c_str());
+    if ((def && *eff == *def && mo.empty()) || override_guarded_set_def_(name, *eff, err)) return;
+    std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
+                 name.c_str(), err.c_str());
+    const auto inst = xi::InstanceRegistry::instance().find(name);
+    if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get()); a && !a->asset_error().empty()) {
+        g_eng.plugin_mgr().refuse_def(name, *eff);   // not the plugin's defaults instead
+        return xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
+    }
+    if (ov::says_off(*eff)) override_guarded_set_def_(name, ov::off_def(mo), err);
 }
 
 // clear_override {instance, keys?}: drop keys (dotted paths) — or the whole patch —
@@ -236,6 +250,9 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         yyjson_doc_free(d);
     }
     auto& store = machine_overrides_();
+    for (auto& [n, ii] : g_eng.plugin_mgr().project().instances)
+        if (n != *name && ov::fold(ii.key()) == ov::fold(store.key(*name)))
+            return send_rsp_err(srv, id, "the machine override '" + *name + "' is the one of instance '" + n + "' (it was renamed): clear that");
     std::string rerr;
     auto old = store.get(*name, &rerr);
     if (!old) return send_rsp_err(srv, id, rerr.empty() ? "no machine override for '" + *name + "'" : rerr);
@@ -261,7 +278,7 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
     if (!inst || inst->plugin_name() != old->plugin) {
         // Orphaned / mismatched: the file only — nothing live to re-apply.
         if (!store.put(*name, next, err)) return send_rsp_err(srv, id, "clear_override: " + err);
-        extra.plugin = old->plugin;
+        if (!inst) extra.plugin = old->plugin;   // else its own: the generation is one of this instance
         extra.keep_hash = true;
         uint64_t gen = apply_config_change_(principal, *name, "clear_override", std::nullopt, std::nullopt, extra);
         return send_rsp_ok(srv, id, with_def_gen_("{\"patch\":" + next_patch + ",\"applied\":false}", gen));

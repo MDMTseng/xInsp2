@@ -367,12 +367,14 @@ public:
 
     // Copy a blob to `dest` (a temp file next to it, then a rename). Throws; `dest` is then
     // what it was.
-    void copy_to(const std::string& sha, const fs::path& dest) {
+    // `tmp_dir`: where the half-written file is, on the same volume (default: beside `dest`).
+    void copy_to(const std::string& sha, const fs::path& dest, fs::path tmp_dir = {}) {
         std::string err;
         const auto src = find(sha, err);
         if (!src) throw std::runtime_error(err);
         fs::create_directories(dest.parent_path());
-        auto tmp = dest.parent_path() / (".xi-" + sha.substr(0, 16) + "-" + std::to_string(seq_.fetch_add(1)) + ".tmp");
+        if (tmp_dir.empty()) tmp_dir = dest.parent_path(); else fs::create_directories(tmp_dir);
+        auto tmp = tmp_dir / (".xi-" + sha.substr(0, 16) + "-" + std::to_string(seq_.fetch_add(1)) + ".tmp");
         struct Litter { fs::path p; ~Litter() { if (!p.empty()) detail::discard(p); } } litter{tmp};
         {
             std::FILE* in = detail::open(*src, "rb");

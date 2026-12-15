@@ -12,9 +12,9 @@ project open. It does no downloading, dependency resolution or per-frame checks.
   "name": "example_pkg",
   "version": "1.0.0",
   "abi": ">=12 <14",
-  "description": "Sample source plugin that checks for a frame.",
+  "description": "Sample source plugin that checks for a frame and its size, with its own settings UI.",
   "plugins": ["probe"],
-  "plets": [],
+  "plets": ["plets/min_size"],
   "assets": [],
   "contracts": {
     "produces": ["xi.fault/1"],
@@ -31,9 +31,12 @@ project open. It does no downloading, dependency resolution or per-frame checks.
   whole package before plugin certification or compilation. The error gives
   the package name, requested range and host ABI.
 - List paths relative to the package root. Each `plugins` entry names a
-  directory containing `plugin.json`. The `plets` and `assets` lists
-  describe files or directories for authors and tools. Pluginlet opt-in
-  stays in the plugin manifest. Unknown package keys are ignored.
+  directory containing `plugin.json`. Each `plets` entry names a directory
+  containing [`pluginlet.json`](plet-host.md#manifest) and a prebuilt UI. The
+  backend does not read `plets`; clients load them at run time for the plugins that
+  list the plet under `pluginlets`, see [plet host API](plet-host.md). The `assets`
+  list describes files or directories for authors and tools. Unknown package keys
+  are ignored.
 - `contracts.produces` and `contracts.consumes` are both optional lists.
   The [contract conventions](../contracts/README.md) define identifiers
   and documentation paths.

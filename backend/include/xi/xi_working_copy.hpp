@@ -24,6 +24,9 @@ namespace wc {
 
 // The scratch dir holding the working copy, under the canonical project root.
 inline constexpr const char* kWorkingCopyDir = ".xinsp_work";
+inline constexpr const char* kSeedSuffix = ".seed";   // while it is being copied
+// A discarded one while it is being deleted.
+inline constexpr const char* kDiscardedDir = ".xinsp_work.discarded";
 
 // Commit-in-progress journal marker. Written at the canonical root before a
 // commit's mirror starts and removed after it completes. If it survives (a
@@ -49,7 +52,7 @@ inline constexpr const char* kOwnerFile = ".xinsp_owner";
 inline bool is_excluded(const std::filesystem::path& rel) {
     if (rel.empty()) return false;
     const std::string first = rel.begin()->string();
-    if (first == kWorkingCopyDir || first == ".git" || first == kCommitMarker ||
+    if (first == kWorkingCopyDir || first == kDiscardedDir || first == std::string(kWorkingCopyDir) + kSeedSuffix || first == ".git" || first == kCommitMarker ||
         first == kOwnerFile)
         return true;
     if (first == "plugins") {
@@ -109,13 +112,17 @@ inline bool copy_tree_excluding(const std::filesystem::path& src,
 // working copy. Mirrors how commit_working_copy honours mirror_tree's bool.
 inline bool seed_working_copy(const std::filesystem::path& canon,
                               const std::filesystem::path& scratch) {
+    // It gets its name when it is complete: a crash in between leaves nothing to resume.
     std::error_code ec;
-    std::filesystem::remove_all(scratch, ec);   // clear any partial seed first
-    if (!copy_tree_excluding(canon, scratch)) {
-        std::filesystem::remove_all(scratch, ec);   // never leave a torn, committable scratch
-        return false;
-    }
-    return true;
+    auto part = scratch;
+    part += kSeedSuffix;
+    std::filesystem::remove_all(part, ec);
+    std::filesystem::remove_all(scratch, ec);
+    const bool ok = copy_tree_excluding(canon, part);
+    if (ok) std::filesystem::rename(part, scratch, ec);
+    if (ok && !ec) return true;
+    std::filesystem::remove_all(part, ec);
+    return false;
 }
 
 // Mirror `src` (working copy) onto `dst` (canonical): copy/overwrite every
@@ -186,6 +193,19 @@ inline bool roll_forward_pending_commit(const std::filesystem::path& canon) {
     std::fprintf(stderr, "[xinsp2] working copy: roll-forward FAILED (disk error?) "
                  "— keeping commit marker to retry on next open\n");
     return false;
+}
+
+// Throw the working copy away: at once, by its name, so no half-deleted one can be resumed
+// (and committed) later. False: it is there as it was (a file in it is open elsewhere).
+inline bool drop_working_copy(const std::filesystem::path& canon) {
+    const auto scratch = canon / kWorkingCopyDir, gone = canon / kDiscardedDir;
+    std::error_code ec;
+    if (!std::filesystem::exists(scratch, ec)) return !ec;
+    std::filesystem::remove_all(gone, ec);      // of an earlier discard
+    std::filesystem::rename(scratch, gone, ec);
+    if (ec) return false;
+    std::filesystem::remove_all(gone, ec);      // what stays is deleted by the next one
+    return true;
 }
 
 // Append `line` to <dir>/.gitignore if not already present (so the scratch dir

@@ -523,7 +523,8 @@ it. The only per-machine config is the lib-plugin `--lib-config`
   The core stores the project-layer value it last merged against, and if the
   new program changed a key that is also overridden, it reports this in
   `open_project_warnings`. An override for an instance that no longer exists is
-  kept and reported as orphaned. `rename_instance` moves the override file.
+  kept and reported as orphaned. A renamed instance keeps
+  its override (`override_key` in `instance.json`).
 - **Hot-path cost:** none. The merge runs only on load and on `set_def`.
 
 ### 3.2 Per-frame actual settings: contract only

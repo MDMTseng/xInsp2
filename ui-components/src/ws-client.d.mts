@@ -49,6 +49,8 @@ export class XiClient {
 
   /** Request/response: send a cmd, resolve with its rsp data (reject on error). */
   cmd(name: string, args?: unknown): Promise<any>;
+  /** cmd(), but resolve with the whole rsp (list_plugins has `packages` next to `data`). */
+  reply(name: string, args?: unknown): Promise<any>;
 
   /** Take the control seat; rejects if held by another connection and !force. */
   claimControl(force?: boolean): Promise<{ conn: number; role: "control"; previous: number }>;

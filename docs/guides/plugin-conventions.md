@@ -109,13 +109,14 @@ configuration.) Rules:
   another machine never moves anything there. Set it with `set_instance_def
   {layer:"machine"}`. It counts only in the project in which it was set; another project with
   an output of the same name says in a warning that it ignores it.
-- Once an operator has switched the output off, **only `enable`, or opening the project on a
-  machine with `auto_enable`, turns it on again**. Not a def change, a recipe, a rollback, a
-  commit, a rename, a discarded working copy, a plugin rebuild, a fault reinit or a script reload. The
-  helper reports the state in the def as `switched_off`, also `machine_only`, and the host
-  gives the `machine_only` keys of the old object to the new one. If you write your own
-  switch, do the same. An output enabled by hand, without `auto_enable`, is off after a
-  rebuild.
+- Once somebody has switched the output off, **only `enable` turns it on again** while the
+  backend runs. Not a def change, a recipe, a rollback, a commit, a rename, a discarded working
+  copy, a plugin rebuild, a fault reinit, a script reload, or closing and opening the project.
+  After a restart of the backend `auto_enable` counts again. The helper reports the state in the
+  def as `switched_off`, also `machine_only`; the host keeps it and puts it in the first def of
+  each new object. If you write your own switch, do the same: the id of this process = switched
+  off, `""` = enabled after that, the id + `":idle"` = off for another reason. An output
+  enabled by hand, without `auto_enable`, is off after a rebuild.
 - `off_policy`: `"drop"` (default) forgets what arrives while the gate is closed. `"hold"`
   keeps at most `hold_max` items for at most `hold_max_age_ms`, and sends them in order when
   the gate opens; older ones are dropped and counted in `expired`. The age is checked again

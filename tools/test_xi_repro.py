@@ -105,7 +105,14 @@ class Reading(Folder):
         self.assertEqual((c["targets"][0]["def"], c["uses_kv"], c["bad"]), ({"t": 1}, False, []))
 
     def test_kv_found(self):
-        self.assertTrue(self.bundle().config(self.config("auto n = xi::kv().get_i64(\"n\", 0);"))["uses_kv"])
+        for text in ('auto n = xi::kv().get_i64("n", 0);',
+                     "using namespace xi;\nauto n = kv().get_i64(\"n\", 0);",
+                     "namespace p = xi; auto& s = p :: kv ();", "auto& s = xi::k\\\nv();",
+                     "#define CAT(a, b) a##b\nauto& s = xi::CAT(k, v)();",
+                     '#include "../shared.hpp"', '#include "C:/lib/state.hpp"', "#include STATE_HEADER"):
+            self.assertTrue(self.bundle().config(self.config(text))["uses_kv"], text)
+        for text in ('#include <xi/xi.hpp>\n#include "sub/a.hpp"\n#include <vector>\nint k, v;',):
+            self.assertFalse(self.bundle().config(self.config(text))["uses_kv"], text)
 
     def test_assets(self):
         (self.root / "assets").mkdir()

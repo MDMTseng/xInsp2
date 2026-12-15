@@ -1,5 +1,6 @@
 // Event cards use feed(state). Channel cards share the host's XiClient.
 import { ValueCard, ImageCard, TableCard } from "./channel-cards.mjs";
+import { SettingsCard } from "./settings-card.mjs";
 import "../components/xi-step-map.mjs";
 import { t, langOf } from "../step-i18n.mjs";
 
@@ -207,5 +208,6 @@ class StepsCard extends HTMLElement {
 export const CARDS = {
   verdict: VerdictCard, throughput: ThroughputCard, yield: YieldCard, groups: GroupsCard,
   steps: StepsCard, value: ValueCard, image: ImageCard, table: TableCard,
+  settings: SettingsCard,
 };
 for (const [k, C] of Object.entries(CARDS)) customElements.define(`xi-card-${k}`, C);

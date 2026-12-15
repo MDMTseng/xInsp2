@@ -69,6 +69,15 @@ For a native live-view producer sending bare JPEG bytes, set
 `source.liveView: true` on one channel only. Bare frames carry no channel ID,
 so the viewer ignores them when multiple such channels are visible.
 
+## Instance settings
+
+The `settings` card shows one instance's settings with the [plets](plet-host.md) its
+plugin declares, else with the automatic panel:
+`{"card":{"type":"settings","bind":{"instance":"blobs"},"config":{"title":"Blobs"}}}`.
+It is never added by itself. While the HMI observes, the settings are visible but cannot
+be changed; a refused change is said on the card. Plets that a package brings are not
+loaded in the HMI yet, and the card says so.
+
 ## Project dashboard
 
 Each declaration has the address `instance/id`. Without a `contributions`

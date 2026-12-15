@@ -131,15 +131,17 @@ int main() {
         CHECK(C(s.project_layer("cam1", "other", R"({"exp":20})")) == C(R"({"exp":20})"));
         s.set_project("cam1", R"({"exp":12})");
         CHECK(C(s.project_layer("cam1", "camplug", R"({"exp":20})")) == C(R"({"exp":12})"));
-        // rename moves the file (and rewrites "instance"), refuses to clobber
-        CHECK(s.rename("cam1", "cam2", "camplug", err) && !s.get("cam1") && s.get("cam2"));
+        // An instance that was renamed keeps its file: the name is only looked up.
         CHECK(s.put("cam3", {"camplug", R"({"a":1})", "{}"}, err));
-        CHECK(!s.rename("cam2", "cam3", "camplug", err) && s.get("cam2") && s.get("cam3"));
-        CHECK(s.rename("nope", "nope2", "camplug", err));   // nothing to move
-        CHECK(!s.rename("nope", "cam3", "camplug", err));   // cam3's override would apply from now on
-        CHECK(s.rename("cam2", "cam4", "other", err) && s.get("cam2"));   // not this instance's: stays
-        CHECK(s.names().size() == 2);
-        CHECK(s.remove("cam2", err) && !s.get("cam2"));
+        s.set_keys({{"cam3", "cam1"}});
+        CHECK(C(s.get("cam3")->patch) == C(R"({"exp":20})") && s.project("cam3") == s.project("cam1"));
+        CHECK(s.remove("cam3", err) && !s.get("cam1"));
+        s.set_keys({});
+        CHECK(C(s.get("cam3")->patch) == C(R"({"a":1})") && s.names().size() == 1);
+        // What cannot be read back was not written, and what was there is back.
+        fs::create_directories(root / "overrides" / "cam3.json.tmp");
+        CHECK(!s.put("cam3", {"camplug", R"({"a":2})", "{}"}, err) && C(s.get("cam3")->patch) == C(R"({"a":1})"));
+        fs::remove(root / "overrides" / "cam3.json.tmp");
         // a corrupt file is reported, not applied
         { std::ofstream f(root / "overrides" / "bad.json"); f << "{not json"; }
         CHECK(!s.get("bad", &err) && !err.empty());
@@ -164,14 +166,11 @@ int main() {
         o = s.get("o");
         o->patch = "{}";                             // cleared here: the other project keeps its own
         CHECK(s.put("o", *o, err) && s.get("o") && C(s.get("o")->patch) == "{}");
-        CHECK(s.rename("o", "p", "plc", err) && !s.get("p") && s.get("o"));   // nothing here is of this project
         s.set_project_folder(b);
-        CHECK(C(s.get("o")->patch) == C(R"({"dev.auto":false})"));
-        CHECK(s.rename("o", "p", "plc", err) && !s.get("o"));   // nobody else's: the file moves whole
-        o = s.get("p");
-        CHECK(o && C(o->patch) == C(R"({"dev.auto":false})"));
+        o = s.get("o");
+        CHECK(C(o->patch) == C(R"({"dev.auto":false})"));
         o->patch = "{}";
-        CHECK(s.put("p", *o, err) && !s.get("p"));   // nothing left for anybody
+        CHECK(s.put("o", *o, err) && !s.get("o"));   // nothing left for anybody
         // Written by hand or by an older backend, without a project: ignored, and kept as it is.
         { std::ofstream f(root / "scoped" / "h.json"); f << R"({"plugin":"plc","patch":{"dev.auto":true,"ms":1},"base":{}})"; }
         o = s.get("h");
@@ -179,39 +178,41 @@ int main() {
         o->patch = R"({"ms":2})";
         CHECK(s.put("h", *o, err) && s.get("h")->ignored.size() == 1);
     }
-    {   // A rename takes this project's machine_only entry along and no other's.
+    {   // A key the plugin no longer declares machine_only stays with the project it was set in.
         ov::Store s;
-        s.set_dir(root / "renamed");
+        s.set_dir(root / "undeclared");
         s.set_machine_only("plc", {"auto"});
-        const auto a = (root / "A").string(), b = (root / "B").string();
         std::string err;
-        const auto patch = [&](const std::string& project, const char* name) {
-            s.set_project_folder(project);
-            auto o = s.get(name);
-            return o ? C(o->patch) : std::string("none");
-        };
-        const auto set = [&](const std::string& project, const char* name, const char* p) {
-            s.set_project_folder(project);
-            auto o = s.get(name).value_or(ov::Override{"plc"});
-            o.patch = p;
-            return s.put(name, o, err);
-        };
-        CHECK(set(b, "o", R"({"auto":true,"ms":5})"));
-        s.set_project_folder(a);   // only B decided anything, both calibrate
-        CHECK(s.rename("o", "p", "plc", err));
-        CHECK(patch(b, "o") == C(R"({"auto":true,"ms":5})") && patch(b, "p") == C(R"({"ms":5})") && patch(a, "p") == C(R"({"ms":5})"));
-        s.set_project_folder(a);
-        CHECK(s.rename("p", "o", "plc", err) && !s.get("p"));   // and back: the copy is gone
-        CHECK(set(a, "o", R"({"auto":false,"ms":5})"));
-        CHECK(s.rename("o", "p", "plc", err));
-        CHECK(patch(a, "p") == C(R"({"auto":false,"ms":5})") && patch(a, "o") == C(R"({"ms":5})"));
-        CHECK(patch(b, "o") == C(R"({"auto":true,"ms":5})") && patch(b, "p") == C(R"({"ms":5})"));
-        // In the way: other shared keys, or an entry of this project. Nothing changes then.
-        CHECK(set(a, "p", R"({"auto":false,"ms":6})") && !s.rename("p", "o", "plc", err) && !err.empty());
-        CHECK(patch(a, "p") == C(R"({"auto":false,"ms":6})") && patch(b, "o") == C(R"({"auto":true,"ms":5})"));
-        CHECK(set(a, "q", R"({"auto":true,"ms":6})") && !s.rename("p", "q", "plc", err));
-        CHECK(!s.rename("nothing", "q", "plc", err));
-        CHECK(patch(a, "q") == C(R"({"auto":true,"ms":6})"));
+        s.set_project_folder((root / "A").string());
+        CHECK(s.put("o", {"plc", R"({"auto":true,"ms":5})", "{}"}, err));
+        s.set_machine_only("plc", {});
+        auto o = s.get("o");
+        CHECK(C(o->patch) == C(R"({"auto":true,"ms":5})") && s.put("o", *o, err));
+        s.set_project_folder((root / "B").string());
+        CHECK(C(s.get("o")->patch) == C(R"({"ms":5})"));
+    }
+    {   // The state of a switch is no configuration: no file holds it, and none that does counts.
+        ov::Store s;
+        s.set_dir(root / "switch");
+        s.set_machine_only("plc", {"auto", "switched_off"});
+        s.set_project_folder((root / "A").string());
+        std::string err;
+        CHECK(s.put("o", {"plc", R"({"auto":true,"switched_off":"1"})", "{}"}, err) && C(s.get("o")->patch) == C(R"({"auto":true})"));
+        { std::ofstream f(root / "switch" / "h.json"); f << R"({"plugin":"plc","patch":{"switched_off":"1","ms":1},"base":{}})"; }
+        CHECK(C(s.get("h")->patch) == C(R"({"ms":1})") && s.get("h")->ignored.empty());
+        CHECK(ov::says_off(ov::off_def({"switched_off"})) && !ov::says_off("{}") && ov::off_def({"auto"}) == "{}");
+        CHECK(ov::switch_state(R"({"switched_off":""})") == "" && !ov::switch_state("{}"));
+    }
+    {   // Whose override is whose.
+        std::vector<std::string> lost;
+        using M = std::map<std::string, std::string>;
+        CHECK((ov::assign_keys({{"a", ""}, {"b", "c"}}, "P", lost) == M{{"a", "a"}, {"b", "c"}}) && lost.empty());
+        // "a" was renamed to "b", then there is a new "a"; and "B2" is a copy of "b" made by hand.
+        const auto k = ov::assign_keys({{"a", ""}, {"b", "a"}, {"b2", "A"}}, "P", lost);
+        CHECK(k.at("b") == "a" && lost.size() == 2 && k.at("a").rfind("a~", 0) == 0 && k.at("b2").rfind("b2~", 0) == 0);
+        CHECK(ov::new_key("a", "P", {}) == "a" && ov::new_key("a", "P", {{"a", "b"}}) == k.at("a"));
+        CHECK(ov::new_key("A", "Q", {{"a", "b"}}) != ov::new_key("A", "P", {{"a", "b"}}));   // not shared between projects
+        CHECK(ov::new_key("a", "P", {{"a", "b"}, {k.at("a"), "x"}}) == k.at("a") + ".2");
     }
     std::error_code ec;
     fs::remove_all(root, ec);

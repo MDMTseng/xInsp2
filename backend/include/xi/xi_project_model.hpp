@@ -51,6 +51,10 @@ struct InstanceInfo {
     // P2a opt-in inferred outage: instance.json "health":{"fault_streak":N}.
     // N consecutive fault-pack replies -> core degraded/fault_streak. 0 = off.
     int                  fault_streak = 0;
+    // instance.json "override_key": the name this instance had when it was created, if a
+    // rename changed it since. Its machine override stays under it. "" = its name.
+    std::string          override_key;
+    const std::string&   key() const { return override_key.empty() ? name : override_key; }
     std::shared_ptr<InstanceBase> instance;
 };
 

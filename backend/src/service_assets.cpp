@@ -183,10 +183,14 @@ uint64_t publish_(const Root& r, const std::string& principal, const std::string
     const auto old = head_(r, name);
     if (media.empty() && old) media = old->media_type;
     // Before the file changes: a version a def still names must never be in no file at all.
+    g_sync = true;   // also when this fails: what is pinned here is not needed then
     if (r.layer == "project") warning = sync_pinned_(r, name);
-    if (xi::assets::store().file_sha(*file) != sha) xi::assets::store().copy_to(sha, *file);
+    // The half-written file is in .pinned/, so that what a crash leaves is found without
+    // looking through every folder.
+    const auto tmp = r.dir / xi::assets::kPinnedDir;
+    if (xi::assets::store().file_sha(*file) != sha) xi::assets::store().copy_to(sha, *file, tmp);
+    if (r.layer == "machine") { std::error_code ec; fs::remove(tmp, ec); }   // the sync is the project's
     if (old && old->sha == sha && old->media_type == media) return old->gen;
-    g_sync = true;
     return record_(r, principal, "put_asset", name, old, Version{sha, media, size}, !r.working_copy);
 }
 
@@ -212,6 +216,8 @@ void assets_open_(const fs::path& machine_dir, bool history) {
     const auto dir = history ? machine_dir / "history" / "assets" : fs::path(g_eng.work_dir) / "assets";
     g_machine_assets = machine_dir / "assets";
     xi::assets::store().set_machine(g_machine_assets);
+    std::error_code ec;
+    if (history) fs::remove_all(g_machine_assets / xi::assets::kPinnedDir, ec);   // a crash left it
     try { xi::assets::store().open(dir); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "[xinsp2] WARNING: no asset store (%s): an instance whose def names an asset cannot load\n",
@@ -241,7 +247,12 @@ void assets_project_loaded_(const std::string& principal, const char* op) {
         const auto old = head_(*r, n);
         const auto f = file_of_(*r, n, err);
         const auto sha = f ? st.file_sha(*f) : std::string();
-        if (sha.empty() ? !old : old && old->sha == sha) continue;
+        const bool persisted = !r->working_copy || st.file_sha(canon / path_of(n)) == sha;
+        if (sha.empty() ? !old : old && old->sha == sha) {
+            // A commit that was cut short, finished by this open.
+            if (const auto e = config_head_(r->project, target_(n)); persisted && e && !e->persisted) config_mark_persisted_({target_(n)}, true);
+            continue;
+        }
         std::optional<Version> now;
         xi::assets::Pin pin;
         if (!sha.empty()) {
@@ -256,7 +267,7 @@ void assets_project_loaded_(const std::string& principal, const char* op) {
             }
             now = Version{pin.sha256(), old ? old->media_type : std::string(), size};
         }
-        record_(*r, principal, op, n, old, now, !r->working_copy || st.file_sha(canon / path_of(n)) == sha);
+        record_(*r, principal, op, n, old, now, persisted);
     }
     g_sync = true;
 }

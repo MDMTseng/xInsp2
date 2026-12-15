@@ -90,6 +90,7 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
         ConfigExtra extra; extra.persisted = persisted;
         apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
     }
+    config_drop_gone_(principal, op);
     config_sync_providers_(principal);
     assets_project_loaded_(principal, op);
 }
@@ -162,6 +163,8 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         // / open_project): the commit reads instance configs + does a filesystem
         // mirror (add/overwrite/delete) on the scratch that the lane workers
         // are concurrently reading/writing.
+        if (!g_eng.plugin_mgr().has_working_copy())
+            return send_rsp_err(srv, id, "no working copy active (open with working_copy:true)");
         assets_sync_();   // every version a def names is in the scratch
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
         std::string save_fail;
@@ -184,7 +187,8 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             send_rsp_ok(srv, id, "{\"committed\":true,\"canonical\":" +
                         ([]{ std::string s; xp::json_escape_into(s, g_eng.plugin_mgr().canonical_path()); return s; }()) + "}");
         } else {
-            send_rsp_err(srv, id, "no working copy active (open with working_copy:true)");
+            send_rsp_err(srv, id, "the project could not be written completely (a file is in use, or the disk is full or "
+                                  "read-only). The working copy has everything: commit again, else the next open finishes it");
         }
 }
 
@@ -198,16 +202,19 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         }
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv, /*keep_frames=*/false);  // starts again at block end
         health_instances_stopping_();
-        const bool reopened = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
-        health_project_replaced_(reopened);   // P2a rows (keeps survivors on failure)
-        if (reopened) {
+        using D = xi::PluginManager::Discard;
+        const D done = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
+        health_project_replaced_(done != D::Failed);   // P2a rows (keeps survivors on failure)
+        if (done != D::Failed) {
             config_fault_project_gone_();   // every def was loaded again
-            config_wc_discard_();
+            if (done == D::Done) config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
-            send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
-        } else {
-            send_rsp_err(srv, id, "discard failed");
         }
+        if (done == D::Done) send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+        else if (done == D::Kept)
+            send_rsp_err(srv, id, "nothing was discarded: files of the working copy are in use or cannot be written. "
+                                  "It was opened again with what had been saved in it; try again");
+        else send_rsp_err(srv, id, "discard failed: the project could not be opened again");
 }
 
 void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {

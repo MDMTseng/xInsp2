@@ -239,7 +239,7 @@ def extract_plugins() -> list[dict]:
 
 def extract_pluginlets() -> list[dict]:
     lets = []
-    for pj in sorted(TOOLBOX.rglob("pluginlet.json")):
+    for pj in sorted(TOOLBOX.glob("pluginlets/*/pluginlet.json")):
         try:
             data = json.loads(_read(pj))
         except json.JSONDecodeError as e:
