@@ -13,7 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { withBackend } from './helpers/client.mjs';
 import { tmpProject } from './helpers/tmp.mjs';
 
@@ -434,5 +434,32 @@ test('project switch unloads the script; undeclared subscriptions are reported a
         assert.deepEqual(ds.unrouted_workflows, ['ghost']);
         assert.equal(ds.unrouted_lifetime, u0, 'a frame routed to all_a is not counted unrouted');
         assert.equal((await s.cmd('stop')).ok, true);
+    });
+});
+
+// Review #13: renaming a source renames it in every subscription — live (frames
+// keep arriving under the new name) and in the saved workflows block.
+test('source rename: subscriptions follow, live and persisted', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wfren-');
+    writeProject(dir, { workflows: { all_a: { subscribe: [{ source: 'cam', tags: ['top'] }], queue_depth: 1000 } } },
+        { width: 64, height: 48, fps: 30, tags: ['top', 'side'] });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        const rn = await s.cmd('rename_instance', { name: 'cam', new_name: 'cam1' });
+        assert.equal(rn.ok, true, JSON.stringify(rn.error || ''));
+        const mark = s.results.length;
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam1', cmd: { command: 'start' } })).ok, true);
+        await s.pump(700);
+        assert.equal((await s.cmd('stop')).ok, true);
+        const rs = s.results.slice(mark).filter((r) => r.workflow === 'all_a' && r.class === 'ok');
+        assert.ok(rs.length >= 5, `frames routed after the rename (${rs.length})`);
+        for (const r of rs) assert.equal(r.source, 'cam1');
+        const saved = JSON.parse(readFileSync(join(dir, 'project.json'), 'utf8'));
+        assert.deepEqual(saved.workflows.all_a.subscribe, [{ source: 'cam1', tags: ['top'] }]);
+        assert.equal(saved.workflows.all_a.queue_depth, 1000, 'the rest of the block survives');
     });
 });
