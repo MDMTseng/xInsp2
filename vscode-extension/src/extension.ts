@@ -6,6 +6,7 @@ import * as net from 'net';
 import { spawn, ChildProcess } from 'child_process';
 import { WsClient } from './wsClient';
 import { InstanceTreeProvider } from './instanceTree';
+import { CoreViews, instanceNameOf } from './coreViews';
 import { InstanceCodeLensProvider } from './instanceCodeLens';
 import { instancePanel } from './contributions';
 import { PluginRegistry, PluginInfo } from './pluginRegistry';
@@ -791,6 +792,8 @@ export function activate(context: vscode.ExtensionContext) {
     // to colour xi::use("…") references in the script and to resolve the plugin
     // when Ctrl/⌘+clicking an instance to open its webui.
     const instanceMap = new Map<string, string>();
+    // Script-declared instances: list_instances sends their def, a project instance has none.
+    const scriptInstances = new Set<string>();
     const livePanels = new Map<string, vscode.WebviewPanel>();
     function liveSubscription(channel: string, command: 'subscribe' | 'unsubscribe') {
         const name = [...instanceMap].find(([, plugin]) => plugin === 'expose')?.[0];
@@ -914,6 +917,15 @@ export function activate(context: vscode.ExtensionContext) {
         }),
     );
     refreshInstanceDecorations();
+    // Core state for the Instances + Workflows views and the instance settings pages.
+    const coreViews = new CoreViews(context, {
+        sendCmd: (name, args) => sendCmd(name, args),
+        isConnected: () => !!client?.connected,
+        tree: treeProvider,
+        pluginOf: (name) => instanceMap.get(name),
+        isScriptInstance: (name) => scriptInstances.has(name),
+        log: (line) => output.appendLine(line),
+    });
     let lastConnected = false;
 
     // ---- FE status channel (attach mode) -----------------------------------
@@ -966,6 +978,7 @@ export function activate(context: vscode.ExtensionContext) {
     client.on('open', () => {
         output.appendLine('[xinsp2] connected to backend');
         stepMap?.onConnection(true);
+        coreViews.onConnection(true);
         vscode.window.setStatusBarMessage('xInsp2: connected', 3000);
         setCtx('connected', true);
         updateHealthStatus(true);
@@ -1085,6 +1098,7 @@ export function activate(context: vscode.ExtensionContext) {
         updateProjectStatus();
         updateHealthStatus(false);
         treeProvider.setProjectOpen(false);
+        coreViews.onConnection(false);
         lastConnected = false;
         setViewBadge(false, 0, 0);
         // Clear run/compile indicators — stale verdict counts from a dead backend
@@ -1118,6 +1132,7 @@ export function activate(context: vscode.ExtensionContext) {
     const claimControl = () => {
         sendCmd('claim_control').then((r: any) => {
             if (r?.ok) { haveControl = true; return; }
+            coreViews.setReadOnly(true);
             vscode.window.showWarningMessage(
                 'xInsp2: another client holds control of this backend — this window is read-only until it takes control.',
                 'Take control',
@@ -1125,6 +1140,21 @@ export function activate(context: vscode.ExtensionContext) {
                 if (pick) sendCmd('claim_control', { force: true }).catch(() => {});
             });
         }).catch(() => {});
+    };
+
+    // Control was taken while the backend already had this window's project open (its
+    // own open_project was refused then): show it as open instead of reopening it
+    // under a running line. The `history` reply names the open project's folder.
+    const adoptOpenProject = async () => {
+        if (!lastProjectFolder || currentProjectPath) return;
+        const folder = lastProjectFolder;
+        const r = await sendCmd('history', { instance: '$script', limit: 1 }).catch(() => undefined);
+        const norm = (p: string) => path.resolve(p).toLowerCase();
+        if (!r?.ok || !r.data?.project || norm(r.data.project) !== norm(folder)) return;
+        setCtx('hasProject', true);
+        setCurrentProject(folder, path.basename(folder));
+        treeProvider.setProjectOpen(true, currentScriptPath ? path.basename(currentScriptPath) : undefined);
+        updateProjectStatus();
     };
 
     client.on('json', (msg: any) => {
@@ -1142,6 +1172,10 @@ export function activate(context: vscode.ExtensionContext) {
                 vscode.window.showWarningMessage('xInsp2: another client took control of this backend — this window is now read-only.');
             }
             haveControl = nowControl;
+            coreViews.setReadOnly(!nowControl);
+            if (nowControl) void adoptOpenProject();
+        } else if (msg.type === 'event' && msg.name === 'journal') {
+            coreViews.onJournal(msg.data);
         } else if (msg.type === 'event' && msg.name === 'status') {
             // Live status delta — accelerator between the connect snapshots.
             const src = msg.data?.source;
@@ -1203,11 +1237,13 @@ export function activate(context: vscode.ExtensionContext) {
             // (healthSupported !== false), so a stray event can't un-hide the chip
             // on a backend we've classified as too old.
             if (healthSupported !== false) applyHealth(mergeHealthEvent(lastHealthSnap, parseHealth(msg)));
+            coreViews.onBroadcast();
         } else if (msg.type === 'event' && msg.name === 'compile_started') {
             showCompiling(msg.data?.path);
         } else if (msg.type === 'event' && msg.name === 'compile_finished') {
             showCompileDone(msg.data?.ok !== false, msg.data?.path);
             stepMap?.onCompiled(msg.data?.ok !== false);
+            coreViews.onBroadcast();
         } else if (msg.type === 'rsp') {
             // Responses are dispatched via pending map (simple approach).
             const handler = pendingRsp.get(msg.id);
@@ -1219,7 +1255,13 @@ export function activate(context: vscode.ExtensionContext) {
             treeProvider.update(msg.instances ?? [], msg.params ?? []);
             // Keep the name->plugin map + script highlighting in sync.
             instanceMap.clear();
-            for (const i of (msg.instances ?? [])) if (i.name && i.plugin) instanceMap.set(i.name, i.plugin);
+            scriptInstances.clear();
+            for (const i of (msg.instances ?? [])) {
+                if (!i.name || !i.plugin) continue;
+                instanceMap.set(i.name, i.plugin);
+                if (i.def !== undefined) scriptInstances.add(i.name);
+            }
+            coreViews.onInstances();
             for (const channel of livePanels.keys()) liveSubscription(channel, 'subscribe');
             refreshInstanceDecorations();
             setCtx('hasInstances', (msg.instances?.length ?? 0) > 0);
@@ -2085,9 +2127,7 @@ export function activate(context: vscode.ExtensionContext) {
     // Remove an instance — right-click on tree item → "Remove Instance".
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.removeInstance', async (treeItem?: any) => {
-            let instanceName = '';
-            if (typeof treeItem === 'string') instanceName = treeItem;
-            else if (treeItem?.label) instanceName = String(treeItem.label);
+            const instanceName = instanceNameOf(treeItem);
             if (!instanceName) return;
             const pick = await vscode.window.showWarningMessage(
                 `Remove instance "${instanceName}"?`,
@@ -2109,9 +2149,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.renameInstance', async (treeItem?: any) => {
-            let oldName = '';
-            if (typeof treeItem === 'string') oldName = treeItem;
-            else if (treeItem?.label) oldName = String(treeItem.label);
+            const oldName = instanceNameOf(treeItem);
             if (!oldName) return;
             const newName = await vscode.window.showInputBox({
                 prompt: `Rename instance "${oldName}" to:`,
@@ -2433,17 +2471,10 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.openInstanceUI', async (arg1?: any, arg2?: string) => {
             if (!client?.connected) return;
-            // Inline view/item button passes the TreeItem as arg1; programmatic
-            // callers pass (instanceName, pluginName).
-            let instanceName: string | undefined;
-            let pluginName: string | undefined;
-            if (typeof arg1 === 'string') {
-                instanceName = arg1;
-                pluginName = arg2;
-            } else if (arg1 && typeof arg1 === 'object') {
-                instanceName = arg1.label ?? arg1.name;
-                pluginName = arg1.description ?? arg1.plugin;
-            }
+            // The inline view/item button passes the tree element as arg1 (arg2 is
+            // then the selection); programmatic callers pass (instanceName, pluginName).
+            const instanceName = instanceNameOf(arg1);
+            let pluginName: string | undefined = typeof arg2 === 'string' ? arg2 : arg1?.data?.plugin;
             // Ctrl/⌘+click from the script passes only the instance name — resolve
             // its plugin from the live instance map.
             if (instanceName && !pluginName) pluginName = instanceMap.get(instanceName);

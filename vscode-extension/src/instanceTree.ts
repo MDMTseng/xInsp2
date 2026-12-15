@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { instanceView, type InstanceRow, type ProjectWarning } from './coreState';
 
 interface InstanceItem {
     name: string;
@@ -14,7 +15,8 @@ interface ParamItem {
     max?: number;
 }
 
-type TreeItem = { kind: 'instance'; data: InstanceItem }
+type TreeItem = { kind: 'instance'; data: InstanceItem; missing?: boolean }   // missing: failed to load
+              | { kind: 'warning';  data: ProjectWarning }
               | { kind: 'param';    data: ParamItem }
               | { kind: 'header';   label: string }
               | { kind: 'script';   label: string };
@@ -34,6 +36,24 @@ export class InstanceTreeProvider implements vscode.TreeDataProvider<TreeItem> {
         this.instances = instances;
         this.params = params;
         this._onDidChange.fire();
+    }
+
+    // Core-owned state rows (get_health + instance_state events), the workflows
+    // that used each instance, and the last open's warnings (coreViews.ts).
+    private rows = new Map<string, InstanceRow>();
+    private usedBy = new Map<string, string[]>();
+    private warnings: ProjectWarning[] = [];
+    setCoreState(rows: Map<string, InstanceRow>, usedBy: Map<string, string[]>, warnings: ProjectWarning[]): void {
+        this.rows = rows;
+        this.usedBy = usedBy;
+        this.warnings = warnings;
+        this._onDidChange.fire();
+    }
+
+    // Rows without a registered instance: the core lists what failed to load.
+    private failedToLoad(): InstanceRow[] {
+        return [...this.rows.values()].filter(r =>
+            r.reason_code === 'load_failed' && !this.instances.some(i => i.name === r.name));
     }
 
     setStatuses(statuses: Record<string, string>): void {
@@ -68,18 +88,35 @@ export class InstanceTreeProvider implements vscode.TreeDataProvider<TreeItem> {
             return ti;
         }
         if (element.kind === 'instance') {
-            const ti = new vscode.TreeItem(element.data.name, vscode.TreeItemCollapsibleState.None);
-            const st = this.statuses[element.data.name];
-            // "<plugin> · <status>" so the live status shows next to the plugin.
-            ti.description = st ? `${element.data.plugin} · ${st}` : element.data.plugin;
-            ti.tooltip = st ? `${element.data.plugin}\nStatus: ${st}` : element.data.plugin;
-            ti.iconPath = new vscode.ThemeIcon('symbol-class');
+            const { name, plugin } = element.data;
+            const ti = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.None);
+            const v = instanceView(this.rows.get(name), plugin, this.statuses[name] ?? '', this.usedBy.get(name) ?? []);
+            ti.id = `instance:${name}`;
+            ti.description = v.description;
+            const warned = this.warnings.filter(w => w.instance === name && w.kind !== 'orphan').map(w => `Warning: ${w.reason}`);
+            ti.tooltip = [v.tooltip, ...warned].filter(Boolean).join('\n');
+            ti.accessibilityInformation = { label: `${name}, ${v.description}` };
+            ti.iconPath = new vscode.ThemeIcon(v.icon, v.color ? new vscode.ThemeColor(v.color) : undefined);
+            if (element.missing) { ti.contextValue = 'instanceFailed'; return ti; }
             ti.contextValue = 'instance';
             ti.command = {
                 command: 'xinsp2.openInstanceUI',
                 title: 'Open UI',
                 arguments: [element.data.name, element.data.plugin],
             };
+            return ti;
+        }
+        if (element.kind === 'warning') {
+            const w = element.data;
+            const ti = new vscode.TreeItem(w.instance || 'Project', vscode.TreeItemCollapsibleState.None);
+            ti.description = w.title;
+            ti.tooltip = w.reason;
+            ti.accessibilityInformation = { label: `Warning: ${w.instance || 'Project'}, ${w.title}` };
+            ti.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('list.warningForeground'));
+            // Orphans and mismatches can be removed here; an instance's own page explains the rest.
+            ti.contextValue = w.kind === 'orphan' || w.kind === 'mismatch' ? 'warning.override' : 'warning';
+            if (this.instances.some(i => i.name === w.instance))
+                ti.command = { command: 'xinsp2.openInstanceConfig', title: 'Open Settings', arguments: [w.instance] };
             return ti;
         }
         // param
@@ -94,13 +131,22 @@ export class InstanceTreeProvider implements vscode.TreeDataProvider<TreeItem> {
     getChildren(element?: TreeItem): TreeItem[] {
         if (!element) {
             const items: TreeItem[] = [];
+            const anyInstance = this.instances.length || this.failedToLoad().length;
             if (this.hasProject) items.push({ kind: 'script', label: this.scriptName });
-            if (this.instances.length) items.push({ kind: 'header', label: 'Instances' });
+            if (this.warnings.length)  items.push({ kind: 'header', label: 'Warnings' });
+            if (anyInstance) items.push({ kind: 'header', label: 'Instances' });
             if (this.params.length)    items.push({ kind: 'header', label: 'Params' });
             return items;
         }
         if (element.kind === 'header' && element.label === 'Instances') {
-            return this.instances.map(d => ({ kind: 'instance', data: d }));
+            return [
+                ...this.instances.map((d): TreeItem => ({ kind: 'instance', data: d })),
+                ...this.failedToLoad().map((r): TreeItem =>
+                    ({ kind: 'instance', data: { name: r.name, plugin: '', def: {} }, missing: true })),
+            ];
+        }
+        if (element.kind === 'header' && element.label === 'Warnings') {
+            return this.warnings.map(d => ({ kind: 'warning', data: d }));
         }
         if (element.kind === 'header' && element.label === 'Params') {
             return this.params.map(d => ({ kind: 'param', data: d }));

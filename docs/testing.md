@@ -233,7 +233,8 @@ the exit code.)
 ## Node integration suites (`node --test`)
 
 Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
-`build/Release/xinsp-backend.exe` — rebuild Release after a backend change).
+`build/Release/xinsp-backend.exe` — rebuild Release after a backend change;
+`XINSP_BACKEND_EXE` points them at another build).
 That runs the files in parallel; add `--test-concurrency=1` for a serial run.
 Every backend a test spawns gets its own temp `--machine-dir` (`spawnBackend()` in
 `test/helpers/client.mjs` and `ui-components/test/backend-exe.mjs`; `withMachineDir`
@@ -245,6 +246,8 @@ that state or needs it across a restart.
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `health_state.test.mjs` / `run_outcome.test.mjs` / `version_compat.test.mjs` | pure TS models (`healthState.ts`, `runOutcome.ts`, `versionCompat.ts`) vs the shared `protocol/fixtures/*.json` goldens |
+| `core_state.test.mjs` / `instance_config.test.mjs` | view models of the Instances / Workflows views and the instance settings page (`npm run test:corestate`): state texts and icons, events, warnings, layers, edits, history rows, diff, older-backend replies |
+| `ws_core_views.test.mjs` | the same models on a live backend: instance and workflow state from the journal, machine / project edits, collision + orphan warnings, stored defs, rollback, what an observer may read |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |
 | `step_map_sources.test.mjs` | Step map host side, P2a (`src/stepMapSources.ts` + `src/stepMapDiagnostics.ts`, `--experimental-strip-types`, `npm run test:stepmap`): the `qa_steps` script + its `#include`d header collected in code order and scanned by site with the shared scanner (`ui-components/src/step-scan.mjs`); lexer edge cases (comments, strings, raw strings, char literals, digit separators, escapes → UTF-8, `u8`, concatenation); include resolution (quoted / `<…>` / `include_dirs`, root-bounded, `#if 0`); stale check (edited / unsaved / added / removed file since the last compile); Problems diagnostics (`xinsp2.steps`, per file, cleared on rescan). The phase-1 panel/model tests were deleted with the rail panel (step-map D12). |
 | `step_map_editor.test.mjs` | Step map editor side, pure half (`src/stepMapLens.ts`, `npm run test:stepmap`), on the shared fixtures: CodeLens texts (status, ms, focused iteration, first failing check), default focus = verdict chain, §5.1 reconcile, `xi::each` lens counts, idle / stale / truncated / crashed, replay current + future, line → step, the D9 `instanceOverview` and `useBadges`. |
@@ -421,6 +424,14 @@ once to prove the live switch. Their dark + light shots are also saved as
 dark + light only. `test/step_map_shots.mjs --lang=en` renders the panel states
 in English (`p2b_*_en.png`) for an overflow check. `ui-components/test/step-i18n.mjs`
 (in `npm test`) fails on a key missing from either locale.
+
+**Core view screenshots** (`test/core_views_shots.mjs [outDir]`): the Instances and
+Workflows views and the instance settings page in a real VS Code window (Playwright
+from `ui-components/node_modules`, own user data dir) on a live backend. It edits,
+clears an override, rolls back, loses and retakes control, asserts each step, and
+saves every state in dark / light / high contrast, narrow and wide.
+`--old-backend=<exe>` adds a backend without these commands; `--only=<scenario>`
+runs one.
 
 **Step map screenshots** (`test/step_map_shots.mjs`, not an E2E): the real
 webview bundle in Chromium (Playwright from `ui-components/node_modules`) with

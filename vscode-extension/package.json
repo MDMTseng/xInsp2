@@ -172,6 +172,21 @@
         "command": "xinsp2.openProjectSettings",
         "title": "xInsp2: Project Settings…",
         "icon": "$(settings)"
+      },
+      {
+        "command": "xinsp2.openInstanceConfig",
+        "title": "xInsp2: Instance Settings and History",
+        "icon": "$(history)"
+      },
+      {
+        "command": "xinsp2.clearUnusedOverride",
+        "title": "xInsp2: Delete Machine Override",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "xinsp2.takeControl",
+        "title": "xInsp2: Take Control of the Backend",
+        "icon": "$(unlock)"
       }
     ],
     "viewsContainers": {
@@ -189,6 +204,12 @@
           "id": "xinsp2.instances",
           "name": "Instances & Params",
           "type": "tree"
+        },
+        {
+          "id": "xinsp2.workflows",
+          "name": "Workflows",
+          "type": "tree",
+          "when": "xinsp2.connected && !xinsp2.noWorkflows"
         }
       ]
     },
@@ -206,29 +227,43 @@
       {
         "view": "xinsp2.instances",
         "contents": "No project open yet.\n[Try a Sample Project](command:xinsp2.createSampleProject)\n[Browse Example Projects…](command:xinsp2.tryExample)\n\nOr start from scratch:\n[Create New Project](command:xinsp2.createProject)\n[Open Existing Project](command:xinsp2.openProject)\n[Open Recent…](command:xinsp2.openRecent)\n\n[Read Getting Started](command:xinsp2.openGettingStarted)",
-        "when": "xinsp2.connected && !xinsp2.hasProject && !xinsp2.busy"
+        "when": "xinsp2.connected && !xinsp2.hasProject && !xinsp2.busy && !xinsp2.readOnly"
       },
       {
         "view": "xinsp2.instances",
         "contents": "Project is open but has no instances yet.\n\nAn instance is a configured use of a plugin in this project.\n[Add First Instance](command:xinsp2.createInstance)\n\nNo plugins available? [Open the Plugin Browser](command:xinsp2.pluginBrowser) to add one.",
-        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.hasInstances"
+        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.hasInstances && !xinsp2.readOnly"
+      },
+      {
+        "view": "xinsp2.instances",
+        "contents": "Read-only: another client controls this backend, and it has no instances.\n[Take Control](command:xinsp2.takeControl)",
+        "when": "xinsp2.connected && !xinsp2.busy && xinsp2.readOnly"
+      },
+      {
+        "view": "xinsp2.workflows",
+        "contents": "No workflows yet. They appear here after the inspection script is compiled."
       }
     ],
     "menus": {
       "view/title": [
         {
+          "command": "xinsp2.takeControl",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.readOnly",
+          "group": "navigation@1"
+        },
+        {
           "command": "xinsp2.createInstance",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && xinsp2.hasPlugins",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && xinsp2.hasPlugins && !xinsp2.readOnly",
           "group": "navigation@1"
         },
         {
           "command": "xinsp2.run",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.running",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.running && !xinsp2.readOnly",
           "group": "navigation@2"
         },
         {
           "command": "xinsp2.stop",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.running",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.running && !xinsp2.readOnly",
           "group": "navigation@2"
         },
         {
@@ -248,39 +283,39 @@
         },
         {
           "command": "xinsp2.createProjectPlugin",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "1_plugins@2"
         },
         {
           "command": "xinsp2.rebuildPlugins",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "1_plugins@3"
         },
         {
           "command": "xinsp2.openProjectSettings",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "2_project@1"
         },
         {
           "command": "xinsp2.openProject",
-          "when": "view == xinsp2.instances && xinsp2.connected",
+          "when": "view == xinsp2.instances && xinsp2.connected && !xinsp2.readOnly",
           "group": "2_project@2"
         },
         {
           "command": "xinsp2.closeProject",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "2_project@3"
         }
       ],
       "editor/title": [
         {
           "command": "xinsp2.compile",
-          "when": "xinsp2.isActiveScript && xinsp2.connected",
+          "when": "xinsp2.isActiveScript && xinsp2.connected && !xinsp2.readOnly",
           "group": "navigation@1"
         },
         {
           "command": "xinsp2.run",
-          "when": "xinsp2.isActiveScript && xinsp2.connected && xinsp2.hasProject",
+          "when": "xinsp2.isActiveScript && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "navigation@2"
         },
         {
@@ -296,14 +331,38 @@
           "group": "inline@1"
         },
         {
-          "command": "xinsp2.renameInstance",
+          "command": "xinsp2.openInstanceConfig",
           "when": "view == xinsp2.instances && viewItem == instance",
           "group": "inline@2"
         },
         {
-          "command": "xinsp2.removeInstance",
-          "when": "view == xinsp2.instances && viewItem == instance",
+          "command": "xinsp2.renameInstance",
+          "when": "view == xinsp2.instances && viewItem == instance && !xinsp2.readOnly",
           "group": "inline@3"
+        },
+        {
+          "command": "xinsp2.removeInstance",
+          "when": "view == xinsp2.instances && viewItem == instance && !xinsp2.readOnly",
+          "group": "inline@4"
+        },
+        {
+          "command": "xinsp2.clearUnusedOverride",
+          "when": "view == xinsp2.instances && viewItem == warning.override && !xinsp2.readOnly",
+          "group": "inline@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "xinsp2.openInstanceConfig",
+          "when": "false"
+        },
+        {
+          "command": "xinsp2.clearUnusedOverride",
+          "when": "false"
+        },
+        {
+          "command": "xinsp2.takeControl",
+          "when": "xinsp2.connected && xinsp2.readOnly"
         }
       ]
     },
@@ -311,17 +370,17 @@
       {
         "command": "xinsp2.run",
         "key": "ctrl+f5",
-        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.running"
+        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.running && !xinsp2.readOnly"
       },
       {
         "command": "xinsp2.stop",
         "key": "ctrl+shift+f5",
-        "when": "xinsp2.connected && xinsp2.running"
+        "when": "xinsp2.connected && xinsp2.running && !xinsp2.readOnly"
       },
       {
         "command": "xinsp2.compile",
         "key": "ctrl+shift+b",
-        "when": "xinsp2.connected && resourceLangId == cpp"
+        "when": "xinsp2.connected && resourceLangId == cpp && !xinsp2.readOnly"
       }
     ],
     "configuration": {
@@ -423,6 +482,7 @@
     "test:outcome": "node --experimental-strip-types --test test/run_outcome.test.mjs",
     "test:compat": "node --experimental-strip-types --test test/version_compat.test.mjs",
     "test:health": "node --experimental-strip-types --test test/health_state.test.mjs",
+    "test:corestate": "node --experimental-strip-types --test test/core_state.test.mjs test/instance_config.test.mjs",
     "test:stepmap": "node --experimental-strip-types --test test/step_map_sources.test.mjs test/step_map_editor.test.mjs test/step_map_model.test.mjs test/step_map_panel.test.mjs",
     "test:integration": "node --test test/ws_basic.test.mjs"
   },
