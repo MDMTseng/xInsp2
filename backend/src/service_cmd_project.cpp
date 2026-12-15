@@ -153,22 +153,10 @@ static void send_instances_(xi::ws::Server& srv, int64_t id, const std::string& 
     srv.send_text("{\"type\":\"instances\"," + body);
 }
 
+// The same message as list_instances: every client takes the `instances` broadcast for the
+// complete list, so it must never go out without them.
 void cmd_list_params_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        // If a script is loaded, delegate to its own registry thunk so we
-        // see the DLL's params. Otherwise report the backend's own.
-        std::string params_json;
-        {
-            std::lock_guard<std::mutex> lk(g_eng.script_mu);
-            if (g_eng.script().ok() && g_eng.script().list_params) {
-                std::vector<char> buf(64 * 1024);
-                // list_params has no -1 error return — every negative is -needed.
-                int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
-                    [&](char* b, int len) { return g_eng.script().list_params(b, len); });
-                if (n > 0) params_json.assign(buf.data(), (size_t)n);
-            }
-        }
-        if (params_json.empty()) params_json = "[]";   // params live in the script DLL
-        send_instances_(srv, id, "[]", params_json);
+        cmd_list_instances_(srv, id, parsed);
 }
 
 void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -226,6 +214,10 @@ void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed
             uint64_t gen = apply_config_change_(config_principal_(srv), "$param:" + *pname, "set_param",
                                                 old_def, param_def_(new_val));
             send_rsp_ok(srv, id, with_def_gen_("{}", gen));
+            if (config_fault_()) {   // a half-applied recipe: this value may complete it (guard's dtor)
+                config_fault_touch_("$param:" + *pname);
+                auto settle = quiesce_dispatch_for_lifecycle_op_("set_param", &srv);
+            }
             return;
         }
         if (rc == -1) { send_rsp_err(srv, id, std::string("no such param: ") + *pname); return; }

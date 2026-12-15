@@ -207,16 +207,15 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
 
 void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         WfEventHold wf_hold;   // P2b-2: workflow_state events follow this reply
-        // BEST-EFFORT / NON-ATOMIC import (review 04 #2/#3, P0-honesty). This handler
-        // applies the recipe's params then its instance defs SEQUENTIALLY and does NOT
-        // quiesce dispatch around the whole operation — it is not a transaction and does
-        // not roll back a partial application. A param/instance that fails to apply is
-        // collected as a warning; the recipe is left half-restored. So the RESULT must be
-        // honest about that: an explicit top-level `status` distinguishes a clean load
-        // ("ok") from a half-applied one ("partial") from a hard failure ("rejected"),
-        // and `ok:false` is set on partial/rejected so generic clients (`if (resp.ok)
-        // show "loaded"`) don't read a partial application as success. Making this
-        // actually atomic is the deferred atomic-recipe rework — NOT done here.
+        // The params, then the instance defs, are applied while dispatch is held: no
+        // inspection sees a part of the recipe. It does not roll back. What does not exist
+        // here (no such param / instance) is a warning. What exists and did not take its
+        // value leaves the recipe half applied: dispatch stays held, like after a partial
+        // commit, until every target has the recipe's value or every one is back
+        // (config_fault_settle_), or the operator accepts it.
+        // The top-level `status` tells a clean load ("ok") from one with warnings or
+        // failures ("partial") from one that touched nothing ("rejected"); `ok:false` on the
+        // last two, so a generic client (`if (resp.ok) show "loaded"`) is not misled.
         // A hard failure BEFORE any param/instance is touched: nothing was applied,
         // so status is "rejected" (and ok:false). Carry the status field so a generic
         // client sees the same shape it does on partial.
@@ -229,9 +228,24 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         if (content.empty()) { send_rejected("failed to read " + *path); return; }
 
         // Use yyjson to parse the project file properly
-        yyjson_doc* doc = yyjson_read(content.c_str(), content.size(), 0);
-        yyjson_val* root = doc ? yyjson_doc_get_root(doc) : nullptr;
+        std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)> doc(yyjson_read(content.c_str(), content.size(), 0), yyjson_doc_free);
+        yyjson_val* root = doc ? yyjson_doc_get_root(doc.get()) : nullptr;
         if (!root) { send_rejected("invalid JSON in project file"); return; }
+        DispatchPoolGuard guard;
+        try { guard = quiesce_dispatch_for_lifecycle_op_("load_project", &srv); }
+        catch (const std::exception& e) { send_rejected(e.what()); return; }   // an inspection is stuck
+        // Every target that exists here, as for a commit. failed: it did not take its value.
+        FaultGroup group;
+        bool failed = false;
+        auto track = [&](const std::string& target, const std::optional<std::string>& before, std::string want,
+                         const std::optional<std::string>& after, bool took) {
+            auto [it, first] = group.targets.try_emplace(target);
+            auto& t = it->second;   // a recipe may name a target twice: the last one counts
+            if (first) t.before = before;
+            t.want = std::move(want);
+            t.after = took ? after : std::nullopt;
+            t.state = took ? FaultGroup::State::New : FaultGroup::State::Unknown;
+        };
 
         // Restore params. Collect any that DON'T apply (unknown name / rejected
         // value) so a partially-restored recipe isn't reported as a clean success —
@@ -268,7 +282,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     // before load_project (the replay shadow had never been refreshed).
                     const std::string pn = yyjson_get_str(nm);
                     auto pbefore = param_value_(pn);
-                    bool applied = false;
+                    bool applied = false, rejected = false;
                     {
                     std::lock_guard<std::mutex> lk(g_eng.script_mu);
                     if (g_eng.script().ok() && g_eng.script().set_param) {
@@ -277,21 +291,27 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             g_eng.param_cache[pn] = vbuf;
                             applied = true;
                         }
-                        else param_warnings.push_back(pn +
-                                 (rc == -1 ? ": no such param" : ": value rejected"));
+                        else {
+                            rejected = rc != -1;
+                            param_warnings.push_back(pn + (rejected ? ": value rejected" : ": no such param"));
+                        }
                     } else {
                         param_warnings.push_back(pn + ": no script loaded");
                     }
                     }
+                    auto wrap = [](const std::optional<std::string>& v) {
+                        return v ? std::optional<std::string>("{\"value\":" + *v + "}") : std::nullopt;
+                    };
+                    if (rejected) track("$param:" + pn, wrap(pbefore), *wrap(std::string(vbuf)), std::nullopt, false);
                     if (applied) {
                         auto pafter = param_value_(pn);
                         if (pafter) {
                             std::lock_guard<std::mutex> lk(g_eng.script_mu);
                             g_eng.param_cache[pn] = *pafter;
                         }
-                        auto wrap = [](const std::optional<std::string>& v) {
-                            return v ? std::optional<std::string>("{\"value\":" + *v + "}") : std::nullopt;
-                        };
+                        track("$param:" + pn, wrap(pbefore), *wrap(std::string(vbuf)),
+                              wrap(pafter ? pafter : std::optional<std::string>(vbuf)), true);
+                        config_fault_touch_("$param:" + pn);
                         record_loaded("$param:" + pn, wrap(pbefore),
                                       wrap(pafter ? pafter : std::optional<std::string>(vbuf)));
                     }
@@ -320,7 +340,8 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                     char* def_str = yyjson_val_write(def, 0, NULL);
                     auto inst = xi::InstanceRegistry::instance().find(iname);
                     auto ibefore = snapshot_def_(iname);
-                    bool applied = false;
+                    bool applied = false, exists = inst != nullptr;
+                    std::string wanted = def_str;   // the def it is given
                     // set_def / set_instance_def enter plugin code — a throwing/faulting
                     // plugin must degrade to a recipe warning, not terminate the backend.
                     try {
@@ -337,6 +358,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             !override_commit_plan_(iname, plan, perr)) {
                             instance_warnings.push_back(std::string(iname) + ": " + perr);
                         } else {
+                            wanted = plan.apply;
                             const bool ok = xi::set_def_quiet(*inst, plan.apply);
                             override_finish_plan_(iname, plan, ok);
                             if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def failed");
@@ -347,6 +369,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         // own registry (where script-declared instances live).
                         std::lock_guard<std::mutex> lk(g_eng.script_mu);
                         if (g_eng.script().ok() && g_eng.script().set_instance_def) {
+                            exists = ibefore.has_value();
                             int rc = g_eng.script().set_instance_def(iname, def_str);
                             // Mirror the param path above: write g_eng.instance_def_cache so a
                             // later compile_and_load replays THIS recipe's def, not a stale
@@ -368,14 +391,42 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         instance_warnings.push_back(std::string(iname) + ": set_def threw: " + e.what());
                     }
                     free(def_str);
+                    auto iafter = applied ? snapshot_def_(iname) : std::nullopt;
+                    if (exists) track(iname, ibefore, std::move(wanted), iafter, applied);
                     if (applied) { staged_def_superseded_(iname); config_fault_touch_(iname); }
-                    if (applied) record_loaded(iname, std::move(ibefore), snapshot_def_(iname));
+                    if (applied) record_loaded(iname, std::move(ibefore), std::move(iafter));
                 }
             }
         }
 
-        yyjson_doc_free(doc);
-        if (config_fault_()) quiesce_dispatch_for_lifecycle_op_("load_project", &srv);   // the defs may end the hold (guard's dtor)
+        // Still under the barrier: does a part of the recipe run while another part does not?
+        std::set<std::string> all;
+        for (auto& [n, t] : group.targets) {
+            all.insert(n);
+            failed = failed || t.state != FaultGroup::State::New;
+        }
+        bool held = false;
+        if (!failed) {
+            config_fault_covered_(all);
+        } else {
+            // A failed target that still has its old def, with nothing else moved: no harm done.
+            bool moved = false;
+            for (auto it = group.targets.begin(); it != group.targets.end();) {
+                auto& t = it->second;
+                const auto now = t.state == FaultGroup::State::New ? t.after : live_def_(it->first).def;
+                const bool same = now && t.before && same_def_(*now, *t.before);
+                moved = moved || !same;
+                it = same && t.state == FaultGroup::State::New ? group.targets.erase(it) : std::next(it);
+            }
+            if ((held = moved)) config_fault_add_(std::move(group));
+        }
+        const bool was_running = dispatch_is_up_();
+        guard.resume();   // defs and params that fit may also have ended an earlier hold
+        if (held) {
+            if (was_running) dispatch_held_("partial_recipe");
+            set_status_internal("@commit",
+                "config fault: recipe half applied — dispatch held, operator intervention required");
+        }
         // Honest result (review 04 #2/#3, P0). status distinguishes:
         //   "ok"      — every param + instance applied (warnings empty)  -> ok:true
         //   "partial" — some applied, some failed (warnings non-empty)   -> ok:false
@@ -388,6 +439,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         bool partial = !param_warnings.empty() || !instance_warnings.empty();
         std::string data = "{\"status\":";
         data += partial ? "\"partial\"" : "\"ok\"";
+        if (held) data += ",\"dispatch\":\"held\"";
         data += ",\"param_warnings\":[";
         for (size_t i = 0; i < param_warnings.size(); ++i) {
             if (i) data += ",";
@@ -401,7 +453,8 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         data += "]}";
         if (partial) {
             send_rsp_err(srv, id,
-                "project loaded only partially — see param_warnings/instance_warnings",
+                std::string("project loaded only partially — see param_warnings/instance_warnings") +
+                    (held ? "; dispatch is held: load it again, set those values, or accept_partial_commit" : ""),
                 data);
         } else {
             send_rsp_ok(srv, id, data);

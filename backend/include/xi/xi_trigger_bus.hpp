@@ -34,8 +34,15 @@
 
 namespace xi {
 
-// cmd:run arguments: the lane worker builds the input pack from them.
-struct ManualRun { std::string frame_path, meta_json; };
+// cmd:run arguments: the lane worker builds the input pack from them. The run is queued
+// (and numbered) before the command is answered; nothing of it may be published until the
+// answer is out: wait_replied().
+struct ManualRun {
+    std::string frame_path, meta_json;
+    std::atomic<bool> replied{false};
+    void set_replied() { replied.store(true); replied.notify_all(); }
+    void wait_replied() const { replied.wait(false); }
+};
 
 struct TriggerEvent {
     xi_trigger_id  id{0, 0};

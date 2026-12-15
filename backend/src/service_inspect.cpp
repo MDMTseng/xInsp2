@@ -107,7 +107,7 @@ struct RunOutcome {
 static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                                     int64_t run_id, const std::string& frame_path,
                                     RunOutcome& out, xi::wf::WorkflowRt* wf,
-                                    const std::shared_ptr<const xi::wf::Decl>* decl) {
+                                    const std::shared_ptr<const xi::wf::Decl>* decl, const EmitGate* lane) {
     // P2b-2: the lane's workflow (null / `main` = the unchanged legacy path).
     out.wf = wf ? wf : wf_main_rt_();
     out.s.is_main = out.wf == wf_main_rt_();
@@ -168,6 +168,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     // spans the inspect call below and unwinds when this function returns.
     RunContextScope run_ctx((long long)run_id, frame_path, g_current_trigger != nullptr);
     run_ctx.ctx.wf_node.wf = out.wf;   // P2b-1 use-trace target (propagates with the context)
+    run_ctx.ctx.wf_node.lane = lane;   // a frame this run emits into its own lane never waits (enqueue_into_lane_)
 
     emit_run_event_(srv, run_id, "run_started");
 
@@ -481,7 +482,7 @@ void run_one_inspection(xi::ws::Server& srv, int frame_hint,
     StagedEmitGuard staged_guard;
 
     RunOutcome out;
-    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf, decl))
+    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf, decl, gate))
         return;   // no script loaded — turn + staged_guard dtors run (unchanged early-out)
 
     emit_run_outcome_(srv, run_id, turn, out);

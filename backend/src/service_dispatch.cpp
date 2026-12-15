@@ -23,6 +23,8 @@
 #endif
 
 #include "service_cmds.hpp"
+#include "service_guard.hpp"          // guarded_plugin_call (a fault target's def)
+#include <xi/xi_json.hpp>
 #include <xi/xi_workflow_table.hpp>   // P2b-1 wf_main_rt_()
 #include <xi/xi_wf_subscribe.hpp>     // P2b-2 $tag filter + zero-copy fan-out
 #include <xi/xi_wf_call.hpp>          // P2b-3 call pool teardown
@@ -201,6 +203,36 @@ static void account_dropped_frame_(xi::TriggerEvent& ev, uint64_t warn_count,
 
 static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::TriggerEvent ev);
 
+static void raise_peak_(std::atomic<uint64_t>& peak, uint64_t n) {
+    uint64_t prev = peak.load(std::memory_order_relaxed);
+    while (n > prev && !peak.compare_exchange_weak(prev, n, std::memory_order_relaxed)) {}
+}
+// Admission, under lane.mu: the run id and the place in the queue are one step, so ids run
+// in queue order whoever enqueues (an emitter or cmd:run).
+static void push_locked_(GroupLane& lane, xi::TriggerEvent&& ev) {
+    ev.arrival_id = ++g_eng.run_id;
+    lane.q.push_back(std::move(ev));
+    raise_peak_(lane.high_watermark, lane.q.size());
+    raise_peak_(g_eng.high_watermark_lifetime, lane.q.size());   // P1-8: the process-lifetime peak
+}
+int64_t enqueue_manual_(GroupLane& lane, xi::TriggerEvent ev) {
+    int64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(lane.mu);
+        if ((int)lane.q.size() >= std::max(1, lane.cfg.queue_depth)) return 0;
+        push_locked_(lane, std::move(ev));
+        id = lane.q.back().arrival_id;
+    }
+    lane.cv.notify_one();
+    return id;
+}
+
+// Is the caller (any thread of) a run of this very lane? Waiting for a slot would then be
+// waiting for itself.
+static bool runs_on_(const GroupLane& lane) {
+    return g_run_ctx && xi::wf::root_of(g_run_ctx->wf_node).lane == &lane.gate;
+}
+
 // A frame of a workflow without a lane while a partial commit holds dispatch: counted +
 // marked, like every other drop. account_dropped_frame_ releases ev (idempotent: a
 // fan-out emits one marker per subscriber).
@@ -273,35 +305,36 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
         account_dropped_frame_(ev, wc, aid, policy, why, lane->wf, dgen);
         return false;
     };
+    // A run that emits into its OWN lane (its script called a source's pack door) must not
+    // wait for a slot that only its own end frees: its frame is queued when there is room
+    // and dropped with a marker when there is not, also in a "block" lane. Looked up only
+    // where an emitter would wait.
+    const auto own_full = [&] {
+        return drop_new("block", "dropped: queue full, and the run that emitted the frame is on this lane");
+    };
     // ---- queue_depth:0 RENDEZVOUS (synchronous handoff; opt-in) ----------------
     // DANGER — like overflow:block, rendezvous is ONLY safe for a back-pressure-
-    // TOLERANT source on a DEDICATED thread it can freely stall. NEVER a lane a
-    // WORKER of this same lane can self-feed (a worker parked here can't drain its
-    // own lane → self-deadlock until stop) and NEVER a real-time CAMERA-CALLBACK
-    // thread (parking it stalls acquisition). Config-side responsibility — the code
-    // can't tell a self-feeding thread from a dedicated one. A stop always breaks
-    // the park (and a lifecycle hold bounds it, wait_lane_) so it degrades to a drop
-    // rather than hanging teardown.
+    // TOLERANT source on a DEDICATED thread it can freely stall, and NEVER for a
+    // real-time CAMERA-CALLBACK thread (parking it stalls acquisition). Config-side
+    // responsibility. Nor may the runs of two such lanes feed each other: only a lane's
+    // own runs are recognized. A stop always breaks the park (and a lifecycle hold
+    // bounds it, wait_lane_) so it degrades to a drop rather than hanging teardown.
     if (depth == 0) {
         // Strict 1-wide handoff. Only ONE event can be in q at a time (each producer
         // waits for empty before depositing), so taken_count can't mis-attribute
         // another producer's take. Parser guarantees ov=="block" here, so this
         // returns before any drop_oldest front()-on-empty path could run.
+        const bool own = runs_on_(*lane);
+        if (own && !lane->q.empty()) return own_full();
         // 1) Wait for the handoff slot to be free.
         if (!wait_lane_(*lane, lk, [&] { return lane->q.empty(); }))
             return drop_new("block", "dropped: queue full while a command holds dispatch");
         if (lane->stopped) return drop_dead_lane_(*lane, lk, ev, guard);
         // 2) Snapshot the take-generation UNDER lk, then deposit.
         uint64_t t0 = lane->taken_count;
-        ev.arrival_id = ++g_eng.run_id;
-        lane->q.push_back(std::move(ev)); guard.dismiss();   // ownership → queue
-        // Raise the peak (rendezvous tops out at 1 — the whole point: the core lane
-        // never buffers more than the single in-flight handoff).
-        { uint64_t ns = lane->q.size(), prev = lane->high_watermark.load(std::memory_order_relaxed);
-          while (ns > prev && !lane->high_watermark.compare_exchange_weak(prev, ns, std::memory_order_relaxed)) {}
-          uint64_t gprev = g_eng.high_watermark_lifetime.load(std::memory_order_relaxed);
-          while (ns > gprev && !g_eng.high_watermark_lifetime.compare_exchange_weak(gprev, ns, std::memory_order_relaxed)) {} }
+        push_locked_(*lane, std::move(ev)); guard.dismiss();   // ownership → queue
         lane->cv.notify_one();                               // wake a worker to take it
+        if (own) return true;                                // runs after the run that made it
         // 3) Block until OUR event is TAKEN (taken_count advanced), a stop (it drains
         //    and marks the event) or a hold (the event stays queued and runs after it).
         lane->cv_not_full.wait(lk, [&] {
@@ -312,17 +345,16 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
     // ---- overflow:"block" back-pressure (opt-in; default stays drop_oldest) -----
     // DANGER — block is ONLY safe for a back-pressure-TOLERANT source that emits on
     // a DEDICATED thread it can freely stall (a file/disk batch reader, a dedicated
-    // timer/emit thread). NEVER point a block lane at:
-    //   * a lane a WORKER of this same lane can feed (a worker parked here can't
-    //     drain its own lane → self-deadlock until stop), or
-    //   * a real-time CAMERA-CALLBACK thread (parking it stalls acquisition / makes
-    //     the driver drop at the hardware instead — worse than a clean drop here).
-    // Enforcing that is a CONFIG-side responsibility (see the parser/model doc); the
-    // code cannot tell a self-feeding thread from a dedicated one. A stop always
+    // timer/emit thread). NEVER point a block lane at a real-time CAMERA-CALLBACK
+    // thread (parking it stalls acquisition / makes the driver drop at the hardware
+    // instead — worse than a clean drop here), and never let the runs of two block
+    // lanes feed each other.
+    // Enforcing that is a CONFIG-side responsibility (see the parser/model doc). A stop always
     // breaks any such park (and a lifecycle hold bounds it) so it degrades to a
     // drop rather than hanging teardown — but a mis-pointed block lane will stall its
     // producer for the whole run.
     if ((int)lane->q.size() >= depth && ov == "block") {
+        if (runs_on_(*lane)) return own_full();
         // Park until a slot frees OR the lane stops. INTERRUPTIBLE by design: a stop
         // wakes us via cv_not_full and we DEGRADE TO DROP rather than hang. The wait
         // releases lane->mu so the worker can drain and free a slot.
@@ -333,13 +365,7 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
         // can steal it before our push below (cv.wait returned with lane->mu HELD).
     }
     if ((int)lane->q.size() < depth) {
-        ev.arrival_id = ++g_eng.run_id;   // arrival/run id in push (== FIFO) order
-        lane->q.push_back(std::move(ev)); guard.dismiss();   // ownership → queue
-        uint64_t ns = lane->q.size(), prev = lane->high_watermark.load(std::memory_order_relaxed);
-        while (ns > prev && !lane->high_watermark.compare_exchange_weak(prev, ns, std::memory_order_relaxed)) {}
-        // P1-8: also raise the process-lifetime peak.
-        uint64_t gprev = g_eng.high_watermark_lifetime.load(std::memory_order_relaxed);
-        while (ns > gprev && !g_eng.high_watermark_lifetime.compare_exchange_weak(gprev, ns, std::memory_order_relaxed)) {}
+        push_locked_(*lane, std::move(ev)); guard.dismiss();   // ownership → queue
         lane->cv.notify_one(); return true;
     }
     if (ov == "drop_newest") return drop_new("drop_newest", "dropped: queue full (drop_newest)");
@@ -348,17 +374,32 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
     std::string ds = front.leader_source, dg = front.group;   // the dropped (oldest) event
     std::string dt = trigger_id_hex(front.id);                // its trigger id (additive)
     const auto origin = trigger_origin(front);
+    const auto manual = front.manual;
     release_trigger_event_(front);   // the evicted front (a different event, in-queue)
-    lane->q.pop_front(); ev.arrival_id = ++g_eng.run_id; lane->q.push_back(std::move(ev)); guard.dismiss();   // ev → queue
+    lane->q.pop_front(); push_locked_(*lane, std::move(ev)); guard.dismiss();   // ev → queue
     lane->cv.notify_one(); ++lane->dropped; ++g_eng.dropped_lifetime;   // P1-8
     warn_frame_drop_(lane->dropped.load(), dg, "drop_oldest", lane->wf);
     const uint64_t dgen = lane->wf->gen.load(std::memory_order_relaxed);   // #8: decided now
     lk.unlock();
+    if (manual) manual->wait_replied();   // a cmd:run hears its run_id first
     if (auto* srv = g_eng.srv_for_bp.load(std::memory_order_acquire))
         emit_run_result(*srv, XI_SYS_DROPPED, "dropped: queue full (drop_oldest)", dropped_aid, -1, ds, dg,
                         dt, "dropped", "queue_full", 0, origin,
                         lane->wf, dgen);   // P2b-1/2: drops carry the lane's workflow + wf_seq + the decided wf_gen
     return true;
+}
+
+// Drop a frame that was already queued in (or taken from) the lane, with its marker. A timer
+// tick carries nothing and is just discarded; a cmd:run was acked and is marked.
+static void drop_admitted_(GroupLane& lane, xi::TriggerEvent& ev, const char* policy, const char* reason_code,
+                           const char* msg) {
+    if (!(ev.is_real() || ev.id.hi || ev.id.lo || ev.manual)) return;
+    if (ev.manual) ev.manual->wait_replied();
+    const uint64_t wc = ++lane.dropped;
+    ++g_eng.dropped_lifetime;
+    const int64_t aid = ev.arrival_id;
+    account_dropped_frame_(ev, wc, aid, policy, msg, lane.wf,
+                           lane.wf->gen.load(std::memory_order_relaxed), reason_code);
 }
 
 static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
@@ -523,6 +564,16 @@ static void start_lane_workers_(xi::ws::Server* srv_ptr, const std::shared_ptr<G
                     for (int64_t w = slot - xi::mono_us(); w > 0 && !lane->quit.load(std::memory_order_relaxed) && !lane->held.load(std::memory_order_relaxed); w = slot - xi::mono_us())
                         std::this_thread::sleep_for(std::chrono::microseconds(w > 20000 ? 20000 : w));
                 }
+                // A commit failed half way while this frame was queued or taken (the lanes stay
+                // up when some other run is stuck): it must not run on the half-applied group.
+                // The fault is set before any lane is let go.
+                if (config_fault_()) {
+                    { EmitTurn turn(&lane->gate, eseq); }   // the others keep their order
+                    drop_admitted_(*lane, ev, "config_fault", "config_fault", "dropped: partial commit, dispatch held");
+                    lane->running.fetch_sub(1);
+                    continue;
+                }
+                if (ev.manual) ev.manual->wait_replied();
                 ev.dequeued_at_us = xi::wall_us();
                 if (ev.manual) build_manual_pack_(ev, rid);
                 const int frame_seq = ev.manual ? 1 : (int)rid;
@@ -619,23 +670,20 @@ static void unhold_lanes_(const std::vector<std::shared_ptr<GroupLane>>& lanes) 
     }
 }
 
-// Drop what a dead lane still holds, oldest first, each frame with its marker (a timer
-// tick carries nothing and is just discarded; a cmd:run was acked and is marked).
+// Drop what a dead lane still holds, oldest first, each frame with its marker.
 static void drop_lane_queue_(GroupLane& lane, const char* reason_code, const char* msg) {
     std::deque<xi::TriggerEvent> q;
     { std::lock_guard<std::mutex> lk(lane.mu); q.swap(lane.q); }
-    for (auto& ev : q) {
-        if (!(ev.is_real() || ev.id.hi || ev.id.lo || ev.manual)) continue;
-        const uint64_t wc = ++lane.dropped;
-        ++g_eng.dropped_lifetime;
-        const int64_t aid = ev.arrival_id;
-        account_dropped_frame_(ev, wc, aid, "stopped", msg, lane.wf,
-                               lane.wf->gen.load(std::memory_order_relaxed), reason_code);
-    }
+    for (auto& ev : q) drop_admitted_(lane, ev, "stopped", reason_code, msg);
 }
 
-void dispatch_drop_queued_() {
+void dispatch_held_(const char* reason) {
+    // Nothing is queued unless a stuck run kept the lanes up.
     for (auto& l : lanes_now_()) drop_lane_queue_(*l, "config_fault", "dropped: partial commit, dispatch held");
+    xi::health().set_state(xi::SysState::Draining);
+    xi::health().set_state(xi::SysState::ProjectLoaded);
+    journal_lifecycle_("dispatch_held", xi::Json::object().set("reason", reason).dump());
+    wf_reconcile_async_();
 }
 
 void dispatch_up_(xi::ws::Server* srv) {
@@ -850,17 +898,44 @@ void config_fault_clear_() { config_fault_put_({}); }
 void config_fault_touch_(const std::string& instance) {
     if (config_fault_()) g_fault.touched.insert(instance);
 }
+void config_fault_covered_(const std::set<std::string>& targets) {
+    auto& gs = g_fault.groups;
+    const size_t n = gs.size();
+    gs.erase(std::remove_if(gs.begin(), gs.end(), [&](const FaultGroup& g) {
+        return std::all_of(g.targets.begin(), g.targets.end(), [&](auto& t) { return targets.count(t.first) != 0; });
+    }), gs.end());
+    if (gs.size() == n || !gs.empty()) return;
+    config_fault_clear_();
+    set_status_internal("@commit", "ok");
+    std::fprintf(stderr, "[xinsp2] the partly committed group was configured again as a whole\n");
+}
+
+LiveDef live_def_(const std::string& name) {
+    if (auto inst = xi::InstanceRegistry::instance().find(name)) {
+        auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        std::optional<std::string> def;
+        const auto r = guarded_plugin_call(name.c_str(), a, inst->plugin_name(), "get_def()", /*gate_quarantined=*/false,
+                                           [&] { def = a ? a->read_def() : std::optional<std::string>(inst->get_def()); });
+        return {r.ok() ? def : std::nullopt, false};
+    }
+    const std::string kParam = "$param:";
+    const bool script = [] { std::lock_guard<std::mutex> lk(g_eng.script_mu); return g_eng.script().ok(); }();
+    if (name.rfind(kParam, 0) == 0) {
+        auto v = param_value_(name.substr(kParam.size()));
+        return {v ? std::optional<std::string>("{\"value\":" + *v + "}") : std::nullopt, script && !v};
+    }
+    if (auto d = snapshot_def_(name)) return {d, false};
+    const auto names = script_instances_();
+    return {std::nullopt, script && std::find(names.begin(), names.end(), name) == names.end()};
+}
 void config_fault_settle_() {
     using State = FaultGroup::State;
     const auto touched = std::move(g_fault.touched);
     g_fault.touched.clear();
     if (touched.empty() || !config_fault_()) return;
     auto is_before = [](const std::string& n, const FaultGroup::Target& t) {
-        if (!t.before) return false;
-        auto d = snapshot_def_(n);
-        if (!d) return false;
-        auto a = xi::config::canonical(*d), b = xi::config::canonical(*t.before);
-        return a && b ? *a == *b : *d == *t.before;
+        const auto d = live_def_(n).def;
+        return d && t.before && same_def_(*d, *t.before);
     };
     auto consistent = [&](FaultGroup& g) {
         bool hit = false;
@@ -868,8 +943,15 @@ void config_fault_settle_() {
             auto& [n, t] = *it;
             if (!touched.count(n)) { ++it; continue; }
             hit = true;
-            if (!snapshot_def_(n) && !xi::InstanceRegistry::instance().find(n)) { it = g.targets.erase(it); continue; }   // removed
-            t.state = is_before(n, t) ? State::Old : State::New;
+            const LiveDef d = live_def_(n);
+            if (d.gone) { it = g.targets.erase(it); continue; }   // removed
+            // Not readable proves nothing. Nor does "it is not the old def any more": another
+            // edit of the target leaves it as half applied as it was.
+            t.state = !d.def                                                  ? State::Unknown
+                      : t.before && same_def_(*d.def, *t.before)              ? State::Old
+                      : (t.after && same_def_(*d.def, *t.after)) ||
+                        (t.want && def_took_(*t.want, t.before, *d.def))      ? State::New
+                                                                              : State::Unknown;
             ++it;
         }
         if (!hit) return false;
@@ -907,7 +989,7 @@ std::string config_fault_text_() {
 // dispatch pool — which is exactly the class of teardown bug the audit rounds
 // kept hitting. Run it once, in this fixed order:
 //   1. end the runs and the dispatch pool, so no inspect emits after this point,
-//   2. drop the bus sink/observer + release bus-held image handles,
+//   2. release what is queued (the bus sink stays, and counts, until the sources are gone),
 //   3. unload the script under its lock (its module deleter runs while the
 //      ImagePool is still alive),
 //   4. drop the srv pointer LAST (after every emitter is quiesced).
@@ -916,7 +998,9 @@ std::string config_fault_text_() {
 void controlled_shutdown_teardown_() {
     g_eng.inflight.begin_shutdown();   // from here producers get no marker
     plugin_clients_halt_();   // nor does any plugin command run from here on
-    xi::TriggerBus::instance().clear_sink();
+    // The sink stays until the last source is destroyed: what still comes is counted like any
+    // other drop (by the dying lanes, then as not_ready). It touches host objects only.
+    const uint64_t lost0 = g_eng.dropped_lifetime.load() + g_eng.not_ready_lifetime.load();
     int stuck = 0;
     const bool drained = drain_lanes_(stuck) && g_eng.inflight.drain();
     // T1: if the drain TIMES OUT (a wedged inspect — infinite loop / blocking plugin —
@@ -948,7 +1032,6 @@ void controlled_shutdown_teardown_() {
     }
     stop_dispatch_pool_("dispatch_stopped", "dropped: shutdown");   // joins workers + drops what is queued
     wf_call_pool_().stop_threads();                       // P2b-3: no run is live, so no call is
-    xi::TriggerBus::instance().reset();               // prune the per-source emit-time map (source names go out of scope here)
     { std::lock_guard<std::mutex> lk(g_eng.script_mu); xi::script::unload_script(g_eng.script()); }
     // Close the open project (if any) NOW — while the ImagePool singleton is still
     // alive — so plugin instances are destroyed in the correct order (instances first,
@@ -962,13 +1045,16 @@ void controlled_shutdown_teardown_() {
     // quiesce_dispatch_for_lifecycle_op_, with no resume by design). Assert that explicitly instead of
     // constructing a resume-shaped guard inside teardown.
     g_eng.plugin_mgr().close_project(xi::QuiesceToken::assert_no_dispatch());
+    xi::TriggerBus::instance().clear_sink();   // every source is gone
+    xi::TriggerBus::instance().reset();        // prune the per-source emit-time map (source names go out of scope here)
     journal_drop_packs_();   // the event window's attached packs (§4.2c)
     // Ownership check for tests and field logs: everything queued, in flight or
     // held by script/plugins is gone now, so both counts should read 0.
     if (!g_eng.teardown_done.load())
-        std::fprintf(stderr, "[xinsp2] teardown: packs_live=%lld image_handles=%lld\n",
+        std::fprintf(stderr, "[xinsp2] teardown: packs_live=%lld image_handles=%lld frames_dropped=%llu\n",
                      (long long)xi::PackRegistry::instance().live_frames(),
-                     (long long)xi::ImagePool::instance().cumulative().live_now);
+                     (long long)xi::ImagePool::instance().cumulative().live_now,
+                     (unsigned long long)(g_eng.dropped_lifetime.load() + g_eng.not_ready_lifetime.load() - lost0));
     g_eng.srv_for_bp = nullptr;                            // last: every emitter is quiesced now
     g_eng.teardown_done.store(true);                       // T2: unblock a waiting console handler
 }

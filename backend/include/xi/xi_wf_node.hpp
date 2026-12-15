@@ -31,6 +31,7 @@ struct CallNode {
     const CallNode*          parent    = nullptr;   // the caller; outlives this frame
     const std::atomic<bool>* cancelled = nullptr;   // a call_async frame: its cancel flag
     int                      wd_slot   = -1;        // root frame: the run's watchdog slot
+    const void*              lane      = nullptr;   // root frame: the dispatch lane it runs on (identity only)
     mutable ScopeTasks       tasks;
 };
 

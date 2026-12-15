@@ -156,27 +156,39 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
 // ---- partial commit (service_dispatch.cpp) -----------------------------------
 // After a commit in which a target failed, dispatch is held: no frame runs on a
 // half-applied group (frames are dropped with reason_code config_fault, `run` is refused).
-// The hold of a group ends only when THAT group is consistent: every target configured to
-// something new, or every one back to the def it had before the commit (commit_group,
-// rollback, set_instance_def). Else by accept_partial_commit, or with the project.
-// Control thread; the flag is read by emitters.
+// load_project with a def that does not apply holds the same way.
+// The hold of a group ends only when THAT group is consistent: every target has the def
+// the commit wanted, or every one is back at the def it had before, or one later commit
+// (or recipe) covered all of them. Else by accept_partial_commit, or with the project.
+// Control thread; the flag is read by emitters and by the lane workers.
 struct FaultGroup {
-    enum class State { Unknown, Old, New };   // Unknown: the commit failed on it
-    struct Target { std::optional<std::string> before; State state = State::Unknown; };
-    std::map<std::string, Target> targets;
+    // Unknown: neither the old def nor the wanted one, or it cannot be read.
+    enum class State { Unknown, Old, New };
+    struct Target {
+        std::optional<std::string> before, want;   // want: what was prepared for it
+        std::optional<std::string> after;          // it took its def: what it reported then
+        State state = State::Unknown;
+    };
+    std::map<std::string, Target> targets;   // an instance, or "$param:<name>" (load_project)
 };
 struct ConfigFault { std::vector<FaultGroup> groups; std::set<std::string> touched; };
 void config_fault_add_(FaultGroup g);
+// Every one of `targets` took a new def in one operation: what was held for them is over.
+void config_fault_covered_(const std::set<std::string>& targets);
+// Dispatch is held from here on: drop what is queued, tell health and the journal.
+void dispatch_held_(const char* reason);
 ConfigFault config_fault_get_();
 void config_fault_put_(const ConfigFault& f);   // as it was
 // `instance` has a new live def (or is gone). Only noted: config_fault_settle_ compares.
 void config_fault_touch_(const std::string& instance);
+// The def of a fault target now. `gone` = it does not exist any more; neither = not readable.
+struct LiveDef { std::optional<std::string> def; bool gone = false; };
+LiveDef live_def_(const std::string& name);
 // Drop the groups that are consistent now. Reads defs: no lock may be held. dispatch_up_ calls it.
 void config_fault_settle_();
 void config_fault_renamed_(const std::string& from, const std::string& to);
 void config_fault_clear_();
 bool config_fault_();
-void dispatch_drop_queued_();   // what the lanes hold, with config_fault markers
 std::string config_fault_text_();   // the instances of the held groups, for messages
 void cmd_accept_partial_commit_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_reset_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
@@ -239,6 +251,15 @@ std::string config_project_();
 std::string config_plugin_of_(const std::string& target);
 // Current effective def of a backend or script instance (nullopt if unknown/unreadable).
 std::optional<std::string> snapshot_def_(const std::string& name);
+// Canonical equality of two def snapshots.
+bool same_def_(const std::string& a, const std::string& b);
+// 0: `have` carries every field of `want`; 1: some are absent; 2: some differ; -1: not JSON.
+int def_diff_(const std::string& want, const std::string& have);
+// Is there evidence that `want` went live on an instance that had `before` and reports
+// `live`? Nothing in it contradicts `want`, and all of `want` is there or a field of it moved.
+bool def_took_(const std::string& want, const std::optional<std::string>& before, const std::string& live);
+// Queue a cmd:run: its run id, 0 = the queue is full.
+int64_t enqueue_manual_(GroupLane& lane, xi::TriggerEvent ev);
 // Effective value of a script param (raw JSON token from list_params); takes script_mu.
 std::optional<std::string> param_value_(const std::string& name);
 // The names of the instances the loaded script declares.

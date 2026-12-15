@@ -146,25 +146,18 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         m->frame_path = xp::get_string_field(parsed->args_json, "frame_path").value_or("");
         xp::detail::find_key(parsed->args_json.data(), parsed->args_json.data() + parsed->args_json.size(),
                              "meta", m->meta_json);
-        {
-            // Never park the control thread, never ack a run that is then refused.
-            std::lock_guard<std::mutex> lk(lane->mu);
-            if ((int)lane->q.size() >= std::max(1, lane->cfg.queue_depth))
-                return send_rsp_err(srv, id, "run not launched: the queue is full");
-        }
-        const int64_t run_id = ++g_eng.run_id;
+        // Checked, numbered and queued in one step; the control thread never waits. The reply
+        // still precedes everything about the run: whoever takes it waits for set_replied().
+        struct Replied { std::shared_ptr<xi::ManualRun> m; ~Replied() { m->set_replied(); } } replied{m};
+        xi::TriggerEvent ev;
+        ev.group = lane->cfg.name;
+        ev.manual = m;
+        const int64_t run_id = enqueue_manual_(*lane, std::move(ev));
+        if (!run_id) return send_rsp_err(srv, id, "run not launched: the queue is full");
         crash_set(crash_ctx().last_cmd, sizeof(crash_ctx().last_cmd), "run");
         crash_ctx().last_run_id = run_id;
         note_command_run_id_(run_id);   // the `control` record carries it (outcome = the run_result)
-        // Reply first (it precedes the run's events), then queue. A frame that took the
-        // slot meanwhile only makes the queue one longer.
         send_rsp_ok(srv, id, "{\"run_id\":" + std::to_string(run_id) + ",\"ms\":0}");
-        xi::TriggerEvent ev;
-        ev.arrival_id = run_id;
-        ev.group = lane->cfg.name;
-        ev.manual = std::move(m);
-        { std::lock_guard<std::mutex> lk(lane->mu); lane->q.push_back(std::move(ev)); }
-        lane->cv.notify_one();
 }
 
 // start / stop: accepted for old clients, and nothing more. Dispatch is up whenever a
@@ -210,7 +203,7 @@ void cmd_accept_partial_commit_(xi::ws::Server& srv, int64_t id, const xp::Parse
 
 // ---- config choke point helpers (exchange / prepare / commit / rollback) ------
 // Canonical equality of two def snapshots (both present).
-static bool same_def_(const std::string& a, const std::string& b) {
+bool same_def_(const std::string& a, const std::string& b) {
     auto ca = xi::config::canonical(a), cb = xi::config::canonical(b);
     return ca && cb ? *ca == *cb : a == b;
 }
@@ -254,8 +247,8 @@ static uint64_t record_transition_(const std::string& principal, const std::stri
 // some, so only a clear sign fails the commit: the def did not move at all AND
 // contradicts the prepared one. Any other difference is reported as a warning.
 enum class CommitCheck { Applied, NotApplied, Unclear };
-// 0: `have` carries every field of `want`; 1: some are absent; 2: some differ.
-static int def_diff_(yyjson_val* want, yyjson_val* have) {
+// See def_diff_.
+static int diff_vals_(yyjson_val* want, yyjson_val* have) {
     if (yyjson_is_num(want) && yyjson_is_num(have)) {
         const double a = yyjson_get_num(want), b = yyjson_get_num(have);   // float32 fields round
         return std::fabs(a - b) <= 1e-6 * std::max({1.0, std::fabs(a), std::fabs(b)}) ? 0 : 2;
@@ -267,25 +260,41 @@ static int def_diff_(yyjson_val* want, yyjson_val* have) {
     if (yyjson_is_obj(want)) {
         yyjson_obj_foreach(want, i, n, k, v) {
             yyjson_val* h = yyjson_obj_getn(have, yyjson_get_str(k), yyjson_get_len(k));
-            r = std::max(r, h ? def_diff_(v, h) : 1);
+            r = std::max(r, h ? diff_vals_(v, h) : 1);
         }
         return r;
     }
     if (yyjson_is_arr(want)) {
         if (yyjson_arr_size(want) != yyjson_arr_size(have)) return 2;
-        yyjson_arr_foreach(want, i, n, v) r = std::max(r, def_diff_(v, yyjson_arr_get(have, i)));
+        yyjson_arr_foreach(want, i, n, v) r = std::max(r, diff_vals_(v, yyjson_arr_get(have, i)));
         return r;
     }
     return yyjson_equals(want, have) ? 0 : 2;
 }
+using JsonDoc = std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>;
+static JsonDoc parse_def_(const std::string& s) { return JsonDoc(yyjson_read(s.data(), s.size(), 0), yyjson_doc_free); }
+int def_diff_(const std::string& want, const std::string& have) {
+    auto w = parse_def_(want), h = parse_def_(have);
+    return w && h ? diff_vals_(yyjson_doc_get_root(w.get()), yyjson_doc_get_root(h.get())) : -1;
+}
+bool def_took_(const std::string& want, const std::optional<std::string>& before, const std::string& live) {
+    const int d = def_diff_(want, live);
+    if (d != 1) return d == 0;
+    if (!before) return false;
+    auto w = parse_def_(want), b = parse_def_(*before), l = parse_def_(live);
+    size_t i, n; yyjson_val *k, *v;
+    if (w && b && l && yyjson_is_obj(yyjson_doc_get_root(w.get())))
+        yyjson_obj_foreach(yyjson_doc_get_root(w.get()), i, n, k, v) {
+            auto now = yyjson_obj_getn(yyjson_doc_get_root(l.get()), yyjson_get_str(k), yyjson_get_len(k));
+            auto old = yyjson_obj_getn(yyjson_doc_get_root(b.get()), yyjson_get_str(k), yyjson_get_len(k));
+            if (now && !(old && yyjson_equals(now, old))) return true;
+        }
+    return false;
+}
 static CommitCheck check_commit_(const std::string& prepared, const std::optional<std::string>& before,
                                  const std::string& after) {
-    auto parse = [](const std::string& s) {
-        return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(s.data(), s.size(), 0), yyjson_doc_free);
-    };
-    auto want = parse(prepared), have = parse(after);
-    if (!want || !have) return CommitCheck::Unclear;
-    const int d = def_diff_(yyjson_doc_get_root(want.get()), yyjson_doc_get_root(have.get()));
+    const int d = def_diff_(prepared, after);
+    if (d < 0) return CommitCheck::Unclear;
     if (d == 0) return CommitCheck::Applied;
     return d == 2 && before && same_def_(*before, after) ? CommitCheck::NotApplied : CommitCheck::Unclear;
 }
@@ -617,6 +626,8 @@ struct CommitOutcome {
     bool recorded = false;
     std::optional<std::string> after;   // effective def after the commit (ok only)
     std::string warning;                // live, but not exactly the prepared def
+    std::optional<std::string> want;    // what was prepared for it, when that is known
+    bool proved = true;                 // the prepared def went live, as far as anybody can tell
     bool unreadable = false;            // backend instance: get_def() gave nothing after the commit
 };
 // `record` false: the caller (rollback) writes the one record itself. With `batch`
@@ -650,6 +661,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     st = g_staged_defs.end();
                 }
                 const char* stale = st != g_staged_defs.end() ? st->second.stale : nullptr;
+                if (st != g_staged_defs.end() && !stale) out[i].want = st->second.def;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
                 // Without a staged def to compare with, a commit() that returns proves
                 // nothing about a def that failed to apply earlier.
@@ -730,6 +742,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 if (ok) {
                     auto it = g_script_prepared.find(targets[i]);
                     if (it != g_script_prepared.end()) {
+                        out[i].want = it->second;
                         auto eff = snapshot_def_(targets[i]);
                         if (!eff || !same_def_(*eff, it->second)) {
                             ok = false;
@@ -745,6 +758,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                            ok ? "" : "commit failed");
             if (!proved) config_fault_put_(fault);   // nothing new went live: an earlier partial commit is not resolved
             out[i].ok = ok;
+            out[i].proved = proved;
             out[i].result = r;
             // Backend commit() echoes the now-live def; a script commit returns its
             // exchange reply, so re-read the def for the record.
@@ -763,13 +777,38 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
         return out;
 }
 
-// Resume dispatch (on a partial commit hold it), then write `batch` to disk and send the
-// commit_group-shaped reply. `undone`: the failed target has its previous def back for
-// certain (rollback), so nothing is half applied and dispatch goes on.
+// PARTIAL COMMIT (review 04 #5, P0). The group did NOT commit as a unit: some targets took
+// the new def, at least one failed. Running on would silently mix new and old config, so
+// dispatch is held: frames (queued, or still arriving) are dropped with markers until THAT
+// group is consistent (config_fault_settle_) or the operator accepts it. There is no
+// automatic rollback of the targets that took their def.
+// Called while every barrier of the commit still stands: once they go, the flag alone keeps
+// the workers from running a queued frame.
+static bool hold_if_partial_(const std::vector<std::string>& targets, const std::vector<std::optional<std::string>>& before,
+                             const std::vector<CommitOutcome>& outs) {
+        bool all = true, proved = true;
+        for (auto& o : outs) { all = all && o.ok; proved = proved && o.proved; }
+        if (all) {
+            if (proved) config_fault_covered_({targets.begin(), targets.end()});
+            return false;
+        }
+        FaultGroup g;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (outs[i].ok && before[i] && outs[i].after && same_def_(*before[i], *outs[i].after)) continue;   // did not move
+            g.targets[targets[i]] = {before[i], outs[i].want, outs[i].after,
+                                     outs[i].ok ? FaultGroup::State::New : FaultGroup::State::Unknown};
+        }
+        config_fault_add_(std::move(g));
+        return true;
+}
+
+// Resume dispatch (on a partial commit it stays held), then write `batch` to disk and send the
+// commit_group-shaped reply. `partial` = hold_if_partial_(). A failure without it: the
+// failed target has its previous def back for certain (rollback), so nothing is half applied
+// and dispatch goes on.
 static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& guard,
-                           const std::vector<std::string>& targets,
-                           const std::vector<std::optional<std::string>>& before, const std::vector<CommitOutcome>& outs,
-                           ConfigBatch* batch, std::string extra_fields = {}, bool undone = false) {
+                           const std::vector<std::string>& targets, const std::vector<CommitOutcome>& outs,
+                           ConfigBatch* batch, std::string extra_fields, bool partial) {
         std::string results = "[";
         bool any_fail = false;
         for (size_t i = 0; i < targets.size(); ++i) {
@@ -783,36 +822,15 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             if (!outs[i].ok) any_fail = true;
         }
         results += "]";
-        const bool partial = any_fail && !undone;
         const bool was_running = dispatch_is_up_();
-        if (partial) {   // see PARTIAL COMMIT below
-            FaultGroup g;
-            for (size_t i = 0; i < targets.size(); ++i) {
-                if (outs[i].ok && before[i] && outs[i].after && same_def_(*before[i], *outs[i].after)) continue;   // did not move
-                g.targets[targets[i]] = {before[i], outs[i].ok ? FaultGroup::State::New : FaultGroup::State::Unknown};
-            }
-            config_fault_add_(std::move(g));
-        }
         guard.resume();
-        if (partial && was_running) {   // get_health and the event stream say what happened
-            dispatch_drop_queued_();    // nothing unless a stuck run kept the lanes up
-            xi::health().set_state(xi::SysState::Draining);
-            xi::health().set_state(xi::SysState::ProjectLoaded);
-            journal_lifecycle_("dispatch_held", "{\"reason\":\"partial_commit\"}");
-            wf_reconcile_async_();
-        }
+        if (partial && was_running) dispatch_held_("partial_commit");   // get_health and the event stream say so
         if (batch) config_batch_write_(*batch);
         std::string status = any_fail ? "partial" : "committed";
         std::string data = "{\"status\":\"" + status + "\"" + extra_fields + ",\"results\":" + results + "}";
         if (partial) {
-            // PARTIAL COMMIT (review 04 #5, P0). The group did NOT commit as a unit —
-            // some targets took the new def, at least one faulted (already latched to
-            // InstState::Faulted per-target above). Running on would silently mix new and
-            // old config, so dispatch is held: frames (queued, or still arriving) are
-            // dropped with markers until THAT group is consistent (config_fault_settle_)
-            // or the operator accepts it. A sticky status under "@commit" lets a status
-            // poll / the FE see it after this rsp returns. There is no automatic rollback
-            // of the targets that took their def.
+            // A sticky status under "@commit" lets a status poll / the FE see it after this
+            // rsp returns.
             set_status_internal("@commit",
                 "config fault: partial commit — dispatch held, operator intervention required");
             send_rsp_err(srv, id, "one or more commits failed — partial commit, dispatch held; " +
@@ -838,8 +856,9 @@ static void commit_group_global_(xi::ws::Server& srv, int64_t id, DispatchPoolGu
         auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
         config_batch_publish_(batch);
         for (auto& o : outs) if (!o.ok) threads.refuse();
+        const bool partial = hold_if_partial_(targets, before, outs);
         threads.release();
-        finish_commit_(srv, id, guard, targets, before, outs, &batch, std::move(extra_fields));
+        finish_commit_(srv, id, guard, targets, outs, &batch, std::move(extra_fields), partial);
 }
 
 // P2b-3: commit_group {workflow}. Holds only the workflows a target touches while
@@ -893,8 +912,7 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<st
         }
         auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
         config_batch_publish_(batch);   // before any run can use the new defs
-        bool failed = false;
-        for (auto& o : outs) failed = failed || !o.ok;
+        const bool failed = hold_if_partial_(targets, before, outs);
         // A partial commit holds ALL dispatch, like the global barrier. Stop
         // it while the lanes are still held and the gate is closed, so no frame runs
         // on the half-applied set; a run that waits at the gate is turned away (its
@@ -903,13 +921,13 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<st
         if (failed) {
             barrier.refuse();
             try { guard = quiesce_dispatch_for_lifecycle_op_("partial commit_group", &srv); }
-            catch (const std::exception& e) {   // a run is stuck: finish_commit_ still lets no frame in
+            catch (const std::exception& e) {   // a run is stuck, so the lanes stay up: the fault flag lets no frame run
                 std::fprintf(stderr, "[xinsp2] %s\n", e.what());
             }
         }
         const auto held = barrier.held();
         barrier.release();
-        finish_commit_(srv, id, guard, targets, before, outs, &batch, fields("workflow", &held));
+        finish_commit_(srv, id, guard, targets, outs, &batch, fields("workflow", &held), failed);
 }
 
 void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -1135,10 +1153,12 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
         }
-        finish_commit_(srv, id, guard, targets, before, outs, nullptr,
+        outs[0].want = *def;
+        const bool partial = (outs[0].ok || !undone) && hold_if_partial_(targets, before, outs);
+        finish_commit_(srv, id, guard, targets, outs, nullptr,
                        ",\"instance\":" + [&] { std::string q; xp::json_escape_into(q, *iname); return q; }() +
                        ",\"to_gen\":" + std::to_string((uint64_t)*to) +
                        ",\"from_gen\":" + std::to_string(from_gen) +
                        ",\"layer\":\"" + layer() + "\"" +
-                       ",\"def_gen\":" + std::to_string(outs[0].def_gen), undone);
+                       ",\"def_gen\":" + std::to_string(outs[0].def_gen), partial);
 }
