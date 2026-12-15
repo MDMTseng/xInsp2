@@ -4,6 +4,7 @@
   "dll": "xi-synced_stereo.dll",
   "factory": "xi_plugin_create",
   "external": false,
+  "readonly_commands": ["get_status"],
   "has_ui": false,
   "manifest": {
     "switch": "source",

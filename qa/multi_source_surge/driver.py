@@ -166,8 +166,7 @@ def summarise(finished: int, frames: list[dict], stats_after: dict,
     n_used_both = sum(1 for v in values
                       if v.get("used_fast") is True and v.get("used_slow") is True)
 
-    # cmd:start resets the drop counters and the high watermark (see
-    # backend/src/service_main.cpp `name == "start"`); stats_after's
+    # reset_dispatch_stats ran before the sweep; stats_after's
     # values therefore represent *this sweep* in isolation. The real
     # dispatch_stats fields are `dropped` (single overflow counter) and
     # `queue_depth_high_watermark` / `queue_depth_cap`.
@@ -247,6 +246,7 @@ def run_sweep(c: Client, label: str, dispatch_threads: int, queue_depth: int) ->
         print(f"  dispatch_stats unavailable: {e}")
         stats_before = {}
     print(f"  dispatch_stats BEFORE          : {stats_before}")
+    c.call("reset_dispatch_stats")
 
     c.call("set_timer_fps", {"fps": DRIVER_FPS})
     t0 = time.time()

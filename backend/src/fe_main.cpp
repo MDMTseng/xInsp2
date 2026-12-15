@@ -115,7 +115,7 @@ struct FeConfig {
     // WORKER deadlocked inside a plugin's process() keeps the serving loop (and so
     // the heartbeat) alive, so without this an unattended line could silently stop
     // inspecting while the FE shows healthy. The backend's watchdog arms per
-    // inspect (covers continuous workers + cmd:run) and, on overrun, cooperatively
+    // inspect (every run) and, on overrun, cooperatively
     // cancels then exits — the FE respawns. Default ON and generous so a real long
     // frame isn't killed; a genuine hang is caught within the budget. 0 disables
     // (e.g. a dev running deliberately long inspects). The BE default stays off, so

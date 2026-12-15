@@ -209,8 +209,7 @@ old one; a demoted controller learns it is now read-only from this event.
 (There is no `script_reloaded` event — a reload is observable via
 `compile_started` / `compile_finished` and the `@compile` status entry.)
 
-`run_started` / `run_finished` bracket every `cmd:run` and every
-inspect dispatched by continuous mode. `run_started.data` carries
+`run_started` / `run_finished` bracket every inspection. `run_started.data` carries
 `{run_id}`; `run_finished.data` carries `{run_id, ms, inspect_compute_us}`.
 
 > **Shipped (wire change).** The timing on `run_finished` is script
@@ -646,7 +645,7 @@ says `ok:false`.
 > image surfacing is handled by the shipped `expose` plugin (one atomic `XEX1`
 > frame per subscribed channel — see *The `expose` plugin* below).
 
-When `frame_path` and/or `meta` are given, `cmd:run` builds a one-shot **sealed
+When `frame_path` and/or `meta` are given, `cmd:run` builds a **sealed
 pack** host-side (`frame_path` → an image under the key `"frame"`; `meta`'s
 top-level scalars → flat pack entries — `str`/`i64`/`f64`/`bool`; nested objects
 are not converted) and exposes it as this run's `xi::current_trigger()` — the

@@ -2,8 +2,8 @@
 qa_kv_reload — xi::kv() cross-frame state survives a hot reload AND a schema
 migration, live-service (U2, docs/new_gen/16-script-state-shape.md).
 
-The kv port of hot_reload_run2's counter pattern, QA-gated. Continuous mode
-(cmd:start fps=20) drives a script that counts frames in xi::kv() and surfaces
+The kv port of hot_reload_run2's counter pattern, QA-gated. Timer ticks
+(set_timer_fps 20) drive a script that counts frames in xi::kv() and surfaces
 the counter pack-only (ScriptPackBuilder -> xi::use("expose").push, channel
 "kvqa"; no xi::Record anywhere in the scripts):
 

@@ -532,10 +532,9 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         // dispatch workers and backpressured in-flight events may still hold
         // owner-tagged refs to that instance. This was the ONLY DLL-affecting
         // lifecycle op with no quiesce guard; every sibling (recompile/rebuild/
-        // commit/close/open/rename-via-reload) quiesces first. Pause detached
-        // launches, drop the bus sink, stop + drain the dispatch pool BEFORE the
-        // destroy, then resume (default) so continuous streaming for the
-        // remaining instances comes back on scope exit. Closes the ledger
+        // commit/close/open/rename-via-reload) quiesces first. Hold the
+        // lanes and drain their runs BEFORE the destroy; the remaining instances
+        // go on at scope exit. Closes the ledger
         // mis-attribution UAF window and narrows the cap-plane transient.
         auto _rm_guard = quiesce_dispatch_for_lifecycle_op_("remove_instance", &srv);
         auto old_def = xi::InstanceRegistry::instance().find(*iname) ? snapshot_def_(*iname) : std::nullopt;

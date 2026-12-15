@@ -325,7 +325,7 @@ static void test_inflight_runs() {
 
     // Reversible pause (lifecycle quiesce): while paused launch() bails like a
     // shutdown, but unpause() restores it — and it NESTS (a counter), unlike the
-    // terminal begin_shutdown. This is what lets a lifecycle op refuse one-shots
+    // terminal begin_shutdown. This is what lets a lifecycle op refuse launches
     // while it FreeLibrary's a DLL, then re-enable them.
     rt.pause();
     CHECK(!rt.launch([]{}));          // paused → refused

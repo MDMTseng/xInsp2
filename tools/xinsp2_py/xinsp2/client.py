@@ -872,6 +872,18 @@ class Client:
             args["since_ms"] = since_ms
         return self.call("recent_errors", args)
 
+    def wait_idle(self, timeout: float = 30.0) -> dict:
+        """Wait until no lane has a frame queued or running; return the last
+        `dispatch_stats`. Stop the sources first, or it may never get there."""
+        deadline = time.monotonic() + timeout
+        while True:
+            stats = self.call("dispatch_stats")
+            if stats["idle"]:
+                return stats
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"still busy: {stats['queue_depth_now']} queued, {stats['running']} running")
+            time.sleep(0.02)
+
     def run(self, frame_path: str | None = None, timeout: float | None = None) -> RunResult:
         """Run one inspect() and return its outcome.
 

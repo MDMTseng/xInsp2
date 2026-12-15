@@ -275,8 +275,6 @@ void emit_error_log(xi::ws::Server& srv, const std::string& msg,
 
 // ---- single-frame inspection cycle extracted to service_inspect.cpp ---------
 
-// (trigger_worker removed — continuous mode uses a simple timer thread)
-
 // ---- Dispatch groups / pool lifecycle / trigger sink / teardown / instance-state
 //      extracted to service_dispatch.cpp ------------------------------------
 

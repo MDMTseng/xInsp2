@@ -35,7 +35,7 @@ def main() -> int:
     bundle = Path(os.environ["LOCALAPPDATA"]) / "Temp" / "xi_qa_bundle"
     if bundle.exists(): shutil.rmtree(bundle, ignore_errors=True)
     try:
-        # 1. Export (dev box has the toolchain). --fps=-1: source-driven, trigger-only.
+        # 1. Export (dev box has the toolchain). --fps=-1: source-driven, no timer ticks.
         r = subprocess.run([sys.executable, str(REPO / "tools" / "export_bundle.py"),
                             str(SRC_PROJECT), str(bundle), "--fps=-1", f"--port={EXPORT_PORT}"],
                            cwd=str(REPO), capture_output=True, text=True, timeout=400)

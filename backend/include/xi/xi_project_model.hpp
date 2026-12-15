@@ -69,7 +69,7 @@ struct ProjectInfo {
     std::vector<PluginRef>   plugins;
 
     // `parallelism.dispatch_threads`: how many dispatcher threads run
-    // xi_inspect_entry concurrently in continuous mode. Default 1 (single
+    // xi_inspect_entry concurrently. Default 1 (single
     // threaded). With no explicit `groups`, this becomes the synthesized default
     // dispatch lane's max_parallel (see start_lane_workers_). Caveats (xi::state,
     // plugin process() reentrance, watchdog) — see docs/guides/write-a-script.md.
@@ -148,7 +148,7 @@ struct ProjectInfo {
     // project.json "runtime" block — operational knobs that are also live-settable
     // (cmd:set_process_priority / set_timer_fps). Applied by the backend on open.
     std::string                runtime_priority;  // "" = leave OS priority as-is
-    int                        runtime_timer_fps = -1;   // <0 = unset; 0 = trigger-only; >0 = fps
+    int                        runtime_timer_fps = -1;   // <0 = unset; 0 = no ticks; >0 = fps
 
     const DispatchGroup* find_group(const std::string& n) const {
         for (auto& g : groups) if (g.name == n) return &g;

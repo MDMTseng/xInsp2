@@ -754,7 +754,7 @@ at THE CUT. Turning a file path into pixels is the `xi.image.decode`
 capability's job (provided by an `imgcodec` instance in the project, or a
 machine-wide `--autoload-lib` provider). For a `cmd:run` with a `frame_path`,
 the **host** does this for you: it decodes the file through the capability and
-injects the image into a one-shot sealed pack under the key `"frame"` (plus any
+injects the image into a sealed pack under the key `"frame"` (plus any
 top-level scalar `meta` entries) — so your script's code path is identical to a
 live camera: read `t.pack()`. With no decode provider in the deployment the
 frame is simply not injected (the trigger pack has no `"frame"` entry).

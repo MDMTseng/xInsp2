@@ -206,7 +206,7 @@ static void* g_use_exchange_fn_  = nullptr;
 // only pool plugins see via their own host_api. Without this, the script's
 // per-DLL ImagePool singleton would create handles invisible to plugins.
 static void* g_use_host_api_     = nullptr;
-// Trigger access callbacks — set whenever continuous mode is bus-driven.
+// Trigger access callbacks — the event the current run was dispatched for.
 // Signatures (cast in xi_use.hpp):
 //   trigger_info_fn  : void(xi_current_trigger_info* out)
 //   trigger_image_fn : xi_image_handle(const char* source)

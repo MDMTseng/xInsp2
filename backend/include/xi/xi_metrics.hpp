@@ -126,7 +126,7 @@ public:
         out += "]}}";
     }
 
-    // Test-only: zero everything. NOT called on cmd:start — counters are
+    // Test-only: zero everything. No command calls it — counters are
     // uptime-cumulative by design (see header note); only tests reset.
     void reset() noexcept {
         frames_total_.store(0, std::memory_order_relaxed);

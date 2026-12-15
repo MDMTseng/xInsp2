@@ -41,6 +41,7 @@ restate it.
 | Frame-perfect config swap verbs (`prepare`/`commit`, ABI v7) + `commit_group` drain barrier | [`../reference/c-abi.md`](../reference/c-abi.md), [`config-bundles-and-orchestration.md`](config-bundles-and-orchestration.md) (partially shipped) |
 | [Declared HMI cards](../reference/hmi-cards.md) | [Contribution points phase 2](../internals/contribution-points.md) |
 | Production HMI v1 + AOT export bundle (`--aot`, `tools/export_bundle.py`) | [`production-hmi.md`](production-hmi.md), [`../guides/deploy.md`](../guides/deploy.md) |
+| Always-on dispatch, plugin switches (source on/off, output enable), `machine_only` def keys | [`../internals/dispatch.md`](../internals/dispatch.md), [`../guides/plugin-conventions.md`](../guides/plugin-conventions.md#switches) |
 | Linux (aarch64/GCC) headless backend (merged `d5d73b1`, 2026-07-22) | [`linux-port.md`](linux-port.md) |
 | Backend slim — `service_internal` god-header split, Engine pimpl, lifecycle TU split, generated backend map + agent navigation card (merged `c91b142`) | [`../../backend/src/MAP.md`](../../backend/src/MAP.md), [`../agent/NAVIGATION.md`](../agent/NAVIGATION.md) |
 
@@ -53,6 +54,9 @@ test surface: [`../testing.md`](../testing.md).
 
 ## Removed (don't look for these)
 
+- **The started / stopped state** (2026-12): `cmd:start` / `cmd:stop` are no-ops that reply
+  `{"deprecated":true}`; the one-shot queue, `parallelism.max_inflight` and `run_mu` are
+  gone. Stop the sources instead.
 - **THE CUT — the Record data plane** (ABI v11 → **v12**, 2026-07-04; `ca30c58`,
   `3cab985`, `e4312c1` and siblings). Deleted: `xi::Record` + its COW /
   `DocRegistry` / pooled-doc (γ-4 doc refcount) machinery, the `emit_record` host

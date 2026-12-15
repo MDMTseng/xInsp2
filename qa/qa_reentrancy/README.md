@@ -4,7 +4,7 @@ Proves the safety + sizing model for the parallel dispatch pool
 (`parallelism.dispatch_threads > 1`). The `concurrency_probe` plugin reports the
 max number of dispatch workers seen inside its own `process()` at once.
 
-`driver.py` runs one continuous session at `dispatch_threads=4` (set in
+`driver.py` runs one session at `dispatch_threads=4` (set in
 `project.json` → `parallelism`); `inspect.cpp` drives three instances every frame
 through their `xi.pack@1` doors (`xi::use(name).process(pack)`), and the driver
 reads each probe's accumulated counters afterwards via `exchange_instance`

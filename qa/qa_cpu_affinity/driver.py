@@ -91,7 +91,7 @@ def main() -> int:
                     try: cores_by_group[d.get("group")].append(int(d.get("msg")))
                     except (TypeError, ValueError): pass
             b, f = cores_by_group.get("bound", []), cores_by_group.get("free", [])
-            if len(b) >= MIN_BOUND_RUNS and len(set(b)) >= 2 and len(f) >= MIN_FREE_RUNS:
+            if len(b) >= MIN_BOUND_RUNS and len(set(b)) >= 2 and len(f) >= MIN_FREE_RUNS and not set(f) <= BOUND_SET:
                 break
 
         st = {g["name"]: g for g in (c.call("dispatch_stats").get("groups") or [])}

@@ -76,10 +76,7 @@ try:
 
     def quiet():
         """Wait for empty queues (and for the last results to arrive)."""
-        for _ in range(400):
-            if stats()["idle"]:
-                break
-            time.sleep(0.05)
+        c.wait_idle(20)
         c.ping()
         time.sleep(0.1)
 

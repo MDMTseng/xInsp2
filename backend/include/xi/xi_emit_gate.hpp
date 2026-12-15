@@ -32,8 +32,8 @@ struct EmitGate {
     int64_t                 next = 0;   // guarded by mu
 };
 
-// RAII emit-order gate. emit_seq < 0 (completion mode / cmd:run) is a total no-op.
-// `keep_going` is the lane's liveness flag (e.g. &g_continuous): a wait wakes when it
+// RAII emit-order gate. emit_seq < 0 (completion mode) is a total no-op.
+// `keep_going` is the lane's liveness flag (e.g. &GroupLane::run): a wait wakes when it
 // flips false so a stop can't strand a waiter. nullptr = never stop (tests / always
 // ordered).
 struct EmitTurn {

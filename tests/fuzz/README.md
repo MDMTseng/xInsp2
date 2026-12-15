@@ -71,7 +71,7 @@ Source: two unmerged survey branches, neither merged:
 | `harness_emit_trigger.py` (r7 #4) | `emit_trigger` / RPC in-process path via `exchange_instance` | 0 findings |
 | `harness_emit_x_cmd.py` (r8 #1) | emit-stream vs WS-cmd contention | healthy |
 | `harness_cmd_during_compile.py` (r8 #3) | commands in flight while a compile parks the handler | healthy |
-| `harness_set_param_storm.py` (r8 #5) | `set_param` storm during continuous mode | healthy |
+| `harness_set_param_storm.py` (r8 #5) | `set_param` storm while inspections run | healthy |
 
 These exercise surfaces that **still exist** in the current
 single-process backend, so they keep their regression value.

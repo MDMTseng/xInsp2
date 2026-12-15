@@ -158,7 +158,7 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         // configs to the scratch first so the commit captures them.
         // Drain the dispatch pool first (same constraint as discard_working_copy
         // / open_project): the commit reads instance configs + does a filesystem
-        // mirror (add/overwrite/delete) on the scratch that continuous workers
+        // mirror (add/overwrite/delete) on the scratch that the lane workers
         // are concurrently reading/writing.
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
         std::string save_fail;

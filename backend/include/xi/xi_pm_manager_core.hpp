@@ -169,7 +169,7 @@ public:
     const std::string& canonical_path() const { return canonical_path_; }
     bool has_working_copy() const { return !canonical_path_.empty(); }
     // DESTRUCTIVE: the commit mirrors (add/overwrite/delete) the scratch that
-    // continuous workers read/write.
+    // the lane workers read/write.
     bool commit_working_copy(const QuiesceToken& quiesced);
     // DESTRUCTIVE: close + reopen (both destructive; token threads through).
     bool reopen_fresh_working_copy(const QuiesceToken& quiesced);
