@@ -28,7 +28,7 @@
 // Layout under <machine-dir>/history/:
 //   history.lock         exclusive ownership lock (held while open)
 //   defs/<sha256>.json   canonical JSON of a def, written once per hash (verified on read)
-//   index.jsonl          {def_gen, session, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from][, dll]}
+//   index.jsonl          {def_gen, session, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from][, key][, dll]}
 //                        (dll = SHA-256 of the plugin build that held the def)
 //   scripts.jsonl        {script_generation, project, source, source_hash, dll_hash, archived, ...}
 //   scripts/<hash>/...   the script source tree, archived once per source hash
@@ -355,6 +355,8 @@ struct Entry {
     int64_t ts = 0;
     uint64_t session = 0;            // P4b: the project session (0: an older backend wrote the entry)
     bool persisted = false;
+    std::string key;                 // xi::InstanceInfo::key(): who the instance is, whatever its name; "" = its name
+    const std::string& id() const { return key.empty() ? instance : key; }
     std::string dll;                 // SHA-256 of the plugin DLL the instance ran; "" = no plugin / unknown
 };
 
@@ -420,6 +422,7 @@ public:
         gen_ = wf_gen_ = {};
         head_.clear();
         lines_.clear();
+        ids_.clear();
         pruned_.clear();
         unwritten_.clear();
         wf_head_.clear();
@@ -438,7 +441,7 @@ public:
             }
             gen_.n = std::max(gen_.n, e.def_gen);
             const auto k = key_(e.project, e.instance);
-            lines_[k].push_back({e.def_gen, at, e.session});
+            lines_[k].push_back({e.def_gen, at, e.session, id_(e.id())});
             auto& h = head_[k];
             if (e.def_gen >= h.def_gen) h = std::move(e);
         });
@@ -513,7 +516,7 @@ public:
     Reserved reserve(const std::string& project, const std::string& target, const std::string& plugin,
                      const std::string& op, const std::string& principal, std::optional<std::string> def,
                      bool persisted, const std::string& from = {}, bool keep_hash = false,
-                     const std::string& layer = "project", const std::string& dll = {}) {
+                     const std::string& layer = "project", const std::string& dll = {}, const std::string& key = {}) {
         Reserved r;
         Entry& e = r.e;
         e.layer = layer.empty() ? "project" : layer;
@@ -527,6 +530,7 @@ public:
         e.ts = wall_ms();
         e.persisted = persisted;
         e.dll = dll;
+        if (key != target) e.key = key;
         if (def) e.hash = sha256::sha256_bytes(def->data(), def->size());
         std::lock_guard lock(mu_);
         e.session = session_;
@@ -556,7 +560,7 @@ public:
         added_.insert(r.e.hash);
         const auto k = key_(r.e.project, r.e.instance);
         try {
-            lines_[k].push_back({r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e)), r.e.session});
+            lines_[k].push_back({r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e)), r.e.session, id_(r.e.id())});
         } catch (const std::exception& ex) { return lost_(r, std::string("index: ") + ex.what()); }
         try {
             for (; !unnoted_.empty(); unnoted_.pop_back()) detail::append_line(dir_ / "index.jsonl", unnoted_.back());
@@ -566,8 +570,8 @@ public:
     Commit commit(const std::string& project, const std::string& target, const std::string& plugin,
                   const std::string& op, const std::string& principal, const std::optional<std::string>& def,
                   bool persisted, const std::string& from = {}, bool keep_hash = false,
-                  const std::string& layer = "project") {
-        auto r = reserve(project, target, plugin, op, principal, def, persisted, from, keep_hash, layer);
+                  const std::string& layer = "project", const std::string& key = {}) {
+        auto r = reserve(project, target, plugin, op, principal, def, persisted, from, keep_hash, layer, {}, key);
         return {r.e.def_gen, write(r)};
     }
 
@@ -600,7 +604,7 @@ public:
             flip.persisted = true;
             flip.ts = wall_ms();
             flip.boot_id = boot_id_;
-            lines_[k].push_back({flip.def_gen, detail::append_line(dir_ / "index.jsonl", line_(flip)), flip.session});
+            lines_[k].push_back({flip.def_gen, detail::append_line(dir_ / "index.jsonl", line_(flip)), flip.session, id_(flip.id())});
             e.persisted = true;
             ++n;
         }
@@ -620,18 +624,16 @@ private:
         bool parsed = false;
         {
             std::lock_guard lock(mu_);
-            const auto k = key_(project, target);
-            auto it = lines_.find(k);
-            if (it != lines_.end())
-                for (auto& l : it->second)
-                    if (l.gen == gen) { at = l.at; found = true; break; }
+            uint64_t pruned = 0;
+            for (auto& l : lines_of_(project, target, &pruned))
+                if (l.gen == gen) { at = l.at; found = true; break; }
             if (found) {
                 lines = read_lines_({at});
                 parsed = !lines.empty() && parse_(lines[0], e);
                 if (parsed) pin.emplace(*this, e.hash, lock);
-            } else if (auto p = pruned_.find(k); p != pruned_.end() && gen <= p->second) {
+            } else if (gen <= pruned) {
                 err = "generation " + std::to_string(gen) + " of '" + target + "' is no longer in the history: "
-                      "entries up to generation " + std::to_string(p->second) + " were removed by the history retention";
+                      "entries up to generation " + std::to_string(pruned) + " were removed by the history retention";
                 return std::nullopt;
             }
         }
@@ -675,20 +677,18 @@ public:
     std::function<void()> on_def_lookup;
 
     // {"project":..,"instance":..,"def_gen":<current>,"entries":[newest `limit`
-    // index lines, oldest first]}. Reads only those lines (per-target offsets).
+    // index lines, oldest first]}. Reads only those lines (per-target offsets). The lines
+    // of an instance are those of every name it had.
     std::string entries_json(const std::string& project, const std::string& target, size_t limit) const {
         std::vector<std::string> lines;
         uint64_t cur = 0;
         {
             std::lock_guard lock(mu_);
-            const auto k = key_(project, target);
-            if (auto it = lines_.find(k); it != lines_.end()) {
-                const auto& v = it->second;
-                std::vector<uint64_t> offs;
-                for (size_t i = v.size() - std::min(limit, v.size()); i < v.size(); ++i) offs.push_back(v[i].at);
-                lines = read_lines_(offs);
-            }
-            if (auto it = head_.find(k); it != head_.end()) cur = it->second.def_gen;
+            const auto v = lines_of_(project, target);
+            std::vector<uint64_t> offs;
+            for (size_t i = v.size() - std::min(limit, v.size()); i < v.size(); ++i) offs.push_back(v[i].at);
+            lines = read_lines_(offs);
+            if (auto it = head_.find(key_(project, target)); it != head_.end()) cur = it->second.def_gen;
         }
         std::string out = "{\"def_gen\":" + std::to_string(cur) + ",\"entries\":[";
         bool first = true;
@@ -1415,6 +1415,32 @@ private:
         return first;
     }
 
+    struct Loc { uint64_t gen = 0, at = 0, session = 0; uint32_t id = 0; };   // one index.jsonl line
+    uint32_t id_(const std::string& id) { return ids_.try_emplace(override_::fold(id), (uint32_t)ids_.size()).first->second; }
+    // Under mu_: the index lines of the instance that has the name `target` now (or had it
+    // last), also from before a rename; oldest first. `pruned`: the newest generation of
+    // it that retention removed.
+    std::vector<Loc> lines_of_(const std::string& project, const std::string& target, uint64_t* pruned = nullptr) const {
+        std::vector<Loc> out;
+        const auto h = head_.find(key_(project, target));
+        const std::string who = h == head_.end() ? target : h->second.id();
+        const auto id = ids_.find(override_::fold(who));
+        const auto gone = [&](const std::string& k) {
+            if (auto p = pruned_.find(k); pruned && p != pruned_.end()) *pruned = std::max(*pruned, p->second);
+        };
+        gone(key_(project, target));
+        gone(key_(project, who));
+        if (id == ids_.end()) return out;
+        const auto prefix = key_(project, {});
+        for (auto it = lines_.lower_bound(prefix); it != lines_.end() && it->first.starts_with(prefix); ++it) {
+            const auto n = out.size();
+            for (auto& l : it->second) if (l.id == id->second) out.push_back(l);
+            if (out.size() > n) gone(it->first);
+        }
+        std::stable_sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.gen < b.gen; });
+        return out;
+    }
+
     static std::string key_(const std::string& project, const std::string& target) {
         return project + '\x1f' + target;
     }
@@ -1504,6 +1530,7 @@ private:
         yyjson_mut_obj_add_uint(doc, obj, "session", e.session);
         yyjson_mut_obj_add_bool(doc, obj, "persisted", e.persisted);
         if (!e.from.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "from", e.from.c_str());
+        if (!e.key.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "key", e.key.c_str());
         if (!e.dll.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "dll", e.dll.c_str());
         std::string out = detail::write(doc);
         yyjson_mut_doc_free(doc);
@@ -1528,6 +1555,7 @@ private:
         e.boot_id = str("boot_id");
         e.from = str("from");
         e.dll = str("dll");
+        e.key = str("key");
         e.layer = str("layer");
         if (e.layer.empty()) e.layer = "project";
         e.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
@@ -1545,7 +1573,7 @@ private:
     bool open_ = false;
     detail::FileLock lock_;
     std::map<std::string, Entry> head_;
-    struct Loc { uint64_t gen = 0, at = 0, session = 0; };
+    std::unordered_map<std::string, uint32_t> ids_;   // Entry::id(), as a number
     std::map<std::string, std::vector<Loc>> lines_;   // key -> its index.jsonl lines (byte offsets)
     uint64_t session_ = 0;
     std::map<std::string, uint64_t> pruned_;        // key -> newest generation removed by retention

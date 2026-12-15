@@ -427,7 +427,8 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     std::optional<xi::config::History::Reserved> res;
     if (rec.ok && config_history_open.load()) {
         res = config_history.reserve(rec.project, target, rec.plugin, op, principal, rec.new_def,
-                                     extra.persisted, extra.from, extra.keep_hash, extra.layer, config_plugin_dll_(adapter));
+                                     extra.persisted, extra.from, extra.keep_hash, extra.layer, config_plugin_dll_(adapter),
+                                     extra.key.empty() ? g_machine_overrides.key(target) : extra.key);
         rec.def_gen = res->e.def_gen;
     } else if (rec.ok) {
         rec.def_gen = 0;

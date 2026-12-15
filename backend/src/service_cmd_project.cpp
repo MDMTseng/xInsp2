@@ -530,7 +530,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         // mis-attribution UAF window and narrows the cap-plane transient.
         auto _rm_guard = quiesce_dispatch_for_lifecycle_op_("remove_instance", &srv);
         auto old_def = xi::InstanceRegistry::instance().find(*iname) ? snapshot_def_(*iname) : std::nullopt;
-        const std::string old_plugin = config_plugin_of_(*iname);
+        const std::string old_plugin = config_plugin_of_(*iname), old_key = machine_overrides_().key(*iname);
         if (xi::InstanceRegistry::instance().find(*iname))
             xi::health().set_lifecycle(*iname, xi::Lifecycle::Stopping);
         std::string rm_err = "instance not found: " + *iname;
@@ -543,6 +543,7 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             config_fault_touch_(*iname);
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             extra.plugin = old_plugin;
+            extra.key = old_key;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
                                                 old_def, std::nullopt, extra);
             config_sync_providers_(config_principal_(srv));   // one may be back
@@ -597,6 +598,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             ConfigExtra gone;
             gone.batch = &batch;
             gone.plugin = old_plugin;
+            gone.key = machine_overrides_().key(*new_name);   // the history goes on under the new name
             gone.persisted = rr == RR::Ok && !g_eng.plugin_mgr().has_working_copy();
             apply_config_change_(config_principal_(srv), *old_name, "rename_instance", std::move(old_def), std::nullopt, gone);
             ConfigExtra extra;

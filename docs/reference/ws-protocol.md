@@ -2280,7 +2280,10 @@ tuning). Layout:
 oldest first] }`. The newest `limit` index lines for the target (also
 `$param:<name>`, `$script`) in the open project, or in `project` when given. Only
 those lines are read (the backend keeps a per-target line index). Control seat;
-like `audit_tail` it is not on the observer list.
+like `audit_tail` it is not on the observer list. The entries are those of the instance, also
+from before a rename: they say its name then in `instance`, and in `key` the name it was
+created with when that differs ([`override_key`](instances.md#instancejson-schema)). `get_history_def` and `rollback` reach them
+too. Entries without `key`, from an older backend, belong to the instance created with that name.
 
 ### `get_history_def`
 `args: { "instance": "cam0", "gen": 17 }` → `data: { "instance", "gen", "plugin",
