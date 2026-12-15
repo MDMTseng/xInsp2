@@ -46,7 +46,7 @@ pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md
 | `set_enabled`     | `value` (bool)   | set `enabled` |
 | `reset_count`     | —                | `count = 0` |
 | `set_bundle_dir`  | `value` (string) | set `bundle_dir` |
-| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, filtered, lost, config_pending, pruned, bytes, queued, max_bytes, free_bytes, low_disk, error, compressed, compress_saved_bytes, compress_waiting, compress_paused, compress_error}}`; `max_bytes` is the limit in force, `0` = none |
+| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, filtered, lost, config_pending, pruned, bytes, queued, max_bytes, free_bytes, low_disk, error, compressed, compress_saved_bytes, compress_waiting, compress_paused, compress_error}}`; `active` is true until the last record of a session is written, also when saving was just switched off; `max_bytes` is the limit in force, `0` = none |
 
 Every other command replies with the current def.
 
