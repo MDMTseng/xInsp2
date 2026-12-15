@@ -4,9 +4,15 @@
 // tools/xi_repro.py can run the same frames again offline and compare the codes.
 //
 // Threads: on_event() runs on the instance's delivery thread and only queues (a retained
-// pack ref + the event text). One writer thread does everything slow: encoding, hashing,
-// files, and the blocking get_config_gen call. No dispatch thread ever comes here. When
-// the writer falls `max_frames` behind, the frame is recorded without its pack and counted.
+// pack ref + the event text) and submits get_config_gen at the first frame of a generation.
+// One writer thread does everything slow: encoding, hashing, files. No dispatch thread ever
+// comes here. When the writer falls `max_frames` behind, the frame is recorded without its
+// pack and counted.
+//
+// The config is asked for in event order, not when the frame gets its turn: by then the
+// project may be closed, and a closing instance gets no answers. A frame whose answer never
+// came is written with `config_pending`; whoever opens the folder next, with the same history
+// and project, asks again and appends a `resolved` record (resolve_).
 //
 // Nothing goes missing silently. A result has a record, or it is inside an `omitted` range
 // (the settings did not want it), or a `lost` marker says that results are gone. A marker
@@ -120,7 +126,7 @@ public:
     }
 
     // {"active":..,"dir":..,"records":..,"frames":..,"skipped":N,"skipped_by":{reason:n},
-    //  "filtered":..,"lost":..,"pruned":..,"bytes":..,"queued":..,"max_bytes":..,"free_bytes":..,
+    //  "filtered":..,"lost":..,"config_pending":..,"pruned":..,"bytes":..,"queued":..,"max_bytes":..,"free_bytes":..,
     //  "low_disk":..,"error":..}
     std::string status_json() {
         std::lock_guard<std::mutex> g(mu_);
@@ -135,7 +141,7 @@ public:
             by += (by.empty() ? "" : ",") + xi::json_escape(why) + ":" + num(n);
         }
         o += ",\"skipped\":" + num(total) + ",\"skipped_by\":{" + by + "},\"filtered\":" + num(filtered_) +
-             ",\"lost\":" + num(lost_total_) + ",\"pruned\":" + num(pruned_) + ",\"bytes\":" + num(bytes_) +
+             ",\"lost\":" + num(lost_total_) + ",\"config_pending\":" + num(pending_) + ",\"pruned\":" + num(pruned_) + ",\"bytes\":" + num(bytes_) +
              ",\"queued\":" + num(queue_.size()) + ",\"max_bytes\":" + num(cap_) + ",\"free_bytes\":" + num(free_) +
              ",\"low_disk\":" + (low_disk_ ? "true" : "false") + ",\"error\":" + xi::json_escape(error_) + "}";
         return o;
@@ -176,6 +182,9 @@ public:
         }
         const uint64_t seq = yyjson_get_uint(yyjson_obj_get(d.root, "seq"));
         if (kind != "run_result") {   // few and small, and the reader needs every one: no limit
+            // What was answered may no longer be the whole picture (an instance that no
+            // generation covers yet), so the next frame asks again.
+            if (kind == "config") asks_.clear();
             push_({kind == "config" ? Item::Config : Item::Uses, text, boot, seq});
             return;
         }
@@ -201,7 +210,17 @@ public:
         Item i{Item::Result, text, boot, seq};
         if (pack != XI_PACK_NULL) {
             if (packs_queued_ >= opt_.max_frames) { i.skip = "overload"; overloaded_(); }
-            else { pack_->retain(pack); i.pack = pack; ++packs_queued_; }
+            else {
+                pack_->retain(pack);
+                i.pack = pack;
+                ++packs_queued_;
+                yyjson_val* gen = yyjson_obj_get(prov, "wf_gen");
+                if (!wf.empty() && yyjson_is_uint(gen) && str_(data, "class") != "dropped") {
+                    auto& a = asks_[{wf, yyjson_get_uint(gen)}];
+                    if (!a) a = ask_config_(wf, yyjson_get_uint(gen), true);
+                    i.ask = a;
+                }
+            }
         }
         push_(std::move(i));
     }
@@ -224,6 +243,13 @@ public:
     }
 
 private:
+    // Questions to the host about one config, and the answers. Under mu_ while left > 0.
+    struct Ask {
+        int left = 0;
+        xi::ControlReply config, workflows, plugins;
+    };
+    using AskRef = std::shared_ptr<Ask>;
+
     struct Item {
         enum Kind { Open, Config, Uses, Marker, Result } kind;
         std::string    text;                  // Open: the folder; Marker: the record; else the event envelope
@@ -232,14 +258,40 @@ private:
         xi_pack_handle pack = XI_PACK_NULL;   // our ref
         std::string    skip;                  // why the pack is not here
         bool           final = false;         // Marker: nothing resumes after this loss
+        AskRef         ask = {};              // Result: the config it ran with
     };
     static constexpr const char* kLowDisk = "low_disk";
+    static constexpr const char* kPending = "config_pending";
     static constexpr size_t kMaxItems = 20000;   // waiting, with or without a pack
+
+    using RunKey = std::tuple<std::string, std::string, uint64_t>;   // boot, workflow, wf_gen
 
     // ---- under mu_ ------------------------------------------------------------------
     struct Range { uint64_t from = 0, to = 0; };
     using OmitKey = std::tuple<std::string, std::string, std::string>;   // boot, workflow, reason
     struct Lost { std::string boot; uint64_t events = 0, from = 0, to = 0; };
+
+    // Any thread, never waits. Answers come on the delivery thread; after the instance began
+    // to close none does.
+    void put_question_(const AskRef& a, const std::string& cmd, xi::ControlReply Ask::*to) {
+        ++a->left;
+        const int rc = ctl_.submit(cmd, [this, a, to](const xi::ControlReply& r) {
+            std::lock_guard<std::mutex> g(mu_);
+            (*a).*to = r;
+            if (!--a->left) cv_.notify_all();
+        });
+        if (rc) { ((*a).*to).rc = rc; --a->left; }
+    }
+    // `live`: of a run just now. Else the uses of today's workflows say nothing about it.
+    AskRef ask_config_(const std::string& wf, uint64_t gen, bool live) {
+        auto a = std::make_shared<Ask>();
+        put_question_(a, xi::ControlClient::command("get_config_gen", "{\"workflow\":" + xi::json_escape(wf) + ",\"gen\":" +
+                                                    std::to_string(gen) + "}"), &Ask::config);
+        if (live) put_question_(a, xi::ControlClient::command("list_workflows"), &Ask::workflows);
+        else a->workflows.rc = 0;
+        put_question_(a, xi::ControlClient::command("list_plugins"), &Ask::plugins);
+        return a;
+    }
 
     void push_(Item i) {
         queue_.push_back(std::move(i));
@@ -348,6 +400,7 @@ private:
             if (!want_.empty() && ready_()) {
                 check_space_();
                 flush_pending_();
+                resolve_();
                 sync_();
                 prune_if_due_();
             }
@@ -416,6 +469,7 @@ private:
             throw std::runtime_error("cannot open records.jsonl in " + want_);
         }
         bytes_ = disk_bytes_();
+        find_unresolved_();
         next_age_check_ = Clock::now();
         prune_again_ = 0;
         check_space_();
@@ -433,6 +487,7 @@ private:
         if (log_.is_open() || torn_) {
             try {
                 flush_pending_();
+                resolve_();   // an answer since the last tick
                 append_("{\"type\":\"end\",\"ts_ms\":" + std::to_string(xi::wall_ms()) + ",\"reason\":\"" + why +
                         "\",\"complete\":" + (session_lost_ ? "false}" : "true}"));
                 sync_();
@@ -530,10 +585,7 @@ private:
 
     // ---- records ----------------------------------------------------------------------
     // A config change. `began_seq` and `wf_gens` tell the reader which runs it overlapped.
-    // What is cached may no longer be the whole picture (an instance that no generation
-    // covers yet), so ask again.
     void config_event_(const std::string& text) {
-        configs_.clear();
         Doc d(text);
         yyjson_val* data = yyjson_obj_get(d.root, "data");
         std::string line = "{\"type\":\"config\"," + ids_(d.root) + ",\"target\":" + xi::json_escape(str_(data, "target")) +
@@ -578,8 +630,18 @@ private:
             catch (const std::exception& e) { why = "write_failed"; note = e.what(); }
         }
         if (why.empty()) {
-            try { config = config_(data, i.boot); }
-            catch (const std::exception& e) { why = "no_config"; note = e.what(); }
+            try {
+                if (!i.ask) throw std::runtime_error("the result has no wf_gen (config history off?)");
+                if (auto c = config_(i.ask, i.boot, std::chrono::seconds(5))) config = *c;
+                else {
+                    why = kPending;
+                    yyjson_val* prov = yyjson_obj_get(data, "prov");
+                    auto& u = unresolved_[{i.boot, str_(prov, "workflow"), yyjson_get_uint(yyjson_obj_get(prov, "wf_gen"))}];
+                    if (!u.ask) u.ask = i.ask;
+                    ++u.frames;
+                    ++u.ours;
+                }
+            } catch (const std::exception& e) { why = "no_config"; note = e.what(); }
         }
         std::string line = "{\"type\":\"frame\"," + ids_(d.root);
         if (!frame.empty())  line += ",\"frame\":\"" + frame + "\"";
@@ -629,25 +691,19 @@ private:
         return hash;
     }
 
-    // The config snapshot of the run: asked for AFTER the run (get_config_gen) and at the
-    // first frame of each generation, so it is far younger than anything retention removes.
-    // The generation covers the defs, the params, the script and the plugin builds.
-    std::string config_(yyjson_val* result, const std::string& boot) {
-        yyjson_val* prov = yyjson_obj_get(result, "prov");
-        const std::string wf = str_(prov, "workflow");
-        yyjson_val* gen = yyjson_obj_get(prov, "wf_gen");
-        if (wf.empty() || !yyjson_is_uint(gen)) throw std::runtime_error("the result has no wf_gen (config history off?)");
-        const auto key = wf + "\n" + std::to_string(yyjson_get_uint(gen));
-        if (auto it = configs_.find(key); it != configs_.end()) return it->second;
-        const std::string args = "{\"workflow\":" + xi::json_escape(wf) + ",\"gen\":" + std::to_string(yyjson_get_uint(gen)) + "}";
-        xi::ControlReply r;
-        for (int i = 0; i < 3; ++i) {
-            r = ctl_.call(xi::ControlClient::command("get_config_gen", args), 30000);
-            if (r.ok() || (r.rc < 0 && r.rc != XI_CTRL_ETIMEDOUT && r.rc != XI_CTRL_EBUSY)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // The config snapshot of a run: asked for AFTER the run and at the first frame of each
+    // generation, so it is far younger than anything retention removes. The generation covers
+    // the defs, the params, the script and the plugin builds. nullopt: no answer so far.
+    // Throws when there is none to get.
+    std::optional<std::string> config_(const AskRef& a, const std::string& boot, std::chrono::milliseconds wait) {
+        if (auto it = configs_.find(a); it != configs_.end()) return it->second;
+        {
+            std::unique_lock<std::mutex> g(mu_);
+            cv_.wait_for(g, wait, [&] { return !a->left || stopping_; });
+            if (a->left || a->config.rc < 0 || a->workflows.rc < 0 || a->plugins.rc < 0) return std::nullopt;
         }
-        Doc d(r.rsp);
-        if (!r.ok()) throw std::runtime_error(r.rc == 0 ? str_(d.root, "error") : "get_config_gen: " + std::to_string(r.rc));
+        Doc d(a->config.rsp);
+        if (!a->config.ok()) throw std::runtime_error(str_(d.root, "error"));
         yyjson_val* data = yyjson_obj_get(d.root, "data");
         yyjson_val* script = yyjson_obj_get(data, "script");
 
@@ -674,15 +730,114 @@ private:
             put_script_(source, u8path_(archive));
             text += "{\"source_hash\":\"" + source + "\",\"main\":" + xi::json_escape(str_(script, "main")) + "}";
         }
-        text += ",\"targets\":[" + targets + "],\"plugins\":[" + plugins_json_(plugins) + "]}\n";
-        {
-            const auto l = ctl_.call(xi::ControlClient::command("list_workflows"), 30000);
-            Doc w(l.rsp);
+        text += ",\"targets\":[" + targets + "],\"plugins\":[" + plugins_json_(plugins, a->plugins.rsp, !a->workflows.ok()) + "]}\n";
+        if (a->workflows.ok()) {
+            Doc w(a->workflows.rsp);
             yyjson_val* wd = yyjson_obj_get(w.root, "data");
             yyjson_arr_foreach(yyjson_obj_get(wd, "workflows"), i, n, t)
                 put_uses_(t, "name", boot, yyjson_get_uint(yyjson_obj_get(wd, "script_generation")));
         }
-        return configs_[key] = put_("configs", ".json", text);
+        return configs_[a] = put_("configs", ".json", text);
+    }
+
+    // ---- frames whose config was not answered -----------------------------------------
+    struct Unresolved { AskRef ask; uint64_t frames = 0, ours = 0; };   // ours: counted in skipped_
+
+    // What earlier recordings in this folder left open.
+    void find_unresolved_() {
+        unresolved_.clear();
+        history_.reset();
+        resolve_at_ = {};
+        std::ifstream in(log_path_, std::ios::binary);
+        for (std::string line; std::getline(in, line);) {
+            const bool frame = line.find("\"skip\":\"config_pending\"") != std::string::npos;
+            if (!frame && line.find("\"type\":\"resolved\"") == std::string::npos) continue;
+            Doc d(line);
+            yyjson_val* o = frame ? yyjson_obj_get(yyjson_obj_get(d.root, "result"), "prov") : d.root;
+            if (!o) continue;
+            const RunKey k{str_(d.root, "boot_id"), str_(o, "workflow"), yyjson_get_uint(yyjson_obj_get(o, "wf_gen"))};
+            if (frame) ++unresolved_[k].frames; else unresolved_.erase(k);
+        }
+        count_unresolved_();
+    }
+    void count_unresolved_() {
+        uint64_t n = 0;
+        for (auto& [k, u] : unresolved_) n += u.frames;
+        std::lock_guard<std::mutex> g(mu_);
+        pending_ = n;
+    }
+    // Once a second: write what was answered meanwhile, ask again for the rest. A frame is
+    // given up only when its generation is certain to be gone from the history it was in.
+    void resolve_() {
+        if (unresolved_.empty()) return;
+        for (auto it = unresolved_.begin(); it != unresolved_.end();) {
+            auto& [k, u] = *it;
+            bool done = false;
+            if (u.ask) {
+                std::string config, lost;
+                try {
+                    if (auto c = config_(u.ask, std::get<0>(k), std::chrono::milliseconds(0))) config = *c;
+                } catch (const std::exception& e) { lost = e.what(); if (lost.empty()) lost = "no config"; }
+                if (!config.empty() || !lost.empty()) { resolved_(k, config, lost); done = true; }
+                else {
+                    std::lock_guard<std::mutex> g(mu_);
+                    if (!u.ask->left) u.ask.reset();   // refused or cancelled
+                }
+            }
+            if (done) it = unresolved_.erase(it); else ++it;
+        }
+        count_unresolved_();
+        if (Clock::now() < resolve_at_ || std::all_of(unresolved_.begin(), unresolved_.end(), [](auto& x) { return !!x.second.ask; })) return;
+        // Which history and which project are these? Generation numbers mean nothing elsewhere.
+        std::lock_guard<std::mutex> g(mu_);
+        if (!history_) {
+            history_ = std::make_shared<Ask>();
+            put_question_(history_, xi::ControlClient::command("machine_info"), &Ask::config);
+            put_question_(history_, xi::ControlClient::command("history", "{\"instance\":\"$script\",\"limit\":0}"), &Ask::workflows);
+            return;
+        }
+        if (history_->left) return;
+        resolve_at_ = Clock::now() + std::chrono::minutes(1);
+        if (!history_->config.ok() || !history_->workflows.ok()) { history_.reset(); return; }
+        Doc m(history_->config.rsp), h(history_->workflows.rsp);
+        const auto dir = u8path_(str_(yyjson_obj_get(m.root, "data"), "machine_dir")) / "history";
+        const auto project = str_(yyjson_obj_get(h.root, "data"), "project");
+        std::map<RunKey, std::string> lines;   // generation -> its project
+        std::set<std::string> boots;
+        for (auto* f : {"workflows.jsonl", "scripts.jsonl"}) {
+            std::ifstream in(dir / f, std::ios::binary);
+            for (std::string line; std::getline(in, line);) {
+                Doc d(line);
+                const auto boot = str_(d.root, "boot_id");
+                boots.insert(boot);
+                if (yyjson_val* gen = yyjson_obj_get(d.root, "wf_gen"))
+                    lines[{boot, str_(d.root, "workflow"), yyjson_get_uint(gen)}] = str_(d.root, "project");
+            }
+        }
+        bool asked = false;
+        for (auto& [k, u] : unresolved_) {
+            if (u.ask) continue;
+            if (auto it = lines.find(k); it != lines.end()) {
+                if (it->second == project) u.ask = ask_config_(std::get<1>(k), std::get<2>(k), false);
+            } else if (boots.count(std::get<0>(k))) {
+                u.ask = std::make_shared<Ask>();
+                u.ask->config = {0, "{\"error\":\"generation " + std::to_string(std::get<2>(k)) + " was removed by the history retention\"}"};
+                u.ask->workflows.rc = u.ask->plugins.rc = 0;
+            } else continue;   // another machine's: the bundle may go back there
+            if (u.ask) asked = true;
+        }
+        if (!asked) resolve_at_ = Clock::now() + std::chrono::minutes(10);
+    }
+    void resolved_(const RunKey& k, const std::string& config, const std::string& lost) {
+        append_("{\"type\":\"resolved\",\"boot_id\":" + xi::json_escape(std::get<0>(k)) + ",\"workflow\":" +
+                xi::json_escape(std::get<1>(k)) + ",\"wf_gen\":" + std::to_string(std::get<2>(k)) +
+                (lost.empty() ? ",\"config\":\"" + config + "\"}" : ",\"lost\":" + xi::json_escape(lost) + "}"));
+        const uint64_t ours = unresolved_[k].ours;
+        if (!ours) return;
+        std::lock_guard<std::mutex> g(mu_);
+        auto& open = skipped_[kPending];
+        if (!(open -= std::min(open, ours))) skipped_.erase(kPending);
+        (lost.empty() ? frames_ : skipped_["no_config"]) += ours;
     }
 
     void put_script_(const std::string& hash, const fs::path& archive) {
@@ -699,10 +854,10 @@ private:
     }
 
     // Name, version, DLL hash and declared reach of each plugin the config uses. The hash is
-    // the host's, of the DLL that ran; the plugin's folder may hold a newer one by now.
-    std::string plugins_json_(const std::map<std::string, std::string>& plugins) {
-        const auto r = ctl_.call(xi::ControlClient::command("list_plugins"), 30000);
-        Doc d(r.rsp);
+    // the host's, of the DLL that ran; the plugin's folder may hold a newer one by now. Asked
+    // `late`, its manifest counts only when the DLL is still that one.
+    std::string plugins_json_(const std::map<std::string, std::string>& plugins, const std::string& list, bool late) {
+        Doc d(list);
         std::map<std::string, std::string> folders;
         size_t i, n;
         yyjson_val* p;
@@ -716,6 +871,10 @@ private:
                 if (auto manifest = read_(dir / "plugin.json")) {
                     Doc m(*manifest);
                     if (str_(m.root, "name") != name) continue;
+                    if (late) {
+                        const auto dll = read_(u8path_(folders[name]) / u8path_(str_(m.root, "dll")));
+                        if (!dll || xi::sha256::sha256_bytes(dll->data(), dll->size()) != hash) break;
+                    }
                     version = str_(m.root, "version");
                     if (yyjson_is_true(yyjson_obj_get(m.root, "sink")) || str_(m.root, "role") == "sink") flags += ",\"sink\":true";
                     if (yyjson_val* x = yyjson_obj_get(m.root, "external"); yyjson_is_bool(x)) flags += ",\"external\":" + json_(x);
@@ -795,9 +954,10 @@ private:
             r.len = nl + 1 - at;
             Doc d(text->substr(at, nl - at));
             const auto type = str_(d.root, "type");
-            for (const char* known : {"frame", "config", "uses", "begin", "end", "lost", "omitted", "pruned"})
+            for (const char* known : {"frame", "config", "uses", "begin", "end", "lost", "omitted", "pruned", "resolved"})
                 if (type == known) r.type = *known;
             r.boot = str_(d.root, "boot_id");
+            if (r.type == 'r') r.config = str_(d.root, "config");
             if (r.type == 'p') before = yyjson_get_uint(yyjson_obj_get(d.root, "records"));
             if (r.type == 'f') {
                 r.ts = yyjson_get_sint(yyjson_obj_get(d.root, "ts_ms"));
@@ -835,6 +995,7 @@ private:
                 frames.insert(recs[i].frame);
                 configs.insert(recs[i].config);
             }
+        for (auto& r : recs) if (r.type == 'r' && boots.count(r.boot)) configs.insert(r.config);
         // Where each workflow's records start now: results before that are not a gap.
         std::map<std::pair<std::string, std::string>, uint64_t> upto;
         size_t session = 0;
@@ -852,11 +1013,11 @@ private:
             first = false;
         }
         out += "]}\n";
-        // Before the cut stay: config changes and uses of a boot that still has frames, and
+        // Before the cut stay: config changes, uses and resolved configs of a boot that still has frames, and
         // the begin and the losses of the session the cut is in. Whole sessions go whole.
         for (size_t i = 0; i < recs.size(); ++i) {
             const auto& r = recs[i];
-            const bool context = (r.type == 'c' || r.type == 'u') && boots.count(r.boot);
+            const bool context = (r.type == 'c' || r.type == 'u' || r.type == 'r') && boots.count(r.boot);
             const bool current = i >= session && (r.type == 'b' || r.type == 'l' || r.type == '?');
             if (r.type != 'p' && (i >= cut || context || current)) out.append(*text, r.at, r.len);
         }
@@ -941,6 +1102,8 @@ private:
     const xi_pack_v4*       pack4_ = nullptr;
     BundleOptions           opt_;
     int                     packs_queued_ = 0;
+    std::map<std::pair<std::string, uint64_t>, AskRef> asks_;   // workflow, wf_gen; since the last config change
+    uint64_t                pending_ = 0;   // frames without a config so far, of this folder
     bool                    open_ = false, overload_ = false, low_disk_ = false, stopping_ = false, done_ = false;
     uint64_t                records_ = 0, frames_ = 0, filtered_ = 0, lost_total_ = 0, pruned_ = 0;
     uint64_t                cap_ = 0, free_ = 0;   // what check_space_ found; cap_ 0 = no size limit
@@ -965,7 +1128,10 @@ private:
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
     xi_pack_handle last_ = XI_PACK_NULL;
     std::string    last_hash_;
-    std::map<std::string, std::string> configs_;   // workflow + wf_gen -> config hash
+    std::map<AskRef, std::string>   configs_;      // the config files written so far
+    std::map<RunKey, Unresolved>    unresolved_;
+    AskRef                          history_;      // machine_info + history, for resolve_
+    Clock::time_point               resolve_at_;
     std::map<std::string, std::string> uses_;      // workflow -> its last `uses` record
 };
 

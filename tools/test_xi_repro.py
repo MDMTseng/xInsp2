@@ -111,6 +111,15 @@ class Reading(Folder):
                          {("b", "w"): [1, 3, 5, 7], ("a", "w"): [2, 4, 6, 8]})
         self.assertEqual((self.bundle(*rs, limit=3).frames, self.bundle(*rs, workflow="x").frames), (3, 0))
 
+    def test_config_that_came_later(self):
+        late = {"skip": "config_pending", "frame": "f"}
+        got = {"type": "resolved", "boot_id": "b", "workflow": "w", "wf_gen": 2, "config": "c"}
+        b = self.bundle(BEGIN, rec(1, 1, 1, 2, **late), rec(2, 2, 2, 3, **late), rec(3, 3, 3, 4, **late), END,
+                        BEGIN, got, rec(4, 4, 4, 2, frame="f", config="c"), {**got, "wf_gen": 3, "config": None, "lost": "pruned"}, END)
+        self.assertEqual({k: [(r["result"]["code"], r["config"]) for r in b.records(v)] for k, v in b.groups.items()},
+                         {("c", "w"): [(1, "c"), (4, "c")]})
+        self.assertEqual([(r["skip"], r.get("note")) for r in b.records(b.skipped)], [("no_config", "pruned"), ("config_pending", None)])
+
     def test_a_large_bundle_is_read_in_linear_time(self):
         line = json.dumps(rec(frame="f", config="c")).encode() + b"\n"
         def seconds(n):

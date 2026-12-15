@@ -44,7 +44,7 @@ pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md
 | `set_enabled`     | `value` (bool)   | set `enabled` |
 | `reset_count`     | —                | `count = 0` |
 | `set_bundle_dir`  | `value` (string) | set `bundle_dir` |
-| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, filtered, lost, pruned, bytes, queued, max_bytes, free_bytes, low_disk, error}}`; `max_bytes` is the limit in force, `0` = none |
+| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, filtered, lost, config_pending, pruned, bytes, queued, max_bytes, free_bytes, low_disk, error}}`; `max_bytes` is the limit in force, `0` = none |
 
 Every other command replies with the current def.
 
@@ -55,7 +55,11 @@ script attached (`xi::result_attach`) and the config it ran with, as
 [`xi.bundle/1`](../../docs/contracts/bundle.md). Guide:
 [save and reproduce](../../docs/guides/save-bundle.md). The script does not call this
 instance: it subscribes to `xi.events@1` and asks for the config with `get_config_gen`
-through `xi.control@1`.
+through `xi.control@1`, at the first result of each generation. `config_pending` counts the
+frames of the folder whose config never came (the project closed first). For those the
+writer looks in `<machine>/history` when it opens the folder: a generation that this
+project has there, recorded by the same boot, is asked for again and written as a
+`resolved` record; one that the history's retention removed is given up.
 
 `on_event` only queues; a writer thread encodes, hashes and writes, so no dispatch thread
 ever waits. `skipped_by` counts records without an image by reason. While frames are
@@ -168,7 +172,8 @@ truncated file is refused, and checks the image pool + pack registry return to
 baseline.
 
 `bundle_writer_test` drives the bundle writer under trouble: filter, full queue, torn
-append, a folder that cannot be opened, a stalled disk at close, retention, foreign files in
+append, a folder that cannot be opened, a stalled disk at close, a close while frames wait
+for their turn or for the config, retention, foreign files in
 the folder, a disk that runs full and is emptied (`BundleCore::space` stands for the disk). End to end:
 `qa/qa_save_bundle` and `qa/qa_save_bundle_hard`.
 

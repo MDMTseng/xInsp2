@@ -66,6 +66,8 @@ SKIP_TEXT = {
     "pack_expired": "frame skipped: the attached pack had expired",
     "write_failed": "frame skipped: it could not be written",
     "no_config": "no config snapshot",
+    "config_pending": "the recording ended before the host gave this frame's config. Open the project once more with "
+                      "record_save on this folder, on the machine it ran on: it is taken from the config history",
     "low_disk": "frame skipped: the disk was almost full",
 }
 KV_RE = re.compile(rb"\bxi::kv\s*\(|\bxi_kv\.hpp|\bXI_KV_SCHEMA\b|\bxi::set_kv_migrate\b")
@@ -196,6 +198,8 @@ class Bundle:
         self.scripts: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)   # (boot, script_generation)
         self.uses: dict[tuple[str, int, str], set[str]] = defaultdict(set)
         self.uses_cut: set[tuple[str, int, str]] = set()
+        # (boot, workflow, wf_gen) -> the config that arrived after its frames, or why there is none
+        self.resolved: dict[tuple[str, str, int], dict] = {}
         self.boots: dict[str, Transitions] = defaultdict(Transitions)
         self.frames = 0
         self.torn: list[int] = []          # line numbers that are not records
@@ -210,7 +214,14 @@ class Bundle:
         covers: dict[tuple[str, str], Cover] = defaultdict(Cover)
         upto: dict[tuple[str, str], int] = {}
         behind: dict[str, tuple[int, int]] = {}   # boot -> (resume_from, events) of a subscription that fell behind
+        open_: list[tuple[int, str, dict]] = []   # frames whose config may be in a `resolved` record further on
         in_session = False
+
+        def take(here: int, wf: str, r: dict, config: str) -> None:
+            g = config, wf
+            self.groups.setdefault(g, array("Q")).append(here)
+            self.sources[g].add(r["result"].get("source") or DEFAULT_SOURCE)
+            self.scripts[g].add((r.get("boot_id") or "", (r["result"].get("prov") or {}).get("script_generation") or 0))
 
         def close(finished: bool) -> None:
             nonlocal in_session
@@ -253,13 +264,15 @@ class Bundle:
                     if (workflow and wf != workflow) or (limit and self.frames >= limit):
                         continue
                     self.frames += 1
+                    if r.get("skip") == "config_pending" and r.get("frame"):
+                        open_.append((here, wf, r))
+                        continue
                     if r.get("skip") or not r.get("frame") or not r.get("config"):
                         self.skipped.append(here)
                         continue
-                    g = r["config"], wf
-                    self.groups.setdefault(g, array("Q")).append(here)
-                    self.sources[g].add(r["result"].get("source") or DEFAULT_SOURCE)
-                    self.scripts[g].add((boot, prov.get("script_generation") or 0))
+                    take(here, wf, r, r["config"])
+                elif kind == "resolved":
+                    self.resolved[boot, r.get("workflow") or "", r.get("wf_gen") or 0] = r
                 elif kind == "config":
                     self.boots[boot].change(r)
                 elif kind == "uses":
@@ -292,6 +305,14 @@ class Bundle:
                     for u in r.get("upto") or []:
                         upto[u["boot_id"], u["workflow"]] = u["wf_seq"]
         close(False)
+        for here, wf, r in open_:
+            if config := self.late(r).get("config"):
+                take(here, wf, r, config)
+            else:
+                self.skipped.append(here)
+        if open_:   # back in recorded order
+            self.groups = {g: array("Q", sorted(v)) for g, v in sorted(self.groups.items(), key=lambda x: min(x[1]))}
+            self.skipped = array("Q", sorted(self.skipped))
         for _, events in behind.values():
             self.lost["events_lost"] += events
         for boot, t in self.boots.items():
@@ -301,12 +322,24 @@ class Bundle:
                     used[wf] |= names
             t.finish(used)
 
+    def late(self, r: dict) -> dict:
+        """The `resolved` record of a frame whose config was still missing. {} = none."""
+        prov = r["result"].get("prov") or {}
+        return self.resolved.get((r.get("boot_id") or "", prov.get("workflow") or "", prov.get("wf_gen") or 0)) or {}
+
     def records(self, offsets):
         """The frame records at these places, one at a time."""
         with open(self.root / "records.jsonl", "rb") as f:
             for at in offsets:
                 f.seek(at)
-                yield json.loads(f.readline())
+                r = json.loads(f.readline())
+                if r.get("skip") == "config_pending":
+                    late = self.late(r)
+                    if late.get("config"):
+                        r["config"] = late["config"]
+                    elif late:
+                        r["skip"], r["note"] = "no_config", late.get("lost")
+                yield r
 
     def problems(self) -> list[str]:
         """Why this bundle does not account for every result of its recording."""

@@ -49,6 +49,7 @@ from. A reader ignores types and fields it does not know.
 | `uses` | `boot_id`, `script_generation`, `workflow`, `used`: the instances the workflow had used so far. `complete: false` = the list is a part. Written when it grows |
 | `begin` | a recording starts: `ts_ms`, `ok_every`, `non_live` (the settings that decide what is recorded) |
 | `end` | it ends: `ts_ms`, `reason`, `complete` |
+| `resolved` | the config of the `config_pending` frames of `boot_id` + `workflow` + `wf_gen`, found later, also by a later recording: `config` (hash), or `lost`: why there is none any more |
 | `omitted` | results that were not wanted: `reason` (`filtered`, `non_live`), `boot_id`, `workflow`, `from`..`to` (`wf_seq`, both included). Not a loss, except `low_disk`: wanted, but the disk was almost full. That recording is not `complete` |
 | `lost` | host events without a record: `reason`, `boot_id`, `events`, `from_seq`[, `to_seq`]. `overload`: not even the event could be queued; `write_failed`; `shutdown`: cut when the time to finish was over; `events_lost`: the host ended the subscription, which fell behind. After the last one the writer resumes at `from_seq`: nothing is lost when a later record of that boot has a `seq` >= `from_seq`. With `closing: true` nothing follows |
 | `pruned` | always the first line: `records` frames were removed by the size or age limit, `upto: [{boot_id, workflow, wf_seq}]` = where the rest starts; a hole before that is not a loss |
@@ -63,6 +64,7 @@ There is one `frame` record per wanted live result, also when its image was not 
 | `pack_expired` | the host no longer held the pack |
 | `dropped` | the run never happened: its queue dropped the frame |
 | `no_config` | the config could not be resolved (no config history, or pruned) |
+| `config_pending` | the host had not answered with the config when the frame was written; the project was closing, for example. The frame is there. A `resolved` record for its `wf_gen` has the config; without one it is still open |
 | `write_failed`, `shutdown` | not written: disk error, or the writer was stopping |
 
 ## configs/*.json (`xi.bundle-config/1`)

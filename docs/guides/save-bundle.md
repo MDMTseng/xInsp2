@@ -58,6 +58,12 @@ On a change of the folder or the filter, and when the project closes, the record
 with a record that says whether it is complete. Closing takes at most about 5 s, also when
 the disk does not answer; what was cut is recorded.
 
+The config of a frame is asked for when its result arrives. When the project closes before
+the answer came, the frame is saved as `config_pending` (`bundle_status` counts them). Open
+the project once more on that machine, with the same `bundle_dir`: the instance takes the
+config from the history within a few seconds. It is lost only when the history's own
+retention has removed it.
+
 Config history must be on (it is, unless another backend owns the machine directory).
 
 ## Reproduce

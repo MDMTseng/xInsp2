@@ -17,23 +17,68 @@ static int g_failures = 0;
     do { if (!(cond)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); ++g_failures; } } while (0)
 
 static const xi_pack_v1* fi;
-static int g_gen_def = 1;   // the def value of the generation that get_config_gen is asked for
 
-static int32_t call_(uint64_t, const char* cmd, xi_control_done_fn reply, void* ctx, int32_t) {
-    const std::string c = cmd;
-    std::string data = "{}";
-    if (c.find("get_config_gen") != std::string::npos) {
-        const auto gen = std::stoi(c.substr(c.find("\"gen\":") + 6));
-        data = "{\"script\":{\"source_hash\":\"" + std::string(64, 'a') + "\",\"main\":\"inspect.cpp\",\"archive\":\"bwt_src\"},"
-               "\"targets\":[{\"name\":\"det\",\"plugin\":\"p\",\"dll_sha256\":\"d1\",\"def\":{\"t\":" + std::to_string(gen) + "}}]}";
-    } else if (c.find("list_workflows") != std::string::npos)
-        data = "{\"script_generation\":1,\"workflows\":[{\"name\":\"w\",\"used\":[\"det\"],\"used_complete\":true}]}";
-    else if (c.find("list_plugins") != std::string::npos) data = "[]";
-    const std::string rsp = "{\"type\":\"rsp\",\"ok\":true,\"data\":" + data + "}";
-    reply(ctx, 1, rsp.c_str(), (int32_t)rsp.size());
-    return 1;
+// The host's control plane: one thread answers in order, never inside submit(). A closing
+// instance gets ESTALE and no more answers. Its history is bwt_machine/history.
+struct Host {
+    struct Cmd { std::string text; xi_control_done_fn done; void* ctx; };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Cmd> queue;
+    bool closing = false, busy = false, hold = false;
+    std::string pruned;      // the error of get_config_gen, "" = it knows the generation
+    std::thread th{[this] { run(); }};
+
+    static std::string data(const std::string& c) {
+        if (c.find("get_config_gen") != std::string::npos) {
+            const auto gen = std::stoi(c.substr(c.find("\"gen\":") + 6));
+            return "{\"script\":{\"source_hash\":\"" + std::string(64, 'a') + "\",\"main\":\"inspect.cpp\",\"archive\":\"bwt_src\"},"
+                   "\"targets\":[{\"name\":\"det\",\"plugin\":\"p\",\"dll_sha256\":\"d1\",\"def\":{\"t\":" + std::to_string(gen) + "}}]}";
+        }
+        if (c.find("list_workflows") != std::string::npos)
+            return "{\"script_generation\":1,\"workflows\":[{\"name\":\"w\",\"used\":[\"det\"],\"used_complete\":true}]}";
+        if (c.find("list_plugins") != std::string::npos) return "[]";
+        if (c.find("machine_info") != std::string::npos) return "{\"machine_dir\":\"bwt_machine\"}";
+        if (c.find("\"history\"") != std::string::npos) return "{\"project\":\"proj\"}";
+        return "{}";
+    }
+    void run() {
+        std::unique_lock<std::mutex> g(mu);
+        for (;;) {
+            cv.wait(g, [&] { return !queue.empty() && !hold; });
+            const Cmd c = std::move(queue.front());
+            queue.pop_front();
+            if (!c.done) return;
+            busy = true;
+            const bool no = !pruned.empty() && c.text.find("get_config_gen") != std::string::npos;
+            const std::string rsp = no ? "{\"ok\":false,\"error\":\"" + pruned + "\"}" : "{\"ok\":true,\"data\":" + data(c.text) + "}";
+            g.unlock();
+            c.done(c.ctx, no ? 0 : 1, rsp.c_str(), (int32_t)rsp.size());
+            g.lock();
+            busy = false;
+            cv.notify_all();
+        }
+    }
+    void settle() {
+        std::unique_lock<std::mutex> g(mu);
+        cv.wait(g, [&] { return queue.empty() && !busy; });
+    }
+    void close() {
+        std::unique_lock<std::mutex> g(mu);
+        closing = true;
+        queue.clear();
+        cv.wait(g, [&] { return !busy; });
+    }
+};
+static Host& host() { static Host& h = *new Host; return h; }
+static int32_t submit_(uint64_t, const char* cmd, xi_control_done_fn done, void* ctx) {
+    std::lock_guard<std::mutex> g(host().mu);
+    if (host().closing) return XI_CTRL_ESTALE;
+    host().queue.push_back({cmd, done, ctx});
+    host().cv.notify_all();
+    return 0;
 }
-static const xi_control_v1 g_control = {[]() -> uint64_t { return 1; }, nullptr, &call_};
+static const xi_control_v1 g_control = {[]() -> uint64_t { return 1; }, &submit_, nullptr};
 static std::atomic<int32_t> g_health{XI_HEALTH_OK};
 static std::atomic<bool> g_low_disk{false};   // the reason of the last report
 static const xi_health_v1 g_health_iface = {[]() -> uint64_t { return 1; },
@@ -52,17 +97,18 @@ struct Bundle {
     fs::path dir;
     std::shared_ptr<BundleCore> core = std::make_shared<BundleCore>();
     std::thread th;
-    xi_host_api host{};
+    xi_host_api api{};
     BundleOptions opt;
     uint64_t seq = 0, wf_seq = 0;
     int gen = 1;
 
     explicit Bundle(const char* name, BundleOptions o = {}, bool fresh = true) : dir(fs::path("bwt") / name), opt(o) {
         if (fresh) fs::remove_all(dir);
-        host.get_interface = &iface_;
+        api.get_interface = &iface_;
+        { std::lock_guard<std::mutex> g(host().mu); host().closing = false; }
         opt.dir = dir.generic_string();
         if (!o.max_frames || o.max_frames == 64) opt.max_frames = 100000;
-        core->configure(&host, fi, xi::pack_v4_iface(), opt);
+        core->configure(&api, fi, xi::pack_v4_iface(), opt);
         th = std::thread([c = core] { c->run(); });
     }
     void result(bool ok, const char* origin = "live", size_t bytes = 1000) {
@@ -78,7 +124,9 @@ struct Bundle {
         fi->release(p);
     }
     // Returns how long it took, in ms.
-    long long stop() {
+    long long stop(bool answered = true) {
+        if (answered) host().settle();
+        host().close();
         const auto t0 = std::chrono::steady_clock::now();
         core->request_stop();
         if (core->wait_stopped()) th.join(); else th.detach();
@@ -98,6 +146,7 @@ struct Bundle {
 struct Seen {
     int frames = 0, begins = 0, ends = 0, torn = 0, complete = 0, pruned = 0;
     uint64_t lost = 0;
+    int resolved = 0, given_up = 0;
     std::set<uint64_t> covered;     // wf_seq with a record or inside an omitted range
     std::map<std::string, int> omitted, skips, why;
     std::vector<std::string> configs;
@@ -120,7 +169,8 @@ static Seen read(const std::string& text) {
             else s.configs.push_back(str("config"));
         } else if (type == "omitted") {
             for (uint64_t n = num("from"); n <= num("to"); ++n) { s.covered.insert(n); ++s.omitted[str("reason")]; }
-        } else if (type == "lost") { s.lost += num("events"); ++s.why[str("reason")]; }
+        } else if (type == "resolved") ++(str("config").empty() ? s.given_up : s.resolved);
+        else if (type == "lost") { s.lost += num("events"); ++s.why[str("reason")]; }
         else if (type == "begin") ++s.begins;
         else if (type == "end") { ++s.ends; if (yyjson_is_true(yyjson_obj_get(r, "complete"))) ++s.complete; }
         else if (type == "pruned") s.pruned = (int)num("records");
@@ -139,6 +189,7 @@ int main() {
     fs::create_directories("bwt_src");
     std::ofstream("bwt_src/inspect.cpp") << "// source\n";
     fs::remove_all("bwt");   // what a failed run left
+    host();
     const auto live = [] { return xi::PackRegistry::instance().live_frames(); };
     const auto base = live();
 
@@ -158,7 +209,7 @@ int main() {
         b.result(false, "replay");
         b.settle();
         b.opt.ok_every = 3;
-        b.core->configure(&b.host, fi, xi::pack_v4_iface(), b.opt);
+        b.core->configure(&b.api, fi, xi::pack_v4_iface(), b.opt);
         for (int i = 0; i < 9; ++i) b.result(true);
         const auto status = b.core->status_json();
         b.stop();
@@ -237,6 +288,63 @@ int main() {
         const auto s = read(b.text());
         CHECK(s.frames == 1 && s.lost == 29 && s.why.at("shutdown") == 1 && s.ends == 1 && !s.complete);
         CHECK(live() == base);
+    }
+    {   // Closed while the writer is behind, frames of several generations waiting: the host
+        // answers nothing any more, and still each frame has its config.
+        Bundle b("behind");
+        std::promise<void> go;
+        auto wait = go.get_future().share();
+        std::atomic<bool> held{false};
+        BundleCore::test_fail = [&](const char* s) { if (std::string(s) == "put" && !held.exchange(true)) wait.wait(); return false; };
+        for (int i = 0; i < 30; ++i) {
+            if (i % 10 == 0) b.gen = 1 + i / 10;
+            b.result(true);
+        }
+        while (!held) std::this_thread::yield();
+        host().settle();
+        host().close();
+        std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); go.set_value(); });
+        b.stop();
+        later.join();
+        BundleCore::test_fail = {};
+        const auto s = read(b.text());
+        CHECK(s.frames == 30 && s.skips.empty() && std::set<std::string>(s.configs.begin(), s.configs.end()).size() == 3);
+        CHECK(s.ends == 1 && s.complete == 1 && live() == base);
+    }
+    {   // Closed before the host could answer. The next one to open the folder asks the history:
+        // not another machine's or project's, and only what is gone from it is given up.
+        Bundle b("unanswered");
+        { std::lock_guard<std::mutex> g(host().mu); host().hold = true; }
+        for (int i = 0; i < 4; ++i) { b.gen = 5 + i / 2; b.result(true); }
+        b.stop(false);
+        { std::lock_guard<std::mutex> g(host().mu); host().hold = false; }
+        auto s = read(b.text());
+        CHECK(s.frames == 4 && s.skips.at("config_pending") == 4 && s.configs.empty() && s.complete == 1);
+        fs::create_directories("bwt_machine/history");
+        const auto line = [](const char* boot, int gen, const char* project) {
+            return std::string("{\"workflow\":\"w\",\"wf_gen\":") + std::to_string(gen) + ",\"project\":\"" + project + "\",\"boot_id\":\"" + boot + "\"}\n";
+        };
+        const auto reopen = [&](const std::string& history, const char* left) {
+            std::ofstream("bwt_machine/history/workflows.jsonl", std::ios::binary) << history;
+            Bundle again("unanswered", {}, false);
+            for (int i = 0; i < 60 && !(has(again, "\"active\":true") && has(again, left)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CHECK(has(again, left));
+            tick();
+            CHECK(has(again, left));
+            again.stop();
+            return read(again.text());
+        };
+        s = reopen(line("OTHER", 5, "proj") + line("OTHER", 6, "proj"), "\"config_pending\":4");
+        CHECK(!s.resolved && !s.given_up);
+        s = reopen(line("B", 5, "elsewhere") + line("B", 6, "elsewhere"), "\"config_pending\":4");
+        CHECK(!s.resolved && !s.given_up);
+        s = reopen(line("B", 6, "proj"), "\"config_pending\":0");
+        CHECK(s.resolved == 1 && s.given_up == 1);
+        const auto before = b.text().size();
+        s = reopen(line("B", 6, "proj"), "\"config_pending\":0");
+        CHECK(s.resolved == 1 && s.given_up == 1 && b.text().size() < before + 200);   // begin and end
+        CHECK(std::distance(fs::directory_iterator(b.dir / "configs"), fs::directory_iterator()) == 1);
+        fs::remove_all("bwt_machine");
     }
     {   // The host could not deliver everything before the close; one it caught up with.
         Bundle b("cut");
