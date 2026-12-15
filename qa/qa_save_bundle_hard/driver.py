@@ -105,10 +105,22 @@ def main() -> int:
         cam = lambda what: c.call("exchange_instance", {"name": "cam", "cmd": {"command": what}})
         gen = lambda w: {x["name"]: x["wf_gen"] for x in c.call("list_workflows")["workflows"]}[w]
 
+        def overlap(limit: int) -> None:
+            """A run of `main` begins with the old limit and ends with the new one, whatever the timing."""
+            c.set_param("wait_for", limit)
+            end, seen = time.time() + 30, 0
+            while seen < 2:                      # running, and still running long after any other run ended
+                lanes = next(w for w in c.call("list_workflows")["workflows"] if w["name"] == "main")["lanes"]
+                seen = seen + 1 if sum(x["running"] for x in lanes) else 0
+                assert time.time() < end, "no run of main waits"
+                take(c, live, 0.25)
+            c.set_param("limit", limit)
+            c.set_param("wait_for", -1)
+
         cam("start")
         for i in range(5):                       # frames keep flowing: some runs overlap a change
             take(c, live, 0.31)
-            c.set_param("limit", 40 + 10 * i)
+            (overlap if i == 2 else lambda v: c.set_param("limit", v))(40 + 10 * i)
         g = gen("main")
         c.call("set_instance_def", {"name": "@auto:imgcodec", "def": {"quality": 70}})
         assert gen("main") > g, "a changed provider is another config"
