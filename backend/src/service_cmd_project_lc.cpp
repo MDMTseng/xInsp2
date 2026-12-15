@@ -193,16 +193,19 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         }
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv, /*keep_frames=*/false);  // starts again at block end
         health_instances_stopping_();
-        const bool reopened = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
-        health_project_replaced_(reopened);   // P2a rows (keeps survivors on failure)
-        if (reopened) {
+        using D = xi::PluginManager::Discard;
+        const D done = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
+        health_project_replaced_(done != D::Failed);   // P2a rows (keeps survivors on failure)
+        if (done != D::Failed) {
             config_fault_project_gone_();   // every def was loaded again
-            config_wc_discard_();
+            if (done == D::Done) config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
-            send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
-        } else {
-            send_rsp_err(srv, id, "discard failed");
         }
+        if (done == D::Done) send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
+        else if (done == D::Kept)
+            send_rsp_err(srv, id, "nothing was discarded: files of the working copy are in use or cannot be written. "
+                                  "It was opened again with what had been saved in it; try again");
+        else send_rsp_err(srv, id, "discard failed: the project could not be opened again");
 }
 
 void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {

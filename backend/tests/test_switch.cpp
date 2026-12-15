@@ -1,5 +1,6 @@
 // xi_switch.hpp: SourceSwitch (off at open, stop() never joins) and OutputSwitch (off at
 // open, counts, hold policy, lost connection, rebuild).
+#include <xi/xi_machine_override.hpp>
 #include <xi/xi_switch.hpp>
 
 #include <cstdio>
@@ -171,6 +172,22 @@ static void output_rebuild() {
     Out manual2;
     read(manual2, def_of(manual));
     CHECK(!manual2.enabled());    // enabled by hand: off after a rebuild
+
+    // What the def says about it, which is all the host knows.
+    const auto said = [](const Out& x) { return xi::Json::parse(def_of(x))["switched_off"].as_string("nothing"); };
+    const std::string off = xi::override_::off_mark();
+    CHECK(said(manual) == "nothing" && said(live) == off + ":idle");
+    manual.set_enabled(false);    // also without auto_enable: it may be set before the next open
+    CHECK(said(manual) == off);
+    Out next;
+    read(next, def_of(manual));
+    read(next, R"({"auto_enable":true})");
+    CHECK(!next.enabled() && said(next) == off);
+    next.set_enabled(true);
+    CHECK(said(next).empty());    // known to be enabled again
+    Out last;
+    read(last, def_of(next));
+    CHECK(last.enabled());
 }
 
 int main() {

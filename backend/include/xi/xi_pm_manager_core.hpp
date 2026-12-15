@@ -59,6 +59,7 @@
 #include <functional>
 #include <future>
 #include <utility>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -172,7 +173,11 @@ public:
     // the lane workers read/write.
     bool commit_working_copy(const QuiesceToken& quiesced);
     // DESTRUCTIVE: close + reopen (both destructive; token threads through).
-    bool reopen_fresh_working_copy(const QuiesceToken& quiesced);
+    // Kept: the edits could not be thrown away (files in use, or an interrupted commit that
+    // still cannot be finished); the working copy is open again as it was. Failed: no
+    // project is open.
+    enum class Discard { Done, Kept, Failed };
+    Discard reopen_fresh_working_copy(const QuiesceToken& quiesced);
     // DESTRUCTIVE: tears down the previous project's instances and
     // FreeLibrary's its plugin DLLs before loading the new one (P0-AB-3).
     bool open_project(const QuiesceToken& quiesced,
@@ -189,7 +194,8 @@ public:
     bool save_instance(const std::string& instance_name);
     // DESTRUCTIVE: destroys a DLL-backed runtime adapter (finding 5).
     bool remove_instance(const QuiesceToken& quiesced,
-                         const std::string& instance_name, bool delete_folder);
+                         const std::string& instance_name, bool delete_folder,
+                         std::string* err = nullptr);
     // Result of rename_instance. The caller MUST distinguish Rejected (no mutation
     // happened — the old instance is untouched) from NotPersisted (the runtime +
     // on-disk folder were renamed to new_name, only the config save failed): on
@@ -268,15 +274,14 @@ public:
     // PROJECT layer only (machine-patched keys restored). Null = no overrides.
     void set_machine_overrides(override_::Store* s) { overrides_ = s; }
     override_::Store* machine_overrides() const { return overrides_; }
-    // `def` for a NEW object of instance `name`, plus the live machine_only state of the one
-    // it replaces in this session (removed, or a discarded working copy): an output an
-    // operator switched off stays off. Uses the memory up.
-    std::string with_live_keys(const std::string& name, const std::string& plugin, const std::string& def) {
+    // `def` for a NEW object of instance `name`, made from the files, plus what is known
+    // of the one it replaces (Remembered): an output that was switched off stays off.
+    std::string with_remembered(const std::string& name, const std::string& plugin, const std::string& def) {
         std::lock_guard<std::mutex> lk(mu_);
-        return with_live_keys_locked_(name, plugin, def);
+        return with_remembered_locked_(name, plugin, def);
     }
-    // Why the machine override refused the last rename_instance ("" = it did not).
-    const std::string& override_rename_error() const { return override_rename_error_; }
+    // Why the last rename_instance was rejected, when it was the disk ("" = it was not).
+    const std::string& rename_error() const { return rename_error_; }
 
     void set_lib_config(std::unordered_map<std::string, std::string> cfg) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -610,19 +615,33 @@ private:
     std::unordered_map<std::string, InstStateRec> inst_state_;
     std::vector<OpenWarning> last_open_warnings_;
     override_::Store* overrides_ = nullptr;   // P4a; not owned
-    std::string override_rename_error_;
-    // Live machine_only keys of instances destroyed in this session (with_live_keys).
-    // `keys` nullopt: they could not be read, so a successor gets none at all.
-    struct LiveKeys { std::string plugin; std::optional<std::string> keys; };
-    std::unordered_map<std::string, LiveKeys> live_keys_;
-    bool reopening_ = false;   // open_project for a discard: live_keys_ stays
-    // Names given since the working copy was opened or committed: a discard takes them back,
-    // with the override and the live keys.
-    struct Rename { std::string from, to, plugin; };
-    std::vector<Rename> renames_;
-    void undo_renames_locked_();
-    void keep_live_keys_locked_(const InstanceInfo& ii);
-    std::string with_live_keys_locked_(const std::string& name, const std::string& plugin, const std::string& def);
+    std::string rename_error_;
+    // What a destroyed object knew that its successor must know: by project and
+    // InstanceInfo::key(), so a rename or its discard changes nothing here. Written whenever
+    // an object goes, read whenever one is made from the files.
+    struct Remembered {
+        std::string plugin;
+        bool known = true;    // false: it could not be asked
+        std::string mark;     // its override_::kSwitchedOff. off_mark() holds for as long as this
+                              // process runs, until an object says that it was enabled since;
+                              // anything else until the project is closed
+    };
+    std::unordered_map<std::string, Remembered> remembered_;
+    std::string project_id_;               // override_::project_id of the open (canonical) folder
+    bool reopening_ = false;               // open_project for a discard: no new session
+    std::string identity_(const std::string& key) const { return project_id_ + "\n" + override_::fold(key); }
+    void remember_switch_locked_(const InstanceInfo& ii);
+    void remember_all_locked_();           // before the project goes
+    std::string with_remembered_locked_(const std::string& name, const std::string& plugin, const std::string& def);
+    void set_project_id_locked_(const std::string& canonical) {
+        project_id_ = override_::project_id(canonical);
+        if (overrides_) overrides_->set_project_folder(canonical);
+    }
+    // instance name -> `override_key` in its instance.json ("" = none), of every instance
+    // folder, also one that does not load.
+    static std::map<std::string, std::string> override_keys_on_disk_(const std::filesystem::path& instances);
+    // Tell the override store which instance has which file (`extra`: one being made).
+    void bind_override_keys_locked_(const InstanceInfo* extra = nullptr);
     // P2b-2 review #13: the instance rename the next save_project_locked applies
     // to the persisted workflows block (set + cleared inside rename_instance).
     std::pair<std::string, std::string> source_rename_;
@@ -729,6 +748,7 @@ private:
 
     bool save_project_locked();
     bool save_instance_json(const InstanceInfo& ii);
+    static bool write_override_key_(const std::filesystem::path& folder, const std::string& key);
 };
 
 } // namespace xi

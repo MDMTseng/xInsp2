@@ -31,6 +31,7 @@ public:
         return d.dump();
     }
     bool set_def(const std::string& j) override {
+        if (reject_ > 0) { --reject_; return false; }
         const auto d = xi::Json::parse(j);
         n_ = d["n"].as_int(n_);
         out_.read_def(d);
@@ -40,13 +41,14 @@ public:
         const auto c = xi::Json::parse(j);
         out_.command(c["command"].as_string());
         n_ = c["n"].as_int(n_);
+        reject_ = c["reject"].as_int(reject_);   // the next N defs
         crash_ = c["crash_get_def"].as_bool(crash_);
         auto s = xi::Json::object().set("n", n_);
         return out_.write_status(s).dump();
     }
 
 private:
-    int n_ = 0;
+    int n_ = 0, reject_ = 0;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;
 };

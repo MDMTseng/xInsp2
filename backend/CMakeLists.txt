@@ -1458,6 +1458,11 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_machine_override.py
                 $<TARGET_FILE:xinsp_backend>)
     set_tests_properties(ws_machine_override PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    # Random sequences against a reference model; fixed seeds here, any locally.
+    add_test(NAME ws_override_model
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_override_model.py
+                $<TARGET_FILE:xinsp_backend> $<TARGET_FILE:switch_probe_plugin> --seeds 1-12)
+    set_tests_properties(ws_override_model PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME ws_event_journal
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_event_journal.py
                 $<TARGET_FILE:xinsp_backend>)

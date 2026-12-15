@@ -29,9 +29,9 @@ namespace xi {
 inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                           const std::string& folder, const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
-    live_keys_.clear();
-    renames_.clear();
-    if (overrides_) overrides_->set_project_folder(folder);
+    remember_all_locked_();
+    set_project_id_locked_(folder);
+    if (overrides_) overrides_->set_keys({});
     std::filesystem::create_directories(folder);
     std::filesystem::create_directories(std::filesystem::path(folder) / "instances");
 
@@ -84,7 +84,8 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
 
 inline void PluginManager::close_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!reopening_) live_keys_.clear();
+    remember_all_locked_();
+    if (overrides_) overrides_->set_keys({});
     for (auto& [k, v] : project_.instances) {
         InstanceRegistry::instance().remove(k);
         InstanceFolderRegistry::instance().clear(k);
@@ -184,32 +185,24 @@ inline bool PluginManager::commit_working_copy(const QuiesceToken& /*quiesced: p
         return false;
     }
     std::filesystem::remove(marker, ec);   // commit complete -> clear journal
-    renames_.clear();   // the project has the new names now
     std::fprintf(stderr, "[xinsp2] working copy: committed to %s\n",
                  canonical_path_.c_str());
     return true;
 }
 
-// Discard: blow away the working copy and re-seed it from the canonical
-// project, then reopen. Returns false if no working copy is active.
-inline bool PluginManager::reopen_fresh_working_copy(const QuiesceToken& quiesced /*proof the caller has quiesced dispatch*/) {
+// Discard: throw the working copy away, seed it again from the canonical project and reopen.
+inline PluginManager::Discard PluginManager::reopen_fresh_working_copy(const QuiesceToken& quiesced /*proof the caller has quiesced dispatch*/) {
     std::string canon;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (canonical_path_.empty()) return false;
+        if (canonical_path_.empty()) return Discard::Kept;
         canon = canonical_path_;
-        // Discarding edits is not opening the project: what was switched off stays off.
-        for (auto& [n, ii] : project_.instances) keep_live_keys_locked_(ii);
-        // A commit that was cut short is finished below, not discarded: the new names stay.
-        std::error_code ec;
-        if (!std::filesystem::exists(std::filesystem::path(canon) / kCommitMarker, ec)) undo_renames_locked_();
         reopening_ = true;
     }
     struct Done { bool& f; ~Done() { f = false; } } done{reopening_};
     // close_project()/open_project() each take mu_ — don't hold it here.
     // (Both are destructive; the caller's quiesce proof threads through.)
     close_project(quiesced);
-    std::error_code ec;
     // CRASH-RECOVERY GUARD (bug #14). Discard's contract is "throw away my
     // UNCOMMITTED working-copy edits". A *pending commit* (kCommitMarker
     // present) is NOT uncommitted edits — it is a half-applied commit the user
@@ -227,20 +220,17 @@ inline bool PluginManager::reopen_fresh_working_copy(const QuiesceToken& quiesce
     // If the heal mirror itself fails (persistent disk error), KEEP the scratch
     // + marker so the reopen below (and future opens) can retry the
     // roll-forward — never discard the only recovery source.
-    if (xi::wc::roll_forward_pending_commit(canon)) {
-        std::filesystem::remove_all(std::filesystem::path(canon) / kWorkingCopyDir, ec);
-    } else {
-        std::fprintf(stderr, "[xinsp2] working copy: discard KEPT scratch — pending "
-                     "commit heal failed; reopen will retry roll-forward\n");
-    }
-    return open_project(quiesced, canon, /*working_copy=*/true);   // re-seeds from canonical
+    const bool gone = xi::wc::roll_forward_pending_commit(canon) && xi::wc::drop_working_copy(canon);
+    if (!gone)
+        std::fprintf(stderr, "[xinsp2] working copy: discard KEPT the working copy (a pending commit "
+                     "could not be finished, or its files are in use)\n");
+    if (!open_project(quiesced, canon, /*working_copy=*/true)) return Discard::Failed;   // seeds again if it is gone
+    return gone ? Discard::Done : Discard::Kept;
 }
 
 inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                         const std::string& folder_arg, bool working_copy) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!reopening_) live_keys_.clear();
-    renames_.clear();
 
     // Roll forward an interrupted working-copy commit before touching
     // anything: if the canonical carries the commit-pending marker, a prior
@@ -258,8 +248,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     // existing scratch (crash recovery / unsaved session); otherwise seed it
     // from the canonical project. `folder` is then rebased to the scratch so
     // ALL downstream logic (compile, instances, saves) uses the working copy.
-    std::string folder = folder_arg;
-    canonical_path_.clear();
+    std::string folder = folder_arg, canonical;
     if (working_copy) {
         std::filesystem::path canon = folder_arg;
         if (!std::filesystem::exists(canon / "project.json")) return false;
@@ -288,14 +277,17 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                          scratch.string().c_str());
         }
         xi::wc::ensure_gitignore(canon, std::string(kWorkingCopyDir) + "/");
-        canonical_path_ = canon.string();
+        canonical = canon.string();
         folder = scratch.string();
     }
 
     auto pj = std::filesystem::path(folder) / "project.json";
-    if (!std::filesystem::exists(pj)) return false;
+    if (!std::filesystem::exists(pj)) return false;   // up to here the old project stays open
+    canonical_path_ = canonical;
 
     // Unregister old instances from the global registries.
+    remember_all_locked_();
+    if (overrides_) overrides_->set_keys({});
     for (auto& [k, v] : project_.instances) {
         InstanceRegistry::instance().remove(k);
         InstanceFolderRegistry::instance().clear(k);
@@ -385,8 +377,8 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     last_open_warnings_.clear();
     if (overrides_) {
         overrides_->clear_project();   // P4a: project layers of the new project
-        overrides_->set_project_folder(folder_arg);
     }
+    set_project_id_locked_(folder_arg);
     // Reset any prior hard-refusal reason (unrecognized schema) so it never
     // leaks into this open's result.
     last_open_error_.clear();
@@ -817,6 +809,13 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     // (last_open_warnings_ already cleared above before plugin compile.)
     auto inst_dir = std::filesystem::path(folder) / "instances";
     bool warned_iso_deprecated_ = false;
+    // Whose machine override is whose, before any is applied.
+    std::vector<std::string> lost;
+    const auto keys = override_::assign_keys(override_keys_on_disk_(inst_dir), project_id_, lost);
+    for (const auto& n : lost)
+        last_open_warnings_.push_back({n, "", "another instance already has the machine override this one asks for "
+            "(its instance.json, or one renamed from that name): '" + n + "' gets its own, overrides/" + keys.at(n) + ".json"});
+    if (overrides_) overrides_->set_keys({keys.begin(), keys.end()});
     if (std::filesystem::exists(inst_dir)) {
         for (auto& entry : std::filesystem::directory_iterator(inst_dir)) {
             if (!entry.is_directory()) continue;
@@ -853,6 +852,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             ii.name = inst_name;
             ii.plugin_name = *plugin;
             ii.folder_path = entry.path().string();
+            if (auto k = keys.find(inst_name); k != keys.end() && k->second != inst_name) ii.override_key = k->second;
             if (auto g = extract_string(ic, "group")) ii.group = *g;   // dispatch group for this source's triggers
             // Optional per-instance concurrency cap (reentrant plugins only;
             // 0/absent = unlimited). Parse JSON for the numeric field.
@@ -999,7 +999,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     if (overrides_) overrides_->set_machine_only(*plugin, pi.machine_only);
                     const bool live_state = !pi.machine_only.empty();   // always gets a first def, so a later edit is not its first
                     auto effective = [&](const std::string& cfg) {
-                        return with_live_keys_locked_(inst_name, *plugin, apply_machine_override_on_load_(inst_name, *plugin, cfg));
+                        return with_remembered_locked_(inst_name, *plugin, apply_machine_override_on_load_(inst_name, *plugin, cfg));
                     };
                     if (detail_find_key(ic, "config", cfg_val)) {
                         // FL r6 P2-3: validate instance.json.config against
@@ -1017,15 +1017,15 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                             if (!override_::is_empty_object(ignored))
                                 last_open_warnings_.push_back({inst_name, *plugin,
                                     "ignored in the project: " + ignored + " (machine_only keys are read from "
-                                    "<machine-dir>/overrides/" + inst_name + ".json only)"});
+                                    "<machine-dir>/overrides/" + ii.key() + ".json only)"});
                             cfg_val = override_::with_keys_of(cfg_val, def_to_carry(*ii.instance), pi.machine_only);
                         }
-                        set_def_quiet(*ii.instance, effective(cfg_val));
+                        set_first_def(*ii.instance, effective(cfg_val), pi.machine_only);
                     } else if (live_state || (overrides_ && overrides_->get(inst_name))) {
                         // No project config: the project layer is the plugin's default def.
                         std::string dflt = def_to_carry(*ii.instance);
                         auto eff = effective(dflt.empty() ? "{}" : dflt);
-                        if (eff != dflt || live_state) set_def_quiet(*ii.instance, eff);
+                        if (eff != dflt || live_state) set_first_def(*ii.instance, eff, pi.machine_only);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -1110,67 +1110,75 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     // P4a: an override whose instance is not in this project is KEPT (overrides
     // are machine-wide: it may belong to another recipe) and reported.
     if (overrides_) {
+        std::set<std::string> used;
+        for (auto& [n, k] : keys) if (project_.instances.count(n)) used.insert(override_::fold(k));
         for (const auto& nm : overrides_->names()) {
-            if (project_.instances.count(nm)) continue;
-            auto o = overrides_->get(nm);
+            if (used.count(override_::fold(nm))) continue;
+            const bool renamed = project_.instances.count(nm) != 0;   // an instance has that name, but another file
+            auto o = renamed ? std::nullopt : overrides_->get(nm);
             last_open_warnings_.push_back({nm, o ? o->plugin : std::string(),
-                "orphaned machine override: <machine-dir>/overrides/" + nm +
-                ".json names no instance of this project (kept, not applied)"});
+                "orphaned machine override: <machine-dir>/overrides/" + nm + ".json names no instance of this project "
+                "(kept, not applied)" + (renamed ? "; instance '" + nm + "' uses " + keys.at(nm) + ".json" : std::string())});
         }
     }
     return true;
 }
 
-inline void PluginManager::keep_live_keys_locked_(const InstanceInfo& ii) {
+inline std::map<std::string, std::string> PluginManager::override_keys_on_disk_(const std::filesystem::path& instances) {
+    std::map<std::string, std::string> said;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(instances, ec), end; !ec && it != end; it.increment(ec)) {
+        std::ifstream f(it->path() / "instance.json", std::ios::binary);
+        if (!f) continue;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        auto key = extract_string(ss.str(), "override_key").value_or("");
+        said[it->path().filename().string()] = override_::Store::valid_name(key) ? key : "";
+    }
+    return said;
+}
+
+inline void PluginManager::bind_override_keys_locked_(const InstanceInfo* extra) {
+    if (!overrides_) return;
+    std::unordered_map<std::string, std::string> keys;
+    for (auto& [n, ii] : project_.instances) if (!ii.override_key.empty()) keys[n] = ii.override_key;
+    if (extra && !extra->override_key.empty()) keys[extra->name] = extra->override_key;
+    overrides_->set_keys(std::move(keys));
+}
+
+inline void PluginManager::remember_switch_locked_(const InstanceInfo& ii) {
     auto pit = plugins_.find(ii.plugin_name);
     if (pit == plugins_.end() || pit->second.machine_only.empty() || !ii.instance) return;
-    LiveKeys k{ii.plugin_name, std::nullopt};
+    const auto& mo = pit->second.machine_only;
+    auto& r = remembered_[identity_(ii.key())];
+    r.plugin = ii.plugin_name;
     std::string def;
     auto* a = dynamic_cast<const CAbiInstanceAdapter*>(ii.instance.get());
-    if (quiet_plugin_call(*ii.instance, "get_def()", [&] {
-            auto d = a ? a->read_def() : std::optional<std::string>(ii.instance->get_def());
-            if (d) def = *d;
-            return d.has_value();
-        })) {
-        k.keys = override_::pick_keys(def, pit->second.machine_only);
-        // A key of the machine override is configuration, not state: the file says it again.
-        if (auto o = overrides_ ? overrides_->get(ii.name) : std::nullopt; o && o->plugin == ii.plugin_name)
-            k.keys = override_::without_keys(*k.keys, override_::key_names(o->patch));
-    }
-    live_keys_[ii.name] = std::move(k);
+    r.known = quiet_plugin_call(*ii.instance, "get_def()", [&] {
+        auto d = a ? a->read_def() : std::optional<std::string>(ii.instance->get_def());
+        if (d) def = *d;
+        return d.has_value();
+    });
+    if (!r.known) r.mark = override_::off_mark();
+    else if (!override_::has_switch(mo)) r.mark.clear();
+    else if (auto m = override_::switch_state(def)) r.mark = *m;   // it says nothing: what was known before holds
 }
 
-// The instances get the names they have in the canonical project back: so must their
-// override and what an operator switched off. Latest first, so swapped names work too.
-inline void PluginManager::undo_renames_locked_() {
-    for (auto r = renames_.rbegin(); r != renames_.rend(); ++r) {
-        if (auto k = live_keys_.extract(r->to)) {
-            live_keys_.erase(r->from);
-            k.key() = r->from;
-            live_keys_.insert(std::move(k));
-        }
-        std::string err;
-        if (!overrides_ || overrides_->rename(r->to, r->from, r->plugin, err)) continue;
-        // Another instance had the old name meanwhile, with an override: not this one's, so
-        // it starts with nothing switched on.
-        live_keys_[r->from] = {r->plugin, std::nullopt};
-        std::fprintf(stderr, "[xinsp2] WARNING: discard: the machine override of '%s' stays under the name '%s': %s\n",
-                     r->from.c_str(), r->to.c_str(), err.c_str());
-    }
-    renames_.clear();
+inline void PluginManager::remember_all_locked_() {
+    for (auto& [n, ii] : project_.instances) remember_switch_locked_(ii);
+    if (!reopening_) std::erase_if(remembered_, [](auto& e) { return e.second.mark != override_::off_mark(); });
 }
 
-inline std::string PluginManager::with_live_keys_locked_(const std::string& name, const std::string& plugin,
-                                                         const std::string& def) {
-    auto it = live_keys_.find(name);
-    if (it == live_keys_.end()) return def;
-    const LiveKeys k = std::move(it->second);
-    live_keys_.erase(it);
-    if (k.plugin != plugin || !k.keys) {   // nothing is known about it: what is off by default stays off
-        auto pit = plugins_.find(plugin);
-        return pit == plugins_.end() ? def : override_::without_keys(def, pit->second.machine_only);
-    }
-    return override_::overlay(*k.keys, def);   // what is configured wins over what was live
+inline std::string PluginManager::with_remembered_locked_(const std::string& name, const std::string& plugin,
+                                                          const std::string& def) {
+    auto it = remembered_.find(identity_(overrides_ ? overrides_->key(name) : name));
+    auto pit = plugins_.find(plugin);
+    if (it == remembered_.end() || pit == plugins_.end()) return def;
+    const auto& r = it->second;
+    const auto& mo = pit->second.machine_only;
+    const bool doubt = !r.known || r.plugin != plugin;
+    if (!override_::has_switch(mo)) return doubt ? override_::without_keys(def, mo) : def;   // off by default, so off
+    return override_::with_switch_state(def, doubt ? override_::off_mark() : r.mark);
 }
 
 inline std::string PluginManager::apply_machine_override_on_load_(const std::string& name,

@@ -3,7 +3,7 @@ set_instance_def {layer:"machine"} writes <machine-dir>/overrides/<name>.json an
 plugin sees the merged (effective) def; get_instance_def {layers:true}; saving the
 project (save_instance_config, commit_working_copy) writes the PROJECT layer only;
 a program update that changes an overridden key warns (machine wins); orphaned and
-plugin-mismatched overrides are reported and not applied; rename_instance moves the
+plugin-mismatched overrides are reported and not applied; a renamed instance keeps its
 override; clear_override (keys / all); history + audit records carry the layer; a rollback writes
 both layers, so it survives save + reopen, and a failed one leaves both as they were."""
 import json
@@ -225,15 +225,25 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         lay = ok(ws, "get_instance_def", name="other", layers=True)
         assert lay["machine"] is None and lay["machine_mismatch"] == {"plugin": "nope"}, lay
 
-        # ---- rename moves the override; the renamed instance.json is project-only ----
-        r = cmd(ws, "rename_instance", name="cam", new_name="ghost")   # another instance's override has that name
-        assert not r["ok"] and "machine override for 'ghost'" in r["error"], r
-        assert (ovdir / "cam.json").exists() and (proj / "instances" / "cam").exists() and eff(ws, "cam")["thr"] == 7
-        ok(ws, "rename_instance", name="cam", new_name="cam2")
-        assert not (ovdir / "cam.json").exists() and (ovdir / "cam2.json").exists()
-        assert json.loads((ovdir / "cam2.json").read_text("utf8"))["instance"] == "cam2"
+        # ---- rename: the override stays where it is, the instance knows its file ----
+        before = (ovdir / "cam.json").read_bytes()
+        ok(ws, "rename_instance", name="cam", new_name="ghost")   # there is an override of that name: not its own
+        assert eff(ws, "ghost")["thr"] == 7 and "x" not in eff(ws, "ghost")
+        assert ok(ws, "get_instance_def", name="ghost", layers=True)["machine_file"] == "cam.json"
+        r = cmd(ws, "clear_override", instance="cam")
+        assert not r["ok"] and "'ghost'" in r["error"], r
+        ok(ws, "create_instance", name="cam", plugin="defstore")  # a new one is another instance
+        lay = ok(ws, "get_instance_def", name="cam", layers=True)
+        assert lay["machine"] is None and lay["machine_file"].startswith("cam~"), lay
+        ok(ws, "remove_instance", name="cam", delete_folder=True)
+        ok(ws, "rename_instance", name="ghost", new_name="cam2")
+        assert (ovdir / "cam.json").read_bytes() == before
         assert eff(ws, "cam2")["thr"] == 7
         assert disk(proj, "cam2")["thr"] == 11
+        assert json.loads((proj / "instances" / "cam2" / "instance.json").read_text("utf8"))["override_key"] == "cam"
+        ok(ws, "open_project", folder=str(proj))
+        assert eff(ws, "cam2")["thr"] == 7
+        assert [x["instance"] for x in warnings(ws) if "orphaned" in x["reason"]] == ["ghost"], warnings(ws)
 
         # ---- clear_override: keys, then all ----
         n_cfg = len(configs(ws))
@@ -245,7 +255,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert (rec["op"], rec["layer"], rec["def_gen"]) == ("clear_override", "machine", r["def_gen"]), rec
         assert index(machine)[-1]["layer"] == "machine"
         ok(ws, "clear_override", instance="cam2")
-        assert not (ovdir / "cam2.json").exists()
+        assert not (ovdir / "cam.json").exists()
         assert eff(ws, "cam2") == cfg
         assert not cmd(ws, "clear_override", instance="cam2")["ok"]     # nothing left
         # orphan: file-only clear
