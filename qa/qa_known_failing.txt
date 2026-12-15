@@ -27,7 +27,15 @@
 
 # --- rebuilt 2026-07-02 on polaris_master (two strict runs; P4's example ports
 # --- cleared the 12 dead-API quarantines - 21/25 now pass strict) ---
-qa_reentrancy: flaky historically, passed every full run since rendezvous fix 66e5814d. Remove after 3 more clean gates.
+# (none: the list is empty)
+#
+# UN-QUARANTINED 2026-12-15:
+#   * qa_reentrancy: failed when two workers never met in the reentrant probe, which
+#     was scheduler luck: the serialized probe before it spaces them by exactly the
+#     8 ms the reentrant one takes. Since 66e5814d a lone caller waits up to 500 ms
+#     for a second one. 30 of 30 runs pass next to one busy process per core. The
+#     "1 flaky" of the full runs since then was a PASS of a quarantined test; the
+#     summary line now says which.
 #
 # UN-QUARANTINED 2026-07-15 on qa/flaky-trio (root-caused + fixed, kept SERIAL):
 #   * qa_cpu_affinity: the multi-core-SPREAD check was a fixed 4s window that
