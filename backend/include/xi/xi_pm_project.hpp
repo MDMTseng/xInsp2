@@ -30,6 +30,7 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
                                           const std::string& folder, const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     live_keys_.clear();
+    renames_.clear();
     if (overrides_) overrides_->set_project_folder(folder);
     std::filesystem::create_directories(folder);
     std::filesystem::create_directories(std::filesystem::path(folder) / "instances");
@@ -183,6 +184,7 @@ inline bool PluginManager::commit_working_copy(const QuiesceToken& /*quiesced: p
         return false;
     }
     std::filesystem::remove(marker, ec);   // commit complete -> clear journal
+    renames_.clear();   // the project has the new names now
     std::fprintf(stderr, "[xinsp2] working copy: committed to %s\n",
                  canonical_path_.c_str());
     return true;
@@ -198,6 +200,9 @@ inline bool PluginManager::reopen_fresh_working_copy(const QuiesceToken& quiesce
         canon = canonical_path_;
         // Discarding edits is not opening the project: what was switched off stays off.
         for (auto& [n, ii] : project_.instances) keep_live_keys_locked_(ii);
+        // A commit that was cut short is finished below, not discarded: the new names stay.
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(canon) / kCommitMarker, ec)) undo_renames_locked_();
         reopening_ = true;
     }
     struct Done { bool& f; ~Done() { f = false; } } done{reopening_};
@@ -235,6 +240,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                         const std::string& folder_arg, bool working_copy) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!reopening_) live_keys_.clear();
+    renames_.clear();
 
     // Roll forward an interrupted working-copy commit before touching
     // anything: if the canonical carries the commit-pending marker, a prior
@@ -1132,6 +1138,26 @@ inline void PluginManager::keep_live_keys_locked_(const InstanceInfo& ii) {
             k.keys = override_::without_keys(*k.keys, override_::key_names(o->patch));
     }
     live_keys_[ii.name] = std::move(k);
+}
+
+// The instances get the names they have in the canonical project back: so must their
+// override and what an operator switched off. Latest first, so swapped names work too.
+inline void PluginManager::undo_renames_locked_() {
+    for (auto r = renames_.rbegin(); r != renames_.rend(); ++r) {
+        if (auto k = live_keys_.extract(r->to)) {
+            live_keys_.erase(r->from);
+            k.key() = r->from;
+            live_keys_.insert(std::move(k));
+        }
+        std::string err;
+        if (!overrides_ || overrides_->rename(r->to, r->from, r->plugin, err)) continue;
+        // Another instance had the old name meanwhile, with an override: not this one's, so
+        // it starts with nothing switched on.
+        live_keys_[r->from] = {r->plugin, std::nullopt};
+        std::fprintf(stderr, "[xinsp2] WARNING: discard: the machine override of '%s' stays under the name '%s': %s\n",
+                     r->from.c_str(), r->to.c_str(), err.c_str());
+    }
+    renames_.clear();
 }
 
 inline std::string PluginManager::with_live_keys_locked_(const std::string& name, const std::string& plugin,

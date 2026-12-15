@@ -111,7 +111,7 @@ configuration.) Rules:
   an output of the same name says in a warning that it ignores it.
 - Once an operator has switched the output off, **only `enable`, or opening the project on a
   machine with `auto_enable`, turns it on again**. Not a def change, a recipe, a rollback, a
-  commit, a discarded working copy, a plugin rebuild, a fault reinit or a script reload. The
+  commit, a rename, a discarded working copy, a plugin rebuild, a fault reinit or a script reload. The
   helper reports the state in the def as `switched_off`, also `machine_only`, and the host
   gives the `machine_only` keys of the old object to the new one. If you write your own
   switch, do the same. An output enabled by hand, without `auto_enable`, is off after a

@@ -15,7 +15,8 @@
 // only when `plugin` matches the instance's plugin.
 // Exception: the keys a plugin declares machine_only (they arm equipment) apply only in
 // the project they were set in. Another project with an instance of that name does not get
-// them; Override::ignored names them until somebody sets them there too.
+// them; Override::ignored names them until somebody sets them there too. A rename moves
+// the open project's entry only (Store::rename).
 //
 // Control plane only: nothing here runs per frame. All JSON goes through yyjson.
 //
@@ -373,6 +374,15 @@ inline std::vector<std::string> key_names(const std::string& json) {
     return out;
 }
 
+// The same value, whatever the order of the keys.
+inline bool same_json(const std::string& a, const std::string& b) {
+    yyjson_doc *x = yyjson_read(a.data(), a.size(), 0), *y = yyjson_read(b.data(), b.size(), 0);
+    const bool same = x && y && yyjson_equals(yyjson_doc_get_root(x), yyjson_doc_get_root(y));
+    yyjson_doc_free(x);
+    yyjson_doc_free(y);
+    return same;
+}
+
 inline bool is_empty_object(const std::string& json) {
     yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
     bool e = d && yyjson_is_obj(yyjson_doc_get_root(d)) && yyjson_obj_size(yyjson_doc_get_root(d)) == 0;
@@ -482,24 +492,50 @@ public:
         return true;
     }
 
-    // Move <old>.json to <new>.json. No file = nothing to do. Refuses to clobber
-    // an existing override of `to` (that one is reported, both are kept).
-    bool rename(const std::string& from, const std::string& to, std::string& err) {
+    // The override follows the instance `from` (of `plugin`) of the open project to the name
+    // `to`: what applies to it there is afterwards what applied before. False (with `err`) =
+    // nothing changed. No override that applies = nothing to move.
+    //
+    // Only this project's machine_only entry moves; the other projects' stay under `from`,
+    // where their instance still is. The shared keys are theirs as well: while an entry of
+    // another project remains they stay AND go along, as a copy; else the file moves whole.
+    //
+    // A file `to` already has is another instance's. It is in the way unless it says the same
+    // for this project (no entry of it, equal shared keys): a rename and back leaves that.
+    bool rename(const std::string& from, const std::string& to, const std::string& plugin, std::string& err) {
         std::lock_guard lk(mu_);
         if (dir_.empty() || !valid_name(from) || !valid_name(to)) return true;
-        std::error_code ec;
-        if (!std::filesystem::exists(path_(from), ec)) return true;
-        if (std::filesystem::exists(path_(to), ec)) {
-            err = "an override for '" + to + "' already exists; '" + from + "' override kept under its old name";
+        std::string rerr;
+        auto src = read_(from, &rerr);
+        if (rerr.empty() && src && src->plugin != plugin) src.reset();   // not of this instance
+        auto dst = rerr.empty() ? read_(to, &rerr) : std::nullopt;
+        if (!rerr.empty()) { err = rerr; return false; }
+        const auto mine = [&](const Override& o) {
+            auto it = o.by_project.find(project_id_);
+            return it == o.by_project.end() ? std::string("{}") : it->second;
+        };
+        const auto shared = [&](const Override& o) { return without_keys(o.patch, key_names(mine(o))); };
+        const Override none{plugin};
+        const Override& s = src ? *src : none;
+        if (dst && (dst->plugin != plugin || !is_empty_object(mine(*dst)) || !same_json(shared(*dst), shared(s)) ||
+                    !same_json(dst->unplaced, s.unplaced))) {
+            err = "a machine override for '" + to + "' already exists; clear_override it or choose another name";
             return false;
         }
-        // Rewrite the `instance` field under the new name, then drop the old file.
-        auto o = read_(from, &err);
-        if (!o) return false;
-        if (!put_(to, *o, err)) return false;
-        std::filesystem::remove(path_(from), ec);
-        if (ec) { err = "old override not removed: " + ec.message(); return false; }
-        return true;
+        if (!src) return true;
+        // First the new file, then the old one: between the two steps both say the same.
+        Override next = dst ? *dst : *src;
+        if (!dst) next.by_project.clear();
+        next.patch = src->patch;
+        next.base = src->base;
+        if (!put_(to, next, err)) return false;
+        Override rest = *src;
+        rest.by_project.erase(project_id_);
+        rest.patch = shared(*src);
+        if (rest.by_project.empty() ? remove_(from, err) : put_(from, rest, err)) return true;
+        std::string undo;
+        (void)(dst ? put_(to, *dst, undo) : remove_(to, undo));
+        return false;
     }
 
     std::vector<std::string> names() const {

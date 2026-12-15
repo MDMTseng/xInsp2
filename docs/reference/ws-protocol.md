@@ -1913,7 +1913,7 @@ in full detail above. One-line purpose per entry; args follow the same
 | `close_project` | Tear down all instances and the dispatch lanes. Does not unload script or plugin DLLs. |
 | `create_instance` `args: { "plugin": "blob_analysis", "name": "det0" }` | Add a new instance to the open project (creates folder, calls `xi_plugin_create`, writes `instance.json`). The reply (the project JSON) gains `def_gen`; so do `remove_instance` and `rename_instance`. |
 | `remove_instance` `args: { "name": "det0", "delete_folder"?: bool }` | Remove an instance from the registry and call `xi_plugin_destroy`. `"delete_folder": true` deletes the on-disk folder. Default (`false`) keeps the folder but moves its `instance.json` aside to `instance.json.removed` — open_project discovers instances by folder scan, so the removal still has to persist or the instance would resurrect on reopen; the tombstone keeps the config/assets recoverable. A folder holding only a tombstone, or left empty (an instance never saved — then removed outright), is skipped silently by `open_project`: no `open_project_warnings` entry and no `load_failed` health row. |
-| `rename_instance` `args: { "name": "det0", "new_name": "detector" }` | Rename an instance (moves its folder, updates the registry). On a disk-save failure the runtime is still renamed; the reply is an error noting it may revert on restart (not "rename failed"). |
+| `rename_instance` `args: { "name": "det0", "new_name": "detector" }` | Rename an instance (moves its folder, updates the registry). Refused when a [machine override](#machine-base-overrides) of another instance has the new name. On a disk-save failure the runtime is still renamed; the reply is an error noting it may revert on restart (not "rename failed"). |
 | `save_instance_config` `args: { "name": "det0" }` | Write the current `get_def()` output for one instance to `instance.json` without a full `save_project`. Without a working copy this flips the instance's history head to `persisted:true`. |
 | `get_plugin_ui` `args: { "plugin": "blob_analysis" }` | Returns `ui_path` (the source folder's `ui` directory) for plugins with `has_ui` or `contributes`. Resolve `contributes.panel.entry` from its parent. If the reply includes `has_ui: false`, only an explicit panel may open. Otherwise the fallback is `ui/index.html`. |
 
@@ -2242,8 +2242,15 @@ tuning). Layout:
   so the warning repeats on every open until an operator re-confirms.
 - **Orphans.** An override whose instance is not in the open project is kept and
   reported (`orphaned machine override`). `remove_instance` leaves it in place.
-- **Rename.** `rename_instance` moves `<old>.json` to `<new>.json` (refused, with a
-  `warning` on the config record, if `<new>.json` already exists).
+- **Rename.** The override follows the instance: `rename_instance` moves `<old>.json` to
+  `<new>.json`. When another project has `machine_only` keys in `<old>.json`, only the open
+  project's entry moves. The other entries stay, and so does `patch`, which belongs to every
+  project; the new name gets a copy of it. (A project that only uses the shared `patch` is not
+known here: without such an entry the file moves whole.) An override the new name already has refuses the
+  rename, and nothing is renamed, unless it says the same for this project. A
+  `discard_working_copy` takes the renames since the last commit back, together with the
+  override and an output's switched-off state. (Not those from before a backend restart: the
+  override then stays under the new name, reported as an orphan.)
 - Writes are atomic (temp + rename) and read back. Nothing here runs per frame.
 
 ### `history`

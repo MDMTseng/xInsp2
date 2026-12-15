@@ -226,6 +226,9 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert lay["machine"] is None and lay["machine_mismatch"] == {"plugin": "nope"}, lay
 
         # ---- rename moves the override; the renamed instance.json is project-only ----
+        r = cmd(ws, "rename_instance", name="cam", new_name="ghost")   # another instance's override has that name
+        assert not r["ok"] and "machine override for 'ghost'" in r["error"], r
+        assert (ovdir / "cam.json").exists() and (proj / "instances" / "cam").exists() and eff(ws, "cam")["thr"] == 7
         ok(ws, "rename_instance", name="cam", new_name="cam2")
         assert not (ovdir / "cam.json").exists() and (ovdir / "cam2.json").exists()
         assert json.loads((ovdir / "cam2.json").read_text("utf8"))["instance"] == "cam2"

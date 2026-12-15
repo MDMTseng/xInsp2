@@ -204,6 +204,7 @@ inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof
 inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                                                   const std::string& old_name, const std::string& new_name) {
     std::lock_guard<std::mutex> lk(mu_);
+    override_rename_error_.clear();
     if (old_name == new_name) return RenameResult::Ok;
     if (!is_valid_instance_name(new_name)) return RenameResult::Rejected;   // no path escape via the name
     auto it = project_.instances.find(old_name);
@@ -231,14 +232,26 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     std::string saved_def;
     if (it->second.instance) saved_def = def_to_carry(*it->second.instance);
 
+    // P4a: the machine override goes first: an instance and its override never end up under
+    // different names. A refusal (another override has the name) is a refused rename.
+    if (overrides_ && !overrides_->rename(old_name, new_name, plugin_name, override_rename_error_))
+        return RenameResult::Rejected;
+
     // Move the folder. From here, any failure must roll this back so the OLD
     // instance (still fully registered, untouched below until success) keeps
     // working.
     std::error_code ec;
+    auto rollback_override = [&]() {
+        std::string oerr;
+        if (overrides_ && !overrides_->rename(new_name, old_name, plugin_name, oerr))
+            std::fprintf(stderr, "[xinsp2] WARNING: rename '%s' -> '%s' failed and its machine override stayed under "
+                         "the new name: %s\n", old_name.c_str(), new_name.c_str(), oerr.c_str());
+    };
     std::filesystem::rename(old_folder, new_folder, ec);
-    if (ec) return RenameResult::Rejected;
+    if (ec) { rollback_override(); return RenameResult::Rejected; }
     auto rollback_folder = [&]() {
         std::error_code re; std::filesystem::rename(new_folder, old_folder, re);
+        rollback_override();
     };
 
     // InstanceBase::name() is immutable, so recreate under the new name via
@@ -293,8 +306,8 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     if (!saved_def.empty()) set_def_quiet(*ii.instance, saved_def);
     InstanceRegistry::instance().add(ii.instance);
 
-    keep_live_keys_locked_(it->second);   // a discard brings the old name back
     project_.instances.erase(old_name);
+    if (!canonical_path_.empty()) renames_.push_back({old_name, new_name, plugin_name});   // a discard takes it back
     project_.instances[new_name] = std::move(ii);
     // Carry the host-tracked lifecycle state across the rename in the SAME
     // locked op as the registries (old_name != new_name is guaranteed above).
@@ -304,18 +317,8 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
         inst_state_[new_name] = sit->second;
         inst_state_.erase(sit);
     }
-    // P4a: the machine override follows the instance (moved BEFORE the save below
-    // so instance.json is written as the project layer under the new name).
-    override_rename_error_.clear();
-    if (overrides_) {
-        overrides_->rename_project(old_name, new_name);
-        std::string oerr;
-        if (!overrides_->rename(old_name, new_name, oerr)) {
-            override_rename_error_ = oerr;
-            std::fprintf(stderr, "[xinsp2] WARNING: rename '%s' -> '%s': machine override not moved: %s\n",
-                         old_name.c_str(), new_name.c_str(), oerr.c_str());
-        }
-    }
+    // BEFORE the save below, so instance.json is written as the project layer.
+    if (overrides_) overrides_->rename_project(old_name, new_name);
     // Surface a write failure: the runtime + folder are already renamed, so if
     // project.json/instance.json don't persist the new name the next open is
     // inconsistent. Return NotPersisted (NOT Rejected) so the caller still

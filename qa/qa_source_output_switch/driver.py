@@ -171,6 +171,25 @@ try:
     def discard():
         c.call("discard_working_copy", timeout=300); comp()
 
+    ovfile = lambda n: TMP / "machine" / "overrides" / f"{n}.json"
+    rename = lambda a, b: c.call("rename_instance", {"name": a, "new_name": b})
+
+    def renamed_then_off():
+        """On while it was renamed, switched off under the new name."""
+        plc("enable")
+        rename("plc", "plc9")
+        c.exchange_instance("plc9", {"command": "disable"})
+        discard()
+        check(ovfile("plc").exists() and not ovfile("plc9").exists(), "a discard gives the override its old name back")
+
+    def rename_refused():
+        ovfile("taken").write_text(json.dumps({"plugin": "plc_probe", "patch": {"send_ms": 1}, "base": {}}))
+        before = ovfile("plc").read_bytes()
+        why = refused(lambda: rename("plc", "taken"))
+        check("override" in why and plc()["enabled"] is False and ovfile("plc").read_bytes() == before,
+              f"a name that has another override is refused, nothing is renamed: {why}")
+        ovfile("taken").unlink()
+
     ij = PROJ / "instances/plc/instance.json"
     ij.write_text(json.dumps({"plugin": "plc_probe", "config": {"send_ms": 5}, "on_fault": "reinit"}))
     writecfg("eager", "eager_source", {"fps": 0})
@@ -192,6 +211,8 @@ try:
             ("a renamed instance and back", lambda: [c.call("rename_instance", {"name": a, "new_name": b}) for a, b in (("plc", "plc9"), ("plc9", "plc"))]),
             ("clearing and setting auto_enable", lambda: (auto(False), auto())),
             ("discard_working_copy", discard),
+            ("a refused rename + discard", lambda: (rename_refused(), discard())),
+            ("a rename, off, discard", renamed_then_off),
             ("remove + create", recreate),
             ("remove + discard", lambda: (c.call("remove_instance", {"name": "plc"}), discard())),
     ]:
@@ -223,6 +244,12 @@ try:
     op(); check(plc()["enabled"], "the first project keeps its own decision")
     auto(); c.open_project(str(P2), timeout=300); auto(); c.open_project(str(P2), timeout=300)
     check(plc()["enabled"], "confirmed there: it enables")
+    rename("plc", "plc2"); op()
+    check(plc()["enabled"], "renamed there: here it keeps its name and its decision")
+    c.open_project(str(P2), timeout=300)
+    check(c.exchange_instance("plc2", {"command": "get_status"})["enabled"], "and there the decision follows the instance")
+    rename("plc2", "plc")
+    check(not ovfile("plc2").exists(), "renamed back: one file again")
     c.call("clear_override", {"instance": "plc"}); op(); comp()
     check(not plc()["enabled"], "cleared: off in both")
 
