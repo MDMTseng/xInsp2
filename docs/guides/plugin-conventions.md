@@ -117,7 +117,8 @@ configuration.) Rules:
   disk](../reference/ws-protocol.md#machine-base-overrides), and puts it in the first def of
   each new object. If you write your own switch, do the same: the id of this process = switched
   off, `""` = enabled after that, the id + `":idle"` = off for another reason. An output
-  enabled by hand, without `auto_enable`, is off after a rebuild.
+  enabled by hand, without `auto_enable`, is off after a rebuild. A plugin with `prepare` and
+  `commit` calls `read_def` in both `set_def` and `commit`: either can bring its first def.
 - `off_policy`: `"drop"` (default) forgets what arrives while the gate is closed. `"hold"`
   keeps at most `hold_max` items for at most `hold_max_age_ms`, and sends them in order when
   the gate opens; older ones are dropped and counted in `expired`. The age is checked again

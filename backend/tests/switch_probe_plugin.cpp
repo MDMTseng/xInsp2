@@ -52,11 +52,12 @@ public:
         if (!read_(xi::Json::parse(j), c)) return false;
         std::lock_guard<std::mutex> g(mu_);
         staged_ = c;
+        staged_def_ = j;
         return true;
     }
     void commit() override {
         std::lock_guard<std::mutex> g(mu_);
-        if (staged_) conf_ = *staged_;
+        if (staged_) { conf_ = *staged_; out_.read_def(xi::Json::parse(staged_def_)); }
         staged_.reset();
     }
 #endif
@@ -93,6 +94,7 @@ private:
     Conf conf_;
     std::mutex mu_;
     std::optional<Conf> staged_;
+    std::string staged_def_;
     int reject_ = 0;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;

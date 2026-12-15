@@ -151,6 +151,8 @@ class Model:
         was, before = self.bad(self.live[a[0]]), copy.deepcopy(self.__dict__)
         ok = getattr(self, "do_" + op)(*a)
         i = self.live[a[0]]
+        o = before["ov"].get(i["key"])
+        if op == "clear" and o and o["plugin"] != i["plugin"]: return ok   # only the file changes: the plugin gets no def
         if ok and self.bad(i) and op not in ("prepare", "cgroup"):   # (prepared, it still has the old one)
             self.__dict__ = before
             return False
@@ -477,6 +479,10 @@ def run(seed, base):
         p, wc = rnd.choice(PROJECTS) if rnd.random() < .3 else candidates[0].proj, rnd.random() < .8
         trace.append(("restart", p, wc))
         for c in candidates: c.restart()
+        # What is recorded as switched off: tells apart what looks the same (off, and no auto_enable).
+        marks = [json.loads(f.read_text()) for f in (base / "machine" / "switched_off").glob("*.json")]
+        marks = {(Path(m["project"]).name, m["instance"]) for m in marks}
+        candidates = sorted(candidates, key=lambda c: {(p, k.replace("~" + p, real_key.suffix[p])) for p, k in c.off} != marks)
         be.ok("open_project", folder=str(base / p), working_copy=wc)
         why, left = [], []
         for c in candidates:
