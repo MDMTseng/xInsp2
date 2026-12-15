@@ -276,6 +276,19 @@ int main() {
         b.stop();
         s = read(b.text());
         CHECK(s.pruned > 0 && s.frames > 0 && !s.lost);
+        // A file that an earlier recording left empty, cut off or changed is written again.
+        set(row("b", sha(m2), "bwt_m2"));
+        int gen = 1;
+        for (const std::string& bad : {m2, std::string(), m2.substr(0, 100), std::string(m2.size(), 'x')}) {
+            if (gen > 1) std::ofstream(fs::path("bwt") / "assets2" / "assets" / sha(m2), std::ios::binary | std::ios::trunc) << bad;
+            Bundle again("assets2", o, /*fresh=*/gen == 1);
+            again.gen = gen++;
+            again.result(true);
+            again.settle();
+            again.stop();
+            std::ifstream f(again.dir / "assets" / sha(m2), std::ios::binary);
+            CHECK((std::string{std::istreambuf_iterator<char>(f), {}}) == m2);
+        }
         set("");
         fs::remove("bwt_m1");
         fs::remove("bwt_m2");
