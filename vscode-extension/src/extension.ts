@@ -22,6 +22,7 @@ import { createStepMapHost, StepMapHost } from './stepMapHost';
 import { resolveBackendMode } from './backendMode.mjs';
 import { VerdictTally, tallyText, parseRunOutcome, parseRunFinished,
          CLASS_OK, CLASS_NG, CLASS_CRASHED, CLASS_DROPPED, CLASS_BAD_IO } from './runOutcome';
+import { stopAll, stopAllText } from './stopAll';
 import { classifyHello, SkewResult } from './versionCompat';
 import { parseHealth, mergeHealthEvent, enteredProblem, failingComponents,
          componentSummary, summarizeFailing,
@@ -389,7 +390,6 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.executeCommand('setContext', `xinsp2.${key}`, value);
     setCtx('connected', false);
     setCtx('hasProject', false);
-    setCtx('running', false);
     setCtx('hasPlugins', false);
     setCtx('hasInstances', false);
     setCtx('isActiveScript', false);  // active editor == open project's script?
@@ -564,18 +564,16 @@ export function activate(context: vscode.ExtensionContext) {
     const refreshStatuses = () => treeProvider.setStatuses({ ...statusMap });
 
     // --- Run-outcome (verdict) status bar --------------------------------
-    // Rolling ok/ng/na/crashed tally fed by `run_result` events (single-shot
-    // cmd:run AND continuous-mode dispatch). Hidden until the first verdict; the
+    // Rolling ok/ng/na/crashed tally fed by `run_result` events. Hidden until the first verdict; the
     // tooltip carries the last verdict's code/msg + full class breakdown, and the
     // background changes when the latest result is ng/dropped (warning) or
-    // crashed/bad I/O (error) so a failing part in `start` mode is impossible to
-    // miss. Reset on cmd:start (mirrors the backend resetting its per-run counters)
-    // and on disconnect.
+    // crashed/bad I/O (error) so a failing part is impossible to miss.
+    // Reset by its own button (Instances view title, or a click on the item) and on disconnect.
     const verdictTally = new VerdictTally();
     const verdictStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
     verdictStatus.command = 'xinsp2.resetVerdicts';
     context.subscriptions.push(verdictStatus);
-    // Throttle OK-class + run_finished output logging so a fast continuous stream
+    // Throttle OK-class + run_finished output logging so a fast stream
     // can't flood the channel; ng/crashed/dropped/no_verdict lines are always logged.
     let lastOkLogMs = 0;
     let lastFinishLogMs = 0;
@@ -1761,20 +1759,39 @@ export function activate(context: vscode.ExtensionContext) {
         })
     );
 
+    // Off with everything that has a switch: the outputs first, then the sources.
     context.subscriptions.push(
-        vscode.commands.registerCommand('xinsp2.start', async () => {
+        vscode.commands.registerCommand('xinsp2.stopAll', async () => {
             if (!client?.connected) { vscode.window.showWarningMessage('xInsp2: not connected'); return; }
-            const rsp = await sendCmd('start');
-            if (rsp.ok) { setCtx('running', true); vscode.window.setStatusBarMessage('xInsp2: continuous mode started', 3000); }
-            else vscode.window.showErrorMessage('xInsp2 start failed: ' + rsp.error);
+            try {
+                const plugins = await sendCmd('list_plugins');
+                const r = await stopAll([...instanceMap].map(([name, plugin]) => ({ name, plugin })),
+                    Array.isArray(plugins.data) ? plugins.data : [],
+                    (name, cmd) => sendCmd('exchange_instance', { name, cmd }));
+                const text = `xInsp2: Stop All: ${stopAllText(r)}`;
+                output.appendLine(text);
+                if (r.failed.length) vscode.window.showErrorMessage(text);
+                else if (r.outputs.length || r.sources.length) vscode.window.setStatusBarMessage(text, 5000);
+                else vscode.window.showWarningMessage(text);
+            } catch (e: any) {
+                vscode.window.showErrorMessage(`xInsp2: Stop All failed: ${e?.message || e}`);
+            }
         })
     );
 
+    // A commit that failed half way holds dispatch until its group is consistent again.
+    // This is the other way out: take the group as it is (audited by the backend).
     context.subscriptions.push(
-        vscode.commands.registerCommand('xinsp2.stop', async () => {
-            if (!client?.connected) return;
-            const rsp = await sendCmd('stop');
-            if (rsp.ok) { setCtx('running', false); vscode.window.setStatusBarMessage('xInsp2: stopped', 3000); }
+        vscode.commands.registerCommand('xinsp2.acceptPartialCommit', async () => {
+            if (!client?.connected) { vscode.window.showWarningMessage('xInsp2: not connected'); return; }
+            const accept = 'Accept As Is';
+            const choice = await vscode.window.showWarningMessage('Accept the half-applied configuration?',
+                { modal: true, detail: 'A configuration commit failed and left some instances with the new settings and some with the old ones. '
+                    + 'Inspection is held. Accepting runs it with this mix; the decision is recorded with your name.' }, accept);
+            if (choice !== accept) return;
+            const rsp = await sendCmd('accept_partial_commit').catch((e: any) => ({ ok: false, error: e?.message }));
+            if (rsp.ok) vscode.window.showInformationMessage(`xInsp2: accepted as is: ${rsp.data?.instances}`);
+            else vscode.window.showErrorMessage(`xInsp2: ${rsp.error}`);
         })
     );
 
@@ -2342,7 +2359,6 @@ export function activate(context: vscode.ExtensionContext) {
             if (backend) { try { backend.kill(); } catch {} backend = null; }
             setCtx('connected', false);
             setCtx('hasProject', false);
-            setCtx('running', false);
             output.appendLine(`[xinsp2] manual restart`);
             intendedRunning = true;
             // Reuse the same spawn-and-watch helper so subsequent crashes
@@ -2782,11 +2798,6 @@ export function activate(context: vscode.ExtensionContext) {
                     output.appendLine('[xinsp2] auto-compile ok');
                     vscode.window.setStatusBarMessage('xInsp2: recompiled', 2000);
                     sendCmd('list_instances');
-                    // If in continuous mode, the next trigger will use the new code.
-                    // For single-shot, auto-run after compile.
-                    if (!g_continuous) {
-                        await sendCmd('run');
-                    }
                 } else {
                     output.appendLine('[xinsp2] auto-compile FAILED: ' + (rsp.error ?? ''));
                     vscode.window.showErrorMessage('xInsp2: compile failed — check Output');
@@ -2847,16 +2858,6 @@ export function activate(context: vscode.ExtensionContext) {
         })
     );
 
-    let g_continuous = false;
-    client.on('json', (msg: any) => {
-        if (msg.type === 'rsp' && msg.data?.started) {
-            g_continuous = true;
-            // cmd:start resets the backend's per-run counters — mirror that so the
-            // verdict tally is scoped to the current continuous run, not lifetime.
-            resetVerdicts();
-        }
-        if (msg.type === 'rsp' && msg.data?.stopped)  g_continuous = false;
-    });
     client.on('binary', routeLiveFrame);
     client.on('binary', (buf: Buffer) => stepMap?.onBinary(buf));   // step map: xi.steps frames
 
