@@ -67,7 +67,9 @@ a [compressed frame](../../docs/contracts/bundle.md#compressed-frames) these are
 ones. A JPEG frame cannot have it: it is checked against its own checksum, and the reply has
 `"lossy":<quality>`. It
 emits the whole dump or nothing, no `$fault` pack either: a corrupt file, or an image that
-cannot be allocated, is only an error. `tools/xi_repro.py` drives a replay with it.
+cannot be allocated, is only an error. `the file is missing` means just that; a file that is
+there but cannot be opened (in use, a virus scanner) is tried for a second and has its own error.
+`tools/xi_repro.py` drives a replay with it.
 Every other command replies with the def, which also reflects `position`/`total` for
 progress display.
 

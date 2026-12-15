@@ -48,10 +48,13 @@
 #include "bundle_codec.hpp"        // compressed frames of a save bundle
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 class RecordReplay : public xi::Plugin {
@@ -171,7 +174,33 @@ public:
         return {};
     }
 
-    static xi::xex1::ParsedFrame read_frame_(const std::filesystem::path& path, const std::string& sha256, int* lossy) {
+    // A file that is not there is something else than one that cannot be opened right now (a
+    // virus scanner, a copy in progress): only the second is worth waiting for. And a frame of a
+    // bundle that is still being written may have got its other form since: then `path` is that one.
+    static std::string find_(std::filesystem::path& path) {
+        namespace fs = std::filesystem;
+        for (int tries = 0, absent = 0; tries < 50; ++tries) {
+            if (std::ifstream(path, std::ios::binary)) return {};
+            std::error_code ec;
+            if (fs::status(path, ec).type() != fs::file_type::not_found) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            auto other = path;
+            bool found = false;
+            for (auto* e : {".xex1", ".xex1z", ".xex1j"})
+                if (!found && fs::exists(other.replace_extension(e), ec)) { path = other; found = true; }
+            if (!found && ++absent == 3) return "the file is missing";   // three looks: it may change form in between
+        }
+        return "the file is there but cannot be opened (in use, or no permission)";
+    }
+
+    static xi::xex1::ParsedFrame read_frame_(std::filesystem::path path, const std::string& sha256, int* lossy) {
+        if (auto why = find_(path); !why.empty()) {
+            xi::xex1::ParsedFrame none;
+            none.error = why;
+            return none;
+        }
         const auto ext = path.extension();
         if (ext != ".xex1z" && ext != ".xex1j") return xi::xex1::parse_frame_v3_file(path, sha256);
         xi::xex1::ParsedFrame pf;
