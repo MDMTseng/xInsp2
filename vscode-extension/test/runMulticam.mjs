@@ -4,7 +4,7 @@
 //   3. Compile a script that reads the gathered pack off the trigger
 //      (t.pack(): images "left"/"right" + the "seq" entry) and verifies the
 //      embedded seq numbers agree — the correlation guarantee
-//   4. Start the source; let it tick for a beat under continuous mode
+//   4. Start the source; let it tick for a beat
 //   5. Read back the run_result verdicts (the vars frame is gone; the verdict
 //      carries matched/mismatch per dispatched event)
 //
