@@ -581,10 +581,12 @@ private:
     // mu_ MUST be held. Set/overwrite the lifecycle state for `name`; last_error
     // is kept only for the Faulted state (cleared otherwise), matching the old
     // free-function semantics in service_main.
+    bool load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin, const std::string& def);
     void set_state_locked_(const std::string& name, InstState s, const std::string& err) {
         auto& r = inst_state_[name];
         r.state = s;
         r.last_error = (s == InstState::Faulted) ? err : std::string();
+        r.asset = false;
     }
 
     std::mutex mu_;

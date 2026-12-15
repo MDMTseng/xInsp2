@@ -191,6 +191,12 @@ stream, with the packs a script attached to its results (`xi.events@1`). Guide:
 [`docs/guides/write-a-plugin.md`](../docs/guides/write-a-plugin.md#issuing-commands-and-following-events--xicontrol1-xievents1-optional);
 working example: `toolbox/control_probe`.
 
+### Models, templates and other files (`xi_asset.hpp`)
+
+A def names a file of the project by name and hash. `xi::AssetClient::open` gives its path, and
+`put` writes a new version. Rules and code: [`docs/reference/assets.md`](../docs/reference/assets.md#in-a-plugin);
+a complete working example: `toolbox/template_probe`.
+
 ---
 
 ## `xi::Json` cheatsheet

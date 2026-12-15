@@ -179,7 +179,9 @@ void health_instances_resync_(const std::string& plugin) {
         H.clear_stale_plugin_fields(n);
         H.clear_instance_degraded(n);
         if (base == InstState::Faulted) {
-            H.set_core_service(n, xi::Service::Fault, xi::kReasonPrepareFailed);
+            auto inst = xi::InstanceRegistry::instance().find(n);
+            auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+            H.set_core_service(n, xi::Service::Fault, a && a->refused() ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed);
         } else {
             H.set_lifecycle(n, xi::Lifecycle::Ready);
         }

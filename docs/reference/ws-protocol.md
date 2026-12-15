@@ -727,14 +727,11 @@ the backend applies on `open_project`; the VS Code Project Settings UI sends the
 commands on change and persists to `runtime`.
 
 `get_dashboard args: { "name"?: string }` → `data: { found, name, dashboard }`.
-Serves the project's HMI dashboard: `<project>/dashboard.json` (or
-`dashboard.<name>.json` when `name` is given), embedded verbatim. So the HMI only
-ever needs the BE's WS URL — it asks the BE for its dashboard + all data, with no
-filesystem coupling. `name` is token-guarded (no path traversal); a missing file →
-`found:false` (the HMI then keeps its static fallback). The read is size-capped
-(8 MiB): a file over the cap replies `found:false, truncated:true` and omits the
-`dashboard` body (a partial slurp would be invalid JSON), so a pathological or
-corrupt dashboard file can never drive an unbounded allocation.
+**Deprecated**, to be removed after one release: use
+[`get_asset`](#list_assets--get_asset--put_asset) `{name: "dashboard.json"}`. It embeds
+`<project>/assets/dashboard.json` (or `dashboard.<name>.json`) verbatim, else the same file
+directly in the project folder. A missing file or a bad `name` → `found:false`; a file over
+8 MiB → `found:false, truncated:true`.
 
 `parallelism.dispatch_threads` worker threads run inside
 the backend (default 1; see `docs/guides/write-a-script.md` → Parallel
@@ -855,7 +852,7 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
 | `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
-| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `load_failed` \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
+| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
 | instance extras | `crash_count` — process()-crash count (also on `get_state`); the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
 | instance `used_by` | the workflows whose runtime use-trace contains this instance (P2b-1; more than one = shared). Empty until a workflow has run and `use()`d it |
@@ -1785,7 +1782,8 @@ and holds one of two seats:
   `machine_info`, `claim_control`, `status`, `metrics`, `dispatch_stats`, `image_pool_stats`,
   `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`,
   `list_workflows`, `toolchain_health`, `list_params`, `list_instances`, `list_plugins`,
-  `get_instance_def`, `get_state`, `get_plugin_ui`, `get_dashboard`, `subscribe_events`,
+  `get_instance_def`, `get_state`, `get_plugin_ui`, `list_assets`, `get_asset`,
+  `get_dashboard`, `subscribe_events`,
   `unsubscribe_events` (without the audit kinds). Anything else
   is refused with `ok:false`, e.g. `observer seat: command 'run' requires the
   control seat (held by another connection — send claim_control, force:true to take
@@ -2087,7 +2085,7 @@ a malformed file logs a warning and the defaults apply):
 {"segment_bytes":67108864,"ring_size":4096,
  "main":{"max_bytes":1073741824,"max_age_days":30},
  "audit":{"max_bytes":268435456,"max_age_days":365},
- "history":{"max_bytes":1073741824,"max_age_days":365},
+ "history":{"max_bytes":1073741824,"max_age_days":365,"max_asset_bytes":21474836480},
  "subscriber":{"max_events":4096,"max_bytes":67108864,"stall_ms":2000},
  "pack_ref_bytes":268435456}
 ```
@@ -2131,7 +2129,8 @@ caveat (a restore the plugin rejected).
 **Identity.** History is scoped per project: a target is `(project, target)`,
 where `project` is the open project's canonical folder (normalized: absolute,
 `/` separators, lower-case on Windows; `""` with no project) and `target` an
-instance name, `$param:<name>` or `$script`. Each entry also records the plugin
+instance name, `$param:<name>`, `$script` or `$asset:<name>` (a version of a
+[project asset](assets.md); its `project` is `""` in the machine layer). Each entry also records the plugin
 name of the instance (`""` for script instances and `$` targets).
 
 | Command | `op` | Target |
@@ -2149,6 +2148,8 @@ name of the instance (`""` for script instances and `$` targets).
 | `set_param` | `set_param` | `$param:<name>`; old/new are the values the DLL reports (a ranged param clamps) |
 | `compile_and_load` | `compile_and_load` | `$script`; before it each `$param:` and script instance whose value in the new DLL is not the recorded one (a range that clamps, a def it refused, a new or a removed declaration, a saved value applied after `open_project`) |
 | `recompile_project_plugin` / `rebuild_plugins` | same name | each reloaded instance whose effective def or DLL differs from its history head |
+| `put_asset` | `put_asset` | `$asset:<name>`; the def is `{$asset, sha256, size, media_type}`. Advances no `wf_gen` |
+| `open_project` / `discard_working_copy` | same name | also each `$asset:<name>` whose file in the folder is gone or is not the recorded one |
 | on_fault `reinit` rebuild (no command) | `reinit` | instance, principal `host`; the effective def after the restore |
 
 **`def_gen`** comes from one global, monotonically increasing counter that
@@ -2176,7 +2177,8 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
 | `gens.json` | `{def_gen, wf_gen}`: no higher generation was ever used |
-| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, session, persisted[, from][, dll]}`; `dll` = SHA-256 of the plugin DLL the instance ran; `session` is the same for everything recorded between opening a project and the next project switch; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed. `{unwritten, session, project, instance}`: an entry whose write failed, noted with the next one that worked |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, session, persisted[, from][, dll][, assets]}`; `assets` = the SHA-256 of every asset the def names; `dll` = SHA-256 of the plugin DLL the instance ran; `session` is the same for everything recorded between opening a project and the next project switch; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed. `{unwritten, session, project, instance}`: an entry whose write failed, noted with the next one that worked |
+| `assets/<sha256>` | the content of each [asset](assets.md) version, once per hash, read-only |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
 | `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen`. A change of a `$param:`, a script-declared instance or a capability provider advances every workflow's, since no trace shows who reads those. `session` is as in `index.jsonl`; `mark` is the last `def_gen` that belongs to the generation before this line, `prev` that generation (also when its line could not be written) |
@@ -2196,9 +2198,10 @@ saves, targets saved into the scratch since the last commit, and the removals it
 mirrors). Unsaved heads of other targets and other projects are untouched.
 
 **Retention.** A background thread prunes at startup and then once an hour. The bounds
-are `history.max_age_days` (default 365) and `history.max_bytes` (default 1 GiB, all
-files together) in [`events.json`](#event-journal-files-and-eventsjson); `0` = no
-bound. A generation goes when its change (not its later `persisted` line) is older than
+are `history.max_age_days` (default 365), `history.max_bytes` (default 1 GiB, all
+files but the assets) and `history.max_asset_bytes` (default 20 GiB, the assets:
+[what stays](assets.md#what-stays-what-goes)) in [`events.json`](#event-journal-files-and-eventsjson);
+`0` = no bound. A generation goes when its change (not its later `persisted` line) is older than
 the age bound, or, oldest first, while the store is over the size bound: then it is cut
 to 90 % of the bound, but nothing from the last 10 minutes. Always kept, also when that
 keeps the store over its bound:
@@ -2292,8 +2295,13 @@ stands for, as the complete config of the open project:
 {"workflow":"top_insp","gen":42,"current":true,"project":"c:/lines/l1",
  "script":{"script_generation":3,"source_hash":"...","dll_hash":"...","main":"inspect.cpp","archive":"D:/machine/history/scripts/<hash>"},
  "targets":[{"name":"det","plugin":"blob_analysis","def_gen":17,"dll_sha256":"...","hash":"...","def":{...}},
-            {"name":"$param:limit","plugin":"","def_gen":19,"hash":"...","def":{"value":90}}]}
+            {"name":"$param:limit","plugin":"","def_gen":19,"hash":"...","def":{"value":90}}],
+ "assets":[{"name":"templates/a.png","sha256":"...","size":48213,"path":"D:/machine/history/assets/<sha256>"}]}
 ```
+
+`assets` has every [asset](assets.md) these defs name, once per content. A client on the same
+machine also gets `path`, a read-only file; others read it with `get_asset {name, sha256}`. The
+command fails when the content of one is gone.
 
 `targets` has every instance and script param with a def, not only those in the workflow's
 use-trace, machine capability providers (`@auto:<plugin>`) included. Params and script
@@ -2309,6 +2317,36 @@ retention removed a def it may need, a history write failed (of one of its defs,
 workflow generation after it), an index line cannot be read, or an older backend recorded it. Control
 seat, like `history`. A change through `exchange_instance` or `set_param` can land during a
 run; that run still reports the generation it started with.
+
+### `list_assets` / `get_asset` / `put_asset`
+Read and write the [assets](assets.md) of the open project. `"layer": "machine"` means those in
+`<machine-dir>/assets/` instead. The first two are on the observer list; `put_asset` needs the
+control seat.
+
+`list_assets {prefix?, layer?, limit?}` → `{layer, assets: [{name, size, sha256, media_type,
+def_gen}], truncated}`. A file that nobody put or referenced yet has `null` from `sha256` on.
+`def_gen: null` with a `sha256` means changed in the folder; the next open records it.
+
+`get_asset {name, sha256?, layer?, offset?, length?}` → `{name, sha256, size, media_type, layer,
+...}` of the newest version, or of the one with that `sha256`.
+
+- A client on the backend's machine gets `path`: a read-only file that never changes. The
+  backend decides this from the connection, not from anything the client says.
+- Any other client, and one that passes `offset` (a browser cannot open a path), gets `{offset,
+  bytes, next_offset}`: up to `length` bytes (default 1 MiB, at most 8 MiB) in base64. Go on with
+  `offset: next_offset` and the `sha256` of the first reply until `next_offset` is `null`.
+
+`put_asset` → `{name, sha256, size, media_type, layer, def_gen[, warning]}`:
+
+| Args | |
+|---|---|
+| `{name, bytes, media_type?, sha256?, layer?}` | One message, base64. With `sha256` the content is checked |
+| `{name, bytes, last: false, ...}` → `{upload, received}`, then `{upload, offset, bytes, last}` | In pieces; a message has at most 16 MiB. `offset` must be the last `received`. The piece without `last: false` ends the upload, and nothing is visible before that. An upload belongs to its connection and project and ends after 10 idle minutes; at most 16 at once |
+| `{name, sha256}` | A stored version becomes the newest one of `name` |
+
+Without `media_type` the last version's is kept. The file is written in full or not at all.
+A client on the same machine can simply copy a large file into `<project>/assets/`:
+`get_asset {name}` gives its hash for a def.
 
 ### `rollback`
 `args: { "instance": "cam0", "to_gen": 17 }` → `data: { "status", "instance",
@@ -2353,7 +2391,9 @@ unless the previous def is live again: then nothing is half applied and dispatch
 Keys the plugin declares [`machine_only`](c-abi.md#7-plugin-manifest--pluginjson) keep their live value. A partial commit from before the rollback
 stays unresolved when the rollback fails. Writes exactly one
 config record with `op:"rollback"` (also when the def already matches). Only
-instances can be rolled back (not `$param:` / `$script`). Mutating: control seat +
+instances can be rolled back (not `$param:` / `$script`; for an asset see
+[`put_asset`](#list_assets--get_asset--put_asset)). The def gets the exact
+[assets](assets.md) it names back; when one is gone, the rollback fails. Mutating: control seat +
 role. For `commit_group` on a script instance, the effective def after `commit`
 must equal what `prepare_instance` staged; a script instance that ignores the
 `prepare`/`commit` exchange commands fails the commit instead of reporting success.

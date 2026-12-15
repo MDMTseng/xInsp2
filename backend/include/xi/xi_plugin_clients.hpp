@@ -210,6 +210,16 @@ public:
         return rc ? rc : enqueue_(c, r);
     }
 
+    // The same for host code acting for an instance (xi.asset@1 put).
+    int32_t submit_as(ImagePoolOwnerId owner, const char* cmd, xi_control_done_fn done, void* ctx) {
+        uint64_t token = 0;
+        {
+            std::lock_guard lk(mu_);
+            if (auto it = by_owner_.find(owner); it != by_owner_.end()) token = it->second->token;
+        }
+        return submit(token, cmd, done, ctx);
+    }
+
     int32_t call(uint64_t token, const char* cmd, xi_control_done_fn on_reply, void* ctx, int32_t timeout_ms) {
         if (ImagePool::current_owner() || tl_host_() || std::this_thread::get_id() == control_tid_.load())
             return XI_CTRL_EDEADLK;

@@ -303,7 +303,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->set_fault_streak(ii.fault_streak);   // P2a
     adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);
     ii.instance = std::move(adapter);
-    if (!saved_def.empty()) set_def_quiet(*ii.instance, saved_def);
+    if (!saved_def.empty()) load_def_locked_(*ii.instance, new_name, plugin_name, saved_def);
     InstanceRegistry::instance().add(ii.instance);
 
     project_.instances.erase(old_name);

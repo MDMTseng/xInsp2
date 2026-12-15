@@ -1,8 +1,21 @@
 # Project assets — one read/write entry, `xi.model/1`, `xi.template/1`
 
-> **Status:** design, not scheduled (production-readiness item 6,
-> [`README.md`](README.md#production-readiness-supplement-2026-12-14)).
-> Builds on P0b history, P4a overrides, the working copy and `prepare`/`commit`.
+> **Status:** shipped 2026-12-15 (production-readiness item 6,
+> [`README.md`](README.md#production-readiness-supplement-2026-12-14)). How it works now:
+> [`../reference/assets.md`](../reference/assets.md), [`../internals/assets.md`](../internals/assets.md).
+> The text below the next section is the design as it was decided.
+
+## What differs from the design, and what is open
+
+- A reference must have its `sha256`. A def with only a name would run something else after the next `put`.
+- Older versions that a def still names are kept in `<project>/assets/.pinned/`. Otherwise a copy of the
+  project would not be complete.
+- The bytes of an asset are found by hash alone, so a renamed file does no harm.
+- `get_asset` gives a local client a path and any other client pieces; the backend decides which. Retention
+  has its own limit (`history.max_asset_bytes`). These were the two open questions.
+- **Open:** a script-declared instance cannot open an asset through `xi.asset@1`, and its references are not
+  checked. Files in `assets/` that nobody put or referenced have no history. `get_dashboard` is to be
+  removed after one release. `xi.model/1` has no plugin yet.
 
 ## Today
 
@@ -82,10 +95,3 @@ plugin's already-loaded object. Hashing cost is paid on `put_asset` only.
 3. `$asset` def references + rollback pinning + P4a override of references.
 4. `xi.asset@1` in-process interface; contracts `xi.model/1`, `xi.template/1`
    with one reference plugin each (in the official toolbox repo).
-
-## Open questions
-
-- Large assets (GB models): store in history by hash forever, or keep only the
-  last N generations (retention policy shared with P1 segments)?
-- Should `get_asset` stream in chunks over WS, or hand out a local path when the
-  client is on the same machine?

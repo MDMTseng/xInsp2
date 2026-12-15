@@ -85,9 +85,16 @@ inline void put(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* k, size_t 
     yyjson_mut_obj_add(obj, yyjson_mut_strncpy(doc, k, n), v);
 }
 
-// RFC 7386 MergePatch(target, patch). Returns a new value in `doc`.
+// An asset reference {"$asset":..,"sha256":..} (xi_assets.hpp) is one value: its name and
+// its hash belong together, so the layers never mix two of them.
+inline bool is_ref(yyjson_mut_val* v) { return yyjson_mut_is_obj(v) && yyjson_mut_obj_get(v, "$asset"); }
+// An object whose keys the layers handle one by one.
+inline bool is_tree(yyjson_mut_val* v) { return yyjson_mut_is_obj(v) && !is_ref(v); }
+
+// RFC 7386 MergePatch(target, patch), but a reference in the patch replaces what is there.
+// Returns a new value in `doc`.
 inline yyjson_mut_val* merge(yyjson_mut_doc* doc, yyjson_mut_val* target, yyjson_mut_val* patch) {
-    if (!yyjson_mut_is_obj(patch)) return yyjson_mut_val_mut_copy(doc, patch);
+    if (!is_tree(patch)) return yyjson_mut_val_mut_copy(doc, patch);
     yyjson_mut_val* out = yyjson_mut_is_obj(target) ? yyjson_mut_val_mut_copy(doc, target)
                                                     : yyjson_mut_obj(doc);
     size_t idx, max; yyjson_mut_val *k, *v;
@@ -116,7 +123,7 @@ inline yyjson_mut_val* diff(yyjson_mut_doc* doc, yyjson_mut_val* project, yyjson
             else yyjson_mut_obj_remove_keyn(out, ks, kn);
         } else if (p && yyjson_mut_equals(p, r)) {
             yyjson_mut_obj_remove_keyn(out, ks, kn);
-        } else if (p && yyjson_mut_is_obj(p) && yyjson_mut_is_obj(r)) {
+        } else if (p && is_tree(p) && is_tree(r)) {
             yyjson_mut_val* sub = diff(doc, p, r, get(out, ks, kn));
             if (yyjson_mut_obj_size(sub) == 0) yyjson_mut_obj_remove_keyn(out, ks, kn);
             else put(doc, out, ks, kn, sub);
@@ -140,7 +147,7 @@ inline yyjson_mut_val* unmerge(yyjson_mut_doc* doc, yyjson_mut_val* effective, y
         const char* ks = yyjson_mut_get_str(k); size_t kn = yyjson_mut_get_len(k);
         yyjson_mut_val* e = get(out, ks, kn);
         yyjson_mut_val* p = get(project, ks, kn);
-        if (yyjson_mut_is_obj(pv) && yyjson_mut_is_obj(e) && yyjson_mut_is_obj(p))
+        if (is_tree(pv) && is_tree(e) && is_tree(p))
             put(doc, out, ks, kn, unmerge(doc, e, pv, p));
         else if (p) put(doc, out, ks, kn, yyjson_mut_val_mut_copy(doc, p));
         else yyjson_mut_obj_remove_keyn(out, ks, kn);
@@ -152,7 +159,7 @@ inline yyjson_mut_val* unmerge(yyjson_mut_doc* doc, yyjson_mut_val* effective, y
 // 7386 cannot say it (a null inside an object means "delete").
 inline yyjson_mut_val* exact(yyjson_mut_doc* doc, yyjson_mut_val* p, yyjson_mut_val* want) {
     if (yyjson_mut_is_null(want)) return nullptr;
-    if (!yyjson_mut_is_obj(want)) return yyjson_mut_val_mut_copy(doc, want);
+    if (!is_tree(want)) return yyjson_mut_val_mut_copy(doc, want);
     yyjson_mut_val* out = yyjson_mut_obj(doc);
     size_t idx, max; yyjson_mut_val *k, *w;
     yyjson_mut_obj_foreach(want, idx, max, k, w) {
@@ -189,7 +196,7 @@ inline void split(yyjson_mut_doc* doc, yyjson_mut_val* want, yyjson_mut_val* pat
         if (!w) {
             if (!p) continue;
             v = yyjson_mut_null(doc);
-        } else if (yyjson_mut_is_obj(pv) && yyjson_mut_is_obj(w) && yyjson_mut_is_obj(p)) {
+        } else if (is_tree(pv) && is_tree(w) && is_tree(p)) {
             yyjson_mut_val* sub = nullptr;
             split(doc, w, pv, p, sub, v);
             put(doc, new_project, ks, kn, sub);
@@ -214,7 +221,7 @@ inline void collisions(yyjson_mut_val* base, yyjson_mut_val* now, yyjson_mut_val
         std::string path = prefix.empty() ? std::string(ks, kn) : prefix + "." + std::string(ks, kn);
         yyjson_mut_val* b = get(base, ks, kn);
         yyjson_mut_val* n = get(now, ks, kn);
-        if (yyjson_mut_is_obj(pv) && yyjson_mut_is_obj(b) && yyjson_mut_is_obj(n)) {
+        if (is_tree(pv) && is_tree(b) && is_tree(n)) {
             collisions(b, n, pv, path, out);
         } else if ((b == nullptr) != (n == nullptr) || (b && !yyjson_mut_equals(b, n))) {
             out.push_back(path);

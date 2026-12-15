@@ -49,15 +49,18 @@ C++ names live in `xi::pack_contract` in
 A project asset is a set of plain files under `<project>/assets/` in a named,
 versioned format. Users and tools create and edit them like any project
 file. Assets travel with the project, including the working copy. The core
-never parses an asset or gives it runtime meaning. Plugins and tools read
+never parses an asset or gives it runtime meaning; it
+[stores, versions and hands out](../reference/assets.md) bytes. Plugins and tools read
 them, and an asset contract keeps them in agreement. Asset contracts use the
 same `xi.<name>/<major>` naming and versioning rules as pack contracts. The
-format version sits in the asset's own manifest, not in `plugin.json`
-`contracts`.
+format version sits in the asset's own manifest, or in the object of the def
+that names the asset, not in `plugin.json` `contracts`.
 
 | Asset | Location | Scope |
 |---|---|---|
 | [xi.testset/1](testset.md) | `assets/testsets/<name>/` | Labelled test images and expectations |
+| [xi.template/1](template.md) | object in a def + image asset | Taught image with its anchor and region |
+| [xi.model/1](model.md) | object in a def + model asset | Model file with its tensors and preprocessing |
 
 ## Recorded data
 

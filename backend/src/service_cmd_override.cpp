@@ -42,6 +42,11 @@ bool override_guarded_set_def_(const std::string& name, const std::string& def, 
     switch (r.kind) {
     case PluginCallResult::Kind::Ok:
         if (ok) { set_inst_state(name, InstState::Active); return true; }
+        if (adapter) err = adapter->asset_error();
+        if (!err.empty()) {   // not asked: it keeps the def it has
+            if (adapter->refused()) set_inst_state(name, InstState::Faulted, err);
+            return false;
+        }
         err = "set_def returned false";
         break;
     case PluginCallResult::Kind::Crashed: {

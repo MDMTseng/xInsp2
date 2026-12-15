@@ -74,7 +74,7 @@ struct State {
     void update(const uint8_t* data, size_t n) {
         bit_count += (uint64_t)n * 8;
         if (buf_len) {
-            size_t take = std::min(n, sizeof(buf) - buf_len);
+            size_t take = (std::min)(n, sizeof(buf) - buf_len);
             std::memcpy(buf + buf_len, data, take);
             buf_len += take;
             data += take; n -= take;

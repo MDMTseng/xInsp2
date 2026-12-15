@@ -61,7 +61,16 @@
 // unreferenced files, which the next pass removes. A pruned index.jsonl starts with one
 // {pruned_to, project, instance} line per target that lost entries: the newest
 // generation removed (no def_gen, so older backends skip it).
+//
+// Assets (xi_assets.hpp): a version of one is an entry of the target "$asset:<name>" whose
+// def is a reference to it, {"$asset":name,"sha256":..,"size":..,"media_type":..}. An entry
+// whose def names assets lists their hashes ("assets"), and their blobs (assets/<sha256>,
+// the Store's) stay while such an entry stays, or somebody pins them. They are not part of
+// max_bytes but have their own cap, max_asset_bytes: while the blobs are over it, the oldest
+// asset versions go that no instance entry names and that are not the newest of their name.
+// config_at() leaves the asset targets out: what a run used is what its defs name.
 
+#include <xi/xi_assets.hpp>
 #include <xi/xi_machine_override.hpp>   // project_id
 #include <xi/xi_clock.hpp>
 #include <xi/xi_sha256.hpp>
@@ -348,6 +357,9 @@ inline SourceSnapshot snapshot_sources(const fs::path& script) {
 // Normalized project identity for a folder ("" stays "").
 using xi::override_::project_id;
 
+inline constexpr std::string_view kAssetTarget = "$asset:";   // + the asset's name
+inline bool is_asset_target(std::string_view t) { return t.starts_with(kAssetTarget); }
+
 struct Entry {
     uint64_t def_gen = 0;
     std::string project, instance, plugin, op, hash, principal, boot_id, from;
@@ -356,15 +368,17 @@ struct Entry {
     uint64_t session = 0;            // P4b: the project session (0: an older backend wrote the entry)
     bool persisted = false;
     std::string dll;                 // SHA-256 of the plugin DLL the instance ran; "" = no plugin / unknown
+    std::vector<std::string> assets; // SHA-256 of every asset the def names
 };
 
 // How long the history is kept; 0 = no bound.
 struct Retention {
     int64_t  max_age_days = 365;
     uint64_t max_bytes = 1ull << 30;
+    uint64_t max_asset_bytes = 20ull << 30;
 };
 
-// The optional "history":{"max_age_days":N,"max_bytes":N} of <machine-dir>/events.json
+// The optional "history":{"max_age_days":N,"max_bytes":N,"max_asset_bytes":N} of <machine-dir>/events.json
 // (the other keys belong to the event journal). False + err = `r` unchanged.
 inline bool load_retention(const fs::path& file, Retention& r, std::string& err) {
     std::error_code ec;
@@ -388,6 +402,7 @@ inline bool load_retention(const fs::path& file, Retention& r, std::string& err)
     };
     num("max_age_days", next.max_age_days, 1e6);
     num("max_bytes", next.max_bytes, 1e15);
+    num("max_asset_bytes", next.max_asset_bytes, 1e15);
     yyjson_doc_free(d);
     if (ok) r = next;
     return ok;
@@ -489,13 +504,34 @@ public:
 
     const fs::path& dir() const { return dir_; }
 
+    // The newest entry of every asset of `project` (hash "" = it was deleted).
+    std::vector<Entry> asset_heads(const std::string& project) const {
+        std::vector<Entry> out;
+        const auto prefix = key_(project, std::string(kAssetTarget));
+        std::lock_guard lock(mu_);
+        for (auto it = head_.lower_bound(prefix); it != head_.end() && it->first.starts_with(prefix); ++it) out.push_back(it->second);
+        return out;
+    }
+
+    // The heads of `project` in the current session that name assets.
+    std::vector<Entry> asset_users(const std::string& project) const {
+        std::vector<Entry> out;
+        const auto prefix = key_(project, {});
+        std::lock_guard lock(mu_);
+        for (auto it = head_.lower_bound(prefix); it != head_.end() && it->first.starts_with(prefix); ++it)
+            if (it->second.session == session_ && !it->second.assets.empty() && !is_asset_target(it->second.instance))
+                out.push_back(it->second);
+        return out;
+    }
+
     // Every target of `project` that has a def in the current session, with its plugin.
+    // Not its assets.
     std::vector<std::pair<std::string, std::string>> live_targets(const std::string& project) const {
         std::vector<std::pair<std::string, std::string>> out;
         const auto prefix = key_(project, {});
         std::lock_guard lock(mu_);
         for (auto it = head_.lower_bound(prefix); it != head_.end() && it->first.starts_with(prefix); ++it)
-            if (it->second.session == session_ && !it->second.hash.empty())
+            if (it->second.session == session_ && !it->second.hash.empty() && !is_asset_target(it->second.instance))
                 out.emplace_back(it->second.instance, it->second.plugin);
         return out;
     }
@@ -527,13 +563,16 @@ public:
         e.ts = wall_ms();
         e.persisted = persisted;
         e.dll = dll;
-        if (def) e.hash = sha256::sha256_bytes(def->data(), def->size());
+        if (def) {
+            e.hash = sha256::sha256_bytes(def->data(), def->size());
+            for (auto& a : assets::refs_of(*def)) e.assets.push_back(a.sha256);
+        }
         std::lock_guard lock(mu_);
         e.session = session_;
         const auto k = key_(project, target);
         if (!def && keep_hash) {
             auto it = head_.find(k);
-            if (it != head_.end()) e.hash = it->second.hash;
+            if (it != head_.end()) { e.hash = it->second.hash; e.assets = it->second.assets; }
         }
         e.def_gen = take_(gen_, 1, r.error);
         if (e.def_gen) head_[k] = e;
@@ -554,6 +593,7 @@ public:
         }
         std::lock_guard lock(mu_);
         added_.insert(r.e.hash);
+        added_assets_.insert(r.e.assets.begin(), r.e.assets.end());
         const auto k = key_(r.e.project, r.e.instance);
         try {
             lines_[k].push_back({r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e)), r.e.session});
@@ -944,7 +984,9 @@ public:
         std::vector<uint64_t> offs;
         const std::string prefix = project + '\x1f';
         const auto mine = [&](const std::string& k) { return k.compare(0, prefix.size(), prefix) == 0; };
+        const auto asset = [&](const std::string& k) { return is_asset_target(std::string_view(k).substr(prefix.size())); };
         for (auto it = lines_.lower_bound(prefix); it != lines_.end() && mine(it->first); ++it) {
+            if (asset(it->first)) continue;
             const Loc* best = nullptr;
             for (auto& l : it->second)
                 if (l.session == session && l.gen <= until && (!best || l.gen >= best->gen)) best = &l;
@@ -953,6 +995,7 @@ public:
         // `pruned_` has only the NEWEST generation removed per target. One newer than
         // `until` does not say that nothing older went, so it counts too.
         for (auto it = pruned_.lower_bound(prefix); it != pruned_.end() && mine(it->first); ++it) {
+            if (asset(it->first)) continue;
             auto b = at.find(it->first);
             if (it->second < session || (b != at.end() && it->second <= b->second)) continue;
             err = name + " is no longer complete: the def of '" + it->first.substr(prefix.size()) +
@@ -961,6 +1004,7 @@ public:
         }
         for (auto it = unwritten_.lower_bound(prefix); it != unwritten_.end() && mine(it->first); ++it)
             for (auto& u : it->second) {
+                if (asset(it->first)) break;
                 auto b = at.find(it->first);
                 if (u.session != session || u.gen > until || (b != at.end() && u.gen < b->second)) continue;
                 err = name + " is incomplete: def generation " + std::to_string(u.gen) + " of '" +
@@ -975,6 +1019,7 @@ public:
             }
         for (auto it = head_.lower_bound(prefix); it != head_.end() && mine(it->first); ++it) {
             auto& h = it->second;
+            if (asset(it->first)) continue;
             if (h.session == session && h.def_gen <= until && h.def_gen > at[it->first]) {
                 err = name + " is incomplete: def generation " + std::to_string(h.def_gen) + " of '" + h.instance +
                       "' is not in the history (its write failed)";
@@ -992,7 +1037,7 @@ public:
     }
 
     // ---- retention -------------------------------------------------------------
-    struct Pruned { size_t entries = 0, workflows = 0, scripts = 0, files = 0; };
+    struct Pruned { size_t entries = 0, workflows = 0, scripts = 0, files = 0, assets = 0; };
 
     // Prune on a background thread: now, then every `every`. Call after open(). A failed
     // pass is logged and tried again next time.
@@ -1002,9 +1047,9 @@ public:
             for (;;) {
                 try {
                     const auto p = prune(r);
-                    if (p.entries + p.workflows + p.scripts)
+                    if (p.entries + p.workflows + p.scripts + p.assets)
                         std::fprintf(stderr, "[xinsp2] config history: retention removed %zu index, %zu workflow and "
-                                     "%zu script lines, %zu files\n", p.entries, p.workflows, p.scripts, p.files);
+                                     "%zu script lines, %zu files, %zu asset blobs\n", p.entries, p.workflows, p.scripts, p.files, p.assets);
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "[xinsp2] WARNING: config history retention: %s (tried again later)\n", e.what());
                 }
@@ -1038,6 +1083,8 @@ public:
             uint64_t gen = 0;                  // index.jsonl
             std::string key, script;           // what "newest" is counted per; the script generation
             std::vector<std::string> hashes;   // defs (scripts.jsonl: the source archive)
+            std::vector<std::string> assets;
+            bool version = false;              // index.jsonl: of an asset
             uint64_t bytes = 0;
         };
         enum { Index, Workflows, Scripts };
@@ -1045,13 +1092,21 @@ public:
         const fs::path files[3] = {dir_ / "index.jsonl", dir_ / "workflows.jsonl", dir_ / "scripts.jsonl"};
         uint64_t size[3];
         std::unordered_set<std::string> heads;   // def hashes of the current heads
+        std::unordered_set<std::string> used;    // assets an instance entry names
+        std::unordered_set<std::string> needed;  // assets any kept entry names
+        auto* const blobs = assets_;
+        if (blobs) blobs->begin_pass();
         {
             std::lock_guard lock(mu_);
             added_.clear();
+            added_assets_.clear();
             for (int i = 0; i < 3; ++i) {
                 size[i] = size_of_(files[i]);
             }
-            for (auto& [k, e] : head_) heads.insert(e.hash);
+            for (auto& [k, e] : head_) {
+                heads.insert(e.hash);
+                (is_asset_target(e.instance) ? needed : used).insert(e.assets.begin(), e.assets.end());
+            }
         }
         std::vector<Line> lines[3];
         for (int i = 0; i < 3; ++i) {
@@ -1120,6 +1175,7 @@ public:
             }
             if (!cuts.empty() && cuts[lo] > cut) plan = plan_for(cuts[lo]);
         }
+        if (blobs) drop_asset_versions_(lines[Index], plan.keep[Index], used, needed, blobs->list(), r.max_asset_bytes, now);
 
         size_t* dropped[3] = {&out.entries, &out.workflows, &out.scripts};
         for (int i : {Workflows, Scripts, Index}) {
@@ -1154,10 +1210,56 @@ public:
         for (auto& [h, n] : defs) if (!plan.defs.count(h)) remove(dir_ / "defs" / (h + ".json"), h);
         for (auto& [h, n] : archives) if (!plan.archives.count(h)) remove(dir_ / "scripts" / h, h);
         for (auto& p : litter) { std::error_code ec; fs::remove_all(p, ec); }
+        // Whoever names a blob pins it until the entry is written, and the Store keeps what was
+        // pinned since the pass began: only older blobs that nothing names can go.
+        if (blobs)
+            out.assets = blobs->sweep([&](const std::string& sha) {
+                if (needed.count(sha)) return true;
+                std::lock_guard lock(mu_);
+                return added_assets_.count(sha) != 0;
+            }, &stop_);
         return out;
     }
 
+    // The blobs retention looks after (the Store opened on <dir>/assets).
+    void set_assets(assets::Store* s) { std::lock_guard lock(mu_); assets_ = s; }
+
 private:
+    // `needed`: in, the assets of the heads; out, of every entry that stays. While the blobs
+    // are over `cap`, the oldest versions go that nothing but their own entry names.
+    template <class Line>
+    static void drop_asset_versions_(const std::vector<Line>& lines, std::vector<char>& keep,
+                                     std::unordered_set<std::string>& used, std::unordered_set<std::string>& needed,
+                                     const std::unordered_map<std::string, uint64_t>& disk, uint64_t cap, int64_t now) {
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (keep[i] && !lines[i].version) used.insert(lines[i].assets.begin(), lines[i].assets.end());
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (keep[i] && lines[i].keep) used.insert(lines[i].assets.begin(), lines[i].assets.end());   // the newest of a name
+        needed.insert(used.begin(), used.end());
+        std::vector<size_t> old;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (!keep[i] || !lines[i].version || lines[i].keep) continue;
+            needed.insert(lines[i].assets.begin(), lines[i].assets.end());
+            old.push_back(i);
+        }
+        uint64_t bytes = 0;
+        const auto size = [&](const std::string& h) { auto it = disk.find(h); return it == disk.end() ? 0 : it->second; };
+        for (auto& h : needed) bytes += size(h);
+        if (!cap || bytes <= cap) return;
+        std::stable_sort(old.begin(), old.end(), [&](size_t a, size_t b) { return lines[a].ts < lines[b].ts; });
+        std::unordered_map<std::string, int> names;   // how many of them name a blob
+        for (size_t i : old) for (auto& h : lines[i].assets) ++names[h];
+        for (size_t i : old) {
+            if (bytes <= cap || lines[i].ts > now - kMinAgeMs) break;
+            bool frees = false;
+            for (auto& h : lines[i].assets) frees = frees || !used.count(h);
+            if (!frees) continue;
+            keep[i] = 0;
+            for (auto& h : lines[i].assets)
+                if (--names[h] == 0 && !used.count(h)) { needed.erase(h); bytes -= std::min(bytes, size(h)); }
+        }
+    }
+
     static constexpr uint64_t kBlock = 256;
     static constexpr int64_t kMinAgeMs = 10 * 60 * 1000;
 
@@ -1206,7 +1308,7 @@ private:
         if (!d)
             for (size_t i = 0, n = 0; i < line.size(); ++i) {
                 n = std::isxdigit((unsigned char)line[i]) ? n + 1 : 0;
-                if (n >= 64) l.hashes.emplace_back(line.substr(i - 63, 64));
+                if (n >= 64) { l.hashes.emplace_back(line.substr(i - 63, 64)); l.assets.push_back(l.hashes.back()); }
             }
         auto str = [](yyjson_val* o, const char* k) {
             auto v = yyjson_obj_get(o, k);
@@ -1220,6 +1322,10 @@ private:
             l.keep = l.keep || !l.gen;
             l.key = key_(project, str(root, "instance"));
             l.hashes.push_back(str(root, "hash"));
+            l.version = is_asset_target(str(root, "instance"));
+            size_t i, n;
+            yyjson_val* a;
+            yyjson_arr_foreach(yyjson_obj_get(root, "assets"), i, n, a) if (yyjson_is_str(a)) l.assets.push_back(yyjson_get_str(a));
         } else {
             l.script = project + '\x1f' + str(root, "boot_id") + '\x1f' +
                        std::to_string(yyjson_get_sint(yyjson_obj_get(root, "script_generation")));
@@ -1505,6 +1611,10 @@ private:
         yyjson_mut_obj_add_bool(doc, obj, "persisted", e.persisted);
         if (!e.from.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "from", e.from.c_str());
         if (!e.dll.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "dll", e.dll.c_str());
+        if (!e.assets.empty()) {
+            auto arr = yyjson_mut_obj_add_arr(doc, obj, "assets");
+            for (auto& a : e.assets) yyjson_mut_arr_add_strcpy(doc, arr, a.c_str());
+        }
         std::string out = detail::write(doc);
         yyjson_mut_doc_free(doc);
         return out;
@@ -1533,6 +1643,9 @@ private:
         e.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
         e.session = yyjson_get_uint(yyjson_obj_get(root, "session"));
         e.persisted = yyjson_get_bool(yyjson_obj_get(root, "persisted"));
+        size_t i, n;
+        yyjson_val* a;
+        yyjson_arr_foreach(yyjson_obj_get(root, "assets"), i, n, a) if (yyjson_is_str(a)) e.assets.push_back(yyjson_get_str(a));
         yyjson_doc_free(d);
         return e.def_gen && !e.instance.empty();
     }
@@ -1553,6 +1666,8 @@ private:
     std::vector<std::string> unnoted_;              // their lines, for the next write that works
     std::map<std::string, uint64_t> wf_head_;       // project + workflow -> its newest generation
     std::unordered_map<std::string, int> pins_;     // hash -> writers that need its file right now
+    assets::Store* assets_ = nullptr;
+    std::unordered_set<std::string> added_assets_;  // the same of asset hashes
     std::unordered_set<std::string> added_;         // hashes named by lines appended since the last pass began
     std::thread retention_thread_;
     std::mutex stop_mu_;

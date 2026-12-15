@@ -109,6 +109,7 @@ inline constexpr const char* kKindSource   = "source";
 // Reason codes (wire strings). Empty == no reason (health ok).
 inline constexpr const char* kReasonPluginFault   = "plugin_fault";    // caught process()/exchange() crash → degraded
 inline constexpr const char* kReasonPrepareFailed = "prepare_failed";  // prepare/commit/set_def failed → failed
+inline constexpr const char* kReasonAssetMissing  = "asset_missing";   // the configured def names an asset that is not available → failed
 inline constexpr const char* kReasonCompileError  = "compile_error";   // compile_and_load failed → failed (script)
 inline constexpr const char* kReasonWatchdogTrip  = "watchdog_trip";   // fatal → fault
 inline constexpr const char* kReasonQuarantined   = "quarantined";     // on_fault=refuse pulled it from service → unavailable (item 14)
@@ -723,7 +724,7 @@ private:
     // outside running and never drove the flip (unchanged from the overlay era).
     static bool runtime_unhealthy_(const Row& r) {
         if (r.eff == Service::Ok) return false;
-        if (r.eff_core && (r.eff_reason == kReasonPrepareFailed || r.eff_reason == kReasonLoadFailed))
+        if (r.eff_core && (r.eff_reason == kReasonPrepareFailed || r.eff_reason == kReasonLoadFailed || r.eff_reason == kReasonAssetMissing))
             return false;
         return true;
     }
@@ -798,7 +799,7 @@ private:
         // Prepare/load failures stay off the push (unchanged contract: they
         // surface in get_health and in the instance_state journal record).
         auto load_time = [](const std::string& rc) {
-            return rc == kReasonPrepareFailed || rc == kReasonLoadFailed;
+            return rc == kReasonPrepareFailed || rc == kReasonLoadFailed || rc == kReasonAssetMissing;
         };
         const CompHealth h = legacy_health(r.eff);
         const bool legacy_changed = (h != r.pub_h || r.eff_reason != r.pub_reason)

@@ -1036,6 +1036,11 @@ public:
         control_iface_slot().store(control, std::memory_order_release);
         events_iface_slot().store(events, std::memory_order_release);
     }
+    // xi.asset@1 (xi_assets.hpp install()).
+    static std::atomic<const void*>& asset_iface_slot() {
+        static std::atomic<const void*> slot{nullptr};
+        return slot;
+    }
     static void bind_client(ImagePoolOwnerId owner, const char* name) {
         if (auto fn = client_bind_slot().load(std::memory_order_acquire)) fn(owner, name);
     }
@@ -1196,6 +1201,8 @@ public:
             return control_iface_slot().load(std::memory_order_acquire);
         if (std::strcmp(id, "xi.events") == 0 && version == 1)
             return events_iface_slot().load(std::memory_order_acquire);
+        if (std::strcmp(id, "xi.asset") == 0 && version == 1)
+            return asset_iface_slot().load(std::memory_order_acquire);
         return nullptr;
     }
 

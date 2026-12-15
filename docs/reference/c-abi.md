@@ -238,7 +238,7 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
 | Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 field remains for binary compatibility. |
-| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4), `xi.control` @1 (plugin-issued backend commands, §6.5) and `xi.events` @1 (event subscription, §6.6); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
+| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4), `xi.control` @1 (plugin-issued backend commands, §6.5) and `xi.events` @1 (event subscription, §6.6), `xi.asset` @1 (project assets, §6.7); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
 `xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
@@ -870,6 +870,44 @@ callback was for ends, whether it was a record or a notice. The `on_fault` polic
 data plane).
 
 `toolbox/control_probe` is the verification plugin for both.
+
+### 6.7 `xi.asset@1` — project assets
+
+Open and write the [project assets](assets.md) that a def names. Additive host interface (no ABI
+bump); NULL on an older host.
+
+```c
+/* get_interface("xi.asset", 1) */
+typedef struct xi_asset_v1 {
+    uint64_t (*self)(void);                 /* token for the calling instance */
+    int32_t  (*open)(uint64_t self, const char* name, const char* sha256, uint64_t* handle);
+    int32_t  (*path)(uint64_t handle, char* buf, int32_t len);
+    int32_t  (*close)(uint64_t handle);
+    int32_t  (*put)(uint64_t self, const char* name, const char* media_type,
+                    const void* data, int64_t size, const char* file,
+                    char* sha256_out, uint64_t* handle,
+                    xi_control_done_fn done, void* ctx);
+} xi_asset_v1;
+```
+
+- **`self()`**: call it in a plugin entry point other than the factory (else 0). The token is
+  valid on any thread until the instance is destroyed or rebuilt. Files that the replaced object
+  opened stay until the instance is gone.
+- **`open`** pins the bytes of one reference. It finds them by `sha256`; the name is for messages.
+  **`path`** gives the file: UTF-8, absolute, read-only, without an extension. It returns the
+  length, `-needed` for a short buffer, 0 for an unknown handle. The file stays until `close`.
+- **`put`** stores `data`, or the file at `file`, and returns the hash and a handle. It then queues a
+  [`put_asset`](ws-protocol.md#list_assets--get_asset--put_asset) of the principal
+  `plugin:<instance>`. `done` follows the rules of
+  [`submit`](#65-xicontrol1--a-plugin-as-a-control-client). The name has its new version when
+  `done` says so; a def may name the hash at once.
+- **Return codes**: 0, or `XI_ASSET_` + `EINVAL` (bad argument), `ESTALE` (token), `ENOENT` (no such
+  bytes), `EIO`, `EBUSY` (the command was not accepted), `EHOST` (no command queue:
+  `xinsp-runner`).
+- `open` and `put` hash files: do not call them in `process()`.
+
+C++ helper: `xi::AssetClient`, `xi::Asset` and `xi::AssetRef` in `xi_asset.hpp`
+([how to use it](assets.md#in-a-plugin)). `toolbox/template_probe` is the verification plugin.
 
 ### 6.3 Optional script-DLL exports (polaris2)
 

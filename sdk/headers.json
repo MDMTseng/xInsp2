@@ -20,6 +20,7 @@
   ],
   "plugin": [
     "xi_abi.hpp",
+    "xi_asset.hpp",
     "xi_atomic_io.hpp",
     "xi_b64.hpp",
     "xi_blob_head.hpp",
@@ -54,6 +55,7 @@
     "xi_workflow_abi.h"
   ],
   "core": [
+    "xi_assets.hpp",
     "xi_binary_sink.hpp",
     "xi_cabi_adapter.hpp",
     "xi_cap_abi.hpp",

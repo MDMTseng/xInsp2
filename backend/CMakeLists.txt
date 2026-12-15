@@ -1029,6 +1029,10 @@ set_tests_properties(identity_audit PROPERTIES TIMEOUT 20)
 add_executable(test_config_history tests/test_config_history.cpp)
 target_link_libraries(test_config_history PRIVATE xi_core)
 add_test(NAME config_history COMMAND test_config_history)
+
+add_executable(test_assets tests/test_assets.cpp)
+target_link_libraries(test_assets PRIVATE xi_core)
+add_test(NAME assets COMMAND test_assets)
 # P4a machine base override: merge-patch semantics + project-layer unmerge + store.
 add_executable(test_machine_override tests/test_machine_override.cpp)
 target_link_libraries(test_machine_override PRIVATE xi_core)
@@ -1147,6 +1151,7 @@ add_executable(xinsp_backend
     src/service_cmd_plugin.cpp
     src/service_cmd_project.cpp
     src/service_cmd_override.cpp
+    src/service_assets.cpp
     src/service_cmd_observability.cpp
     src/service_events.cpp
     src/service_plugin_clients.cpp
@@ -1454,6 +1459,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_config_history.py
                 $<TARGET_FILE:xinsp_backend>)
     set_tests_properties(ws_config_history PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_test(NAME ws_assets
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_assets.py
+                $<TARGET_FILE:xinsp_backend>)
+    set_tests_properties(ws_assets PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME ws_machine_override
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_machine_override.py
                 $<TARGET_FILE:xinsp_backend>)
