@@ -833,6 +833,18 @@ int main(int argc, char** argv) {
     if (HMODULE w = LoadLibraryA("winmm.dll")) {
         if (auto fn = (UINT(WINAPI*)(UINT))GetProcAddress(w, "timeBeginPeriod")) fn(1);
     }
+    // Windows 11 stops honouring timeBeginPeriod a few seconds after start for a
+    // process without a visible window (this backend, always): sleeps fall back to
+    // ~15.6ms, so a 1000 fps timer ticks at ~64 Hz. Opt out explicitly. Resolved at
+    // run time; older Windows rejects the flag and does not need it.
+    {
+        struct { ULONG version, control, state; } pt{ 1 /*CURRENT_VERSION*/,
+            0x4 /*PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION*/, 0 };
+        using SetInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+        if (HMODULE k = GetModuleHandleA("kernel32.dll"))
+            if (auto fn = (SetInfo)GetProcAddress(k, "SetProcessInformation"))
+                fn(GetCurrentProcess(), 4 /*ProcessPowerThrottling*/, &pt, sizeof(pt));
+    }
 #endif
     // --priority=<class>: bump the whole backend's process priority (for a
     // dedicated inspection PC). Default = leave as-is. Cross-platform:
