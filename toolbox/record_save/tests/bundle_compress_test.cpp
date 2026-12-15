@@ -416,6 +416,7 @@ int main(int argc, char** argv) {
             go.set_value();
             CHECK(until([&] { return number(d, "compress_waiting") == 0 && files(d.dir, ".tmp") == 0; }));
             EXPECT(d, "r");
+            if (const auto now = d.text(); now != log) std::fprintf(stderr, "records.jsonl changed after it was off.\n--- before\n%s--- after\n%s", log.c_str(), now.c_str());
             CHECK(d.text() == log);
             d.core->configure(&d.api, fi, xi::pack_v4_iface(), d.opt);
             CHECK(until([&] { return files(d.dir, ".xex1j") == 1 && files(d.dir, ".xex1") == 0; }));

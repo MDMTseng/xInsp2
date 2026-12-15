@@ -9,8 +9,7 @@ import { InstanceTreeProvider } from './instanceTree';
 import { CoreViews, instanceNameOf } from './coreViews';
 import { InstanceCodeLensProvider } from './instanceCodeLens';
 import { instancePanel } from './contributions';
-import { openPletPanel } from './pletPanel';
-import { declaredPluginlets } from '../../ui-components/src/plet-files.mjs';
+import { openPletPanel, type PletPanel } from './pletPanel';
 import { PluginRegistry, PluginInfo } from './pluginRegistry';
 import { TEMPLATE_CHOICES, TemplateId, locateSdkRoot, renderPluginFiles,
          listExamplePlugins, renderExamplePluginFiles }
@@ -764,6 +763,7 @@ export function activate(context: vscode.ExtensionContext) {
     // shared so list_plugins refreshes can push fresh loaded/uses while it's open.
     let pluginBrowserPanel: vscode.WebviewPanel | undefined;
     let packages: PBModel['packages'] = [];
+    const pletPanels = new Map<string, PletPanel>();   // by instance
     const pbLive = (): PBLive => ({
         packages,
         byName: new Map(pluginRegistry.listPlugins().map(p => [p.name, p])),
@@ -1289,6 +1289,7 @@ export function activate(context: vscode.ExtensionContext) {
                     cachePluginManifests(r.data);   // for the use("…") hover I/O contract
                     setCtx('hasPlugins', r.data.length > 0);
                     refreshPluginBrowser();         // live loaded/uses → browser, if open
+                    for (const p of pletPanels.values()) void p.update(r.data, r.packages ?? []);
                 }
             }).catch(() => {});
         } else if (msg.type === 'log') {
@@ -2538,7 +2539,7 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     // Open a plugin's web UI in a webview panel for a specific instance
-    const pluginUIPanels = new Map<string, vscode.WebviewPanel>();
+    const pluginUIPanels = new Map<string, vscode.WebviewPanel>();   // pletPanels are in it too
 
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.openInstanceUI', async (arg1?: any, arg2?: string) => {
@@ -2554,7 +2555,13 @@ export function activate(context: vscode.ExtensionContext) {
 
             // Check if panel already open
             const existing = pluginUIPanels.get(instanceName);
-            if (existing) { existing.reveal(); return; }
+            if (existing) {
+                existing.reveal();
+                const plets = pletPanels.get(instanceName);
+                const list = plets && await sendCmd('list_plugins');
+                if (list?.ok) await plets!.update(list.data, list.packages ?? []);
+                return;
+            }
 
             // Get the plugin UI path from the backend
             const uiRsp = await sendCmd('get_plugin_ui', { plugin: pluginName });
@@ -2564,12 +2571,13 @@ export function activate(context: vscode.ExtensionContext) {
             const fs = require('fs');
             if (!page || !fs.existsSync(page.htmlPath)) {
                 const list = await sendCmd('list_plugins');
-                const pluginlets = declaredPluginlets(list.ok ? list.data.find((p: any) => p.name === pluginName) : undefined);
-                if (pluginlets.length) {
-                    const panel = openPletPanel(context, { instance: instanceName, plugin: pluginName, pluginlets,
-                        packages: list.packages ?? [], sendCmd, log: (line) => output.appendLine(line) });
-                    pluginUIPanels.set(instanceName, panel);
-                    panel.onDidDispose(() => pluginUIPanels.delete(instanceName));
+                if (list.ok && list.data.find((p: any) => p.name === pluginName)?.pluginlets?.length) {
+                    const plets = openPletPanel(context, { instance: instanceName, plugin: pluginName, sendCmd,
+                        log: (line) => output.appendLine(line) });
+                    pluginUIPanels.set(instanceName, plets.panel);
+                    pletPanels.set(instanceName, plets);
+                    plets.panel.onDidDispose(() => { pluginUIPanels.delete(instanceName); pletPanels.delete(instanceName); });
+                    await plets.update(list.data, list.packages ?? []);
                     return;
                 }
             }

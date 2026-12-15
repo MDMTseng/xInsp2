@@ -36,7 +36,7 @@ src/
   canonical-mp.mjs   dependency-free canonical-msgpack codec (the pack profile)
   pluginlet-mount.mjs mountPluginlets — runtime mount of a plugin's declared pluginlet UIs (package artifact, else bundled)
   plet-host.mjs      xi.plet-host/1: version, ranges, the mount ctx (docs/reference/plet-host.md)
-  plet-source.mjs    where package plets come from; plet-files.mjs = from disk (Node only)
+  plet-source.mjs    where package plets come from (through the backend); readAsset()
   index.js           registers all xi-* elements; re-exports the above
 demo/                index.html (drop-in <xi-slider>), poc.html (viewer + slider vs a live backend),
                      dashboard.html, schema.html (controls plet mountSchema)

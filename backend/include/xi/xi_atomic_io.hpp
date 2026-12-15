@@ -43,10 +43,13 @@ namespace xi {
 // What was written to a closed file is on the disk when this returns true.
 inline bool flush_file(const std::filesystem::path& path) {
 #ifdef _WIN32
+    const DWORD attr = GetFileAttributesW(path.c_str());   // a read-only one cannot be opened for this
+    const bool ro = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY);
+    if (ro) SetFileAttributesW(path.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const bool ok = FlushFileBuffers(h) != 0;
-    CloseHandle(h);
+    const bool ok = h != INVALID_HANDLE_VALUE && FlushFileBuffers(h) != 0;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (ro) SetFileAttributesW(path.c_str(), attr);
 #else
     const int fd = ::open(path.c_str(), O_WRONLY);
     if (fd < 0) return false;

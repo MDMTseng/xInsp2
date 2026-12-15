@@ -1108,6 +1108,7 @@ public:
                 (is_asset_target(e.instance) ? needed : used).insert(e.assets.begin(), e.assets.end());
             }
         }
+        if (blobs && asset_roots_) asset_roots_(used);
         std::vector<Line> lines[3];
         for (int i = 0; i < 3; ++i) {
             const auto text = read_prefix_(files[i], size[i]);
@@ -1222,7 +1223,12 @@ public:
     }
 
     // The blobs retention looks after (the Store opened on <dir>/assets).
-    void set_assets(assets::Store* s) { std::lock_guard lock(mu_); assets_ = s; }
+    // `roots`: adds what files outside the history name, and throws when it cannot tell.
+    void set_assets(assets::Store* s, std::function<void(std::unordered_set<std::string>&)> roots = {}) {
+        std::lock_guard lock(mu_);
+        assets_ = s;
+        asset_roots_ = std::move(roots);
+    }
 
 private:
     // `needed`: in, the assets of the heads; out, of every entry that stays. While the blobs
@@ -1695,6 +1701,7 @@ private:
     std::map<std::string, uint64_t> wf_head_;       // project + workflow -> its newest generation
     std::unordered_map<std::string, int> pins_;     // hash -> writers that need its file right now
     assets::Store* assets_ = nullptr;
+    std::function<void(std::unordered_set<std::string>&)> asset_roots_;   // set before start_retention()
     std::unordered_set<std::string> added_assets_;  // the same of asset hashes
     std::unordered_set<std::string> added_;         // hashes named by lines appended since the last pass began
     std::thread retention_thread_;

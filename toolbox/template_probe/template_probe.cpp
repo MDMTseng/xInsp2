@@ -101,7 +101,7 @@ private:
         auto j = xi::Json::parse(def);
         auto old = live_.load();
         auto t = std::make_shared<Template>();
-        t->label = j["label"].as_string(old->label);
+        t->label = xi::def_value(j["label"], old->label, "");
         auto tpl = j["template"];
         t->def = tpl.valid() ? tpl.dump() : old->def;
         auto obj = xi::Json::parse(t->def);

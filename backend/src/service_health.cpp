@@ -223,7 +223,7 @@ void health_open_warnings_() {
 const char* instance_fault_reason_(const std::string& name) {
     const auto inst = xi::InstanceRegistry::instance().find(name);
     const auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get());
-    return a && a->refused() ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed;
+    return a && a->refused() && !a->asset_error().empty() ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed;
 }
 
 // The project was replaced (open / create / discard-working-copy). `ok`: the PM
@@ -312,7 +312,11 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
                 v.service = xi::Service::Fault; v.origin_core = true;
                 v.reason = xi::kReasonPrepareFailed; v.health = xi::CompHealth::Failed;
             }
+            uint64_t skipped = 0;
+            if (const auto inst = xi::InstanceRegistry::instance().find(iname))
+                if (auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get())) skipped = a->turned_away();
             std::string extra = ",\"crash_count\":" + std::to_string(crashes)
+                              + ",\"skipped_recovering\":" + std::to_string(skipped)
                               + xi::HealthRegistry::row_extra(v)
                               + ",\"used_by\":" + wf_used_by_json_(wf_snap, iname);   // P2b-1 use-trace
             sep();

@@ -73,6 +73,9 @@ void stamp_culprit_(const char* instance, const std::string& plugin);
 // Shared by every plugin-entering boundary via guarded_plugin_call (service_guard.hpp).
 void apply_on_fault_policy_(const char* name, xi::CAbiInstanceAdapter* adapter);
 void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter);
+// Every turn of the control loop: the rebuilds that frames asked for, and what a script
+// may have switched on or off. One atomic load when there is nothing.
+void control_tick_();
 
 // ---- inspection entry ------------------------------------------------------
 void run_one_inspection(xi::ws::Server& srv,
@@ -170,6 +173,7 @@ struct FaultGroup {
         State state = State::Unknown;
     };
     std::map<std::string, Target> targets;   // an instance, or "$param:<name>" (load_project)
+    std::shared_ptr<const xi::assets::Hold> assets;   // of those defs: they may have to be set again
 };
 struct ConfigFault { std::vector<FaultGroup> groups; std::set<std::string> touched; };
 void config_fault_add_(FaultGroup g);
@@ -317,6 +321,11 @@ void assets_project_loaded_(const std::string& principal, const char* op);
 // A def that names assets changed. assets_sync_, after the command, does the file work.
 void assets_note_change_();
 void assets_sync_();
+// The same now, whether noted or not: what could not be stored in the project ("" = nothing).
+std::string assets_complete_();
+// For retention: the assets that the files of this machine name. Any thread. Throws when one
+// cannot be read.
+void assets_machine_refs_(const std::filesystem::path& machine_dir, std::unordered_set<std::string>& out);
 void assets_conn_closed_(xi::ws::ConnId conn);
 void cmd_list_assets_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

@@ -61,15 +61,27 @@ int main() {
         CHECK(a->reinit() && !status(*a)["enabled"].as_bool(true) && status(*a)["n"].as_int() == 7);
         CHECK(xi::override_::is_marked(a->get_def(), kSticky));   // in doubt: until somebody enables it
     }
-    {   // The successor does not take the def: it knows at least that it is off.
+    {   // The successor does not take the def: it is out of service with it, also through a reinit,
+        // and knows that it is off when it takes one.
         auto old = make();
         CHECK(old->set_def(on));
         old->exchange(R"({"command":"disable"})");
         const auto carry = xi::def_to_carry(*old);
         auto a = make();
         a->exchange(R"({"reject":1})");
-        CHECK(!xi::set_first_def(*a, carry, kSticky));
+        CHECK(!xi::set_def_quiet(*a, carry));
+        a->refuse_until_set(carry, "why");
+        CHECK(a->quarantined() && a->get_def() == carry && a->refused_why() == "why");
+        CHECK(a->reinit() && a->last_restore_ok() && !a->quarantined());   // a fresh object took it
         CHECK(a->set_def(on) && !status(*a)["enabled"].as_bool(true) && xi::override_::is_marked(a->get_def(), kSticky));
+    }
+    {   // What a recovery restores: what the plugin said it runs, not the part of a def it was sent.
+        auto a = make();
+        CHECK(a->set_def(R"({"n":4,"auto_enable":true})") && a->set_def(R"({"auto_enable":false})"));
+        CHECK(xi::Json::parse(a->committed_def())["n"].as_int() == 4);
+        CHECK(a->reinit() && status(*a)["n"].as_int() == 4 && !status(*a)["enabled"].as_bool(true));
+        // A key somebody removed goes back to the plugin's default.
+        CHECK(xi::override_::complete(R"({"auto_enable":true})", a->get_def(), a->default_def(), kSticky).find("\"n\":0") != std::string::npos);
     }
     {   // disabled before any def: the first def does not switch it on
         auto a = make();

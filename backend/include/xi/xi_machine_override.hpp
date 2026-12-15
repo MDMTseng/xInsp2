@@ -23,6 +23,7 @@
 // Control plane only: nothing here runs per frame. All JSON goes through yyjson.
 //
 #include "xi_atomic_io.hpp"
+#include "xi_sha256.hpp"
 #include "yyjson.h"
 
 #include <algorithm>
@@ -47,12 +48,12 @@
 namespace xi::override_ {
 
 // ---- sticky keys --------------------------------------------------------------------
-// A def key that says "somebody decided this while this process runs" (an operator switched
-// an output off). The plugin names them in plugin.json `manifest.sticky` and reports a string:
-// sticky_mark() = decided (or nobody knows any more), "" = taken back. Any other text, or no
-// such key, says nothing about that. The host keeps a mark and puts it in the first def of each
-// new object of the instance. State, never configuration: no file here holds it. What a key
-// means is the plugin's business; doubt is always a mark.
+// A def key that says "somebody decided this" (an operator switched an output off). The plugin
+// names them in plugin.json `manifest.sticky` and reports a string: sticky_mark() = decided (or
+// nobody knows any more), "" = taken back. Any other text, or no such key, says nothing about
+// that. The host keeps a mark, also across a restart (Store::put_marks), and puts it in the
+// first def of each new object of the instance. State, never configuration: no project and no
+// override file holds it. What a key means is the plugin's business; doubt is always a mark.
 inline std::string sticky_mark() {
 #ifdef _WIN32
     return std::to_string(_getpid());
@@ -388,6 +389,26 @@ inline std::string with_keys_of(const std::string& json, const std::string& from
     return merge_patch(without_keys(json, keys), pick_keys(from, keys)).value_or(json);
 }
 
+// `def` as a COMPLETE def for an object that runs `live`. To a plugin a top-level key that is
+// not there means "keep what you have", so a key that somebody removed has to be sent: with
+// the plugin's default (`defaults`: what a new object reports), or null when it reports none.
+// Then the object that runs and the one made from the files at the next open agree.
+inline std::string complete(const std::string& def, const std::string& live, const std::string& defaults,
+                            const std::vector<std::string>& sticky) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto p = detail::parse(d, def), l = detail::parse(d, live), f = detail::parse(d, defaults);
+        if (!yyjson_mut_is_obj(p) || !yyjson_mut_is_obj(l)) return nullptr;
+        size_t i, n; yyjson_mut_val *k, *v;
+        yyjson_mut_obj_foreach(l, i, n, k, v) {
+            const std::string name(yyjson_mut_get_str(k), yyjson_mut_get_len(k));
+            if (detail::get(p, name.data(), name.size()) || std::find(sticky.begin(), sticky.end(), name) != sticky.end()) continue;
+            auto was = detail::get(f, name.data(), name.size());
+            detail::put(d, p, name.data(), name.size(), was ? yyjson_mut_val_mut_copy(d, was) : yyjson_mut_null(d));
+        }
+        return p;
+    }).value_or(def);
+}
+
 // `json` with the top-level keys of `from` put in as they are (a null stays a null).
 inline std::string overlay(const std::string& json, const std::string& from) {
     return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
@@ -610,6 +631,56 @@ public:
         return out;
     }
 
+    // ---- sticky marks across a restart ------------------------------------------------
+    // <machine-dir>/switched_off/<sha256 of project + key>.json is there = the instance has
+    // marks; what it says only tells which. One that cannot be read marks every sticky key.
+    struct Marks { std::string plugin; std::vector<std::string> keys; bool known = false; };
+    std::optional<Marks> marks(const std::string& project, const std::string& key) const {
+        std::lock_guard lk(mu_);
+        const auto p = marks_path_(project, key);
+        std::error_code ec;
+        if (p.empty() || (!std::filesystem::exists(p, ec) && !ec)) return std::nullopt;
+        Marks m;
+        const std::string text = bytes_(p).value_or("");
+        yyjson_doc* d = yyjson_read(text.data(), text.size(), 0);
+        auto root = d ? yyjson_doc_get_root(d) : nullptr;
+        auto plugin = yyjson_obj_get(root, "plugin");
+        auto keys = yyjson_obj_get(root, "keys");
+        if (yyjson_is_str(plugin) && yyjson_is_arr(keys)) {
+            m.plugin = yyjson_get_str(plugin);
+            m.known = true;
+            size_t i, n; yyjson_val* k;
+            yyjson_arr_foreach(keys, i, n, k) if (yyjson_is_str(k)) m.keys.emplace_back(yyjson_get_str(k));
+        } else std::fprintf(stderr, "[xinsp2] WARNING: %s cannot be read: '%s' counts as switched off\n", u8_(p).c_str(), key.c_str());
+        if (d) yyjson_doc_free(d);
+        return m;
+    }
+    // Durable when it returns true. No keys: the file goes.
+    bool put_marks(const std::string& project, const std::string& key, const Marks& m, std::string& err) {
+        std::lock_guard lk(mu_);
+        const auto p = marks_path_(project, key);
+        if (p.empty()) return true;   // no machine folder: this process only
+        std::error_code ec;
+        if (m.keys.empty()) {
+            std::filesystem::remove(p, ec);
+            if (ec) err = "cannot remove " + u8_(p) + ": " + ec.message();
+            return !ec;
+        }
+        auto text = detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+            auto root = yyjson_mut_obj(d), keys = yyjson_mut_arr(d);
+            yyjson_mut_obj_add_str(d, root, "schema", "xi.sticky/1");
+            yyjson_mut_obj_add_strncpy(d, root, "project", project.data(), project.size());
+            yyjson_mut_obj_add_strncpy(d, root, "instance", key.data(), key.size());
+            yyjson_mut_obj_add_strncpy(d, root, "plugin", m.plugin.data(), m.plugin.size());
+            for (auto& k : m.keys) yyjson_mut_arr_add_strncpy(d, keys, k.data(), k.size());
+            yyjson_mut_obj_add_val(d, root, "keys", keys);
+            return root;
+        });
+        if (text && xi::atomic_write(p, *text + "\n") && bytes_(p) == *text + "\n") return true;
+        err = "cannot write " + u8_(p);
+        return false;
+    }
+
     // ---- project-layer memory (the project def behind each overridden instance) ----
     void clear_project() { std::lock_guard lk(mu_); project_.clear(); }
     void set_project(const std::string& name, std::string def) { std::lock_guard lk(mu_); project_[key_(name)] = std::move(def); }
@@ -636,6 +707,10 @@ public:
     }
 
 private:
+    std::filesystem::path marks_path_(const std::string& project, const std::string& key) const {
+        const std::string id = project + "\n" + fold(key);
+        return dir_.empty() ? dir_ : dir_.parent_path() / "switched_off" / (sha256::sha256_bytes(id.data(), id.size()) + ".json");
+    }
     static std::string u8_(const std::filesystem::path& p) { auto s = p.u8string(); return std::string(s.begin(), s.end()); }
     using KeysOf = std::unordered_map<std::string, std::vector<std::string>>;   // by plugin
     static std::vector<std::string> of_(const KeysOf& m, const std::string& plugin) {

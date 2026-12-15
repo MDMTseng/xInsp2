@@ -35,7 +35,7 @@ struct InstStateRec {
     // and just returns NA — so without a count the operator only sees "NA result",
     // never that it's a crash loop. Surfaced via get_state for alerting.
     long long   crash_count = 0;
-    bool        asset = false;   // faulted because an asset its def names is not available
+    bool        refused = false; // faulted because it did not take the def it must have
 };
 
 struct InstanceInfo {

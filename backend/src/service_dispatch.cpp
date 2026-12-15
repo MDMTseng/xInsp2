@@ -909,6 +909,11 @@ void config_fault_put_(const ConfigFault& f) {
 }
 ConfigFault config_fault_get_() { return g_fault; }
 void config_fault_add_(FaultGroup g) {
+    xi::assets::Hold hold;
+    for (auto& [n, t] : g.targets)
+        for (auto* d : {&t.before, &t.want})
+            if (*d) for (auto& r : xi::assets::refs_of(**d)) hold.push_back(xi::assets::store().pin(r.sha256));
+    if (!hold.empty()) g.assets = std::make_shared<const xi::assets::Hold>(std::move(hold));
     g_fault.groups.push_back(std::move(g));
     hold_set_(kHoldFault, true);
 }

@@ -137,7 +137,7 @@ is source-specific; alerting is the consumer's call, unchanged from
 |---|---|---|
 | `plugin_fault` | instance | a caught `process()` / `exchange()` crash (SEH or C++ throw); the instance stays in service, `degraded` |
 | `quarantined` | instance | `on_fault=refuse` (or a reinit that escalated) pulled the instance from service → `unavailable` / `failed` (item 14) |
-| `prepare_failed` | instance | `prepare` / `commit` / `set_def` failed → `fault` / `failed` |
+| `prepare_failed` | instance | `prepare` / `commit` / `set_def` failed → `fault` / `failed`. After an open, a reload or a reinit that means: the instance does not run, and keeps its def |
 | `load_failed` | instance | the instance could not be created (skipped at project open, lost in a hot reload / rebuild) → `fault` / `failed` |
 | `asset_missing` | instance | the configured def names an [asset](../reference/assets.md) that is not there, so the instance does not run → `failed` |
 | `fault_streak` | instance | opt-in: N consecutive fault-pack replies → `degraded` |
@@ -347,7 +347,7 @@ decides what happens next:
 | `on_fault` | Behavior | Health | For |
 |---|---|---|---|
 | `reuse` *(default)* | fault logged; instance stays in service | `degraded` / `plugin_fault` | stateless operators — nothing changes vs. pre-item-14 |
-| `reinit` | instance torn down + re-created + re-prepared from its last committed config before its next use, dropping in-flight state | `degraded` while faulted → clears on a clean rebuild | stateful plugins whose invariants may be corrupted mid-mutation |
+| `reinit` | instance torn down + re-created + re-prepared from its last committed config by the control thread, dropping in-flight state; frames meanwhile get `$fault: "instance_recovering"` and are counted (`skipped_recovering`) | `degraded` while faulted → clears on a clean rebuild | stateful plugins whose invariants may be corrupted mid-mutation |
 | `refuse` | instance pulled from service; subsequent `process()` calls fail fast (rc `-3`) without entering plugin code | `failed` / `quarantined` | plugins where a wrong-but-not-crashing result is worse than no result |
 
 **Declaration.** `on_fault` is a per-plugin default in `plugin.json`

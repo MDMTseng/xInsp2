@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -33,7 +32,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_bundle import BACKEND, clean_env, remove_tree  # noqa: E402
+from export_bundle import BACKEND, bare_env, clean_env, remove_tree  # noqa: E402
 from xi_batch import (BatchAbort, Runner, TestsetError, _free_port, _import_live, connect,  # noqa: E402
                       load_testset, resolve_testset)
 
@@ -179,13 +178,9 @@ def verify(a, log=print) -> int:
         notes.insert(0, f"not created: {', '.join(skip)}")
     tmp = Path(tempfile.mkdtemp(prefix="xi-verify-"))
     sides: list[Side] = []
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     env = clean_env()
     # A copy: opening a project leaves marks in it, and the bundle must arrive untouched.
     shutil.copytree(bundle, tmp / "bundle", ignore=shutil.ignore_patterns("machine", ".opened", "*.log"))
-    bare = {k: v for k, v in env.items() if k.upper() in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "APPDATA", "USERPROFILE",
-                                                          "PROGRAMDATA", "NUMBER_OF_PROCESSORS", "COMPUTERNAME")}
-    bare["PATH"] = os.pathsep.join([str(Path(sysroot) / "System32"), sysroot])
     try:
         log(f"dev: {project}")
         sides.append(Side("dev", Path(a.backend_exe), project, manifest["script"]["main"], skip, tmp,
@@ -193,7 +188,7 @@ def verify(a, log=print) -> int:
         sides[0].open()
         log(f"bundle: {bundle} ({manifest['id'][:12]})")
         sides.append(Side("bundle", tmp / "bundle" / "bin" / "xinsp-backend.exe", tmp / "bundle" / "project",
-                          Path(manifest["script"]["dll"]).name, skip, tmp, ["--mode=production"], bare))
+                          Path(manifest["script"]["dll"]).name, skip, tmp, ["--mode=production"], bare_env()))
         sides[1].open()
         mode = sides[1].c.call("get_mode")
         if mode["mode"] != "production" or not (mode["bundle"] or {}).get("ok"):

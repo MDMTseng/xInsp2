@@ -96,66 +96,109 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def bare_env() -> dict[str, str]:
+    """What a PC without any toolchain has."""
+    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+    env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "APPDATA", "USERPROFILE",
+                                                               "PROGRAMDATA", "NUMBER_OF_PROCESSORS", "COMPUTERNAME")}
+    return {**env, "PATH": os.pathsep.join([str(Path(sysroot) / "System32"), sysroot])}
+
+
+class throwaway_backend:
+    """A backend with an empty machine directory: opening a project here must not apply this
+    machine's overrides (auto_enable would arm the real equipment), nor find assets that only
+    this machine has, and nothing of them can get into the bundle. -> a connected Client."""
+
+    def __init__(self, exe: Path, port: int, env: dict[str, str], *flags: str):
+        self.exe, self.port, self.env, self.flags = exe, port, env, flags
+
+    def __enter__(self):
+        sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
+        from xinsp2 import Client
+        self.iso = Path(tempfile.mkdtemp(prefix="xi_export_"))
+        (self.iso / "machine").mkdir()
+        self.log = open(self.iso / "backend.log", "w", encoding="utf-8")
+        self.be = subprocess.Popen([str(self.exe), f"--port={self.port}", f"--machine-dir={self.iso / 'machine'}", *self.flags],
+                                   cwd=str(self.iso), env={**self.env, "TEMP": str(self.iso), "TMP": str(self.iso)},
+                                   stdout=self.log, stderr=subprocess.STDOUT)
+        for _ in range(120):
+            if self.be.poll() is not None: break
+            try: self.c = Client(url=f"ws://127.0.0.1:{self.port}/", timeout=60); self.c.connect(); self.c.ping(); return self.c
+            except Exception: time.sleep(0.5)
+        self.log.flush()
+        text = (self.iso / "backend.log").read_text(encoding="utf-8", errors="replace")[-600:]
+        self.c = None
+        self.__exit__()
+        raise ExportError(f"{self.exe.name} did not come up: {text}")
+
+    def __exit__(self, *_):
+        if self.c: self.c.close()
+        self.be.terminate()
+        try: self.be.wait(10)
+        except Exception: self.be.kill(); self.be.wait(5)
+        self.log.close()
+        remove_tree(self.iso)
+
+
+def open_complete(c, project: Path) -> None:
+    """Open `project` and refuse it when an instance of it does not run: the target has no
+    asset history and no other def."""
+    c.call("open_project", {"path": str(project)}, timeout=900)
+    bad = [x["name"] for x in c.call("get_health")["components"] if x["kind"] == "instance" and x["health"] == "failed"]
+    warnings = c.call("open_project_warnings")["warnings"]
+    if bad:
+        why = [f"{w['instance']}: {w['reason']}" for w in warnings if w["instance"] in bad]
+        raise ExportError(f"instances that do not run: {'; '.join(why) or ', '.join(bad)}")
+    for w in warnings:
+        log(f"WARNING: {w['instance']}: {w['reason']}")
+
+
+def plugin_instances(c) -> list[str]:
+    return sorted(x["name"] for x in c.call("get_health")["components"] if x["kind"] == "instance")
+
+
 def build(project: Path, port: int, plugin_dirs: list[str]) -> dict:
     """Open the project (compiles plugins), compile the script, and ask what that is: the
-    script DLL, the plugins with their folders, the config. Uses a throwaway dev backend with
-    the toolchain, and with an empty machine directory: opening the project here must not
-    apply this machine's overrides (auto_enable would arm the real equipment), and nothing of
-    them can get into the bundle."""
-    sys.path.insert(0, str(REPO / "tools" / "xinsp2_py"))
-    from xinsp2 import Client
-    iso = Path(tempfile.mkdtemp(prefix="xi_export_"))
-    machine = iso / "machine"; machine.mkdir()
-    env = clean_env(); env["TEMP"] = env["TMP"] = str(iso)
-    logf = open(iso / "dev_be.log", "w", encoding="utf-8")
-    be = subprocess.Popen([str(BACKEND), f"--port={port}", f"--machine-dir={machine}",
-                           *(f"--plugins-dir={Path(d).resolve()}" for d in plugin_dirs)],
-                          cwd=str(REPO), env=env, stdout=logf, stderr=subprocess.STDOUT)
+    script DLL, the plugins with their folders, the config."""
+    tmp = Path(tempfile.mkdtemp(prefix="xi_export_"))
     try:
-        c = None
-        for _ in range(120):
-            if be.poll() is not None: break
-            try: c = Client(url=f"ws://127.0.0.1:{port}/", timeout=60); c.connect(); c.ping(); break
-            except Exception: c = None; time.sleep(0.5)
-        if not c:
-            logf.flush()
-            raise ExportError("the dev backend did not come up: " + (iso / "dev_be.log").read_text(errors="replace")[-600:])
-        log("opening project (compiles plugins)…")
-        c.call("open_project", {"path": str(project)}, timeout=900)
-        # The target has no asset history: what is not in the project folder is nowhere. And
-        # an instance that does not load here will not there.
-        health = c.call("get_health")["components"]
-        bad = [x["name"] for x in health if x["kind"] == "instance" and x.get("reason_code") in ("asset_missing", "load_failed", "prepare_failed")]
-        warnings = c.call("open_project_warnings")["warnings"]
-        if bad:
-            why = [f"{w['instance']}: {w['reason']}" for w in warnings if w["instance"] in bad]
-            raise ExportError(f"instances that do not load: {'; '.join(why) or bad}")
-        for w in warnings:
-            log(f"WARNING: {w['instance']}: {w['reason']}")
-        script = read_json(project / "project.json").get("script") or "inspect.cpp"
-        log(f"compiling script {script} (Release /O2)…")
-        r = c.call("compile_and_load", {"path": str(project / script), "optimize": True}, timeout=900)
-        dll = r.get("dll")
-        if not dll or not Path(dll).exists(): raise ExportError(f"no script DLL from compile_and_load: {r}")
-        out = {"script": script, "version": c.version(), "plugins": {p["name"]: p for p in c.list_plugins()}}
-        shutil.copy2(dll, iso / "script.dll")
-        out["script_dll"] = iso / "script.dll"
-        flows = c.call("list_workflows")["workflows"]
-        out["config"] = c.call("get_config_gen", {"workflow": flows[0]["name"], "gen": flows[0]["wf_gen"]}) if flows else None
-        out["iso"] = iso
-        c.call("close_project"); c.close()
+        with throwaway_backend(BACKEND, port, clean_env(), *(f"--plugins-dir={Path(d).resolve()}" for d in plugin_dirs)) as c:
+            log("opening project (compiles plugins)…")
+            open_complete(c, project)
+            script = read_json(project / "project.json").get("script") or "inspect.cpp"
+            log(f"compiling script {script} (Release /O2)…")
+            r = c.call("compile_and_load", {"path": str(project / script), "optimize": True}, timeout=900)
+            dll = r.get("dll")
+            if not dll or not Path(dll).exists(): raise ExportError(f"no script DLL from compile_and_load: {r}")
+            shutil.copy2(dll, tmp / "script.dll")
+            flows = c.call("list_workflows")["workflows"]
+            out = {"script": script, "version": c.version(), "plugins": {p["name"]: p for p in c.list_plugins()}, "iso": tmp,
+                   "script_dll": tmp / "script.dll", "names": plugin_instances(c),
+                   "config": c.call("get_config_gen", {"workflow": flows[0]["name"], "gen": flows[0]["wf_gen"]}) if flows else None}
+            c.call("close_project")
         return out
     except BaseException:
-        logf.close()
-        be.kill(); be.wait()
-        remove_tree(iso)
+        remove_tree(tmp)
         raise
+
+
+def check_bundle(out: Path, names: list[str], port: int) -> None:
+    """Open a copy of the bundle as the target will: its own backend, which checks every file,
+    and no compiler. Every instance is there and runs, so nothing that a def names was left
+    behind. A copy, because opening a project leaves marks in it."""
+    tmp = Path(tempfile.mkdtemp(prefix="xi_export_"))
+    try:
+        shutil.copytree(out, tmp / "b")
+        with throwaway_backend(tmp / "b" / "bin" / "xinsp-backend.exe", port, bare_env()) as c:
+            open_complete(c, tmp / "b" / "project")
+            if plugin_instances(c) != names:
+                raise ExportError(f"the bundle has the instances {plugin_instances(c)}, not {names}")
+            c.call("compile_and_load", {"path": str(tmp / "b" / "project" / "script.dll")}, timeout=300)
+            c.call("close_project")
+    except Exception as e:
+        raise ExportError(f"the bundle does not open: {e}")
     finally:
-        be.terminate()
-        try: be.wait(10)
-        except Exception: be.kill(); be.wait(5)
-        logf.close()
-        remove_tree(machine)
+        remove_tree(tmp)
 
 
 def is_dev(p: Path) -> bool:
@@ -217,8 +260,16 @@ def package_of(folder: Path) -> Path | None:
 
 
 def copy_package(src: Path, dst: Path, plugins: dict[str, dict]) -> None:
-    listed = [(src / r).resolve() for r in read_json(src / "package.json").get("plugins") or []]
+    manifest = read_json(src / "package.json")
+    listed = [(src / r).resolve() for r in manifest.get("plugins") or []]
     copy_clean(src, dst, skip=lambda p: p.resolve() in listed)
+    for rel in manifest.get("assets") or []:      # clients may ask for these: whatever they look like
+        f = (src / rel).resolve()
+        if not f.is_relative_to(src.resolve()) or f == src.resolve(): continue
+        if f.is_dir(): shutil.copytree(f, dst / f.relative_to(src.resolve()), dirs_exist_ok=True)
+        elif f.is_file():
+            (dst / f.relative_to(src.resolve())).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dst / f.relative_to(src.resolve()))
     by_folder = {plugin_source(Path(p["folder"])).resolve(): p for p in plugins.values() if Path(p["folder"]).is_dir()}
     for f in listed:
         copy_plugin(by_folder.get(f), f, dst / f.relative_to(src.resolve()))
@@ -276,12 +327,20 @@ def copy_project(project: Path, dst: Path, b: dict, shared: Path, extra: list[st
             copy_plugin(p, src, shared / src.name)
     if missing := sorted(p for p in used if p not in b["plugins"]):
         raise ExportError(f"plugins not found: {', '.join(missing)}")
-    # The plets those plugins name (docs/reference/plet-host.md).
-    for m in [*shared.glob("**/plugin.json"), *(dst / "plugins").glob("**/plugin.json"), *(dst / "packages").glob("**/plugin.json")]:
-        for plet in read_json(m).get("pluginlets") or []:
-            src = REPO / "toolbox" / "pluginlets" / str(plet)
-            if src.is_dir() and not (shared / "pluginlets" / str(plet)).exists():
-                copy_clean(src, shared / "pluginlets" / str(plet))
+    # The plets those plugins name (docs/reference/plet-host.md): of a package that brings one,
+    # beside the one with the plugin, and the platform's own.
+    named = {str(n) for m in [*shared.glob("**/plugin.json"), *(dst / "plugins").glob("**/plugin.json"), *(dst / "packages").glob("**/plugin.json")]
+             for n in read_json(m).get("pluginlets") or []}
+    for pkg in sorted({p.parent for d in b["roots"] for p in Path(d).glob("*/package.json")}):
+        brings = {str(read_json(pkg / r / "pluginlet.json").get("name")) for r in read_json(pkg / "package.json").get("plets") or []
+                  if (pkg / r / "pluginlet.json").is_file()}
+        if pkg not in done and brings & named and not (shared / pkg.name).exists():
+            copy_package(pkg, shared / pkg.name, b["plugins"])
+            done.add(pkg)
+    for plet in sorted(named):
+        src = REPO / "toolbox" / "pluginlets" / plet
+        if src.is_dir() and not (shared / "pluginlets" / plet).exists():
+            copy_clean(src, shared / "pluginlets" / plet)
 
     pj = {k: v for k, v in read_json(project / "project.json").items() if k not in BUILD_KEYS}
     pj["script"] = "script.dll"           # the backend loads the .dll directly
@@ -366,12 +425,15 @@ def export(project: Path, out: Path, *, fps: int = 0, port: int = 0, plugin_dirs
         raise ExportError(f"{out} is not empty and not a bundle; nothing was deleted")
     # 1. Compile script + plugins on the dev box.
     b = build(project, port or free_port(), list(plugin_dirs))
+    b["roots"] = [REPO / "toolbox", *plugin_dirs, *filter(None, os.environ.get("XINSP2_EXTRA_PLUGIN_DIRS", "").split(os.pathsep))]
+    begun = done = False
     try:
         cut_from = live_generations(live, b["config"]) if live else None
         if cut_from and cut_from["differs"]:
             log(f"WARNING: the live backend runs another def (unsaved, or a machine override) of: {', '.join(cut_from['differs'])}")
         # 2. Assemble the bundle.
         remove_tree(out)
+        begun = True
         (out / "bin").mkdir(parents=True)
         (out / "plugins").mkdir()
         for e in EXES: shutil.copy2(RELEASE / e, out / "bin" / e)
@@ -414,7 +476,11 @@ def export(project: Path, out: Path, *, fps: int = 0, port: int = 0, plugin_dirs
             encoding="utf-8", newline="")
         created = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         m = write_manifest(out, project, b, instances, encoded, cut_from, created)
+        log("opening the bundle, as the target will…")
+        check_bundle(out, b["names"], free_port())
+        done = True
     finally:
+        if begun and not done: remove_tree(out)   # half a bundle is none
         remove_tree(b["iso"])
     log(f"bundle ready: {out}  ({len(m['files'])} files, id {m['id'][:12]})")
     return m

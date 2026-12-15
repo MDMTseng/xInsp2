@@ -17,7 +17,8 @@ else. What an asset means is agreed between plugins and tools in a
 | `<machine-dir>/history/assets/<sha256>` | Every version, once per content, read-only |
 
 A project folder is complete: every version its defs name is in it. A copy, an export bundle
-or a commit of the working copy needs nothing else. In an export bundle the files may be
+or a commit of the working copy needs nothing else. A commit that cannot store one of them commits
+nothing, and an export opens its result to check it. In an export bundle the files may be
 [encoded](../contracts/asset-decode.md); names, hashes and commands stay those of the decoded bytes.
 
 **Names** are relative paths with `/`, at most 200 bytes of UTF-8. Refused are `..`, absolute
@@ -40,6 +41,9 @@ Commands: [`list_assets`, `get_asset`, `put_asset`](ws-protocol.md#list_assets--
   not hashed or recorded.
 - To go back to an older version of a name, use `put_asset {name, sha256}` without bytes.
 
+Files that a [package](packages.md) lists are read with the same `get_asset`, but they are not
+assets of the project: no version, no `put_asset`, no reference in a def.
+
 ## References in a def
 
 ```json
@@ -56,8 +60,9 @@ for every plugin.
 - **Checked before the plugin sees it.** `set_instance_def`, `prepare_instance`, `load_project`
   and `rollback` look for the bytes in the store, then in the project folder, then in the
   machine's `assets/`. When they are not there, the command fails and the running config stays.
-- **Bytes missing when a project opens:** that instance does not run. `get_health` says `failed`
-  with `reason_code: "asset_missing"`, `open_project_warnings` says which asset, and a script
+- **Bytes missing when a project opens**, or content that the plugin cannot use: that instance does not run. `get_health` says `failed`
+  with `reason_code: "asset_missing"` (`prepare_failed` when the plugin refused it),
+  `open_project_warnings` says why, and a script
   that calls the instance gets no answer. There is no fallback to a newer version or to the
   plugin's defaults. The def is kept, also by a save. Put the content back, under any name, then
   set the def again.
@@ -116,6 +121,7 @@ means going over the limit:
 
 - the newest version of each name,
 - what a def in the history names, live or old, as long as that generation is kept,
+- what a [machine override](ws-protocol.md#machine-base-overrides) names, also while no instance uses it,
 - what an instance uses now or has staged, and what was used in the last 10 minutes.
 
 Without the config history (a second backend on the same machine directory) assets work from the

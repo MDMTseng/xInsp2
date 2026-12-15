@@ -165,7 +165,6 @@ public:
     // in xi_working_copy.hpp; these aliases keep the references terse. The
     // stateful transactional methods (open/commit/discard) stay members.
     static constexpr const char* kWorkingCopyDir = xi::wc::kWorkingCopyDir;
-    static constexpr const char* kCommitMarker   = xi::wc::kCommitMarker;
     // The canonical project dir when a working copy is active; empty otherwise.
     const std::string& canonical_path() const { return canonical_path_; }
     bool has_working_copy() const { return !canonical_path_.empty(); }
@@ -286,14 +285,19 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return with_remembered_locked_(name, plugin, def);
     }
-    // The def a new instance must have, with an asset that is not there: it does not run.
+    // `name` reports `def` now (nullopt: it could not be asked) after something that may have
+    // switched it on or off. True: what must outlive this process is on disk.
+    bool keep_switch(const std::string& name, const std::optional<std::string>& def, std::string& err) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = project_.instances.find(name);
+        return it == project_.instances.end() || keep_switch_locked_(it->second, def, &err);
+    }
+    // The def a new instance must have, and did not take: it does not run.
     void refuse_def(const std::string& name, const std::string& def) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = project_.instances.find(name);
         if (it == project_.instances.end() || !it->second.instance) return;
-        auto p = plugins_.find(it->second.plugin_name);
-        (void)load_def_locked_(*it->second.instance, name, it->second.plugin_name, def,
-                               p == plugins_.end() ? std::vector<std::string>{} : p->second.sticky);
+        (void)load_def_locked_(*it->second.instance, name, it->second.plugin_name, def);
     }
     // Why the last rename_instance was rejected, when it was the disk ("" = it was not).
     const std::string& rename_error() const { return rename_error_; }
@@ -418,6 +422,7 @@ private:
         // is the scan-path twin of this reload-path source of truth).
         pi.is_lib        = json_flag_true(mc, "lib");
         pi.autoload      = json_flag_true(mc, "autoload");
+        pi.pluginlets        = parse_pluginlets(mc);
         pi.readonly_commands = parse_string_list(mc, "readonly_commands");
         pi.conn_events       = json_flag_true(mc, "conn_events");
         parse_machine_keys(mc, pi);
@@ -601,13 +606,12 @@ private:
     // mu_ MUST be held. Set/overwrite the lifecycle state for `name`; last_error
     // is kept only for the Faulted state (cleared otherwise), matching the old
     // free-function semantics in service_main.
-    bool load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin, const std::string& def,
-                          const std::vector<std::string>& sticky);
+    bool load_def_locked_(InstanceBase& inst, const std::string& name, const std::string& plugin, const std::string& def);
     void set_state_locked_(const std::string& name, InstState s, const std::string& err) {
         auto& r = inst_state_[name];
         r.state = s;
         r.last_error = (s == InstState::Faulted) ? err : std::string();
-        r.asset = false;
+        r.refused = false;
     }
 
     std::mutex mu_;
@@ -654,8 +658,10 @@ private:
         std::string plugin;
         bool known = true;    // false: it could not be asked
         std::map<std::string, std::string> sticky;   // what it said for each sticky key. A
-                              // sticky_mark() holds for as long as this process runs, until an
-                              // object says ""; anything else until the project is closed
+                              // sticky_mark() holds, also in the next process, until an object
+                              // says ""; anything else until the project is closed
+        std::vector<std::string> saved;   // the marks in its file (override_::Store::marks)
+        bool file_ok = true;              // false: there is one that cannot be read
     };
     std::unordered_map<std::string, Remembered> remembered_;
     std::string project_id_;               // override_::project_id of the open (canonical) folder
@@ -663,6 +669,8 @@ private:
     std::string release_;
     std::set<std::string> without_;
     std::string identity_(const std::string& key) const { return project_id_ + "\n" + override_::fold(key); }
+    Remembered* recall_locked_(const std::string& key, bool make);
+    bool keep_switch_locked_(const InstanceInfo& ii, const std::optional<std::string>& def, std::string* err);
     void remember_switch_locked_(const InstanceInfo& ii);
     void remember_all_locked_();           // before the project goes
     std::string with_remembered_locked_(const std::string& name, const std::string& plugin, const std::string& def);

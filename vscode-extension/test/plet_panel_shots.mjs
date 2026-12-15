@@ -1,6 +1,6 @@
 // plet_panel_shots.mjs — the plet page (src/pletPanel.ts) in a REAL VS Code window
-// against a live backend: the example package's plet loaded from its file, the bundled
-// controls plet, and the fallbacks. One screenshot per state × theme × width.
+// against a live backend: the example package's plet, read through the backend and kept by
+// its hash, its update while the page is open, the bundled controls plet, and the fallbacks. One screenshot per state × theme × width.
 //
 //   node test/plet_panel_shots.mjs [outDir]
 //
@@ -8,7 +8,8 @@
 // its own user data dir; backend = XINSP_BACKEND_EXE or backend/build/Release, with
 // controls_demo built (toolbox/) next to it.
 import { createRequire } from 'node:module';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -137,6 +138,26 @@ try {
     for (let i = 0; i < 20 && await width.inputValue() !== '1600'; i++) await sleep(100);
     check(await width.inputValue() === '1600', 'a refused edit is said, and the stored value comes back');
     await shots('refused');
+
+    const cache = path.join(ROOT, 'user', 'User', 'globalStorage', JSON.parse(readFileSync(path.join(EXT, 'package.json'), 'utf8')).publisher
+        + '.' + JSON.parse(readFileSync(path.join(EXT, 'package.json'), 'utf8')).name, 'plets');
+    const kept = () => readdirSync(cache).sort().join(' ');
+    const hash = (text) => `${createHash('sha256').update(text).digest('hex')}.mjs`;
+    // Both packages with this plet (line_tools is the higher version) have the same artifact.
+    const file = path.join(project, 'packages', 'line_tools', 'plets/min_size/dist/min_size.mjs');
+    const code = readFileSync(file, 'utf8');
+    check(kept() === hash(code), `the artifact came through the backend, once: ${kept()}`);
+    const updated = code.replaceAll('Minimum width (px)', 'Smallest width (px)');
+    writeFileSync(file, updated);
+    await cmd('list_instances');   // what every client gets when the project was opened again
+    await page().getByLabel('Smallest width (px)').waitFor();
+    check(await width.count() === 0 && kept() === [hash(code), hash(updated)].sort().join(' '), 'a package update is drawn on the open page');
+    await shots('updated');
+    rmSync(file);
+    await cmd('list_instances');
+    await page().getByText('does not exist. Using min_size 1.0.0 (package example_pkg) instead').waitFor();
+    check(await width.inputValue() === '1600' && readdirSync(cache).length === 2, 'its file is gone: the reason, and the other package');
+    await shots('missing');
     await close();
 
     await open('next');

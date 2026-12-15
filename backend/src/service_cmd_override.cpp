@@ -24,6 +24,7 @@
 #include "service_cmds.hpp"
 #include "service_guard.hpp"
 #include "service_override.hpp"
+#include <xi/xi_assets.hpp>
 #include <xi/xi_json.hpp>
 #include <xi/xi_machine_override.hpp>
 #include <xi/xi_plugin_manager.hpp>
@@ -60,6 +61,12 @@ bool override_guarded_set_def_(const std::string& name, const std::string& def, 
     }
     set_inst_state(name, InstState::Faulted, err);
     return false;
+}
+
+std::string complete_def_(const std::string& name, const std::string& def, const std::string& live) {
+    const auto inst = xi::InstanceRegistry::instance().find(name);
+    const auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get());
+    return a ? ov::complete(def, live, a->default_def(), a->sticky()) : def;
 }
 
 static bool restore_override_(const std::string& name, const std::optional<ov::Override>& old) {
@@ -120,7 +127,7 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
         if (!patch) { err = "machine layer: def must be a JSON object"; return false; }
         auto eff = ov::merge_patch(project, *patch);
         if (!eff) { err = "machine layer: merge failed"; return false; }
-        plan.apply = *eff;
+        plan.apply = complete_def_(name, *eff, *eff_now);
         plan.write = true;
         if (plan.old) plan.next = *plan.old;
         plan.next.plugin = plugin;
@@ -166,6 +173,22 @@ bool override_plan_rollback_(const std::string& name, const std::string& plugin,
     return true;
 }
 
+bool override_merge_(const std::string& name, const std::string& plugin, std::string& def, std::optional<std::string>& project,
+                     std::string& err) {
+    OverridePlan plan;
+    if (!override_plan_set_def_(name, plugin, "project", def, plan, err)) return false;
+    if (!plan.write) return true;
+    def = plan.apply;
+    project = plan.project;
+    return true;
+}
+void override_project_live_(const std::string& name, const std::string& project) {
+    // The def that runs may not show it: an override can hide the key.
+    for (const auto& p : {machine_overrides_().project(name).value_or(""), project})
+        if (!xi::assets::refs_of(p).empty()) assets_note_change_();
+    machine_overrides_().set_project(name, project);
+}
+
 bool override_commit_plan_(const std::string& name, const OverridePlan& plan, std::string& err) {
     if (!plan.write) return true;
     return machine_overrides_().put(name, plan.next, err);
@@ -173,10 +196,7 @@ bool override_commit_plan_(const std::string& name, const OverridePlan& plan, st
 bool override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok) {
     if (!plan.write) return true;
     if (!set_def_ok) return restore_override_(name, plan.old);
-    // The def that runs may not show it: an override can hide the key.
-    for (const auto& p : {machine_overrides_().project(name).value_or(""), plan.project})
-        if (!xi::assets::refs_of(p).empty()) assets_note_change_();
-    machine_overrides_().set_project(name, plan.project);
+    override_project_live_(name, plan.project);
     return true;
 }
 
@@ -227,13 +247,8 @@ void override_apply_on_create_(const std::string& name, const std::string& plugi
     if ((def && *eff == *def && mo.empty()) || override_guarded_set_def_(name, *eff, err)) return;
     std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
                  name.c_str(), err.c_str());
-    const auto inst = xi::InstanceRegistry::instance().find(name);
-    if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get()); a && !a->asset_error().empty()) {
-        g_eng.plugin_mgr().refuse_def(name, *eff);   // not the plugin's defaults instead
-        return xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
-    }
-    if (const auto* pi = g_eng.plugin_mgr().find_plugin(plugin); pi && ov::is_marked(*eff, pi->sticky))
-        override_guarded_set_def_(name, ov::pick_keys(*eff, pi->sticky), err);
+    g_eng.plugin_mgr().refuse_def(name, *eff);   // it does not run with the plugin's defaults instead
+    xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
 }
 
 // clear_override {instance, keys?}: drop keys (dotted paths) — or the whole patch —
@@ -287,6 +302,9 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         uint64_t gen = apply_config_change_(principal, *name, "clear_override", std::nullopt, std::nullopt, extra);
         return send_rsp_ok(srv, id, with_def_gen_("{\"patch\":" + next_patch + ",\"applied\":false}", gen));
     }
+    xi::assets::Hold warm;   // what the override hid, hashed before dispatch is held
+    std::string no_asset;
+    (void)xi::assets::store().hold(store.project(*name).value_or(old->base), warm, no_asset);
     auto _guard = quiesce_dispatch_for_lifecycle_op_("clear_override", &srv);
     auto eff_now = snapshot_def_(*name);
     if (!eff_now) return send_rsp_err(srv, id, "clear_override: cannot read the current def");
@@ -299,9 +317,9 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
     plan.next = next;
     plan.next.base = project;
     plan.project = project;
-    plan.apply = *eff;
+    plan.apply = complete_def_(*name, *eff, *eff_now);
     if (!override_commit_plan_(*name, plan, err)) return send_rsp_err(srv, id, "clear_override: " + err);
-    const bool ok = override_guarded_set_def_(*name, *eff, err);
+    const bool ok = override_guarded_set_def_(*name, plan.apply, err);
     override_finish_plan_(*name, plan, ok);
     if (!ok) {
         extra.ok = false;

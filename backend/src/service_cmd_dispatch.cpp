@@ -9,6 +9,7 @@
 // sibling-named service_dispatch.cpp. The guarded_plugin_call / script_grow_retry
 // fault boundaries live in service_guard.hpp.
 //
+#include <xi/xi_assets.hpp>
 #include <xi/xi_image_blob_io.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -261,7 +262,7 @@ static int diff_vals_(yyjson_val* want, yyjson_val* have) {
     if (yyjson_is_obj(want)) {
         yyjson_obj_foreach(want, i, n, k, v) {
             yyjson_val* h = yyjson_obj_getn(have, yyjson_get_str(k), yyjson_get_len(k));
-            r = std::max(r, h ? diff_vals_(v, h) : 1);
+            r = std::max(r, h ? diff_vals_(v, h) : yyjson_is_null(v) ? 0 : 1);   // null: "the default" (complete_def_)
         }
         return r;
     }
@@ -366,11 +367,20 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             });
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (track && adapter) record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after);
+                if (track && adapter) {
+                    record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after);
+                    // What an operator switched off is on disk before he hears that it is off.
+                    if (std::string why; !adapter->sticky().empty() && !g_eng.plugin_mgr().keep_switch(*iname, defs.after, why)) {
+                        send_rsp_err(srv, id, "'" + *iname + "' did it, but whether it is switched off could not be recorded: after a "
+                                              "restart of the backend it may be on again (" + why + ")");
+                        break;
+                    }
+                }
                 send_rsp_ok(srv, id, result);
                 break;
             case PluginCallResult::Kind::Quarantined:
-                send_rsp_err(srv, id, "instance quarantined (on_fault=refuse): " + *iname);
+                send_rsp_err(srv, id, adapter->refused() ? "instance '" + *iname + "' does not run: " + adapter->refused_why() + "; set its def"
+                                                         : "instance quarantined (on_fault=refuse): " + *iname);
                 break;
             case PluginCallResult::Kind::Crashed: {
                 char msg[256];
@@ -419,7 +429,8 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
 
 // Script instances: the def last staged by prepare_one_, verified at commit.
 // Command thread only.
-static std::unordered_map<std::string, std::string> g_script_prepared;
+struct ScriptPrepared { std::string def; xi::assets::Hold assets; };
+static std::unordered_map<std::string, ScriptPrepared> g_script_prepared;
 static std::set<std::string> g_script_superseded;   // see StagedDef::stale
 // Staged plugin instances: the same, with the instance it was staged on (a removed
 // and recreated one has nothing staged).
@@ -431,6 +442,7 @@ struct StagedDef {
     std::weak_ptr<xi::InstanceBase> inst;
     std::string def;
     const char* stale = nullptr;
+    std::optional<std::string> project;   // the project layer once it is live (a machine override applies)
 };
 static std::unordered_map<std::string, StagedDef> g_staged_defs;
 static constexpr const char* kStaleSuperseded =
@@ -534,7 +546,10 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                         // Remember what was staged: commit verifies the effective def
                         // against it (a script instance without a prepare/commit
                         // handler answers {} to both and changes nothing — review #2).
-                        g_script_prepared[name] = def_str;
+                        xi::assets::Hold assets;
+                        std::string why;
+                        if (!xi::assets::store().hold(def_str, assets, why)) std::fprintf(stderr, "[xinsp2] WARNING: prepared for '%s': %s\n", name.c_str(), why.c_str());
+                        g_script_prepared[name] = {def_str, std::move(assets)};
                         g_script_superseded.erase(name);
                         data.assign(buf.data(), (size_t)n);
                         return true;
@@ -600,6 +615,10 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
         if (inst && !machine_only_unchanged_(*iname, inst->plugin_name(), def_str, err))
             return send_rsp_err(srv, id, "prepare_instance: " + err);
+        // Like every def for the project layer: the plugin gets it with the machine's on top.
+        std::optional<std::string> project;
+        if (inst && !override_merge_(*iname, inst->plugin_name(), def_str, project, err))
+            return send_rsp_err(srv, id, "prepare_instance: " + err);
         xi::assets::Hold warm;   // looked up (and hashed, once) before any workflow is held
         std::string no_asset;
         (void)xi::assets::store().hold(def_str, warm, no_asset);
@@ -611,6 +630,8 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         }
         if (!prepare_recorded_(config_principal_(srv), *iname, def_str, folder, "prepare_instance", data, err, gen))
             return send_rsp_err(srv, id, err);
+        if (auto st = g_staged_defs.find(*iname); adapter && adapter->staged() && st != g_staged_defs.end()) st->second.project = project;
+        else if (project) override_project_live_(*iname, *project);
         // Backend instances reply {} + def_gen; script instances keep their exchange reply.
         send_rsp_ok(srv, id, data == "{}" ? with_def_gen_(data, gen) : data);
 }
@@ -699,8 +720,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 }
                 if (ok && adapter && adapter->refused()) {   // its configured def is still not in place
                     ok = false;
-                    r = "{\"error\":\"nothing was prepared for it, and it does not run: its configured def names an asset "
-                        "that is not available\"}";
+                    r = "{\"error\":" + xi::json_escape("nothing was prepared for it, and it does not run: " + adapter->refused_why()) + "}";
                 }
                 if (stale) {   // stays marked until the next prepare
                     if (ok) out[i].warning = stale;
@@ -715,6 +735,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                             out[i].warning = "the effective def differs from the prepared one";
                         }
                     }
+                    if (ok && st->second.project) override_project_live_(targets[i], *st->second.project);
                     g_staged_defs.erase(st);
                 }
             } else {
@@ -756,9 +777,9 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 if (ok) {
                     auto it = g_script_prepared.find(targets[i]);
                     if (it != g_script_prepared.end()) {
-                        out[i].want = it->second;
+                        out[i].want = it->second.def;
                         auto eff = snapshot_def_(targets[i]);
-                        if (!eff || !same_def_(*eff, it->second)) {
+                        if (!eff || !same_def_(*eff, it->second.def)) {
                             ok = false;
                             r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
                                 "script instance handle the prepare/commit exchange commands?)\"}";
@@ -1092,7 +1113,11 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                      !override_commit_plan_(*iname, plan, err)))
             return fail(err);
         plan_written = plan.write;
-        std::string data;
+        // The stored def is a complete one: a key it does not have goes back to its default.
+        if (inst) *def = complete_def_(*iname, *def, *before[0]);
+        std::string data, no_asset;
+        xi::assets::Hold warm;   // hashed before dispatch is held, not while it is
+        (void)xi::assets::store().hold(*def, warm, no_asset);
         if (staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) { unstage(); return fail(err); }
         DispatchPoolGuard guard;
         try { guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv); }
@@ -1116,7 +1141,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                 bad("the effective def did not change and is not the requested generation");
             if (!outs[0].ok) {
                 bool back = is_before();
-                if (!back && prepare_one_(*iname, *before[0], std::nullopt, data, err)) {
+                if (!back && prepare_one_(*iname, complete_def_(*iname, *before[0], read_def_(inst).value_or("{}")), std::nullopt, data, err)) {
                     commit_targets_(targets, before, principal, "rollback", nullptr, /*record=*/false);
                     back = is_before();
                 }

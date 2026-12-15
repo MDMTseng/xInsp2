@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,10 +42,11 @@ constexpr size_t kMaxUploads = 16;
 constexpr auto   kUploadIdle = std::chrono::minutes(10);
 
 fs::path g_machine_assets;                    // <machine-dir>/assets
-bool g_sync = false;                          // a def or an asset changed: look at .pinned again
+bool g_sync = false;                          // a def or an asset changed: look at .pinned again (control thread only, like all here)
 
 // One assets folder: the open project's, or this machine's (layer "machine": no project
-// carries it; a machine override may name it).
+// carries it; a machine override may name it). Layer "package": the folder of a loaded
+// package, read-only; its files have no history.
 struct Root {
     fs::path dir;
     std::string project, layer;
@@ -56,6 +58,20 @@ std::optional<Root> root_(const std::string& layer, std::string& err) {
     const std::string folder = g_eng.plugin_mgr().project().folder_path;
     if (folder.empty() || g_eng.project_folder.empty()) { err = "no project is open"; return std::nullopt; }
     return Root{fs::path(folder) / "assets", config_project_(), layer, g_eng.plugin_mgr().has_working_copy()};
+}
+
+// The folder of the package that offers the file `name`. Of two packages with one name it is
+// the first without an error, as in list_plugins (the project's packages go first).
+std::optional<Root> package_root_(const std::string& package, const std::string& name, std::string& err) {
+    err = "no package '" + package + "' is loaded";
+    for (auto& p : g_eng.plugin_mgr().package_report().entries) {
+        if (p.loose || p.name != package) continue;
+        if (!p.errors.empty()) { err = "package '" + package + "' has an error: " + p.errors[0]; continue; }
+        if (p.offers(path_of(name))) return Root{p.path, "", "package", false};
+        err = "package '" + package + "' does not list '" + name + "' under plets or assets";
+        break;
+    }
+    return std::nullopt;
 }
 
 struct Version { std::string sha, media_type; uint64_t size = 0, gen = 0; };
@@ -86,7 +102,7 @@ std::optional<fs::path> file_of_(const Root& r, const std::string& name, std::st
         for (fs::directory_iterator it(at, ec), end; !ec && it != end; it.increment(ec)) {
             const auto have = u8(it->path().filename());
             if (have == want || low(have) != low(want)) continue;
-            err = "asset '" + name + "': the folder has '" + have + "', which differs only in case";
+            err = "'" + name + "': the folder has '" + have + "', which differs only in case";
             return std::nullopt;
         }
         at /= part;
@@ -95,7 +111,7 @@ std::optional<fs::path> file_of_(const Root& r, const std::string& name, std::st
     const auto real = ec ? fs::path() : fs::weakly_canonical(at, ec);
     const auto inside = real.lexically_relative(base);
     if (ec || inside.empty() || *inside.begin() == "..") {
-        err = "asset '" + name + "' is outside the assets folder (a link?)";
+        err = "'" + name + "' is outside its folder (a link?)";
         return std::nullopt;
     }
     return at;
@@ -242,6 +258,25 @@ void assets_open_(const fs::path& machine_dir, bool history) {
     };
 }
 
+// What names an asset in this machine's folder and is in no history entry: an override. It
+// outlives its instance (a later one of that name gets it again), so also without one.
+void assets_machine_refs_(const fs::path& machine_dir, std::unordered_set<std::string>& out) {
+    const auto dir = machine_dir / "overrides";
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) {
+        if (ec) throw std::runtime_error("cannot look into " + u8(dir) + ": " + ec.message());
+        return;
+    }
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".json") continue;
+        bool busy = false;
+        const auto text = read_text_(it->path(), busy);
+        if (busy) throw std::runtime_error("cannot read " + u8(it->path()));
+        for (auto& r : xi::assets::refs_of(text)) out.insert(r.sha256);
+    }
+    if (ec) throw std::runtime_error("cannot list " + u8(dir) + ": " + ec.message());
+}
+
 void assets_conn_closed_(xi::ws::ConnId conn) {
     std::erase_if(g_uploads, [&](auto& u) { return u.second.conn == conn; });
 }
@@ -294,6 +329,15 @@ void assets_project_loaded_(const std::string& principal, const char* op) {
 }
 
 void assets_note_change_() { g_sync = true; }
+std::string assets_complete_() {
+    g_sync = false;
+    std::string err;
+    const auto r = root_("project", err);
+    if (!r) return {};
+    auto bad = sync_pinned_(*r);
+    if (bad.empty() && g_sync) bad = "a file of the project cannot be read now (in use?)";
+    return bad;
+}
 void assets_sync_() {
     if (!std::exchange(g_sync, false)) return;
     std::string err;
@@ -349,9 +393,11 @@ void cmd_list_assets_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd)
     send_rsp_ok(srv, id, out + "],\"truncated\":" + (more ? "true}" : "false}"));
 }
 
-// get_asset {name, sha256?, layer?, offset?, length?}. The bytes come in pieces; a client on
-// this machine (by its socket, not by its word) gets the blob's path instead, unless it
-// asks for bytes with `offset`.
+// get_asset {name, sha256?, layer?, package?, offset?, length?}. The bytes come in pieces; a
+// client on this machine (by its socket, not by its word) gets the blob's path instead, unless
+// it asks for bytes with `offset`. length 0: no bytes, only which version there is.
+// `package`: a file that a loaded package lists. It goes through the store too, so that what
+// is read in pieces is one version, whatever happens to the file.
 void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     const auto& a = cmd->args_json;
     const auto fail = [&](const std::string& e) { send_rsp_err(srv, id, "get_asset: " + e); };
@@ -359,25 +405,34 @@ void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     const auto name = xp::get_string_field(a, "name");
     if (!name) return fail("missing name");
     if (!xi::assets::valid_name(*name, err)) return fail(err);
-    const auto r = root_(layer_of_(cmd), err);
+    const auto package = xp::get_string_field(a, "package");
+    const auto r = package ? package_root_(*package, *name, err) : root_(layer_of_(cmd), err);
     if (!r) return fail(err);
     const auto offset = xp::get_number_field(a, "offset");
     const double len = xp::get_number_field(a, "length").value_or((double)kPiece);
-    if ((offset && !(*offset >= 0 && *offset <= 9e15)) || !(len >= 1)) return fail("bad offset or length");
+    if ((offset && !(*offset >= 0 && *offset <= 9e15)) || !(len >= 1 || len == 0)) return fail("bad offset or length");
     auto& st = xi::assets::store();
-    const auto head = head_(*r, *name);
+    const auto head = package ? std::nullopt : head_(*r, *name);
+    const std::string what = package ? "file '" + *name + "' of package '" + *package + "'" : "asset '" + *name + "'";
     xi::assets::Pin pin;
     if (const auto want = xp::get_string_field(a, "sha256")) {
         if (!xi::assets::is_sha(*want)) return fail("sha256 must be 64 lowercase hex digits");
-        auto p = st.acquire({*name, *want}, err);
-        if (!p) return fail(err);
-        pin = std::move(*p);
+        if (package) {
+            pin = st.pin(*want);
+            const auto f = st.find(*want, err) ? std::nullopt : file_of_(*r, *name, err);
+            try { if (f) st.import(*f, *want); } catch (const std::exception&) {}   // said below
+            if (!st.find(*want, err)) return fail(what + " no longer has the content " + want->substr(0, 12) + "..");
+        } else {
+            auto p = st.acquire({*name, *want}, err);
+            if (!p) return fail(err);
+            pin = std::move(*p);
+        }
     } else {
         const auto f = file_of_(*r, *name, err);
         if (!f) return fail(err);
         bool busy = false;
         const auto sha = st.file_sha(*f, &busy);
-        if (sha.empty()) return fail(busy ? "asset '" + *name + "' is there but cannot be read (in use?)" : "no asset '" + *name + "'");
+        if (sha.empty()) return fail(busy ? what + " is there but cannot be read (in use?)" : package ? what + " does not exist" : "no " + what);
         try {
             pin = st.pin(sha);
             if (!st.find(sha, err)) pin = st.import(*f);
@@ -385,7 +440,7 @@ void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     }
     uint64_t size = 0;
     const auto blob = st.find(pin.sha256(), err, &size);
-    if (!blob) return fail("asset '" + *name + "': " + err);
+    if (!blob) return fail(what + ": " + err);
     auto j = xi::Json::object();
     j.set("name", *name);
     j.set("sha256", pin.sha256());
@@ -394,7 +449,7 @@ void cmd_get_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     j.set("layer", r->layer);
     const bool local = srv.current_is_local();
     if (local) j.set("path", u8(*blob));
-    if (!local || offset) {
+    if (len > 0 && (!local || offset)) {
         const uint64_t at = std::min<uint64_t>((uint64_t)offset.value_or(0), size);
         std::string bytes((size_t)std::min<uint64_t>((uint64_t)std::min(len, (double)kMaxPiece), size - at), '\0');
         std::ifstream in(*blob, std::ios::binary);
@@ -423,6 +478,7 @@ void cmd_put_asset_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
     const auto bytes = xp::get_string_field(a, "bytes");
     const auto want = xp::get_string_field(a, "sha256");
     const bool last = xp::get_bool_field(a, "last", true);
+    if (xp::get_string_field(a, "package")) return fail("the files of a package are read-only");
     const std::string principal = config_principal_(srv);
     if (want && !xi::assets::is_sha(*want)) return fail("sha256 must be 64 lowercase hex digits");
     if (bytes && !xi::b64_decode(*bytes, raw)) return fail("bytes is not base64");

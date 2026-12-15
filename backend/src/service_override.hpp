@@ -15,6 +15,9 @@ struct OverridePlan {
     std::string project;                         // the project layer after
 };
 
+// `def` as a complete def for the instance that runs `live`: what it does not have is sent
+// with the plugin's default (xi::override_::complete).
+std::string complete_def_(const std::string& name, const std::string& def, const std::string& live);
 // plugin.json machine_only of `plugin` (never null).
 const std::vector<std::string>& machine_only_keys_(const std::string& plugin);
 // Does a project-layer def leave the machine_only keys as they are live? A client that
@@ -27,6 +30,12 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
 // to its patch, all others to the project layer. `write` false = no override applies.
 bool override_plan_rollback_(const std::string& name, const std::string& plugin, const std::string& target,
                              OverridePlan& plan, std::string& err);
+// `def`, sent for the project layer, as the plugin must get it: with the machine's keys on top.
+// `project`: the project layer it makes, for override_project_live_ when it is live (empty =
+// no override applies). False = refuse.
+bool override_merge_(const std::string& name, const std::string& plugin, std::string& def, std::optional<std::string>& project,
+                     std::string& err);
+void override_project_live_(const std::string& name, const std::string& project);
 // Write the planned override file (before set_def). False = refuse.
 bool override_commit_plan_(const std::string& name, const OverridePlan& plan, std::string& err);
 // After set_def: remember the project layer, or restore the old file on failure. False =

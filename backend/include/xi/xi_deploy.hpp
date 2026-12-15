@@ -195,7 +195,7 @@ inline Check check(const Manifest& m, bool project_only) {
         if (project_only && std::string_view(top) != "project") continue;
         for (fs::recursive_directory_iterator it(m.root / top, ec), end; !ec && it != end; it.increment(ec)) {
             const auto rel = it->path().lexically_relative(m.root);
-            if (it.depth() == 0 && assets::u8(it->path().filename()) == ".xinsp_work") { it.disable_recursion_pending(); continue; }   // code_changes()
+            if (it.depth() == 0 && assets::u8(it->path().filename()).starts_with(".xinsp_")) { it.disable_recursion_pending(); continue; }   // code_changes()
             std::error_code e2;
             if (it->is_regular_file(e2) && is_code(rel) && !m.files.count(assets::u8(rel))) out.errors.push_back(assets::u8(rel) + " is not part of the bundle");
         }

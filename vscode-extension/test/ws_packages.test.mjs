@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withBackend } from './helpers/client.mjs';
@@ -115,6 +116,75 @@ test('project packages compile, report ABI refusal and shadow global plugins unt
             assert.equal(restored.data.find(p => p.name === 'package_probe')?.origin, 'global');
             assert.ok(restored.packages.find(p => p.name === 'fallback').ok);
             assert.ok(!restored.packages.some(p => p.name === 'future'));
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true, maxRetries: 5 });
+    }
+});
+
+test('get_asset serves what a loaded package lists, by hash; a compiled plugin reports its pluginlets', async () => {
+    const base = mkdtempSync(fileURLToPath(new URL('../../backend/build/pkg-files-', import.meta.url)));
+    const project = join(base, 'project'), pkg = join(project, 'packages', 'example');
+    const file = join(pkg, 'plets/min_size/dist/min_size.mjs');
+    const sha = (b) => createHash('sha256').update(b).digest('hex');
+    try {
+        cpSync(example, pkg, { recursive: true, filter: (f) => !/[\\/]build$/.test(f) });
+        const refused = join(project, 'packages', 'future');
+        cpSync(join(pkg, 'plets'), join(refused, 'plets'), { recursive: true });
+        writeFileSync(join(refused, 'package.json'), JSON.stringify({ name: 'future', version: '1.0.0', abi: '>=99', plets: ['plets/min_size'] }));
+        writeFileSync(join(project, 'project.json'), JSON.stringify({ name: 'files', plugin_dirs: ['./packages'] }));
+        const global = join(base, 'global');
+        cpSync(join(pkg, 'plets'), join(global, 'shared', 'plets'), { recursive: true });
+        writeFileSync(join(global, 'shared', 'package.json'), JSON.stringify({ name: 'shared', version: '1.0.0', abi: '12', assets: ['plets/min_size/pluginlet.json'] }));
+        await withBackend(async c => {
+            const command = commands(c);
+            const get = (name, args = {}) => command('get_asset', { package: 'example_pkg', name, ...args }).then((m) => m.data);
+            const no = (name, why, args) => assert.rejects(get(name, args), (e) => why.test(e.message) || assert.fail(e.message));
+            const artifact = 'plets/min_size/dist/min_size.mjs';
+
+            // A package of the machine, with no project open. Only the one file is listed.
+            await command('rescan_plugins', { dir: global });
+            assert.ok((await get('plets/min_size/pluginlet.json', { package: 'shared', offset: 0 })).bytes);
+            await no(artifact, /does not list/, { package: 'shared' });
+            await no(artifact, /no package 'example_pkg' is loaded/);
+
+            await command('open_project', { path: project });
+            const { data, packages } = await command('list_plugins');
+            assert.deepEqual(packages.find(p => p.name === 'example_pkg').plets, ['plets/min_size']);
+            assert.deepEqual(data.find(p => p.name === 'package_probe').pluginlets, ['min_size'], 'a plugin compiled from source');
+
+            const one = readFileSync(file);
+            const facts = await get(artifact, { length: 0 });
+            assert.deepEqual([facts.sha256, facts.size, facts.layer, 'bytes' in facts], [sha(one), one.length, 'package', false]);
+            assert.deepEqual(readFileSync(facts.path), one, 'a client on this machine gets a path');
+            const first = await get(artifact, { offset: 0, length: 1000 });
+            assert.equal(first.next_offset, 1000);
+
+            // The package is updated while a client reads: the rest is of the version it began.
+            const two = Buffer.from('export function mount() { return {}; }\n');
+            writeFileSync(file, two);
+            const rest = await get(artifact, { offset: 1000, sha256: first.sha256 });
+            assert.deepEqual(Buffer.concat([first, rest].map((p) => Buffer.from(p.bytes, 'base64'))), one);
+            assert.equal((await get(artifact, { length: 0 })).sha256, sha(two), 'and the next one is the new file');
+            await no(artifact, /no longer has the content 000000000000/, { sha256: '0'.repeat(64), offset: 0 });
+
+            for (const name of ['package.json', 'probe/plugin.cpp', 'plets/other/x.mjs'])
+                await no(name, /does not list/);
+            for (const name of ['plets/min_size/../../package.json', '../example/package.json', 'C:/x', '/x', ''])
+                await no(name, /bad asset name/);
+            await no('plets/min_size/dist/gone.mjs', /file 'plets\/min_size\/dist\/gone\.mjs' of package 'example_pkg' does not exist/);
+            await no('plets/min_size/dist', /cannot be read/);   // a folder
+            await no('plets/min_size/pluginlet.json', /'future' has an error: requires ABI/, { package: 'future' });
+            if (process.platform === 'win32') await no('plets/min_size/dist/MIN_SIZE.mjs', /differs only in case/);
+            await assert.rejects(command('put_asset', { package: 'example_pkg', name: artifact, bytes: 'eA==' }), /read-only/);
+            assert.deepEqual(readFileSync(file), two);
+
+            // pluginlets follow plugin.json on a recompile too.
+            const manifest = join(pkg, 'probe', 'plugin.json');
+            writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest)), pluginlets: ['min_size', 'controls'] }));
+            await command('recompile_project_plugin', { plugin: 'package_probe' });
+            const again = await command('list_plugins');
+            assert.deepEqual(again.data.find(p => p.name === 'package_probe').pluginlets, ['min_size', 'controls']);
         });
     } finally {
         rmSync(base, { recursive: true, force: true, maxRetries: 5 });

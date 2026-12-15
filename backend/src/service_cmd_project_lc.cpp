@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <yyjson.h>
+#include <xi/xi_assets.hpp>
 #include <xi/xi_json.hpp>
 #include <xi/xi_project.hpp>
 #include <xi/xi_owner_lock.hpp>
@@ -165,7 +166,6 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         // are concurrently reading/writing.
         if (!g_eng.plugin_mgr().has_working_copy())
             return send_rsp_err(srv, id, "no working copy active (open with working_copy:true)");
-        assets_sync_();   // every version a def names is in the scratch
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
         std::string save_fail;
         std::set<std::string> saved;
@@ -173,9 +173,11 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             if (!g_eng.plugin_mgr().save_instance(iname)) save_fail = iname;
             else saved.insert(iname);
         }
-        assets_note_change_();
-        assets_sync_();   // versions only the old files named
-        if (!save_fail.empty()) {
+        const std::string lacking = assets_complete_();
+        if (!lacking.empty()) {
+            // Committed, the project would name bytes that only this machine has, or nobody.
+            send_rsp_err(srv, id, "nothing was committed: the project would not have every asset its defs name: " + lacking);
+        } else if (!save_fail.empty()) {
             // An instance config couldn't reach disk (disk full / read-only) — the
             // scratch we're about to commit is itself stale, so don't claim success.
             send_rsp_err(srv, id, "failed to persist instance '" + save_fail +
@@ -187,8 +189,13 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             send_rsp_ok(srv, id, "{\"committed\":true,\"canonical\":" +
                         ([]{ std::string s; xp::json_escape_into(s, g_eng.plugin_mgr().canonical_path()); return s; }()) + "}");
         } else {
-            send_rsp_err(srv, id, "the project could not be written completely (a file is in use, or the disk is full or "
-                                  "read-only). The working copy has everything: commit again, else the next open finishes it");
+            std::error_code ec;
+            const bool began = std::filesystem::exists(std::filesystem::path(g_eng.plugin_mgr().canonical_path()) / xi::wc::kCommittedDir, ec);
+            send_rsp_err(srv, id, began
+                ? "the project could not be written completely (a file is in use, or the disk is full or read-only). The working "
+                  "copy has everything: commit again. What this commit began, the next commit, discard or open finishes as it "
+                  "was committed"
+                : "nothing was committed: the working copy could not be copied (a file in it is in use, or the disk is full)");
         }
 }
 
@@ -243,6 +250,9 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)> doc(yyjson_read(content.c_str(), content.size(), 0), yyjson_doc_free);
         yyjson_val* root = doc ? yyjson_doc_get_root(doc.get()) : nullptr;
         if (!root) { send_rejected("invalid JSON in project file"); return; }
+        xi::assets::Hold warm;   // of the whole recipe, hashed before dispatch is held
+        std::string no_asset;
+        (void)xi::assets::store().hold(content, warm, no_asset);
         DispatchPoolGuard guard;
         try { guard = quiesce_dispatch_for_lifecycle_op_("load_project", &srv); }
         catch (const std::exception& e) { send_rejected(e.what()); return; }   // an inspection is stuck

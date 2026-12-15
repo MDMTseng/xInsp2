@@ -9,9 +9,9 @@ role checks. The table has two lists, refused (with what to do instead) and allo
 neither is refused, and `tools/test_production_mode.py` fails until it is in one.
 
 **Second line.** In production mode the plugin manager never builds (`set_prebuilt_only`), so an
-allowed command cannot start a compiler by a detour. A commit of a working copy, and an open that
-would finish an interrupted commit, compare the scratch with the project (`code_changes`): anything other than
-instance files, assets and params refuses it. `save_project` takes only a `project.json`-like
+allowed command cannot start a compiler by a detour. A commit of a working copy, and whatever would
+finish an interrupted one from its snapshot (`.xinsp_committed`), compare it with the project
+(`code_changes`): anything other than instance files, assets and params refuses it. `save_project` takes only a `project.json`-like
 file that is not code or a listed file of the bundle. A plugin can read the mode, not set it.
 
 **Start of a bundle.** `bundle_start_` looks for `../deploy.json` from the exe, before the plugin
@@ -23,7 +23,11 @@ at each open. The [contract](../contracts/deploy.md) has the rules. Files are ha
 **Outputs are off.** An export takes no machine folder with it, so no `auto_enable` either. The
 override of a `machine_only` key is stored per project id, which in a bundle includes the bundle's
 id: the next release over an old `machine/` folder starts with its outputs off, and
-`open_project_warnings` says that an `auto_enable` of another project was ignored.
+`open_project_warnings` says that an `auto_enable` of another project was ignored. The marks of what an operator switched off
+(`switched_off/`) are per project folder, without the bundle's id: they can only keep something off.
+
+**A def that a plugin refuses** at open is no damage: the instance stays out of service with its def, and the
+rest runs. An export refuses such a project, because it opens a copy of the finished bundle.
 
 **Licence.** `license_begin_` asks on the control thread at open and at `set_mode production`.
 `license_poll_`, in the main loop, starts the timed checks on a `g_eng.inflight` thread and takes
@@ -36,7 +40,9 @@ with the reason. When an inspection is stuck the lanes cannot end: no new run st
 tried again every 60 s.
 
 **Decoding.** `assets::Store::set_encoded` maps the hash of an encoded file to the version it
-stands for. The store calls the provider when it imports that version and checks the result. A
+stands for. The store calls the provider when it imports that version and checks the hash of the
+decoded bytes. From then on it is a blob like any other: each acquire verifies the decoded bytes, and
+a damaged blob is decoded again from the bundle. A
 provider can be called inside `open_project`, where the plugin manager already holds its lock on
 this thread; what a capability call needs of the manager there uses `lock_unless_loading_()`.
 

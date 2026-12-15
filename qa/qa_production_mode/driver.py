@@ -42,6 +42,10 @@ def make_project(p: Path) -> None:
     shutil.copytree(ROOT / "plugins", p / "plugins", ignore=shutil.ignore_patterns("build"))
     shutil.copytree(REPO / "qa" / "qa_source_output_switch" / "plugins" / "plc_probe", p / "plugins" / "plc_probe", ignore=shutil.ignore_patterns("build"))
     shutil.copytree(TOOLBOX / "_packages" / "example_pkg", p / "packages" / "example_pkg", ignore=shutil.ignore_patterns("build"))
+    pkg = p / "packages" / "example_pkg"                  # an asset in a folder that an export leaves out otherwise
+    (pkg / "examples").mkdir(); (pkg / "examples" / "ref.txt").write_text("listed")
+    pj = json.loads((pkg / "package.json").read_text()); pj["assets"] = ["examples/ref.txt"]
+    (pkg / "package.json").write_text(json.dumps(pj))
     shutil.copy2(ROOT / "inspect.cpp", p / "inspect.cpp")
     inst = {"vault": ("asset_xor", {}), "lic": ("license_file", {}), "line": ("line_io", {}), "plc": ("plc_probe", {}),
             "tpl": ("template_probe", {"label": "a", "template": template(100)}), "size": ("package_probe", {"min_width": 4}),
@@ -145,7 +149,7 @@ def check_contents(b: Path, m: dict):
     text = b"".join((b / f).read_bytes() for f in files if f.endswith(".json"))
     assert b"secret-person" not in text and b"auto_enable\": true" not in text and b"machine-override/1" not in text
     assert m["schema"] == "xi.deploy/1" and m["abi"] == 12 and m["hooks"]["license"] is True
-    for need in ("project/script.dll", "project/packages/example_pkg/plets/min_size/dist/min_size.mjs", "project/plugins/asset_xor/asset_xor.dll",
+    for need in ("project/script.dll", "project/packages/example_pkg/examples/ref.txt", "project/packages/example_pkg/plets/min_size/dist/min_size.mjs", "project/plugins/asset_xor/asset_xor.dll",
                  "project/packages/example_pkg/probe/package_probe.dll", "plugins/template_probe/xi-template_probe.dll", "plugins/imgcodec/xi-imgcodec.dll"):
         assert need in files, need
     enc = m["encoded"]["project/assets/templates/a.pgm"]
@@ -220,6 +224,11 @@ def on_target(b: Path, proj: Path, tmp: Path):
         st = be.c.exchange_instance("plc", {"command": "get_status"})
         assert st["enabled"] is False and st["blocked"] >= 1 and st["sent"] == 0, st
         assert "plugin dir ignored" in be.text() and "compiling" not in be.text()
+        # What the HMI does for a package's plet.
+        plet = be("get_asset", package="example_pkg", name="plets/min_size/dist/min_size.mjs", offset=0)
+        assert sha(base64.b64decode(plet["bytes"])) == json.loads((b / "deploy.json").read_text(encoding="utf-8"))["files"]["project/packages/example_pkg/plets/min_size/dist/min_size.mjs"]
+        assert be("get_asset", package="example_pkg", name="examples/ref.txt", offset=0)["size"] == 6
+        be.no("read-only", "put_asset", package="example_pkg", name="examples/ref.txt", bytes="eA==")
         try_around(be, b)
         # Tuning: a param, a def, a new template (audited), the output of this machine.
         be("set_param", name="offset", value=5)
@@ -236,11 +245,25 @@ def on_target(b: Path, proj: Path, tmp: Path):
         assert m["bundle"]["ok"] and "project/assets/templates/a.pgm" in m["bundle"]["tuned"], m
         assert be.run()["msg"] == "template 125"
         assert be.c.exchange_instance("plc", {"command": "get_status"})["enabled"] is True
+        be.c.exchange_instance("plc", {"command": "disable"})
         be("rollback", instance="tpl", to_gen=be("history", instance="tpl")["entries"][0]["def_gen"])
         assert be.run()["msg"] == "template 105"
         # An unload and the bundle's own script again: what a client does after a close.
         be("close_project"); be("open_project", path=str(project)); be("compile_and_load", path=str(project / "script.dll"))
         assert be.run()["msg"].startswith("template ")
+
+    # Switched off by hand stays off over a restart, also in a bundle and against auto_enable.
+    with start() as be: assert be.c.exchange_instance("plc", {"command": "get_status"})["enabled"] is False
+    # A def that the plugin refuses is no damage once the bundle was opened: the rest runs.
+    tj = project / "instances/tpl/instance.json"; good = tj.read_bytes()
+    broken = json.loads(good); broken["config"]["template"]["image"]["sha256"] = "0" * 64; tj.write_text(json.dumps(broken))
+    with start() as be:
+        assert be("get_mode")["bundle"]["ok"]
+        row = next(x for x in be("get_health")["components"] if x["kind"] == "instance" and x["name"] == "tpl")
+        assert row["health"] == "failed" and row["reason_code"] == "asset_missing", row
+        assert be.run()["msg"] == "no answer from tpl"
+        assert be("get_instance_def", name="tpl")["template"]["image"]["sha256"] == "0" * 64     # kept as it was
+    tj.write_bytes(good)
 
     # After the first open, too: code must be the exported code, and the instance set the exported one.
     pj = project / "project.json"
@@ -259,16 +282,22 @@ def on_target(b: Path, proj: Path, tmp: Path):
         be("set_instance_def", name="size", **{"def": {"min_width": 3}})
         be("commit_working_copy")
         assert json.loads(ij.read_text())["config"]["min_width"] == 3
+        # Taught again: the asset goes the same way, and the project gets it with its def.
+        be("put_asset", name="templates/a.pgm", bytes=base64.b64encode(pgm(130)).decode())
+        be("set_instance_def", name="tpl", **{"def": {"label": "c", "template": template(130)}})
+        assert sha((project / "assets/templates/a.pgm").read_bytes()) != sha(pgm(130))
+        be("commit_working_copy")
+        assert (project / "assets/templates/a.pgm").read_bytes() == pgm(130) and not (project / ".xinsp_committed").exists()
         scratch = project / ".xinsp_work"
         pl = scratch / "plugins/asset_xor/plugin.json"; good = pl.read_bytes(); pl.write_bytes(good + b" ")
         assert "asset_xor/plugin.json" in be.no("mode_refused", "commit_working_copy").args[0]
         pl.write_bytes(good)
         (scratch / "inspect.cpp").write_text("x")
         be.no("inspect.cpp", "commit_working_copy")
-        (project / ".xinsp_commit_pending").write_text("x")   # and not by a crash in the middle of it
+        shutil.copytree(scratch, project / ".xinsp_committed")   # and not by a crash in the middle of it
     with start("--working-copy") as be:
         be.no("inspect.cpp", "open_project", path=str(project), working_copy=True)
-    (project / ".xinsp_commit_pending").unlink(); rmtree(project / ".xinsp_work")
+    rmtree(project / ".xinsp_committed"); rmtree(project / ".xinsp_work")
     return start
 
 

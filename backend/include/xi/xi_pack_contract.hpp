@@ -167,15 +167,19 @@ inline std::string prov_append(std::string parent, std::string_view hop) {
 // a host without the pack plane. Cheap by design: four small str entries +
 // one i64 in a fresh slab — no image/bin payload is carried (a poisoned
 // frame's payload is exactly what downstream must NOT consume).
+//
+// `marker`: `in` is no fault, but this hop could not run on it, for that reason
+// (kRecovering: the host is rebuilding the instance).
+inline constexpr const char* kRecovering = "instance_recovering";
 inline xi_pack_handle propagate_fault(const xi_pack_v1* fi, xi_pack_handle in,
-                                      const char* hop) {
+                                      const char* hop, const char* marker = nullptr) {
     if (!fi || !fi->builder_new || !fi->builder_add_str || !fi->builder_seal)
         return XI_PACK_NULL;
     std::string_view hop_sv(hop ? hop : "");
     xi_pack_builder b = fi->builder_new();
 
     auto reason = str_entry(fi, in, kFault);
-    std::string_view rsv = reason ? *reason : std::string_view("fault");
+    std::string_view rsv = marker ? std::string_view(marker) : reason ? *reason : std::string_view("fault");
     fi->builder_add_str(b, kFault, rsv.data(), (int32_t)rsv.size());
     if (auto v = str_entry(fi, in, kFaultKey))
         fi->builder_add_str(b, kFaultKey, v->data(), (int32_t)v->size());

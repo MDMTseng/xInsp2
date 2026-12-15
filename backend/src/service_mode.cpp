@@ -103,6 +103,13 @@ std::string list_(const std::vector<std::string>& v, size_t n = 5) {
     return v.size() > n ? s + "; and " + std::to_string(v.size() - n) + " more" : s;
 }
 
+// What an unfinished commit (xi::wc::kCommittedDir) would bring in besides config.
+std::vector<std::string> pending_code_(const fs::path& project) {
+    std::error_code ec;
+    const auto snapshot = project / xi::wc::kCommittedDir;
+    return fs::exists(snapshot, ec) ? xi::deploy::code_changes(snapshot, project) : std::vector<std::string>{};
+}
+
 // Why production mode refuses this command; "" = it does not.
 std::string refusal_(const xp::ParsedCmd& cmd) {
     const auto& a = cmd.args_json;
@@ -126,8 +133,12 @@ std::string refusal_(const xp::ParsedCmd& cmd) {
         }
         return {};
     }
-    if (n == "commit_working_copy" && g_eng.plugin_mgr().has_working_copy()) {
-        const auto code = xi::deploy::code_changes(g_eng.plugin_mgr().project().folder_path, g_eng.plugin_mgr().canonical_path());
+    // Both first finish a commit that was cut short, from its snapshot.
+    if ((n == "commit_working_copy" || n == "discard_working_copy") && g_eng.plugin_mgr().has_working_copy()) {
+        const fs::path canon(g_eng.plugin_mgr().canonical_path());
+        auto code = pending_code_(canon);
+        if (code.empty() && n == "commit_working_copy") code = xi::deploy::code_changes(g_eng.plugin_mgr().project().folder_path, canon);
+        if (n == "discard_working_copy" && code.empty() && !g_bundle) return kRefused[std::size(kRefused) - 1].instead;
         return code.empty() ? std::string()
                             : "the working copy has more than values and assets (" + list_(code) + "); commit that in dev mode";
     }
@@ -355,7 +366,8 @@ bool bundle_may_open_(const std::string& folder, bool working_copy, std::string&
         // half-written config is no damage.
         const fs::path dir(folder), scratch = dir / xi::wc::kWorkingCopyDir;
         std::error_code ec;
-        if (fs::exists(scratch / "project.json", ec) && (working_copy || fs::exists(dir / xi::wc::kCommitMarker, ec)))
+        for (auto& f : pending_code_(dir)) c.errors.push_back("the unfinished commit has another " + f);
+        if (working_copy && fs::exists(scratch / "project.json", ec))
             for (auto& f : xi::deploy::code_changes(scratch, dir)) c.errors.push_back("the working copy has another " + f);
         g_open_errors = std::move(c.errors);
         g_tuned = std::move(c.tuned);

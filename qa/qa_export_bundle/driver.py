@@ -10,7 +10,7 @@ and actually inspects (run_results flow). This is the no-toolchain proof.
 Run:  python qa/qa_export_bundle/driver.py   (Windows; backend built)
 """
 from __future__ import annotations
-import os, shutil, subprocess, sys, time
+import hashlib, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -24,6 +24,51 @@ from ports import free_port  # noqa: E402
 BACKEND = REPO / "backend" / "build" / "Release" / "xinsp-backend.exe"
 PORT = int(os.environ.get("PORT", "0")) or free_port()          # bundle run port
 EXPORT_PORT = free_port()                                       # baked into the bundle
+
+
+def exports_every_asset() -> list[str]:
+    """An asset whose folder or name looks like the litter of a run is in the bundle; a project
+    that lacks one is not exported."""
+    tmp = Path(tempfile.mkdtemp(prefix="xi_qa_export_"))
+    fails: list[str] = []
+    try:
+        proj, out = tmp / "proj", tmp / "out"
+        data = b"P5\n2 2\n255\n\x01\x01\x01\x01"
+        names = ["snapshots/ref.pgm", "a.log", "_results_1.json"]
+        (proj / "assets" / "snapshots").mkdir(parents=True)
+        (proj / "snapshots").mkdir()
+        (proj / "snapshots" / "litter.png").write_bytes(b"x")
+        for i, n in enumerate(names):
+            (proj / "assets" / n).write_bytes(data + bytes([i]))
+            (proj / "instances" / f"t{i}").mkdir(parents=True)
+            (proj / "instances" / f"t{i}" / "instance.json").write_text(json.dumps({"plugin": "template_probe", "config": {
+                "template": {"schema": "xi.template/1", "image": {"$asset": n, "sha256": hashlib.sha256(data + bytes([i])).hexdigest()}}}}))
+        (proj / "project.json").write_text(json.dumps({"name": "p", "script": "inspect.cpp"}))
+        (proj / "inspect.cpp").write_text("#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n#include <xi/xi_script_pack.hpp>\nXI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }\n")
+        export = lambda: subprocess.run([sys.executable, str(REPO / "tools" / "export_bundle.py"), str(proj), str(out),
+                                         f"--port={free_port()}"], cwd=str(REPO), capture_output=True, text=True, timeout=400)
+        r = export()
+        if r.returncode: return [f"export with assets failed: {r.stdout[-800:]} {r.stderr[-800:]}"]
+        for n in names:
+            if not (out / "project" / "assets" / n).exists(): fails.append(f"the bundle lacks assets/{n}")
+        if (out / "project" / "snapshots").exists(): fails.append("the bundle has the litter of a run")
+        # What the copy leaves out is found by opening the copy, not by knowing the rule.
+        sys.path.insert(0, str(REPO / "tools"))
+        import export_bundle
+        (out / "project" / "assets" / names[0]).unlink()
+        try:
+            export_bundle.check_bundle(out, ["t0", "t1", "t2"], free_port())
+            fails.append("a bundle without an asset passed the check")
+        except RuntimeError as e:
+            if names[0] not in str(e): fails.append(f"the check does not name the asset: {e}")
+        (proj / "assets" / names[1]).unlink()
+        if not export().returncode or out.exists() and not (out / "fe.json").exists(): fails.append("a project without its asset was exported")
+    except Exception as e:
+        fails.append(f"assets: {type(e).__name__}: {e}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"assets in the bundle: {'ok' if not fails else fails}")
+    return fails
 
 
 def main() -> int:
@@ -89,6 +134,7 @@ def main() -> int:
         shutil.rmtree(bundle, ignore_errors=True)
         shutil.rmtree(Path(os.environ['LOCALAPPDATA']) / 'Temp' / 'xi_export_dev', ignore_errors=True)
 
+    fails += exports_every_asset()
     print("VERDICT:", "PASS" if not fails else "FAIL: " + "; ".join(fails))
     return 0 if not fails else 1
 

@@ -123,7 +123,32 @@ static int store(const fs::path& root) {
     force_damage(s.dir() / sha("good"), "evil?");
     CHECK(put(s, "good") && s.find(sha("good"), err) && read(s.dir() / sha("good")) == "good");   // a put repairs it, too
 
+    // Nor one that was replaced by a tool that puts the old time back: whoever acquires it gets
+    // bytes that were checked for him. The same for a file of the project.
+    const auto same_time = [](const fs::path& p, const std::string& with) {
+        const auto t = fs::last_write_time(p);
+        force_damage(p, with);
+        fs::last_write_time(p, t);
+    };
+    const auto blob = s.dir() / sha("kept");
+    put(s, "kept");
+    CHECK(s.acquire({"k", sha("kept")}, err));
+    same_time(blob, "evil");
+    CHECK(!s.acquire({"k", sha("kept")}, err) && err.find("damaged") != std::string::npos);
+    write(root / "proj" / "file", "one!");
+    CHECK(s.file_sha(root / "proj" / "file") == sha("one!"));
+    same_time(root / "proj" / "file", "two!");
+    CHECK(s.file_sha(root / "proj" / "file") == sha("two!"));
+
 #ifdef _WIN32   // TODO(linux): no such lock there
+    // While it is in use nobody can change a blob at all.
+    {
+        auto p = put(s, "used");
+        as::detail::set_read_only(s.dir() / sha("used"), false);
+        CHECK(CreateFileW((s.dir() / sha("used")).c_str(), GENERIC_WRITE, 7, nullptr, OPEN_EXISTING, 0, nullptr) == INVALID_HANDLE_VALUE);
+        CHECK(!DeleteFileW((s.dir() / sha("used")).c_str()) && read(s.dir() / sha("used")) == "used");
+    }
+    CHECK(DeleteFileW((s.dir() / sha("used")).c_str()));
     // In use is not gone: waited for, and else said.
     write(root / "proj" / "busy", "BUSY");
     const auto lock = [&] { return CreateFileW((root / "proj" / "busy").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); };
@@ -405,6 +430,23 @@ static int retention(const fs::path& root) {
             h.prune(r);
             CHECK(!has(s, mb('4')));
             for (char c : {'1', '3', '5', 'b'}) CHECK(has(s, mb(c)));
+            return 0;
+        })) return rc;
+
+    // What a file outside the history names stays; when such a file cannot be read, nothing goes.
+    if (int rc = run([&](History& h, as::Store& s) -> int {
+            { auto p = put(s, "an override names it"); }
+            { auto p = put(s, "nobody does"); }
+            h.set_assets(&s, [](auto&) { throw std::runtime_error("cannot read it"); });
+            bool threw = false;
+            try { h.prune(r); } catch (const std::exception&) { threw = true; }
+            CHECK(threw && has(s, "nobody does"));
+            h.set_assets(&s, [](auto& out) { out.insert(sha("an override names it")); });
+            h.prune(r);
+            CHECK(has(s, "an override names it") && !has(s, "nobody does"));
+            h.set_assets(&s);
+            h.prune(r);
+            CHECK(!has(s, "an override names it"));
             return 0;
         })) return rc;
 

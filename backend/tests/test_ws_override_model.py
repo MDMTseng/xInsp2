@@ -1,17 +1,24 @@
 """Random sequences of what can happen to an instance and its machine override, over the real
 backend, against a small reference model: rename, create, remove, enable, disable, override
-edits, put_asset, defs of both layers that name an asset, rollback, save, commit, discard,
-opening another project, a killed backend, and files that cannot be written. After each step
-every live instance must say what the model says:
+edits and removed keys, put_asset, defs of both layers that name an asset, parts of defs, defs the
+plugin refuses, prepare with and without a commit, rollback, save, commit, discard, a project file
+edited by hand, opening another project, a plugin that faults (on_fault: reinit), a killed
+backend, and files that cannot be written or stored. After each step every live instance must
+say what the model says:
 
-  1. an output somebody switched off is off until somebody enables it (or the backend restarts);
+  1. an output somebody switched off is off until somebody enables it, also in the next backend;
   2. an override applies to exactly the instance it was written for, under whatever name;
   3. a machine_only value applies only in the project it was set in;
   4. a command replies ok exactly when it happened;
   5. an instance has the bytes its def names, whatever was put under that name since, and the
-     project folder has every version its defs name, and no other old ones.
+     project folder has every version its defs name, and no other old ones;
+  6. what runs is what a new object made from the files would run: after a fault, a removed key, a
+     part of a def, a prepare that nobody committed;
+  7. an instance whose def the plugin refuses does not run, and keeps that def until it gets a
+     better one;
+  8. a commit that was cut short is finished as it was, without what was edited since.
 
-  test_ws_override_model.py <backend> <switch_probe_plugin> [--seeds A-B] [--steps N]
+  test_ws_override_model.py <backend> <switch_probe_plugin> <switch_probe_staged> [--seeds A-B] [--steps N]
 
 A failing seed prints its steps; the same seed does the same again."""
 import argparse
@@ -36,16 +43,18 @@ except ImportError:
     sys.exit(77)
 
 ap = argparse.ArgumentParser()
-ap.add_argument("exe"); ap.add_argument("plugin")
+ap.add_argument("exe"); ap.add_argument("plugin"); ap.add_argument("staged")
 ap.add_argument("--seeds", default="1-12")
 ap.add_argument("--steps", type=int, default=60)
 A = ap.parse_args()
 WIN = os.name == "nt"
 NAMES = ["a", "b", "c", "d"]
-PLUGINS = ["plc", "robot"]          # the same DLL; an override is for one of them
+PLUGINS = ["plc", "robot"]          # an override is for one of them; robot stages its def
 PROJECTS = ["p1", "p2"]
 FILES = ["x.bin", "sub/y.bin"]
 NEVER = 99                          # a version nobody put
+REFUSED = 13                        # the plugin takes no def with this n
+GONE = "taken out"                  # what a machine override says about a key that it removes
 def text(v): return f"version {v}"
 def sha(v): return hashlib.sha256(text(v).encode()).hexdigest()
 def ref(t): return {"$asset": t[0], "sha256": sha(t[1])} if t else ""
@@ -61,9 +70,10 @@ class Model:
         self.ov = {}        # key -> {"plugin", "n": int|None, "t": t|None, "auto": {project: bool}}
         self.canon = {p: {"inst": {}, "dirs": set(), "files": {}} for p in PROJECTS}
         self.work = {p: None for p in PROJECTS}      # the scratch
-        self.pending = set()                         # projects whose commit was cut short
+        self.pending = {}                            # project whose commit was cut short -> what was committed
         self.proj = None; self.wc = False
         self.live = {}                               # name -> dict(key, plugin, n, t, auto, on, off)
+        self.staged = {}                             # name -> (key, value) that a commit_group makes live
         self.off = set()                             # (project, key) somebody switched off
         self.idle = set()                            # off, but nobody said so: until the project is closed
 
@@ -72,13 +82,17 @@ class Model:
 
     def eff(self, i, k="n"):
         o = self.ov.get(i["key"])
-        return o[k] if o and o["plugin"] == i["plugin"] and o[k] is not None else i[k]
+        v = o[k] if o and o["plugin"] == i["plugin"] and o[k] is not None else i[k]
+        return v if v != GONE else 0 if k == "n" else ()
+
+    def bad(self, i): return self.eff(i) == REFUSED      # it does not run
 
     def gone(self, i):
         k = (self.proj, i["key"])
+        self.last_plugin[k] = i["plugin"]
+        if self.bad(i): return                           # it was never asked to do anything
         (self.off.add if i["off"] else self.off.discard)(k)
         (self.idle.add if i["auto"] and not i["on"] and not i["off"] else self.idle.discard)(k)
-        self.last_plugin[k] = i["plugin"]
 
     last_plugin = None
 
@@ -96,16 +110,14 @@ class Model:
 
     def close(self):
         for i in self.live.values(): self.gone(i)
-        self.live = {}
+        self.live = {}; self.staged = {}
 
     def end_session(self):
         self.idle.clear()
         self.last_plugin = {k: p for k, p in self.last_plugin.items() if k in self.off}
 
     def roll(self, p):
-        if p in self.pending:
-            self.pending.discard(p)
-            if self.work[p] is not None: self.canon[p] = copy.deepcopy(self.work[p])
+        if p in self.pending: self.canon[p] = self.pending.pop(p)
 
     def load(self):
         self.live = {n: self.make(*v) for n, v in self.disk["inst"].items()}
@@ -132,7 +144,24 @@ class Model:
 
     # One command, done. False = it must be refused, and nothing changes.
     def do(self, op, *a):
-        return getattr(self, "do_" + op)(*a)
+        if op not in ("project", "ref", "machine", "clear", "rollback", "prepare", "cgroup"):
+            return getattr(self, "do_" + op)(*a)
+        # A new def. The plugin may refuse it; the first one it takes after it refused one is the
+        # first one of the object.
+        was, before = self.bad(self.live[a[0]]), copy.deepcopy(self.__dict__)
+        ok = getattr(self, "do_" + op)(*a)
+        i = self.live[a[0]]
+        if ok and self.bad(i) and op not in ("prepare", "cgroup"):   # (prepared, it still has the old one)
+            self.__dict__ = before
+            return False
+        if ok and was and not self.bad(i):
+            k = (self.proj, i["key"])
+            o = self.ov.get(i["key"])
+            i["auto"] = bool(o and o["plugin"] == i["plugin"] and o["auto"].get(self.proj))
+            i["off"] = k in self.off
+            i["on"] = i["auto"] and not i["off"] and k not in self.idle
+        if ok and op not in ("prepare", "cgroup"): self.staged.pop(a[0], None)
+        return ok
 
     def do_create(self, name, plugin):
         if name in self.live: return None
@@ -143,20 +172,40 @@ class Model:
 
     def do_remove(self, name, delete):
         if name not in self.live: return False
-        self.gone(self.live.pop(name))
+        self.gone(self.live.pop(name)); self.staged.pop(name, None)
         self.disk["inst"].pop(name, None)
         if delete: self.disk["dirs"].discard(name)
         return True
 
     def do_rename(self, a, b):
         if a not in self.live or b in self.live or b in self.disk["dirs"]: return False
-        i = self.live[b] = self.live.pop(a)
+        i = self.live[b] = self.live.pop(a); self.staged.pop(a, None)
         i["on"] = i["on"] and i["auto"]          # a new object: what was enabled by hand only is off
         self.disk["inst"].pop(a); self.disk["dirs"].discard(a)
         self.save(b)
         return True
 
+    def do_crash(self, name):
+        i = self.live[name]
+        if self.bad(i): return False                  # nobody gets in to crash it
+        if i["plugin"] == "plc": i["on"] = i["on"] and i["auto"]     # a new object, like a rename (a staged one is kept)
+        return None                                   # the command fails, and it happened
+
+    def do_prepare(self, name, key, v):
+        i = self.live[name]
+        if key == "t" and v[1] == NEVER: return False
+        t = copy.deepcopy(self); t.live[name][key] = v
+        if t.bad(t.live[name]): return False
+        if i["plugin"] == "robot": self.staged[name] = (key, v)
+        else: i[key] = v; self._applied(i)
+        return True
+
+    def do_cgroup(self, name):
+        if name in self.staged: k, v = self.staged.pop(name); self.live[name][k] = v
+        return True
+
     def do_switch(self, name, on):
+        if self.bad(self.live[name]): return False
         self.live[name].update(on=on, off=not on)
         return True
 
@@ -195,10 +244,10 @@ class Model:
     def do_machine(self, name, d):
         i = self.live[name]
         o = self.ov.get(i["key"])
-        if o and o["plugin"] != i["plugin"] or d.get("t", (0, 0))[1] == NEVER: return False
+        if o and o["plugin"] != i["plugin"] or (d.get("t") or (0, 0))[1] == NEVER: return False
         o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "t": None, "auto": {}})
-        if "n" in d: o["n"] = d["n"] if d["n"] != i["n"] else None
-        if "t" in d: o["t"] = d["t"] if d["t"] != i["t"] else None
+        for k in ("n", "t"):
+            if k in d: o[k] = GONE if d[k] is None else d[k] if d[k] != i[k] else None
         if "auto_enable" in d: o["auto"][self.proj] = d["auto_enable"]
         self._applied(i)
         self._tidy(i["key"])
@@ -227,7 +276,7 @@ class Model:
     def do_commit(self):
         if not self.wc: return False
         for n in self.live: self.save(n)
-        self.pending.discard(self.proj)
+        self.pending.pop(self.proj, None)
         self.canon[self.proj] = copy.deepcopy(self.work[self.proj])
         return True
 
@@ -239,8 +288,12 @@ class Model:
         self.load()
         return True
 
-    def restart(self):
-        self.live = {}; self.off.clear(); self.idle.clear(); self.last_plugin.clear(); self.proj = None
+    def restart(self):   # the next process knows what was switched off, and nothing else
+        for i in self.live.values():
+            if not self.bad(i): (self.off.add if i["off"] else self.off.discard)((self.proj, i["key"]))
+            self.last_plugin[(self.proj, i["key"])] = i["plugin"]
+        self.live = {}; self.staged = {}; self.proj = None
+        self.end_session()
 
 
 # ---- the backend ---------------------------------------------------------------------------
@@ -297,7 +350,10 @@ WIRE = {
     "switch": lambda n, on: ("exchange_instance", dict(name=n, cmd=dict(command="enable" if on else "disable"))),
     "project": lambda n, v: ("set_instance_def", {"name": n, "def": {"n": v}}),
     "machine": lambda n, d: ("set_instance_def", {"name": n, "layer": "machine",
-                                                  "def": {**d, **({"t": ref(d["t"])} if "t" in d else {})}}),
+                                                  "def": {**d, **({"t": ref(d["t"])} if d.get("t") else {})}}),
+    "prepare": lambda n, k, v: ("prepare_instance", {"name": n, "def": {k: ref(v) if k == "t" else v}}),
+    "cgroup": lambda n: ("commit_group", dict(instances=[n])),
+    "crash": lambda n: ("exchange_instance", dict(name=n, cmd=dict(crash=True))),
     "ref": lambda n, t: ("set_instance_def", {"name": n, "def": {"t": ref(t)}}),
     "put": lambda n, v: ("put_asset", dict(name=n, bytes=base64.b64encode(text(v).encode()).decode())),
     "rollback": lambda name, gen, n, t: ("rollback", dict(instance=name, to_gen=gen)),
@@ -309,6 +365,7 @@ WIRE = {
 
 
 class Locked:
+    nothing = False     # True: the command must not have done anything to the project
     """A file nobody else can open, replace or remove while this is alive (Windows)."""
     def __init__(self, path):
         k = ctypes.windll.kernel32
@@ -336,8 +393,8 @@ def run(seed, base):
     for p in PLUGINS:
         d = base / "plugins" / p
         d.mkdir(parents=True)
-        shutil.copy(A.plugin, d / (p + ".dll"))
-        (d / "plugin.json").write_text(json.dumps(dict(name=p, dll=p + ".dll", factory="xi_plugin_create", has_ui=False,
+        shutil.copy(A.staged if p == "robot" else A.plugin, d / (p + ".dll"))
+        (d / "plugin.json").write_text(json.dumps(dict(name=p, dll=p + ".dll", factory="xi_plugin_create", has_ui=False, on_fault="reinit",
                                                        machine_only=["auto_enable"], manifest=dict(sticky=["switched_off"]))))
     (base / "machine").mkdir()
     for p in PROJECTS:
@@ -350,7 +407,7 @@ def run(seed, base):
     M.last_plugin = {}
     stored = {1}                 # versions whose content the backend has seen
     gens = {}                    # (project, key, plugin) -> {def_gen: (n, t)}; a rename keeps the history
-    count = dict(steps=0, refused=0, faults=0, kills=0)
+    count = dict(steps=0, refused=0, faults=0, kills=0, crashes=0, spoiled=0)
 
     def root(m): return base / m.proj / (".xinsp_work" if m.wc else "")
 
@@ -369,16 +426,22 @@ def run(seed, base):
         if names != set(m.live): return f"instances {names} != {set(m.live)}"
         for n, i in m.live.items():
             lay = be.ok("get_instance_def", name=n, layers=True)
-            st = be.ok("exchange_instance", name=n, cmd={})
+            bad = m.bad(i)
+            if bad:
+                e = be.cmd("exchange_instance", name=n, cmd={})
+                if e["ok"] or "does not run" not in e["error"]: return f"{n} must not run: {e}"
+                st = dict(enabled=i["on"], asset=text(m.eff(i, "t")[1]) if m.eff(i, "t") else "")
+            else: st = be.ok("exchange_instance", name=n, cmd={})
             o = m.ov.get(i["key"])
             want = None
             if o and o["plugin"] == i["plugin"]:
                 want = {}
-                if o["n"] is not None: want["n"] = o["n"]
-                if o["t"] is not None: want["t"] = ref(o["t"])
+                if o["n"] is not None: want["n"] = None if o["n"] == GONE else o["n"]
+                if o["t"] is not None: want["t"] = None if o["t"] == GONE else ref(o["t"])
                 if m.proj in o["auto"]: want["auto_enable"] = o["auto"][m.proj]
-            have = (lay["effective"]["n"], lay["project"]["n"], lay["machine"], lay.get("machine_file", n + ".json"), st["enabled"],
-                    lay["effective"]["t"], lay["project"]["t"], st["asset"])
+            e = {"n": 0, "t": "", **lay["effective"]}    # a key that was taken out is at its default
+            have = (e["n"], lay["project"]["n"], lay["machine"], lay.get("machine_file", n + ".json"), st["enabled"],
+                    e["t"], lay["project"]["t"], st["asset"])
             need = (m.eff(i), i["n"], want, real_key(m, i["key"]) + ".json", i["on"],
                     ref(m.eff(i, "t")), ref(i["t"]), text(m.eff(i, "t")[1]) if m.eff(i, "t") else "")
             if have != need: return f"{n}: (effective n, project n, machine, file, enabled, effective t, project t, asset) {have} != {need}"
@@ -433,8 +496,18 @@ def run(seed, base):
                 assert left, "after a kill, in " + proj
             M = left[0]
 
+    def value(): return REFUSED if rnd.random() < .12 else rnd.randint(1, 5)
+
     def pick():
         live = sorted(M.live)
+        if live and rnd.random() < .14:
+            n = rnd.choice(live)
+            r = rnd.random()
+            if r < .35: return "crash", n
+            if r < .70:
+                k = rnd.choice("nt")
+                return "prepare", n, k, value() if k == "n" else (rnd.choice(FILES), NEVER if rnd.random() < .1 else rnd.choice(sorted(stored)))
+            if not M.bad(M.live[n]) or n in M.staged: return "cgroup", n
         r = rnd.random()
         if not live or r < .10: return "create", rnd.choice(NAMES), rnd.choice(PLUGINS) if rnd.random() < .3 else PLUGINS[0]
         n = rnd.choice(live)
@@ -443,9 +516,9 @@ def run(seed, base):
         if r < .43: return "switch", n, True
         if r < .51: return "switch", n, False
         t = (rnd.choice(FILES), NEVER if rnd.random() < .1 else rnd.choice(sorted(stored)))
-        if r < .60: return "machine", n, {"auto_enable": rnd.random() < .8} if rnd.random() < .5 else \
-            {"n": rnd.randint(1, 5)} if rnd.random() < .5 else {"t": t}
-        if r < .63: return "project", n, rnd.randint(1, 5)
+        if r < .60: return "machine", n, {"auto_enable": rnd.random() < .8} if rnd.random() < .4 else \
+            {rnd.choice("nt"): None} if rnd.random() < .25 else {"n": value()} if rnd.random() < .5 else {"t": t}
+        if r < .63: return "project", n, value()
         if r < .67: return "ref", n, t
         if r < .72: return "put", rnd.choice(FILES), rnd.randint(1, 9)
         if r < .76:
@@ -469,7 +542,10 @@ def run(seed, base):
         if op == "remove" and i: return Locked(root(M) / "instances" / a[0] / "instance.json")
         if op == "rename" and i: return Locked(root(M) / "instances" / a[0])
         if op == "discard" and M.wc: return Locked(root(M) / "notes.txt")
-        if op == "commit" and M.wc: return Locked(base / M.proj / "project.json")
+        if op == "commit" and M.wc:
+            old = sorted((root(M) / "assets" / ".pinned").glob("*")) if rnd.random() < .6 else []
+            if old: f = Locked(rnd.choice(old)); f.nothing = True; return f     # an asset that the commit needs
+            return Locked(base / M.proj / "project.json")
         return None
 
     try:
@@ -485,6 +561,14 @@ def run(seed, base):
                 p, wc = rnd.choice(PROJECTS), rnd.random() < .75
                 trace.append(("open", p, wc))
                 opened(p, wc)
+            elif r < .085 and M.disk["inst"]:
+                # Somebody edits a project file by hand, so that the plugin does not take the def.
+                n = rnd.choice(sorted(M.disk["inst"]))
+                trace.append(("spoil", n)); count["spoiled"] += 1
+                f = root(M) / "instances" / n / "instance.json"
+                j = json.loads(f.read_text()); j["config"]["n"] = REFUSED; f.write_text(json.dumps(j))
+                M.disk["inst"][n][2] = REFUSED
+                opened(M.proj, M.wc)
             elif r < .10:
                 trace.append(("kill",)); count["kills"] += 1
                 be.kill()
@@ -506,7 +590,13 @@ def run(seed, base):
                         M.close(); M.load()
                     elif op == "commit":
                         for n in M.live: M.save(n)
-                        M.pending.add(M.proj)
+                        if not f.nothing: M.roll(M.proj); M.pending[M.proj] = copy.deepcopy(M.work[M.proj])
+                elif op == "crash":
+                    trace.append((op, *a)); count["crashes"] += 1
+                    rsp = be.cmd(name, **args)
+                    assert not rsp["ok"] and ("crash" in rsp["error"]) == (want is None), rsp
+                    M = after
+                    if rnd.random() < .5: time.sleep(rnd.choice([.01, .15]))   # the rebuild comes by itself
                 elif want and rnd.random() < .04 and not (op == "commit" and any(
                         M.disk["inst"][n][2:] != [i["n"], i["t"]] for n, i in M.live.items())):
                     trace.append((op, *a, "(killed meanwhile)")); count["kills"] += 1

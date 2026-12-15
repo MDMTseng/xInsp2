@@ -306,8 +306,7 @@ static void cmd_machine_info_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
 
 // ---- config choke point (production-ready-core.md §2.2/§2.3) ----------------
 // History I/O is serialized inside xi::config::History; the audit writer is
-// multi-producer. Callers: the command thread, plus the on_fault reinit path on a
-// worker (fault path only, never per frame).
+// multi-producer. Control thread only.
 static xi::config::History config_history;
 static std::atomic<bool> config_history_open{false};
 // Targets saved into the working copy's scratch since the last commit/discard:
@@ -1343,7 +1342,7 @@ int main(int argc, char** argv) {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;
         assets_open_(machine_dir, /*history=*/true);   // before the first retention pass
-        config_history.set_assets(&xi::assets::store());
+        config_history.set_assets(&xi::assets::store(), [](auto& out) { assets_machine_refs_(machine_dir, out); });
         xi::config::Retention keep;
         std::string rerr;
         if (!xi::config::load_retention(machine_dir / "events.json", keep, rerr))
@@ -1359,6 +1358,7 @@ int main(int argc, char** argv) {
 
     xi::wf::CommitGate::instance().on_park = wd_on_park_;
     xi::wf::CommitGate::instance().control = std::this_thread::get_id();   // runs every command
+    xi::CAbiInstanceAdapter::may_rebuild_here = [] { return xi::wf::CommitGate::instance().control == std::this_thread::get_id(); };
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);
     if (g_eng.watchdog_ms.load() > 0) {
         std::fprintf(stderr, "[xinsp2] watchdog enabled: %d ms per inspect\n", g_eng.watchdog_ms.load());
@@ -1821,6 +1821,7 @@ int main(int argc, char** argv) {
         srv.poll(plugin_cmds_left ? 0 : 100);
         // xi.control@1: plugin commands run here, serialized with client commands.
         plugin_cmds_left = plugin_clients_poll_(srv, handle_command);
+        control_tick_();
         license_poll_(srv);
         seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(

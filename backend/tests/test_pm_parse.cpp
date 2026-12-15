@@ -209,6 +209,15 @@ static void test_packages() {
     auto pkg = read(dir, true);
     CHECK(pkg.name == "example_pkg" && pkg.version == "1.0.0");
     CHECK(pkg.plugins.size() == 1 && pkg.errors.empty());
+    CHECK(pkg.offers("plets/min_size/dist/min_size.mjs"));
+    CHECK(!pkg.offers("package.json") && !pkg.offers("probe/plugin.cpp") && !pkg.offers("plets/min_size_2/x"));
+    Package listed;
+    listed.path = dir;
+    listed.plets = {"../up", "", "C:/abs", "./plets/a/"};
+    listed.assets = {"models/one.onnx"};
+    CHECK(listed.offers("plets/a/x.mjs") && listed.offers("models/one.onnx"));
+    CHECK(!listed.offers("up/x") && !listed.offers("abs") && !listed.offers("plets/b/x.mjs") &&
+          !listed.offers("models/two.onnx") && !listed.offers("plets/a/../b/x.mjs"));
     auto global = pkg;
     global.project = false;
     global.path = "a";
@@ -237,6 +246,7 @@ static void test_packages() {
     CHECK(std::any_of(shadow.diagnostics.begin(), shadow.diagnostics.end(), [](auto& d) {
         return d.level == "info" && d.message.find("shadowed") != std::string::npos;
     }));
+    CHECK(shadow.json().find("\"plets\":[]") != std::string::npos);
     CHECK(shadow.json().find("\"name\":\"c\"") != std::string::npos);   // declared only
     CHECK(shadow.json().find("\"name\":\"a\"") == std::string::npos);
 
