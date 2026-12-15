@@ -1195,8 +1195,9 @@ the journal's **audit family** (`control` and `config` events plus
 `audit_truncated` notices, all boots still on disk) in chronological order
 (default 50, maximum 10000), before recording this request. The call first waits
 (at most 1 s) until the journal writer has persisted every earlier event.
-`dropped` counts events lost since startup (ring overwrites before persistence,
-failed writes, allocation failures). Loss also warns on stderr (once per failure
+`dropped` counts the journal events (all kinds) lost since startup, each once (ring
+overwrites before persistence, failed writes, allocation failures); it equals
+`lost_events` of the `journal` block in `dispatch_stats`. Loss also warns on stderr (once per failure
 streak, plus a "recovered" line).
 
 The backend records commands outside the observer allow-list and all refusals
@@ -1269,9 +1270,9 @@ an error). The audit kinds (`control`, `config`) are only delivered to the contr
 seat (`audit: true` in the reply); an observer's subscription silently omits them,
 and an observer asking only for audit kinds is refused.
 
-Events lost before they reached disk (the writer fell a full ring behind, or the
-producer found its ring slot held by a reader a full lap behind and dropped the
-event instead of waiting: `append_failures`) are covered by one `lifecycle`
+A reader (this subscription, `xi.events@1`, the writer) never costs an event, however
+slow it is. Events are lost before they reach disk only when the writer falls a full
+ring behind, or memory runs out (`append_failures`); they are covered by one `lifecycle`
 `journal_gap {from, to}` event and the `journal` block of `dispatch_stats`. The
 last ~10 ms of events can be lost if the process dies.
 
@@ -2008,8 +2009,8 @@ rotation and every 60 s on the writer thread, and never deletes the open segment
   cannot be deleted (a reader holds it) is retried.
 
 A torn last line (crash mid-write) is skipped on read. Bytes count only after a
-successful flush: a failed write or flush counts in `write_errors`, its buffered
-lines count in `lost_events`, and the segment is truncated back to its last
+successful flush: a failed write or flush counts once in `write_errors`, every line
+it lost counts in `lost_events`, and the segment is truncated back to its last
 flushed length. Long-term archival is a plugin's job
 (subscribe and store); the core keeps a bounded catch-up window.
 

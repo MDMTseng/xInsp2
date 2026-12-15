@@ -241,8 +241,8 @@ int main() {
         }
 
         // ---- slot contention: the producer never waits on a reader ---------------
-        // A reader preempted mid-copy holds a slot; the producer lapping onto it drops
-        // its event (append_failures, journal_gap) instead of spinning. A second reader
+        // A reader preempted mid-copy holds a slot; the producer lapping onto it puts its
+        // event aside (nothing is dropped) instead of spinning. A second reader
         // thread copies realistic bodies the whole time.
         {
             Config c; c.dir = root / "slot"; c.boot_id = "s1"; c.ring_size = 16;
@@ -268,9 +268,72 @@ int main() {
             reader.join();
             std::printf("append with a held slot + active reader: max %.1f us\n", max_us);
             CHECK(max_us < 20000);   // never waits for the holder (it never released during the loop)
-            CHECK(j.stats().append_failures >= 1000);   // every lap onto the held slot dropped
+            CHECK(j.stats().append_failures == 0);   // a reader never costs an event
             Event ev;
             CHECK(j.get(held, ev) == Journal::Slot_::Gone);
+        }
+        {
+            Config c; c.dir = root / "spill"; c.boot_id = "sp1"; c.ring_size = 16;
+            Journal j(c);
+            for (int i = 0; i < 20; ++i) { j.append(kRunResult, "{}"); CHECK(j.flush()); }
+            const uint64_t held = j.next_seq() + 2;
+            j.test_hold_slot(held);
+            for (int i = 0; i < 5; ++i) j.append(kControl, "{\"i\":" + std::to_string(i) + "}");
+            Event ev;
+            CHECK(j.get(held, ev) == Journal::Slot_::Present && ev.seq == held && ev.data == "{\"i\":2}");
+            CHECK(j.flush());   // the writer takes it from the side table too
+            j.test_release_slot(held);
+            CHECK(j.stats().lost_events == 0 && j.stats().gap_events == 0);
+            CHECK(tail(c.dir, Family::Audit, 10).size() == 5);
+        }
+
+        // ---- live readers below capacity: zero losses -----------------------------
+        // Several cursors poll at the head the whole time (each looks at seqs that are
+        // reserved but not published yet) while producers append at low load.
+        {
+            Config c; c.dir = root / "live"; c.boot_id = "lv1";
+            Journal j(c);
+            std::atomic<bool> run{true};
+            std::atomic<int> started{0}, bad{0};
+            constexpr int kEvents = 4 * 6000;
+            std::vector<std::thread> readers, producers;
+            for (int r = 0; r < 4; ++r)
+                readers.emplace_back([&, r] {
+                    Cursor cur(j, "", 0, {});
+                    started.fetch_add(1);
+                    uint64_t seen = 0, last = 0;
+                    std::vector<std::string> batch;
+                    for (bool more = true; more;) {
+                        const bool last_round = !run.load();
+                        batch.clear();
+                        cur.next_batch(batch, 64, 1 << 20);
+                        for (auto& l : batch) {
+                            Record rec;
+                            if (!parse_record(l, rec) || (last && rec.seq != last + 1)) bad.fetch_add(1);
+                            last = rec.seq;
+                            ++seen;
+                        }
+                        more = !last_round || !batch.empty();
+                    }
+                    if (seen != (uint64_t)kEvents) bad.fetch_add(1);
+                    (void)r;
+                });
+            while (started.load() < 4) std::this_thread::yield();
+            for (int p = 0; p < 4; ++p)
+                producers.emplace_back([&, p] {
+                    for (int i = 0; i < kEvents / 4; ++i) {
+                        j.append(p == 0 ? kControl : kRunResult, "{\"i\":" + std::to_string(i) + "}");
+                        while (j.next_seq() - 1 > j.written_through() + 1024) std::this_thread::yield();   // below capacity
+                    }
+                });
+            for (auto& t : producers) t.join();
+            CHECK(j.flush(std::chrono::milliseconds(10000)));
+            run = false;
+            for (auto& t : readers) t.join();
+            const auto s = j.stats();
+            std::printf("live readers: lost=%llu failures=%llu gaps=%llu bad=%d\n", (unsigned long long)s.lost_events,
+                        (unsigned long long)s.append_failures, (unsigned long long)s.gap_events, bad.load());
+            CHECK(s.lost_events == 0 && s.append_failures == 0 && s.gap_events == 0 && bad.load() == 0);
         }
 
         // ---- shutdown with a pending gap: the final drain persists its journal_gap
