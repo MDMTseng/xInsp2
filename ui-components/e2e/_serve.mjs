@@ -2,8 +2,7 @@
 // Playwright spec can serve a folder and point a page at a live backend.
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { join, normalize, extname, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -39,29 +38,29 @@ export async function serveStatic(root) {
 // fps, autostarts streaming. Otherwise a temp cwd so relative folders don't
 // pollute the repo. Returns { port, proc, stop }.
 export async function startBackend(opts = {}) {
-  const port = 41000 + Math.floor(Math.random() * 20000);
-  const args = [`--port=${port}`, machineDirArg()];
+  const args = ["--port=0", machineDirArg()];   // a free port: a guessed one may be taken
   let cwd;
   if (opts.project) {
     args.push(`--project=${opts.project}`);
     if (opts.fps) args.push(`--autostart-fps=${opts.fps}`);
     cwd = REPO;
   } else {
-    cwd = join(tmpdir(), `xi_e2e_${port}`);
-    await (await import("node:fs/promises")).mkdir(cwd, { recursive: true });
+    cwd = await mkdtemp(join(tmpdir(), "xi_e2e_"));
   }
-  const proc = spawn(BACKEND, args, { cwd, stdio: ["ignore", "ignore", "inherit"] });
-  // wait until the WS server accepts a connection
-  for (let i = 0; i < 60; i++) {
-    await sleep(150);
-    if (proc.exitCode !== null) break;
-    const ok = await new Promise((r) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
-      ws.onopen = () => { try { ws.close(); } catch {} r(true); };
-      ws.onerror = () => r(false);
+  const proc = spawn(BACKEND, args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
+  const port = await new Promise((done, fail) => {
+    let text = "", found = false;
+    const late = setTimeout(() => { proc.kill(); fail(new Error("the backend does not listen after 30 s")); }, 30000);
+    proc.once("error", fail);
+    proc.once("exit", code => { clearTimeout(late); fail(new Error(`the backend ended with ${code}:\n${text}`)); });
+    proc.stderr.on("data", d => {
+      process.stderr.write(d);
+      if (found) return;
+      text += d;
+      const m = /listening on ws:\/\/[^:\s]+:(\d+)\s/.exec(text);
+      if (m) { found = true; clearTimeout(late); done(+m[1]); }
     });
-    if (ok) break;
-  }
+  });
   return { port, proc, stop: () => { try { proc.kill(); } catch {} } };
 }
 
