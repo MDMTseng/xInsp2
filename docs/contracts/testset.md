@@ -40,6 +40,7 @@ be absolute or contain `..`.
 | `items[].label` | str or null | Expected verdict, usually `OK` or `NG`. Absent means `defaults.label` |
 | `items[].tags` | [str] | Free-form grouping |
 | `items[].expect` | object | Expected [report](report.md) values by key: a number or string for equality, or `{min, max}` for a range |
+| `items[].acq` | object | The settings the image was taken with ([`acq` of xi.frame/1](frame.md#acq-the-settings-really-used)); an injecting source puts it on the pack unchanged |
 | `defaults.label` | str or null | Label for items that omit `label` |
 
 Without `testset.json`, every image file in the folder is an unlabeled item,
@@ -58,6 +59,7 @@ A source that injects a testset item marks the pack as non-live
 | `$origin` | `inject` |
 | `$file` | The item's `file` |
 | `$label` | The item's label, only when known |
+| `acq` | The item's `acq`, only when it has one |
 
 The image rides under `frame` ([xi.frame/1](frame.md)). A source that cannot
 read or decode an item emits the same keys plus a [fault](fault.md) instead of

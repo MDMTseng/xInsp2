@@ -59,7 +59,10 @@ file cannot wedge a replay loop. Pre-v3 files are refused by design — see
 
 Exchange commands: `{"command":"rewind"}` (rescan + restart),
 `{"command":"set_dir"|"set_loop"|"set_enabled", "value":...}`, `get_status`.
-Every command replies with the def, which also reflects `position`/`total` for
+`{"command":"emit_file","value":"<path>"}` emits that one dump at once, whatever `dir`, the
+cursor and `enabled` say, and replies `{"emitted":true}` or `{"emitted":false,"error":"..."}`
+(a corrupt file still emits its `$fault` pack). `tools/xi_repro.py` drives a replay with it.
+Every other command replies with the def, which also reflects `position`/`total` for
 progress display.
 
 ## Tests

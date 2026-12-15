@@ -14,6 +14,7 @@
       {"key": "frame", "type": "image"},
       {"key": "seq", "type": "int"},
       {"key": "gain", "type": "double"},
+      {"key": "acq", "type": "map"},
       {"key": "ack", "type": "string"},
       {"key": "streaming", "type": "bool"}
     ]

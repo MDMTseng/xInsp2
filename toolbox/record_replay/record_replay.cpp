@@ -30,7 +30,9 @@
 //   - dir:     directory scanned for *.xex1 (non-recursive)
 //   - loop:    wrap to the first file after the last (default false)
 //   - enabled: gate (default true)
-// Exchange commands: {"command":"rewind"} rescans + restarts; get_status.
+// Exchange commands: {"command":"rewind"} rescans + restarts; get_status;
+// {"command":"emit_file","value":"<path>"} emits that one dump now, whatever `dir`,
+// the cursor and `enabled` say (a tool drives the replay frame by frame).
 //
 
 #include <xi/xi_abi.hpp>
@@ -67,7 +69,11 @@ public:
 
         const std::string path = files_[position_];
         ++position_;
+        emit_file_(path);
+    }
 
+    // Emit one dump. Returns "" or why it became a $fault pack.
+    std::string emit_file_(const std::filesystem::path& path) {
         xi::xex1::ParsedFrame pf = xi::xex1::parse_frame_v3_file(path);
         if (!pf.ok) {
             // Fail loud on the pack plane (pilot convention): the consumer gets a
@@ -75,16 +81,17 @@ public:
             // so a corrupt file cannot wedge the sequence.
             xi::PackOut f = new_pack();
             if (f.valid()) {
-                f.str("file", std::filesystem::path(path).filename().generic_string());
+                const auto u8 = path.filename().generic_u8string();
+                f.str("file", std::string(u8.begin(), u8.end()));
                 f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
                 f.fault("bad_replay_file", "file", pf.error);
                 emit(std::move(f));
             }
-            return;
+            return pf.error.empty() ? "bad_replay_file" : pf.error;
         }
 
         xi::PackOut f = new_pack();
-        if (!f.valid()) return;
+        if (!f.valid()) return "no pack plane";
 
         // Restore the reserved entries the sink LIFTED into the frame header,
         // first — so a pack that carried them round-trips entry-for-entry. F5:
@@ -145,6 +152,7 @@ public:
         }
         f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
         emit(std::move(f));   // seal + hand to host dispatch (the graph's pack door)
+        return {};
     }
 
     std::string exchange(const std::string& cmd) override {
@@ -155,6 +163,15 @@ public:
         yyjson_val* v = yyjson_obj_get(p, "value");
         if (c && yyjson_is_str(c)) {
             std::string command = yyjson_get_str(c);
+            if (command == "emit_file") {
+                const std::string file = v && yyjson_is_str(v) ? yyjson_get_str(v) : "";
+                yyjson_doc_free(doc);
+                const std::string err = file.empty() ? "value: the path of an .xex1 file"
+                                      : !pack_iface() ? "no pack plane"
+                                      : emit_file_(std::u8string(file.begin(), file.end()));
+                return err.empty() ? "{\"emitted\":true}"
+                                   : "{\"emitted\":false,\"error\":\"" + escape_for_json(err) + "\"}";
+            }
             if (command == "rewind") {
                 rescan_();
             } else if (command == "set_dir" && v && yyjson_is_str(v)) {

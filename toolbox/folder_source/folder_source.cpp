@@ -47,6 +47,7 @@
 //
 
 #include <xi/xi_abi.hpp>
+#include <xi/xi_frame.hpp>          // xi.frame/1 `acq`
 #include <xi/xi_contract.hpp>       // fault_json vocabulary (missing_input / wrong_type)
 #include <xi/xi_pack_contract.hpp>  // kFrame, kOrigin, kOriginInject, kFault*
 #include <xi/xi_thread.hpp>         // xi::spawn_worker — SEH-safe worker thread
@@ -166,6 +167,7 @@ struct Item {
     std::optional<std::string> label;  // $label (testset only)
     ItemState state = ItemState::Ok;
     std::string error;                 // why Invalid (empty otherwise)
+    std::string acq;                   // JSON object: the item's `acq` ("" = none)
 };
 
 struct Index {
@@ -313,6 +315,9 @@ void load_testset(Index& ix, const fs::path& json_path, const std::string& patte
             else if (yyjson_is_str(l)) it.label.emplace(yyjson_get_str(l), yyjson_get_len(l));
             else if (!yyjson_is_null(l))
                 ix.warn("item " + std::to_string(n) + ": label is not a string or null; ignored");
+            if (yyjson_val* a = yyjson_obj_get(e, "acq"); yyjson_is_obj(a)) {
+                if (char* s = yyjson_val_write(a, 0, nullptr)) { it.acq = s; std::free(s); }
+            } else if (a) ix.warn("item " + std::to_string(n) + ": acq is not an object; ignored");
         }
         if (it.state == ItemState::Ok && !pattern_ok(pattern, it.file)) continue;
         if (ix.items.size() >= kMaxItems) { ix.truncated = true; break; }
@@ -631,6 +636,7 @@ private:
         f.str(kFile, it.file);
         if (it.label) f.str(kLabel, *it.label);
         f.i64(kIndex, (int64_t)p.i);
+        if (!it.acq.empty()) xi::frame::write_acq_json(f, it.acq);
 
         std::string code, key = kFile, detail;
         if (it.state == ItemState::Invalid) {

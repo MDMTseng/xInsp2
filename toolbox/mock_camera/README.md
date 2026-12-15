@@ -37,6 +37,7 @@ typings and the docs keys table.
 | output  | `frame`   | `xi/image` blob | emitted RGB frame (3-ch u8) |
 | output  | `seq`     | int | frame counter |
 | output  | `gain`    | double | the gain THIS frame was painted with |
+| output  | `acq`     | map | the settings this frame was made with: `gain`, `width`, `height`, `fps` ([xi.frame/1](../../docs/contracts/frame.md#acq-the-settings-really-used)); not in the decl |
 | door    | `ack`     | string | door reply: echoes the applied command name |
 
 Not in the decl: config `ui_preview` (bool, default **false**) — when on, each
