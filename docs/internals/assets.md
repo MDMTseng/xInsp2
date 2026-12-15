@@ -37,7 +37,13 @@ accepts a def (`refuse_until_set`), and `get_def` keeps giving the configured de
 not lose it.
 
 **`.pinned/`** follows the defs after each command that changed one (`assets_note_change_`,
-`assets_sync_`). This runs outside the lane, and before a commit of the working copy.
+`assets_sync_`). This runs outside the lane, and before a commit of the working copy. It counts
+what the files on disk name, what runs, and a project reference that an override hides.
+
+**In use is not gone.** Every read tells a file that is not there from one that cannot be opened
+(a virus scanner, a copy in progress). The second is tried for up to a second and then is its own
+error: an open records no removal for it, and while an `instance.json` cannot be read no pinned
+version is removed.
 
 **Local or remote.** `get_asset` gives a path only when the peer of the socket is this machine
 (loopback, or one of its own addresses) and the handshake has no proxy header. Nothing the client
