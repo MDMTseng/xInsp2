@@ -487,11 +487,11 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // drop any runtime-fault overlay for the removed instance so it no
             // longer holds the top-level state `degraded`.
             xi::health().remove_row(*iname);   // P2a: final record, removed:true
-            wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing
             ConfigExtra extra; extra.persisted = !g_eng.plugin_mgr().has_working_copy();
             extra.plugin = old_plugin;
             uint64_t gen = apply_config_change_(config_principal_(srv), *iname, "remove_instance",
                                                 old_def, std::nullopt, extra);
+            wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing (they got their new wf_gen above)
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
             send_rsp_err(srv, id, "instance not found: " + *iname);
@@ -524,7 +524,6 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             // P2a: the old row ends (its adapter was destroyed, its tokens are
             // stale); the new name starts a fresh row from the migrated base state.
             xi::health().remove_row(*old_name);
-            wf_instance_gone_(*old_name);   // P2b-1: users of the old name -> dependency_missing
             {
                 InstState base = InstState::Created; std::string e;
                 g_eng.plugin_mgr().get_instance_state(*new_name, base, e);
@@ -541,6 +540,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
                 extra.warning = "machine override not moved: " + g_eng.plugin_mgr().override_rename_error();
             uint64_t gen = apply_config_change_(config_principal_(srv), *new_name, "rename_instance",
                                                 std::nullopt, snapshot_def_(*new_name), extra);
+            wf_instance_gone_(*old_name);   // P2b-1: users of the old name -> dependency_missing (after their bump)
             if (rr == RR::NotPersisted)
                 send_rsp_err(srv, id, "renamed in memory but could not persist to disk "
                                       "(disk full / read-only?) — may revert on restart");

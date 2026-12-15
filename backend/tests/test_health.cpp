@@ -30,6 +30,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <random>
 #include <thread>
 #include <vector>
 #include <cstdio>
@@ -334,7 +335,9 @@ int main() {
     SECTION("F3: concurrent health-mirror writes never tear the file");
     {
         namespace fs = std::filesystem;
-        fs::path dir = fs::temp_directory_path() / "xinsp_health_mirror_test";
+        // Per process: parallel runs of this test must not share the file.
+        fs::path dir = fs::temp_directory_path() /
+            ("xinsp_health_mirror_test_" + std::to_string(std::random_device{}()));
         std::error_code ec; fs::create_directories(dir, ec);
         fs::path mirror = dir / "health.json";
         fs::remove(mirror, ec);
@@ -556,6 +559,13 @@ int main() {
         CHECK(H.token_report(100, 3, "late", "") == -1);       // old generation stays stale
         { xi::HealthRegistry::RowView v; CHECK(H.row("cam", v)); CHECK(v.reason == "fresh"); }
         H.remove_row("cam");
+
+        SECTION("removal before the first report still drops the token");
+        H.bind_token(102, "early");
+        H.remove_row("early");                                 // no row exists yet
+        CHECK(H.bound_name(102).empty());
+        CHECK(H.token_report(102, 3, "late", "") == -1);
+        { xi::HealthRegistry::RowView v; CHECK(!H.row("early", v)); }
 
         SECTION("review #9: concurrent report vs remove never resurrects a row");
         {

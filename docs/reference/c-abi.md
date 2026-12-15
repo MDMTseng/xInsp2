@@ -68,6 +68,9 @@ Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlug
 `process()`), so it must touch **only** the staging slot — never live state.
 `commit()` then **atomically swaps** staging → live; the host calls it **gated**
 (serialized vs `process()`, and under `commit_group` after draining dispatch).
+`commit()` has no return value and `XI_PLUGIN_STAGED` only logs an exception, so the
+host compares `get_def()` with the prepared def afterwards: unchanged and different =
+the commit failed. Report in `get_def()` what `commit()` made live.
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const
 T>>` that `process()` reads lock-free, `prepare()` builds a new one, `commit()`
 swaps the pointer. A plugin that omits these falls back to gated `set_def`

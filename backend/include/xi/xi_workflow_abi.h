@@ -92,13 +92,16 @@ enum {
     XI_WF_CALL_BAD_IO       = -999006,   /* declared I/O violated (= XI_SYS_BAD_IO)        */
     XI_WF_CALL_NOT_DECLARED = -999101,   /* no such XI_WORKFLOW in the active script       */
     XI_WF_CALL_CYCLE        = -999102,   /* the callee is already on this call chain       */
-    XI_WF_CALL_CANCELLED    = -999103,   /* cancelled before it produced its outputs       */
-    XI_WF_CALL_NO_RUN       = -999104    /* called outside a live run (or an older host)   */
+    XI_WF_CALL_CANCELLED    = -999103,   /* cancelled before it produced its outputs (or it declares none) */
+    XI_WF_CALL_NO_RUN       = -999104,   /* called outside a live run (or an older host)   */
+    XI_WF_CALL_QUEUE_FULL   = -999105,   /* call_async refused: too many unfinished calls  */
+    XI_WF_CALL_FAULT_INPUT  = -999106    /* the input is a fault pack: the callee never ran */
 };
 
 /* Result of one call. Strings are BORROWED for the sink call; `out` (the sealed
- * reply, XI_PACK_NULL on failure or when nothing was written) passes to the sink,
- * which owns that one ref. */
+ * reply; XI_PACK_NULL when nothing was written or the call failed, except
+ * FAULT_INPUT: the input's fault, one hop on) passes to the sink, which owns that
+ * one ref. */
 typedef struct xi_wf_call_result {
     int32_t        code;           /* XI_WF_CALL_* */
     int32_t        has_verdict;    /* the callee called xi::result() */
@@ -119,11 +122,13 @@ typedef struct xi_wf_calls {
     int32_t _pad;
     /* Synchronous: runs on the calling thread; `sink` is called once before it returns. */
     void  (*call)(const char* name, xi_pack_handle in, xi_wf_result_sink sink, void* user);
-    /* Asynchronous: returns a task (never NULL; a refused call is a finished task). */
+    /* Asynchronous: returns a task (never NULL; a refused call is a finished task).
+     * Never runs the callee on the calling thread. */
     void* (*start)(const char* name, xi_pack_handle in, xi_wf_task_enter enter);
     /* Wait for the task and take its result (call once per task). A task no pool
      * worker has started yet runs on THIS thread. */
     void  (*get)(void* task, xi_wf_result_sink sink, void* user);
+    /* Does not wait for a running call. Polling makes progress: see CallPool::ready. */
     int32_t (*ready)(void* task);
     void  (*cancel)(void* task);   /* this call (and what it called) only; never blocks */
     void  (*release)(void* task);  /* drops the handle; cancels an unfinished task */

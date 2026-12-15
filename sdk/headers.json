@@ -103,6 +103,7 @@
     "xi_toolchain.hpp",
     "xi_trigger_bus.hpp",
     "xi_wf_call.hpp",
+    "xi_wf_gate.hpp",
     "xi_wf_node.hpp",
     "xi_wf_subscribe.hpp",
     "xi_workflow_table.hpp",

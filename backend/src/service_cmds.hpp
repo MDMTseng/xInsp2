@@ -22,6 +22,7 @@
 
 #include "service_state.hpp"
 #include "service_config.hpp"   // SourceSnapshot (config_record_script_)
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -182,7 +183,19 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
 // carries history_error). Control plane only.
 // History identity: (open project, target). Targets: an instance name,
 // "$param:<name>" (script params) or "$script".
+// The changes of one commit. With ConfigExtra::batch, apply_config_change_ only makes
+// the def_gen current; then, inside the barrier, config_batch_publish_ gives every
+// workflow that uses a changed instance ONE new wf_gen (memory only), and
+// config_batch_write_ does all file and journal writes after the lanes run again.
+struct ConfigBatch {
+    std::vector<xi::config::History::Cause> causes;
+    std::vector<std::function<void()>> writes;
+    xi::config::History::WfBump bump;
+};
+void config_batch_publish_(ConfigBatch& b);
+void config_batch_write_(ConfigBatch& b);
 struct ConfigExtra {
+    ConfigBatch* batch = nullptr;
     bool ok = true;
     std::string error;
     std::string from;        // rename: the old name
@@ -229,10 +242,13 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
                                const xi::config::SourceSnapshot& src, const std::string& dll, uint64_t* wf_gen,
                                const std::vector<std::string>& workflows = {"main"},
                                std::map<std::string, uint64_t>* wf_gens = nullptr);
-// New wf_gen for each workflow in `workflows` (name -> instances it uses) because
-// `cause` reached def generation `cause_gen`. Empty when history is unavailable.
-std::map<std::string, uint64_t> config_bump_workflows_(
-    const std::map<std::string, std::vector<std::string>>& workflows, const std::string& cause, uint64_t cause_gen);
+// New wf_gen for each workflow in `workflows` (name -> its use-trace) because of
+// `causes`. Memory only; config_write_workflows_ puts it in the history and posts the
+// workflow_state update. Empty when history is unavailable.
+xi::config::History::WfBump config_reserve_workflows_(
+    const std::map<std::string, std::vector<xi::config::History::Dep>>& workflows,
+    const std::vector<xi::config::History::Cause>& causes);
+void config_write_workflows_(const xi::config::History::WfBump& bump);
 // Splice "def_gen":N first into a JSON object reply.
 std::string with_def_gen_(std::string json_obj, uint64_t gen);
 
@@ -373,13 +389,16 @@ void wf_reconcile_async_();
 void wf_project_closed_();
 // An instance was removed / renamed away (its old name): retire its trace index.
 void wf_instance_gone_(const std::string& name);
-// P2b-3: `name` (renamed from `from` when set) reached def generation `def_gen`:
-// bump wf_gen of every workflow whose trace contains it. Config choke point only.
-void wf_instance_def_changed_(const std::string& name, const std::string& from, uint64_t def_gen);
+// P2b-3: the instances in `causes` (one renamed from `from` when set) reached new def
+// generations: make a new wf_gen current for every workflow whose trace contains one
+// of them (memory only; the caller writes the returned bump). Config choke point only.
+xi::config::History::WfBump wf_defs_changed_(const std::vector<xi::config::History::Cause>& causes,
+                                             const std::string& from);
 // P2b-3 workflow-scoped commit (service_workflows.cpp). The active script's
-// workflows a change of `targets` touches: the trace contains one of them, or it
-// is empty / overflowed (unknown = touches everything).
-std::set<std::string> wf_touching_(const std::vector<std::string>& targets);
+// workflows to hold while `targets` change: `also`, the ones whose trace contains a
+// target or is incomplete, the ones with a lane that have used nothing yet (unknown),
+// and every workflow that has called one of those.
+std::set<std::string> wf_touching_(const std::vector<std::string>& targets, const std::string& also);
 // The live instances in `name`'s trace. false + err: not declared, or the trace
 // is unknown (it has not run) or incomplete.
 bool wf_trace_instances_(const std::string& name, std::vector<std::string>& out, std::string& err);
@@ -391,17 +410,24 @@ void wf_set_switching_(const std::set<std::string>& names);
 // Workflow-scoped drain barrier (service_dispatch.cpp): only the lanes of the
 // workflows a commit of `targets` touches stop taking frames (their triggers queue
 // under their own queue_depth/overflow) and are drained; every other lane keeps
-// running. Holds from a successful hold() to release()/destruction. Dispatch must
-// be continuous. Control thread only.
+// running, and a run of one that reaches a target for the first time waits in
+// CommitGate (xi_wf_gate.hpp) until release(). Holds from a successful hold() to
+// release()/destruction. Dispatch must be continuous. Control thread only.
 class WorkflowBarrier {
 public:
+    enum class Hold { Ok, Failed, NeedGlobal };
     WorkflowBarrier() = default;
     ~WorkflowBarrier() { release(); }
     WorkflowBarrier(const WorkflowBarrier&) = delete;
     WorkflowBarrier& operator=(const WorkflowBarrier&) = delete;
-    // `also`: a workflow held regardless of its trace. false + err = a run did not
-    // finish in time; nothing stays held.
-    bool hold(const std::vector<std::string>& targets, const std::string& also, std::string& err);
+    // `also`: a workflow held regardless of its trace. `from_trace`: `targets` are the
+    // instances in its trace; they are resolved again after each drain. Failed + err: a
+    // run did not finish in time. NeedGlobal: a held run and a run waiting at the gate
+    // seem to wait for each other (a lock in the script). Nothing stays held on either.
+    Hold hold(std::vector<std::string>& targets, const std::string& also, bool from_trace, std::string& err);
+    // The commit failed half way: no waiting run may go on into a target. Follow with
+    // a full dispatch stop, then release().
+    void refuse();
     void release();
     const std::set<std::string>& held() const { return names_; }
 private:

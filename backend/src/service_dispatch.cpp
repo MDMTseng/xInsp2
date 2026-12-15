@@ -22,6 +22,7 @@
 #include <xi/xi_workflow_table.hpp>   // P2b-1 wf_main_rt_()
 #include <xi/xi_wf_subscribe.hpp>     // P2b-2 $tag filter + zero-copy fan-out
 #include <xi/xi_wf_call.hpp>          // P2b-3 call pool teardown
+#include <xi/xi_wf_gate.hpp>          // P2b-3 CommitGate (WorkflowBarrier)
 #include <xi/xi_pack_abi.hpp>         // PackRegistry::live_frames (teardown line)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -565,49 +566,86 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
     });
 }
 
-bool WorkflowBarrier::hold(const std::vector<std::string>& targets, const std::string& also, std::string& err) {
+// Lock / wait order (no cycle):
+//   control thread: gate mutex -> workflow table (g_mu) -> registries; lane->mu alone.
+//                   It WAITS (no lock held) only for one-shots, before the gate
+//                   closes, and then for the runs of HELD lanes.
+//   a held run:     never waits at the gate; it may wait for its own async calls (a
+//                   queued one runs on the waiter) and for a CallScope, whose holder
+//                   is inside plugin code and so not at the gate.
+//   a waiting run:  holds the gate mutex only inside the cv wait; no CallScope.
+// A lock the script itself holds across a use() is the one edge the host cannot see:
+// hold() gives up (NeedGlobal) when the drain stalls while some run waits.
+WorkflowBarrier::Hold WorkflowBarrier::hold(std::vector<std::string>& targets, const std::string& also,
+                                            bool from_trace, std::string& err) {
+    constexpr int64_t kStalledMs = 2000;
+    auto& gate = xi::wf::CommitGate::instance();
     std::vector<std::shared_ptr<GroupLane>> all;
     { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); all = g_eng.lanes; }
     active_ = true;
+    auto give_up = [&](Hold h) {
+        if (h == Hold::Failed) err = "the affected workflows did not finish their runs in time; nothing was committed";
+        release();
+        return h;
+    };
     // One-shots left over from before `start` hold an inspect too. None can start
     // while continuous, so waiting them out costs no workflow a frame.
     g_eng.inflight.pause();
+    if (!g_eng.inflight.drain_while_progressing()) return give_up(Hold::Failed);
     const int64_t deadline = xi::mono_ms() + 50000;   // like InflightRuns::drain
-    bool ok = g_eng.inflight.drain();
-    // Traces can grow while we drain (a run still in flight, or another lane's):
-    // recompute until nothing new is touched.
-    while (ok) {
-        auto touched = wf_touching_(targets);
-        touched.insert(also);
-        std::set<std::string> names = names_;
-        std::vector<std::shared_ptr<GroupLane>> add;
-        for (auto& l : all)
-            if (touched.count(l->wf->name) && std::find(lanes_.begin(), lanes_.end(), l) == lanes_.end()) {
-                add.push_back(l);
-                names.insert(l->wf->name);
+    auto trace_targets = [&] {
+        std::vector<std::string> t = targets;
+        std::string ignored;
+        if (from_trace) { t.clear(); if (!wf_trace_instances_(also, t, ignored)) t = targets; }
+        return t;
+    };
+    for (;;) {
+        std::vector<uint32_t> idx;
+        for (auto& t : targets)
+            if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(xi::InstanceRegistry::instance().find(t).get()))
+                idx.push_back(a->trace_idx());
+        // Close the gate and find the workflows to hold in ONE step: a first use is
+        // either in the traces read here, or waits until release().
+        std::set<std::string> touched;
+        const bool grew = gate.close(std::move(idx), [&] {
+            touched = wf_touching_(targets, also);
+            std::vector<const xi::wf::WorkflowRt*> v;
+            for (auto& n : touched) v.push_back(xi::wf::Registry::instance().get(n));
+            return v;
+        });
+        if (grew) {
+            for (auto& l : all) {
+                if (!touched.count(l->wf->name) || std::find(lanes_.begin(), lanes_.end(), l) != lanes_.end()) continue;
+                { std::lock_guard<std::mutex> lk(l->mu); l->held = true; }
+                lanes_.push_back(l);
+                names_.insert(l->wf->name);
             }
-        if (add.empty()) break;
-        names_ = std::move(names);
-        wf_set_switching_(names_);
-        for (auto& l : add) {
-            { std::lock_guard<std::mutex> lk(l->mu); l->held = true; }
-            lanes_.push_back(l);
+            wf_set_switching_(names_);
         }
+        int64_t stalled = 0;   // since when a run waits at the gate while this drain does
         for (auto& l : lanes_)
-            while (ok && l->running.load() != 0) {
-                if (xi::mono_ms() > deadline) ok = false;
-                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            while (l->running.load() != 0) {
+                const int64_t now = xi::mono_ms();
+                if (now > deadline) return give_up(Hold::Failed);
+                if (gate.parked() == 0) stalled = 0;
+                else if (stalled == 0) stalled = now;
+                else if (now - stalled > kStalledMs) return give_up(Hold::NeedGlobal);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+        // The drained runs may have used more instances (from_trace), and a trace
+        // that grew before the gate closed may touch more: until nothing changes.
+        auto now_targets = trace_targets();
+        if (!grew && now_targets == targets) return Hold::Ok;
+        targets = std::move(now_targets);
     }
-    if (ok) return true;
-    err = "the affected workflows did not finish their runs in time; nothing was committed";
-    release();
-    return false;
 }
+
+void WorkflowBarrier::refuse() { xi::wf::CommitGate::instance().refuse(); }
 
 void WorkflowBarrier::release() {
     if (!active_) return;
     active_ = false;
+    xi::wf::CommitGate::instance().release();   // waiting runs go on: with the new defs after a commit
     for (auto& l : lanes_) {
         { std::lock_guard<std::mutex> lk(l->mu); l->held = false; }
         l->cv.notify_all();
@@ -690,17 +728,24 @@ void stop_dispatch_pool_() {
 // fan-out, so one physical frame never gets verdicts from two script
 // generations. Over the cap the WHOLE frame drops: one marker per subscriber.
 // `targets` empty = legacy `main`.
-struct OneShotTarget {
-    xi::wf::WorkflowRt*                 wf = nullptr;
-    std::shared_ptr<const xi::wf::Decl> decl;
-};
+// Only the workflow is bound here, not its declaration: the source thread may stall
+// between its routing lookup and launch() while a script reload completes, and a
+// declaration is a pointer into the DLL that reload unloaded. The run takes the
+// declaration and the DLL it belongs to together, under script_mu, when it starts.
 static void dispatch_one_shot_(xi::ws::Server* srv, xi::TriggerEvent ev,
-                               std::vector<OneShotTarget> targets = {}) {
+                               std::vector<xi::wf::WorkflowRt*> targets = {}) {
     TriggerEventReleaser guard(ev);   // #16: a throw before the hand-off releases the ref
+    // Test hook (ws_workflow_gate.test.mjs): stall right there.
+    static const int stall_ms = [] { const char* s = std::getenv("XINSP2_TEST_ONESHOT_STALL_MS"); return s ? std::atoi(s) : 0; }();
+    if (stall_ms > 0) {
+        std::fprintf(stderr, "[xinsp2] TEST one-shot stalled\n");
+        std::fflush(stderr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+    }
     auto evp = std::make_shared<xi::TriggerEvent>(std::move(ev));
     guard.dismiss();                  // ownership -> evp
     TriggerEventReleaser guard2(*evp);
-    auto tgp = std::make_shared<std::vector<OneShotTarget>>(std::move(targets));
+    auto tgp = std::make_shared<std::vector<xi::wf::WorkflowRt*>>(std::move(targets));
     // The lambda runs on a source plugin's emit thread, which outlives the
     // main-local srv — g_eng.inflight owns the bump/bail/drain so teardown waits it
     // out. On a bail (tearing down or thread-spawn failure) OR a cap drop we
@@ -714,8 +759,8 @@ static void dispatch_one_shot_(xi::ws::Server* srv, xi::TriggerEvent ev,
         if (tgp->empty()) {
             run_one_inspection(*srv, /*frame_hint=*/0, /*run_id=*/0, "", /*emit_seq=*/-1, nullptr, nullptr);
         } else {
-            for (auto& t : *tgp)
-                run_one_inspection(*srv, /*frame_hint=*/0, /*run_id=*/0, "", /*emit_seq=*/-1, nullptr, t.wf, &t.decl);
+            for (auto* wf : *tgp)
+                run_one_inspection(*srv, /*frame_hint=*/0, /*run_id=*/0, "", /*emit_seq=*/-1, nullptr, wf);
         }
     }, &dropped_over_cap);
     guard2.dismiss();   // launched: the run's CurrentTriggerScope owns it; else released below
@@ -731,7 +776,7 @@ static void dispatch_one_shot_(xi::ws::Server* srv, xi::TriggerEvent ev,
             // (release happens inside the helper, once) so the drop is observable.
             const size_t n = tgp->empty() ? 1 : tgp->size();
             for (size_t i = 0; i < n; ++i) {
-                xi::wf::WorkflowRt* wf = tgp->empty() ? wf_main_rt_() : (*tgp)[i].wf;
+                xi::wf::WorkflowRt* wf = tgp->empty() ? wf_main_rt_() : (*tgp)[i];
                 int64_t aid = ++g_eng.run_id;              // arrival slot of the dropped (new) frame
                 ++g_eng.dropped_lifetime;                  // P1-8: lifetime total survives cmd:start
                 account_dropped_frame_(*evp, g_eng.dropped_lifetime.load(), aid, "max_inflight",
@@ -905,7 +950,7 @@ void publish_routing_() {
             xi::wf::WorkflowRt* rt = xi::wf::Registry::instance().get(wc.name);
             for (auto& sub : wc.subscribe) {
                 auto& sr = rs->wf_by_source[sub.source];
-                sr.routes.push_back(WfRoute{lane, rt, di != decls.end() ? di->second : nullptr, sub.tags});
+                sr.routes.push_back(WfRoute{lane, rt, sub.tags});
                 if (!sub.tags.empty()) sr.any_filter = true;
             }
         }
@@ -995,13 +1040,13 @@ void install_trigger_sink_(xi::ws::Server* srv) {
         if (!rs->wf_mode) { dispatch_one_shot_(srv, std::move(ev)); return; }
         // P2b-2 one-shot (not started): one admission for every subscriber.
         TriggerEventReleaser guard(ev);
-        std::vector<OneShotTarget> hit;
+        std::vector<xi::wf::WorkflowRt*> hit;
         auto it = rs->wf_by_source.find(ev.leader_source);
         if (it != rs->wf_by_source.end()) {
             std::optional<std::string_view> tag;
             if (it->second.any_filter) tag = xi::wf::frame_tag(ev.pack);
             for (auto& r : it->second.routes)
-                if (xi::wf::tag_matches(r.tags, tag)) hit.push_back(OneShotTarget{r.wf, r.decl});
+                if (xi::wf::tag_matches(r.tags, tag)) hit.push_back(r.wf);
         }
         if (hit.empty()) { ++g_eng.unrouted_lifetime; return; }   // guard releases
         guard.dismiss();
@@ -1072,7 +1117,12 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name,
     // they hold g_eng.run_mu for the whole inspect and call into the plugin/script DLLs
     // this op is about to FreeLibrary. drain() waits on the in-flight count (paused
     // above so none can start meanwhile); the g_eng.run_mu acquire is belt-and-suspenders.
-    g_eng.inflight.drain();
+    // A run that never ends must not be overtaken: the op would unload the DLLs under
+    // it, or under the runs queued behind it. Unlike at shutdown the backend can stay
+    // up: refuse the op (the dispatch shell replies with the error; `g` resumes).
+    if (!g_eng.inflight.drain_while_progressing())
+        throw std::runtime_error(std::string(op_name) + ": " + std::to_string(g_eng.inflight.inflight()) +
+                                 " inspection(s) are stuck (none finished in 50 s); nothing was changed");
     { std::lock_guard<std::mutex> lk(g_eng.run_mu); }
     // P2b-3: no run is live, so no call is. Join the (lazily restarted) call pool:
     // a thread that outlived the script DLL would strand its thread_locals.

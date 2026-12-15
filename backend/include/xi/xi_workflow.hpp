@@ -158,6 +158,8 @@ inline int32_t run_entry(const Entry& e, const ::xi_trigger_view* tv, int32_t fr
                          xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
     ::xi::Trigger t(tv);
+    // t.pack() is the input pack also when no trigger is active (a call from a
+    // plain cmd:run / timer run).
     WorkflowCtx ctx{t, (int)frame, t.pack(), WorkflowOut{}, &e.desc};
     e.body(ctx);
     xi_pack_handle h = ctx.out.take_reply();
@@ -195,7 +197,9 @@ inline std::vector<WorkflowInfo> workflows() {
 
 // The result of one call. `pack` holds the callee's outputs; on failure it is a
 // FAULT pack ("$fault" = "workflow_call", "$fault_key" = the workflow,
-// "$fault_detail" = `reason`), so passing it on keeps failing loud.
+// "$fault_detail" = `reason`), so passing it on keeps failing loud: an instance and
+// a workflow that get a fault pack do not run and return that same fault
+// (XI_WF_CALL_FAULT_INPUT from a workflow).
 // The callee's own xi::result() does NOT set the caller's verdict: it is handed
 // back here and the caller decides.
 struct CallResult {
@@ -245,7 +249,7 @@ inline void sink(void* user, const xi_wf_call_result* r) {
     c.has_verdict = r->has_verdict != 0;
     c.verdict = r->verdict;
     c.verdict_msg = r->verdict_msg ? r->verdict_msg : "";
-    if (c.code != XI_WF_CALL_OK) c.pack = fault_pack(*a.wf, c.reason);
+    if (c.code != XI_WF_CALL_OK && !c.pack) c.pack = fault_pack(*a.wf, c.reason);
 }
 // Runs on a host pool thread (or the waiting thread): make the call's token the
 // one xi::cancellation_requested() polls.
@@ -261,10 +265,12 @@ inline void enter(void* token, void (*body)(void*), void* arg) {
 
 // Handle of one call_async(). Move-only. get() waits (a call no worker has
 // started yet runs on the waiting thread, so nested calls cannot deadlock) and
-// may be repeated. cancel() affects only THIS call: one that has not started
-// never runs; a running one sees xi::cancellation_requested(). Dropping the
-// handle cancels the call without waiting. Every call is finished or cancelled
-// before the run (or call) that started it ends: do not keep one across runs.
+// may be repeated; on a temporary future it returns the result by value. ready()
+// never waits for a running call. cancel() affects only THIS call: one that has not
+// started never runs; a running one sees xi::cancellation_requested(), and what it
+// starts afterwards is cancelled too. Dropping the handle cancels the call without
+// waiting. Every call is finished or cancelled before the run (or call) that
+// started it ends: do not keep one across runs.
 class [[nodiscard]] CallFuture {
 public:
     CallFuture() = default;
@@ -282,7 +288,13 @@ public:
     CallFuture& operator=(const CallFuture&) = delete;
     ~CallFuture() { drop_(); }
 
-    const CallResult& get() {
+    CallResult get() && { get_(); return std::move(*res_); }
+    const CallResult& get() & { return get_(); }
+    bool ready() const { return res_ || !task_ || wf_detail::calls()->ready(task_) != 0; }
+    void cancel() { if (task_) wf_detail::calls()->cancel(task_); }
+
+private:
+    const CallResult& get_() {
         if (!res_) {
             CallResult r;
             if (task_) {
@@ -295,10 +307,6 @@ public:
         }
         return *res_;
     }
-    bool ready() const { return res_ || !task_ || wf_detail::calls()->ready(task_) != 0; }
-    void cancel() { if (task_) wf_detail::calls()->cancel(task_); }
-
-private:
     void drop_() { if (task_) { wf_detail::calls()->release(task_); task_ = nullptr; } }
     std::string               wf_;
     void*                     task_ = nullptr;
@@ -319,7 +327,9 @@ public:
         c->call(name_.c_str(), in.handle(), &wf_detail::sink, &a);
         return r;
     }
-    // Run it on the host's bounded call pool.
+    // Run it on the host's bounded call pool, never on this thread. With 256
+    // unfinished calls in this run the call is refused: get() returns
+    // XI_WF_CALL_QUEUE_FULL at once. Collect some results first, or use call().
     CallFuture call_async(const ScriptPack& in = {}) const {
         const auto* c = wf_detail::calls();
         return CallFuture(name_, c ? c->start(name_.c_str(), in.handle(), &wf_detail::enter) : nullptr);

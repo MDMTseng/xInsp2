@@ -12,8 +12,8 @@
 // Hot-path budget (production-ready-core.md "Hot-path budget"):
 //   * wf_seq   — one relaxed fetch_add per emitted run_result (WorkflowRt::next_seq).
 //   * wf_gen   — one relaxed load at run start.
-//   * use-trace — one relaxed load + branch per use(); fetch_or only on the first
-//                 use of an instance by a workflow (TraceSet::note).
+//   * use-trace — one relaxed load + branch per use(); the first use of an instance
+//                 by a workflow goes through CommitGate (xi_wf_gate.hpp).
 //   * I/O check — one pack resolve + key lookups on the borrowed view, only for
 //                 table workflows.
 //   * state     — one CAS per published run (WorkflowRt::publish_outcome).
@@ -289,7 +289,12 @@ private:
 class TraceSet {
 public:
     static constexpr uint32_t kBits = 1024;
-    // Hot path: returns true only the first time `idx` is noted.
+    // Hot path: is `idx` noted (or, past the capacity, the set already incomplete)?
+    bool has(uint32_t idx) const {
+        if (idx >= kBits) return overflow_.load(std::memory_order_relaxed);
+        return (w_[idx >> 6].load(std::memory_order_relaxed) & (1ull << (idx & 63))) != 0;
+    }
+    // Returns true only the first time `idx` is noted.
     bool note(uint32_t idx) {
         if (idx >= kBits) {
             if (!overflow_.load(std::memory_order_relaxed)) { overflow_.store(true, std::memory_order_relaxed); return true; }
@@ -323,12 +328,17 @@ private:
     std::atomic<bool> overflow_{false};
 };
 
+// Some workflow's trace grew since this was last cleared: one flag for all of them,
+// so a run that only made a CALLEE's trace grow still publishes it (wf_after_run_).
+inline std::atomic<bool>& trace_growth() { static std::atomic<bool> f{false}; return f; }
+
 // The per-workflow runtime record. Immortal per NAME for the process: wf_seq is
 // gapless per boot across script swaps, and a run may hold a raw pointer without
 // a refcount. `present` says whether the current script declares it.
 struct WorkflowRt {
     explicit WorkflowRt(std::string n) : name(std::move(n)) {}
     const std::string     name;
+    const uint32_t        index = next_index_();   // dense, for `callees`
     std::atomic<uint64_t> seq{0};          // last assigned wf_seq
     std::atomic<uint64_t> gen{0};          // wf_gen (from the config history; 0 = none)
     std::atomic<bool>     present{false};
@@ -337,12 +347,13 @@ struct WorkflowRt {
     // that loses the race to a later wf_seq never overwrites it, so the state
     // always follows the latest result in wf_seq order (#9/#10).
     std::atomic<uint64_t> st{0};
-    std::atomic<bool>     trace_grew{false};
     // P2b-3: calls executed through xi::workflow(..).call/call_async (they take
     // no wf_seq), and "a workflow-scoped commit barrier holds it".
     std::atomic<uint64_t> calls{0};
     std::atomic<bool>     switching{false};
     TraceSet              trace;
+    // The workflows (WorkflowRt::index) its runs have called, directly or not.
+    TraceSet              callees;
     uint64_t next_seq() { return seq.fetch_add(1, std::memory_order_relaxed) + 1; }
     bool error() const { return st.load(std::memory_order_acquire) & 1u; }
     // A run's result with wf_seq `s` was PUBLISHED; it failed iff `failed`.
@@ -357,10 +368,13 @@ struct WorkflowRt {
         }
     }
     void clear_error() { st.fetch_and(~uint64_t(1), std::memory_order_acq_rel); }
-    // Hot path (use()): one relaxed load + branch in steady state.
+    // While runs are live only CommitGate calls this (bits are set under its mutex).
     void note_use(uint32_t idx) {
-        if (idx != TraceIndex::kNone && trace.note(idx)) trace_grew.store(true, std::memory_order_relaxed);
+        if (idx != TraceIndex::kNone && trace.note(idx)) trace_growth().store(true, std::memory_order_relaxed);
     }
+    void reset_trace() { trace.reset(); callees.reset(); }
+private:
+    static uint32_t next_index_() { static std::atomic<uint32_t> n{0}; return n.fetch_add(1, std::memory_order_relaxed); }
 };
 
 class Registry {

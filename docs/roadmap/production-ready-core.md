@@ -345,10 +345,12 @@ expanded by `get_config_gen {workflow, gen}` or from the history files.
 (`xi_pack_contract.hpp`) already means the hop chain a pack passed through.
 
 The `wf_gen` read is taken at run start. A `commit_group` runs under a drain
-barrier, so no run spans it. A plain `set_instance_def` (CallScope-gated, no
-barrier) can land mid-run. The result then reports the generation that was
-current at run start, as `script_generation` already does (snapshotted at run
-start, `service_inspect.cpp:109`).
+barrier, so no run spans it; `set_instance_def` and the tier-1 `prepare_instance`
+hold the affected runs too. The new `wf_gen` is current before the barrier opens
+(the file writes come later). An `exchange_instance` that changes the def (live
+tuning) does not stop anything and can land mid-run, or just before a run that
+starts while the host still reads the def back. The result then reports the
+generation that was current at run start, as `script_generation` already does.
 
 ### 1.4 Result semantics while the BE is alive
 
@@ -723,8 +725,8 @@ handling follows §4.2b.
 | `wf_gen` read | one relaxed atomic load | per triggered workflow run |
 | fan-out | one retain + one enqueue per extra subscriber | per emit |
 | `$tag` filter | one key probe | per emit, only if a subscription filters |
-| use-trace | one relaxed load + branch (`fetch_or` only on first use), plus one branch for the caller chain | per `use()` |
-| async-call drain | one relaxed load when no async call is live | per workflow run / call |
+| use-trace | one relaxed load + branch (the gate mutex only on first use), plus one branch for the caller chain | per `use()` |
+| async-call drain | one load of the run's own counter when it started none | per workflow run / call |
 | `call` / `call_async` | one atomic table load, the I/O check, one run context; async adds the pool mutex | per call, only when a script calls |
 | I/O check | key lookups for declared inputs/outputs | per workflow run / call |
 | journal append | one `fetch_add` + one ring slot write (replaces the direct WS send) | always |
@@ -942,8 +944,20 @@ unloads the script like open/create; a project switch clears the script's health
 component and `@compile` / `@script` status. **Deviations / deferred:** trace growth
 does not advance `wf_gen` (so a line's `used` can miss an instance first used later;
 the next bump lists it); the scoped barrier falls back to the global one while not
-continuous or for script instances; a partial scoped commit stops all dispatch; the
-trace knows only executed branches; subscription `map` stays deferred.
+continuous or for script instances; a partial scoped commit stops all dispatch;
+subscription `map` stays deferred.
+
+**P2b-3 review fixes** (`ws_workflow_gate.test.mjs`, `test_workflows`; mechanics in
+[`../internals/dispatch.md`](../internals/dispatch.md) §3b/§3c). The scoped commit is
+atomic for every workflow (`CommitGate`), and `{workflow}` alone follows trace growth;
+a failed call takes back its staged sink commands; a stuck run refuses a lifecycle
+command instead of being overtaken; a one-shot takes declaration and script module
+together; a child of a cancelled call never runs; `wf_gen` is current before the
+barrier opens and the history is written after it, one line per workflow and commit;
+no generation is reused after a restart; a retired dependency no longer matches its
+replacement; `call_async` refuses instead of running on the caller, `ready()` makes
+progress, a fault pack propagates through a workflow call; a `commit()` that did not
+take effect is detected from `get_def()`.
 
 **P3 done** (`xi.control@1`, `xi.events@1`, pack refs). Host side
 `backend/include/xi/xi_plugin_clients.hpp` (tokens, command queue, delivery threads) +

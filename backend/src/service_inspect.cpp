@@ -120,9 +120,11 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         out.s.inspect         = g_eng.script().inspect;
         out.s.inspect_tv      = g_eng.script().inspect_tv;
         out.s.reset           = g_eng.script().reset;
-        // P2b-2 (review #20): a non-main run uses the decl resolved when its
-        // lane / route was bound to this script generation (dispatch quiesces
-        // across every script swap) — no per-run string-keyed lookup.
+        // P2b-2 (review #20): a non-main lane run uses the decl resolved when its
+        // lane was bound to this script generation (dispatch quiesces across every
+        // script swap) — no per-run string-keyed lookup. A one-shot (decl null) was
+        // not bound to a generation: it looks its workflow up here, under the same
+        // lock as the module it pins.
         out.s.wf_decl         = out.s.is_main ? wf_main_decl_locked_()
                               : decl ? *decl : wf_decl_locked_(out.wf->name);
         // Snapshot the active-script generation under the SAME lock as the
@@ -201,6 +203,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         void disarm() { wd_disarm(slot); slot = -1; }
         ~WdSlot() { disarm(); }
     } wd(g_eng.watchdog_ms.load());
+    run_ctx.ctx.wf_node.wd_slot = wd.slot;   // a wait for a commit (CommitGate) does not count against it
     // Stamp this dispatch thread's crash breadcrumb so a fault inside
     // the inspect (the most common crash site) names the run + phase
     // for THIS thread, not whatever the last thread to touch the
@@ -220,7 +223,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     try {
         // P2b-3: async workflow calls this run started end before it does — also
         // when it crashes: unwinding runs this before the catch below, still under
-        // the watchdog. One relaxed load when the run started none.
+        // the watchdog. One load of the run's own counter when it started none.
         xi::wf::CallDrain calls(wf_call_pool_(), &run_ctx.ctx.wf_node);
         // Tag any image_create calls inside the script's inspect (and
         // any plugin process_fn it transitively calls that didn't set

@@ -7,6 +7,7 @@
 #include <xi/xi_pack_abi.hpp>
 #include <xi/xi_workflow_table.hpp>
 #include <xi/xi_wf_call.hpp>
+#include <xi/xi_wf_gate.hpp>
 #include <xi/xi_wf_subscribe.hpp>
 
 #include <atomic>
@@ -205,12 +206,12 @@ static void test_trace() {
     ix.release(a);   // the second index_of("cam0") holder
     xi::wf::WorkflowRt rt("t");
     rt.note_use(a);
-    CHECK(rt.trace_grew.load());
-    rt.trace_grew.store(false);
+    CHECK(xi::wf::trace_growth().exchange(false));
     rt.note_use(a);                           // steady state: no growth
-    CHECK(!rt.trace_grew.load());
+    CHECK(!xi::wf::trace_growth().load());
+    CHECK(rt.trace.has(a) && !rt.trace.has(b));
     rt.note_use(b);
-    CHECK(rt.trace_grew.load());
+    CHECK(xi::wf::trace_growth().exchange(false));
     auto m = rt.trace.members();
     CHECK(m.size() == 2);
     rt.note_use(xi::wf::TraceIndex::kNone);  // a non-adapter instance: ignored
@@ -444,7 +445,8 @@ struct FnTask : xi::wf::CallTask {
 std::shared_ptr<FnTask> call_task(const xi::wf::CallNode* owner, xi::wf::WorkflowRt* rt, std::function<void(FnTask&)> fn) {
     auto t = std::make_shared<FnTask>();
     t->owner = owner;
-    t->node = {rt, owner};
+    t->node.wf = rt;
+    t->node.parent = owner;
     t->fn = std::move(fn);
     return t;
 }
@@ -457,10 +459,14 @@ static void test_call_chain() {
     SECTION("call chain: cycle paths, trace attributed to every caller");
     xi::wf::WorkflowRt a("a"), b("b"), c("c");
     xi::wf::CallNode na{&a, nullptr}, link{nullptr, &na}, nb{&b, &link};
+    xi::wf::CommitGate gate;
     CHECK(xi::wf::call_cycle(nb, &c).empty());
     CHECK(xi::wf::call_cycle(nb, &a) == "a>b>a");
     CHECK(xi::wf::call_cycle(nb, &b) == "b>b");
-    xi::wf::note_use_chain(nb, 7);
+    xi::wf::trace_growth() = false;
+    CHECK(gate.use(nb, 7) && gate.call(nb, &c));
+    CHECK(xi::wf::trace_growth().exchange(false));          // a callee's growth is published by any run
+    CHECK(a.callees.has(c.index) && b.callees.has(c.index) && !c.callees.has(c.index));
     CHECK(a.trace.members() == std::vector<uint32_t>{7} && b.trace.members() == std::vector<uint32_t>{7});
     CHECK(c.trace.members().empty());
 }
@@ -469,12 +475,11 @@ static void test_call_pool() {
     SECTION("call pool: nested waits on a full pool do not deadlock");
     xi::wf::WorkflowRt a("a"), b("b");
     {
-        xi::wf::CallPool pool(2, 8);
+        xi::wf::CallPool pool(2, 80);
         xi::wf::CallNode run{&a, nullptr};
         std::atomic<int> done{0};
         std::vector<std::shared_ptr<FnTask>> ts;
-        // 40 > 2 threads + 8 queued: the overflow runs on the caller; each call
-        // starts and waits for one more.
+        // Far more than 2 threads; each call starts and waits for one more.
         for (int i = 0; i < 40; ++i) {
             ts.push_back(call_task(&run, &b, [&](FnTask& t) {
                 auto in = call_task(&t.node, &a, [&](FnTask&) { ++done; });
@@ -485,7 +490,7 @@ static void test_call_pool() {
             }));
             pool.start(ts.back());
         }
-        for (auto& t : ts) { pool.wait(t); CHECK(pool.ready(*t)); }
+        for (auto& t : ts) { pool.wait(t); CHECK(pool.ready(t)); }
         CHECK(done == 80 && pool.live() == 0);
     }
     SECTION("call pool: cancel reaches one call and what it started, nothing else");
@@ -511,7 +516,7 @@ static void test_call_pool() {
         pool.cancel(outer);
         pool.wait(outer);
         CHECK(inner->token.cancelled && outer->token.cancelled);
-        CHECK(!bystander->token.cancelled && !pool.ready(*bystander));
+        CHECK(!bystander->token.cancelled && !pool.ready(bystander));
         // Queued + cancelled: never runs. (All three threads are kept busy.)
         std::vector<std::shared_ptr<FnTask>> busy;
         for (int i = 0; i < 2; ++i) {
@@ -522,13 +527,13 @@ static void test_call_pool() {
         auto queued = call_task(&run, &b, nullptr);
         pool.start(queued);
         pool.cancel(queued);
-        CHECK(pool.ready(*queued) && queued->skipped && !queued->ran);
+        CHECK(pool.ready(queued) && queued->skipped && !queued->ran);
         // drain(run) cancels run's calls only and returns once they ended.
         auto mine = call_task(&run, &b, nullptr);
         pool.start(mine);
         std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); release = true; });
         pool.drain(&run);
-        CHECK(pool.ready(*bystander) && bystander->token.cancelled && mine->skipped);
+        CHECK(pool.ready(bystander) && bystander->token.cancelled && mine->skipped);
         CHECK(!busy[0]->token.cancelled && !busy[1]->token.cancelled);
         t.join();
         pool.drain(&other);
@@ -554,11 +559,302 @@ static void test_call_pool() {
         pool.wait(again);
         CHECK(again->ran);
     }
+    SECTION("call pool: a child started AFTER its caller was cancelled never runs");
+    {
+        xi::wf::CallPool pool(2, 8);
+        xi::wf::CallNode run{&a, nullptr};
+        std::atomic<bool> cancelled{false};
+        std::shared_ptr<FnTask> child, grandchild;
+        xi::wf::CallPool::Started how{};
+        auto parent = call_task(&run, &a, [&](FnTask& t) {
+            until([&] { return cancelled.load(); });   // past its own cancellation check
+            // Through a synchronous call's two frames, as the host builds them.
+            xi::wf::CallNode callee{&b, &t.node}, link{nullptr, &callee};
+            child = call_task(&link, &b, [](FnTask& c) { until([&] { return c.token.cancelled.load(); }); });
+            how = pool.start(child);
+            pool.wait(child);   // must not hang
+            pool.drain(&link);
+        });
+        pool.start(parent);
+        until([&] { return parent->started.load(); });
+        pool.cancel(parent);
+        cancelled = true;
+        pool.wait(parent);
+        CHECK(how == xi::wf::CallPool::Started::Cancelled && child->skipped && !child->ran && child->token.cancelled);
+        CHECK(pool.live() == 0 && run.tasks.own == 0);
+    }
+    SECTION("call pool: a full run is refused, other runs are not; nothing runs on the caller");
+    {
+        xi::wf::CallPool pool(1, 3);
+        xi::wf::CallNode run{&a, nullptr}, other{&b, nullptr};
+        std::atomic<bool> release{false};
+        const auto me = std::this_thread::get_id();
+        std::atomic<bool> on_caller{false};
+        auto body = [&](FnTask&) {
+            if (std::this_thread::get_id() == me) on_caller = true;
+            until([&] { return release.load(); });
+        };
+        std::vector<std::shared_ptr<FnTask>> ts;
+        for (int i = 0; i < 3; ++i) {
+            ts.push_back(call_task(&run, &b, body));
+            CHECK(pool.start(ts.back()) == xi::wf::CallPool::Started::Queued);
+        }
+        auto over = call_task(&run, &b, body);
+        CHECK(pool.start(over) == xi::wf::CallPool::Started::Full);
+        CHECK(pool.ready(over) && !over->ran && !over->skipped);
+        pool.wait(over);   // returns at once
+        auto theirs = call_task(&other, &a, body);
+        CHECK(pool.start(theirs) == xi::wf::CallPool::Started::Queued);
+        // A run that started nothing drains without looking at the others' calls.
+        xi::wf::CallNode idle{&a, nullptr};
+        pool.drain(&idle);
+        CHECK(pool.live() == 4 && !ts[0]->token.cancelled);
+        // A queued task is cancelled without waiting for the running one.
+        pool.cancel(ts[2]);
+        CHECK(ts[2]->skipped && pool.live() == 3 && run.tasks.own == 2);
+        release = true;
+        pool.drain(&other);
+        pool.drain(&run);
+        CHECK(!on_caller && pool.live() == 0 && run.tasks.run == 0 && other.tasks.run == 0);
+    }
+    SECTION("call pool: every pool thread polls ready() on a child: all of them finish");
+    {
+        xi::wf::CallPool pool(2, 64);
+        xi::wf::CallNode run{&a, nullptr};
+        std::atomic<int> in{0}, done{0};
+        std::vector<std::shared_ptr<FnTask>> ts;
+        for (int i = 0; i < 2; ++i) {
+            ts.push_back(call_task(&run, &a, [&](FnTask& t) {
+                ++in;
+                until([&] { return in.load() == 2; });   // both threads are taken now
+                // The child runs until its poller cancels it: a poll that ran it
+                // in place would never get there.
+                auto c = call_task(&t.node, &b, [](FnTask& x) { until([&] { return x.token.cancelled.load(); }); });
+                pool.start(c);
+                until([&] { return pool.ready(c) || c->started.load(); });
+                if (c->started) ++done;
+                CHECK(!pool.ready(c));
+                pool.cancel(c);
+                until([&] { return pool.ready(c); });
+                pool.drain(&t.node);
+            }));
+            pool.start(ts.back());
+        }
+        until([&] { return in.load() == 2; });   // so that wait() runs neither of them here
+        for (auto& t : ts) pool.wait(t);
+        CHECK(done == 2 && pool.threads() > 2 && pool.live() == 0);
+    }
+    SECTION("call pool: the owner may die as soon as it drained (completion is published)");
+    {
+        xi::wf::CallPool pool(4, 64);
+        for (int i = 0; i < 3000; ++i) {
+            auto run = std::make_unique<xi::wf::CallNode>();
+            run->wf = &a;
+            auto seen = std::make_unique<int>(0);
+            int* p = seen.get();
+            auto t = call_task(run.get(), &b, [p](FnTask&) { *p = 1; });
+            pool.start(t);
+            if (i % 3) pool.wait(t); else until([&] { return t->started.load() || i % 2; });
+            pool.drain(run.get());
+            CHECK(t->skipped || *seen == 1);
+        }
+        CHECK(pool.live() == 0);
+    }
+}
+
+// ---- P2b-3: the commit gate. Each case stops the commit between the first and the
+// second instance (a latch) and looks at the definition PAIR a run gets.
+namespace {
+struct Pair { std::atomic<int> a{1}, b{1}; };
+}
+static void test_commit_gate() {
+    using xi::wf::CommitGate; using xi::wf::WorkflowRt; using xi::wf::CallNode;
+    constexpr uint32_t A = 1, B = 2, C = 3;
+    auto root = [](WorkflowRt& w) { CallNode n; n.wf = &w; return n; };
+    auto held = [](std::vector<const WorkflowRt*> v) { return [v] { return v; }; };
+
+    SECTION("gate: a first use during the commit waits and then sees the new pair");
+    {
+        CommitGate gate; Pair def; WorkflowRt w1("w1"), w2("w2");
+        const CallNode r1 = root(w1), r2 = root(w2);
+        CHECK(gate.use(r1, A) && gate.use(r1, B) && gate.use(r2, C));
+        CHECK(gate.close({A, B}, held({&w1})));
+        def.a = 2;                                        // half committed
+        std::atomic<int> got{0};
+        std::thread run([&] {
+            CHECK(gate.use(r2, C));                       // not a target: free to run
+            if (gate.use(r2, A)) { int a = def.a; CHECK(gate.use(r2, B)); got = a * 10 + def.b; }
+        });
+        until([&] { return gate.parked() == 1; });
+        CHECK(gate.parked() == 1 && got == 0 && !w2.trace.has(A));
+        CHECK(gate.use(r1, A));                           // a held run is let through: it has to drain
+        def.b = 2;
+        gate.release();
+        run.join();
+        CHECK(got == 22 && w2.trace.has(A) && w2.trace.has(B) && gate.parked() == 0);
+    }
+    SECTION("gate: a run that used the target before the scan is found by the scan");
+    {
+        CommitGate gate; WorkflowRt w1("w1"), w2("w2");
+        const CallNode r2 = root(w2);
+        std::atomic<bool> scanning{false}, go{false}, used{false};
+        std::thread run([&] { until([&] { return scanning.load(); }); gate.use(r2, A); used = true; });
+        bool in_scan = true;
+        std::thread t([&] {
+            gate.close({A}, [&] {                         // under the gate mutex
+                scanning = true;
+                until([&] { return go.load(); });
+                in_scan = w2.trace.has(A);
+                return std::vector<const WorkflowRt*>{&w1};
+            });
+        });
+        until([&] { return scanning.load(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(!used);                                     // ordered after the scan ...
+        go = true;
+        t.join();
+        until([&] { return gate.parked() == 1; });
+        CHECK(!in_scan && !used);                         // ... so it waits
+        gate.release();
+        run.join();
+        CHECK(used);
+    }
+    SECTION("gate: an unheld workflow cannot enter a held one; an allowed chain opens no door");
+    {
+        CommitGate gate; WorkflowRt w1("w1"), w2("w2"), h("h");
+        const CallNode r1 = root(w1), r2 = root(w2), r2b = root(w2);
+        gate.close({A}, held({&w1}));
+        std::atomic<bool> entered{false}, used{false};
+        std::thread call([&] { CHECK(gate.call(r2, &w1)); entered = true; });
+        until([&] { return gate.parked() == 1; });
+        CHECK(!entered);
+        // The held w1 calls w2, which uses A for the first time: allowed, but w2's
+        // own runs must still stop at A.
+        CallNode in2{&w2, &r1};
+        CHECK(gate.call(r1, &w2) && gate.use(in2, A));
+        CHECK(w1.trace.has(A) && !w2.trace.has(A));
+        std::thread use([&] { gate.use(r2b, A); used = true; });
+        until([&] { return gate.parked() == 2; });
+        CHECK(gate.parked() == 2 && !used);
+        CHECK(gate.call(r2, &h));                         // h is not held
+        gate.release();
+        call.join(); use.join();
+        CHECK(entered && used && w2.trace.has(A) && w2.callees.has(w1.index));
+    }
+    SECTION("gate: a waiting run whose workflow becomes held goes on (target growth)");
+    {
+        CommitGate gate; Pair def; WorkflowRt w1("w1"), w2("w2");
+        const CallNode r1 = root(w1), r2 = root(w2);
+        gate.use(r2, B);
+        gate.close({A}, held({&w1}));
+        std::atomic<int> got{0};
+        std::thread run([&] { if (gate.use(r2, A)) got = def.a * 10 + def.b; });
+        until([&] { return gate.parked() == 1; });
+        CHECK(gate.use(r1, B));                           // draining, w1 uses B for the first time
+        CHECK(gate.close({A, B}, held({&w1, &w2})));      // B is a target now, so w2 is held
+        run.join();                                       // and its run drains: before the commit
+        CHECK(got == 11);
+        CHECK(!gate.close({A, B}, held({&w1, &w2})));     // nothing new: stable
+        def.a = 2; def.b = 2;
+        gate.release();
+    }
+    SECTION("gate: a failed commit turns waiting and later first uses away");
+    {
+        CommitGate gate; WorkflowRt w1("w1"), w2("w2");
+        const CallNode r2 = root(w2);
+        gate.close({A}, held({&w1}));
+        std::atomic<int> r{-1};
+        std::thread run([&] { r = gate.use(r2, A); });
+        until([&] { return gate.parked() == 1; });
+        gate.refuse();
+        run.join();
+        CHECK(r == 0 && !gate.use(r2, A) && !gate.call(r2, &w1) && gate.use(r2, B));
+        gate.release();
+        CHECK(gate.use(r2, A) && gate.call(r2, &w1));
+    }
+    SECTION("gate: an index past the trace capacity is never let by during a commit");
+    {
+        CommitGate gate; WorkflowRt w1("w1"), w2("w2");
+        const CallNode r2 = root(w2);
+        const uint32_t big = xi::wf::TraceSet::kBits + 5;
+        gate.close({A}, held({&w1}));
+        std::atomic<bool> used{false};
+        std::thread run([&] { gate.use(r2, big); used = true; });
+        until([&] { return gate.parked() == 1; });
+        CHECK(!used && !w2.trace.overflow());
+        gate.release();
+        run.join();
+        CHECK(w2.trace.overflow() && gate.use(r2, big + 1));
+    }
+    SECTION("gate: on_park brackets the wait with the ROOT frame (watchdog)");
+    {
+        static std::atomic<int> parks{0}; static std::atomic<int> slot{0};
+        CommitGate gate; WorkflowRt w1("w1"), w2("w2"), h("h");
+        gate.on_park = [](const CallNode& r, bool begin) { slot = r.wd_slot; parks += begin ? 1 : 100; };
+        CallNode r2 = root(w2);
+        r2.wd_slot = 7;
+        const CallNode in{&h, &r2};
+        gate.close({A}, held({&w1}));
+        std::thread run([&] { gate.use(in, A); });
+        until([&] { return gate.parked() == 1; });
+        gate.release();
+        run.join();
+        CHECK(parks == 101 && slot == 7);
+    }
+    SECTION("gate: hammer — no run ever sees a mixed pair");
+    {
+        CommitGate gate; Pair def;
+        std::atomic<bool> stop{false};
+        std::atomic<int> mixed{0}, runs{0};
+        std::vector<std::unique_ptr<WorkflowRt>> wfs;
+        for (int i = 0; i < 4; ++i) wfs.push_back(std::make_unique<WorkflowRt>("w" + std::to_string(i)));
+        std::atomic<int> running[4]{};
+        std::atomic<bool> lane_held[4]{};
+        std::vector<std::thread> th;
+        for (int i = 0; i < 4; ++i)
+            th.emplace_back([&, i] {
+                for (int n = 0; !stop; ++n) {
+                    ++running[i];
+                    if (lane_held[i]) { --running[i]; std::this_thread::yield(); continue; }
+                    const CallNode r = root(*wfs[i]);
+                    if ((n + i) % 3) {
+                        gate.use(r, A); const int a = def.a;
+                        gate.use(r, B); const int b = def.b;
+                        if (a != b) ++mixed;
+                    }
+                    ++runs;
+                    --running[i];
+                }
+            });
+        until([&] { return runs.load() > 100; });   // the threads are up
+        for (int c = 2; c < 3000; ++c) {
+            auto scan = [&] {
+                std::vector<const WorkflowRt*> v;
+                for (int i = 0; i < 4; ++i) if (wfs[i]->trace.has(A) || wfs[i]->trace.has(B)) { v.push_back(wfs[i].get()); lane_held[i] = true; }
+                return v;
+            };
+            for (bool grew = true; grew;) {
+                grew = gate.close({A, B}, scan);
+                for (int i = 0; i < 4; ++i) while (lane_held[i] && running[i]) std::this_thread::yield();
+            }
+            def.a = c;
+            std::this_thread::yield();
+            def.b = c;
+            for (int i = 0; i < 4; ++i) { if (lane_held[i]) wfs[i]->reset_trace(); }   // drained: makes first uses again
+            gate.release();
+            for (auto& l : lane_held) l = false;
+        }
+        stop = true;
+        for (auto& t : th) t.join();
+        CHECK(mixed == 0);
+        CHECK(runs > 100);
+    }
 }
 
 int main() {
     test_call_chain();
     test_call_pool();
+    test_commit_gate();
     test_parse();
     test_io_check();
     test_seq_gapless();
