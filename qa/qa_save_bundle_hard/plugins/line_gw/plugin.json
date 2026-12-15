@@ -1,0 +1,1 @@
+{ "name": "line_gw", "description": "Stands for a PLC gateway: every set_def touches the line, here a file", "dll": "line_gw.dll", "factory": "xi_plugin_create", "has_ui": false, "external": true }

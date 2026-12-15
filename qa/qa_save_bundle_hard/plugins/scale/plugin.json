@@ -1,0 +1,1 @@
+{ "name": "scale", "description": "Multiplies a number; rebuilt by the driver without any change of its def", "dll": "scale.dll", "factory": "xi_plugin_create", "has_ui": false, "external": false }

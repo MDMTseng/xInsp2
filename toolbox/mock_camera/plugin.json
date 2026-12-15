@@ -3,6 +3,7 @@
   "description": "Simulated camera — streams RGB test frames (gradient + frame counter) as sealed packs {frame, seq, gain, acq}; its pack door also accepts set_gain/get_status control packs",
   "dll": "xi-mock_camera.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": true,
   "contracts": {"produces": ["xi.frame/1", "xi.fault/1"], "consumes": []},
   "manifest": {

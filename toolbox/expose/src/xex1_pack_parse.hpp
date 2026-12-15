@@ -42,6 +42,7 @@
 #include <xi/xi_blob_head.hpp> // xi::blob_head_validate — the ONE blob head seam (plugin-safe, spec 30)
 #include <xi/xi_ingress.hpp>  // xi::ingress::canonicalize_entry (the untrusted edge)
 #include <xi/xi_mp.hpp>       // xi::mp::Reader (decode the trusted canonical body)
+#include <xi/xi_sha256.hpp>
 
 namespace xi {
 namespace xex1 {
@@ -273,7 +274,8 @@ inline ParsedFrame parse_frame_v3(const uint8_t* data, size_t size) {
 // The caller (record_replay) turns a !ok result into a sealed $fault; an escaping
 // exception would unwind PAST that fail-loud emit and be swallowed at the pack
 // door, so the untrusted read is size-capped and exception-contained here.
-inline ParsedFrame parse_frame_v3_file(const std::filesystem::path& file) {
+// `sha256` (optional) = the hash the file must have: checked on the very bytes parsed.
+inline ParsedFrame parse_frame_v3_file(const std::filesystem::path& file, const std::string& sha256 = {}) {
     const auto u8 = file.generic_u8string();
     const std::string path(u8.begin(), u8.end());   // for messages
     std::ifstream in(file, std::ios::binary | std::ios::ate);
@@ -290,7 +292,12 @@ inline ParsedFrame parse_frame_v3_file(const std::filesystem::path& file) {
     in.seekg(0, std::ios::beg);
     try {
         std::vector<uint8_t> bytes(static_cast<size_t>(size));
-        if (size > 0) in.read(reinterpret_cast<char*>(bytes.data()), size);
+        if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) {
+            ParsedFrame r; r.error = "cannot read replay file: " + path; return r;
+        }
+        if (!sha256.empty() && xi::sha256::sha256_bytes(bytes.data(), bytes.size()) != sha256) {
+            ParsedFrame r; r.error = "the file does not match its hash: " + path; return r;
+        }
         return parse_frame_v3(bytes.data(), bytes.size());
     } catch (...) {
         ParsedFrame r; r.error = "cannot read replay file (alloc/io): " + path; return r;

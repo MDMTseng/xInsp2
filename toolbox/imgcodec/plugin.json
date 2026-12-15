@@ -3,6 +3,7 @@
   "description": "xi.imgcodec — the first official LIB plugin (capability plane, docs/new_gen/14). NO data plane: it never emits and nothing routes to it; on create it registers the capabilities xi.jpeg.encode (image + quality -> JPEG bytes, content-keyed dedup memo cache: one encode serves every consumer) and xi.image.decode (bytes -> xi/image blob; stb_image format set — replaces host_api->read_image_file, evicted at v12). Consumers resolve get_interface(\"xi.cap\", 1) and call by name; versioning rides in the request pack ($v, $probe).",
   "dll": "xi-imgcodec.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "lib": true,
   "_lib_doc": "lib plugin marker (informational, doc 14 pilot): a capability provider, not a pipeline stage — do not wire it as an input/output of anything; create one instance and let consumers reach it by capability name through the host funnel.",

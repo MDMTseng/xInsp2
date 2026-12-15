@@ -31,8 +31,10 @@
 //   - loop:    wrap to the first file after the last (default false)
 //   - enabled: gate (default true)
 // Exchange commands: {"command":"rewind"} rescans + restarts; get_status;
-// {"command":"emit_file","value":"<path>"} emits that one dump now, whatever `dir`,
-// the cursor and `enabled` say (a tool drives the replay frame by frame).
+// {"command":"emit_file","value":"<path>"[,"sha256":"<hash>"]} emits that one dump now,
+// whatever `dir`, the cursor and `enabled` say, under a fresh trigger id that it returns: a
+// tool drives the replay frame by frame and finds the result that belongs to it. It emits
+// the whole dump or nothing.
 //
 
 #include <xi/xi_abi.hpp>
@@ -43,6 +45,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -69,26 +72,24 @@ public:
 
         const std::string path = files_[position_];
         ++position_;
-        emit_file_(path);
+        const std::string err = emit_file_(path, {}, XI_TRIGGER_NULL);
+        if (err.empty()) return;
+        // Fail loud on the pack plane (pilot convention): the consumer gets a
+        // sealed $fault pack to route to a verdict. The cursor has advanced,
+        // so a corrupt file cannot wedge the sequence.
+        xi::PackOut f = new_pack();
+        if (!f.valid()) return;
+        const auto u8 = std::filesystem::path(path).filename().generic_u8string();
+        f.str("file", std::string(u8.begin(), u8.end()));
+        f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
+        f.fault("bad_replay_file", "file", err);
+        emit(std::move(f));
     }
 
-    // Emit one dump. Returns "" or why it became a $fault pack.
-    std::string emit_file_(const std::filesystem::path& path) {
-        xi::xex1::ParsedFrame pf = xi::xex1::parse_frame_v3_file(path);
-        if (!pf.ok) {
-            // Fail loud on the pack plane (pilot convention): the consumer gets a
-            // sealed $fault pack to route to a verdict. The cursor has advanced,
-            // so a corrupt file cannot wedge the sequence.
-            xi::PackOut f = new_pack();
-            if (f.valid()) {
-                const auto u8 = path.filename().generic_u8string();
-                f.str("file", std::string(u8.begin(), u8.end()));
-                f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
-                f.fault("bad_replay_file", "file", pf.error);
-                emit(std::move(f));
-            }
-            return pf.error.empty() ? "bad_replay_file" : pf.error;
-        }
+    // Emit one dump, whole. Returns "" or why nothing was emitted.
+    std::string emit_file_(const std::filesystem::path& path, const std::string& sha256, xi_trigger_id id) {
+        xi::xex1::ParsedFrame pf = xi::xex1::parse_frame_v3_file(path, sha256);
+        if (!pf.ok) return pf.error.empty() ? "bad_replay_file" : pf.error;
 
         xi::PackOut f = new_pack();
         if (!f.valid()) return "no pack plane";
@@ -102,8 +103,10 @@ public:
         if (pf.has_seq)     f.i64(xi::pack_contract::kSeq, (int64_t)pf.seq);
 
         // Rebuild every frame entry in wire order, typed by its on-wire tag.
+        int want = (pf.has_channel ? 1 : 0) + (pf.has_seq ? 1 : 0) + 1;   // + $origin
         for (const xi::xex1::ParsedEntry& e : pf.entries) {
             if (e.key == xi::pack_contract::kOrigin) continue;
+            ++want;
             const uint8_t* vp = pf.at(e.off);
             const size_t   vn = e.len;
             switch (e.tag) {
@@ -143,15 +146,23 @@ public:
                     const uint8_t* buf = pf.at(e.blob_off);
                     const uint32_t desc_len = xi::pack_mp_detail::get_u32_le(buf + 4);
                     const uint64_t payload_off = xi::blob_payload_off(desc_len);
-                    f.blob(e.key.c_str(), buf + 8, (int32_t)desc_len,
-                           buf + payload_off, (int64_t)((uint64_t)e.blob_len - payload_off));
+                    if (!f.blob(e.key.c_str(), buf + 8, (int32_t)desc_len,
+                                buf + payload_off, (int64_t)((uint64_t)e.blob_len - payload_off)))
+                        return "cannot rebuild the entry '" + e.key + "' (out of image memory, or a host without blobs)";
                     break;
                 }
                 default: break;   // unreachable: the parser refused unknown tags
             }
         }
         f.str(xi::pack_contract::kOrigin.data(), xi::pack_contract::kOriginReplay);
-        emit(std::move(f));   // seal + hand to host dispatch (the graph's pack door)
+        // Seal + hand to host dispatch (the graph's pack door). The other adders report
+        // nothing, so count what is in the pack before it goes out.
+        const xi_pack_v1* fi = pack_iface();
+        const xi_pack_handle h = f.seal();
+        const int got = h == XI_PACK_NULL ? -1 : fi->count(h);
+        if (got == want) fi->emit_pack(name().c_str(), id, h, 0);
+        if (h != XI_PACK_NULL) fi->release(h);
+        if (got != want) return "the rebuilt pack has " + std::to_string(got) + " of " + std::to_string(want) + " entries";
         return {};
     }
 
@@ -165,11 +176,18 @@ public:
             std::string command = yyjson_get_str(c);
             if (command == "emit_file") {
                 const std::string file = v && yyjson_is_str(v) ? yyjson_get_str(v) : "";
+                yyjson_val* hash = yyjson_obj_get(p, "sha256");
+                const std::string sha256 = yyjson_is_str(hash) ? yyjson_get_str(hash) : "";
                 yyjson_doc_free(doc);
+                static std::random_device rd;
+                auto u64 = [] { return (uint64_t)rd() << 32 | rd(); };
+                const xi_trigger_id id{u64() | 1, u64()};
+                char hex[33];   // as run_result writes it
+                std::snprintf(hex, sizeof hex, "%016llx%016llx", (unsigned long long)id.hi, (unsigned long long)id.lo);
                 const std::string err = file.empty() ? "value: the path of an .xex1 file"
                                       : !pack_iface() ? "no pack plane"
-                                      : emit_file_(std::u8string(file.begin(), file.end()));
-                return err.empty() ? "{\"emitted\":true}"
+                                      : emit_file_(std::u8string(file.begin(), file.end()), sha256, id);
+                return err.empty() ? "{\"emitted\":true,\"trigger_id\":\"" + std::string(hex) + "\"}"
                                    : "{\"emitted\":false,\"error\":\"" + escape_for_json(err) + "\"}";
             }
             if (command == "rewind") {

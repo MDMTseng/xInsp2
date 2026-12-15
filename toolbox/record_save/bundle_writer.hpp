@@ -1,5 +1,5 @@
 #pragma once
-// bundle_writer.hpp — record_save's save bundle (xi.bundle/1, docs/contracts/bundle.md):
+// bundle_writer.hpp: record_save's save bundle (xi.bundle/1, docs/contracts/bundle.md):
 // every run_result with the pack the script attached, plus the config it ran with, so
 // tools/xi_repro.py can run the same frames again offline and compare the codes.
 //
@@ -8,12 +8,20 @@
 // files, and the blocking get_config_gen call. No dispatch thread ever comes here. When
 // the writer falls `max_frames` behind, the frame is recorded without its pack and counted.
 //
+// Nothing goes missing silently. A result has a record, or it is inside an `omitted` range
+// (the settings did not want it), or a `lost` marker says that results are gone. A marker
+// that cannot be written waits in memory for the next write that works, and the session's
+// `end` record, with `complete`, comes last. So whatever kills the writer, the reader sees
+// at least a `begin` without its `end`.
+//
 // Crash safety: every file but records.jsonl is named after the SHA-256 of its content and
 // written with a temp name + rename BEFORE the record that names it. So a record never
 // names a file that was not completely written, and a torn record line is not valid JSON.
+// Retention goes the other way round: records.jsonl is replaced first, then files go.
 
 #include <xi/xi_abi.hpp>
 #include <xi/xi_atomic_io.hpp>
+#include <xi/xi_clock.hpp>
 #include <xi/xi_control.hpp>
 #include <xi/xi_json_escape.hpp>
 #include <xi/xi_pack_contract.hpp>
@@ -23,13 +31,18 @@
 
 #include "xex1_pack_dump.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -38,205 +51,466 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
-class BundleWriter {
-public:
-    ~BundleWriter() { stop(); }
+struct BundleOptions {
+    std::string dir;              // "" = off
+    int         max_frames = 64;  // packs that may wait
+    bool        non_live = false;
+    int         ok_every = 1;     // 1 = every OK result, 0 = none, N = every Nth of a workflow
+    uint64_t    max_bytes = 0;    // 0 = no limit
+    int64_t     max_age_ms = 0;   // 0 = no limit
+};
 
-    // From a plugin entry point. `dir` "" = off. Takes effect after what is queued.
-    void configure(const xi_host_api* host, const xi_pack_v1* pack, const xi_pack_v4* pack4,
-                   const std::string& dir, int max_frames, bool non_live) {
+// The writer and its state. Shared with its thread: one that is stuck in a disk call at
+// shutdown keeps it alive after the plugin object is gone.
+class BundleCore {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds kDrain{2000};   // at stop: for what is queued
+    static constexpr std::chrono::milliseconds kStall{2000};   // then for the disk call in progress
+
+    // Test seam: called before each disk step ("open", "append", "put", "prune"); true
+    // makes it fail.
+    static inline std::function<bool(const char* step)> test_fail;
+
+    void configure(const xi_host_api* host, const xi_pack_v1* pack, const xi_pack_v4* pack4, const BundleOptions& o) {
         ctl_.bind(host);
         health_.bind(host);
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            if (!pack_) { pack_ = pack; pack4_ = pack4; }   // before the first event; never changes
-            max_frames_ = max_frames;
-            non_live_ = non_live;
+        std::lock_guard<std::mutex> g(mu_);
+        if (!pack_) { pack_ = pack; pack4_ = pack4; }   // before the first event; never changes
+        const bool move = o.dir != opt_.dir;
+        const bool rules = o.ok_every != opt_.ok_every || o.non_live != opt_.non_live;
+        opt_ = o;
+        // New rules start a new session, whose `begin` says them. Results omitted so far
+        // belong to the old one.
+        if (move || (rules && !o.dir.empty())) {
+            for (auto& [k, r] : omit_pending_) queue_.push_back({Item::Marker, omit_line_(k, r), std::get<0>(k)});
+            omit_pending_.clear();
+            queue_.push_back({Item::Open, o.dir});
         }
-        if (!pack) return;   // no pack plane: nothing to save
-        if (dir.empty()) sub_.unsubscribe();
-        if (dir != dir_) {
-            dir_ = dir;
-            if (!writer_.joinable() && !dir.empty())
-                writer_ = xi::spawn_worker("record_save-bundle", [this] { run_(); });
-            push_({Item::Open, dir, XI_PACK_NULL, {}});
-        }
-        if (!dir.empty() && !sub_.active()) {
-            const int rc = sub_.subscribe(host, "run_result,config", [this](const xi::HostEvent& e) { on_event_(e); });
-            if (rc) fail_("cannot subscribe to xi.events@1 (" + std::to_string(rc) + ")");
-        }
+        cv_.notify_all();
     }
 
-    // {"active":..,"dir":..,"records":..,"frames":..,"skipped":{reason:n},"queued":..,"error":..}
+    // {"active":..,"dir":..,"records":..,"frames":..,"skipped":N,"skipped_by":{reason:n},
+    //  "filtered":..,"lost":..,"pruned":..,"bytes":..,"queued":..,"error":..}
     std::string status_json() {
         std::lock_guard<std::mutex> g(mu_);
+        const auto num = [](uint64_t n) { return std::to_string(n); };
         std::string o = "{\"active\":";
-        o += dir_.empty() || !open_ ? "false" : "true";
-        o += ",\"dir\":" + xi::json_escape(dir_);
-        o += ",\"records\":" + std::to_string(records_) + ",\"frames\":" + std::to_string(frames_);
+        o += opt_.dir.empty() || !open_ ? "false" : "true";
+        o += ",\"dir\":" + xi::json_escape(opt_.dir) + ",\"records\":" + num(records_) + ",\"frames\":" + num(frames_);
         uint64_t total = 0;
         std::string by;
         for (auto& [why, n] : skipped_) {
             total += n;
-            by += (by.empty() ? "" : ",") + xi::json_escape(why) + ":" + std::to_string(n);
+            by += (by.empty() ? "" : ",") + xi::json_escape(why) + ":" + num(n);
         }
-        o += ",\"skipped\":" + std::to_string(total) + ",\"skipped_by\":{" + by + "}";
-        o += ",\"queued\":" + std::to_string(queue_.size()) + ",\"error\":" + xi::json_escape(error_) + "}";
+        o += ",\"skipped\":" + num(total) + ",\"skipped_by\":{" + by + "},\"filtered\":" + num(filtered_) +
+             ",\"lost\":" + num(lost_total_) + ",\"pruned\":" + num(pruned_) + ",\"bytes\":" + num(bytes_) +
+             ",\"queued\":" + num(queue_.size()) + ",\"error\":" + xi::json_escape(error_) + "}";
         return o;
     }
 
-    // Destructor only (the host has ended the subscription and wakes a blocked call()).
-    void stop() {
+    void request_stop() {
         {
             std::lock_guard<std::mutex> g(mu_);
-            stop_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            stop_at_ = Clock::now() + kDrain;
             stopping_ = true;
         }
         cv_.notify_all();
-        if (writer_.joinable()) writer_.join();
-        for (auto& i : queue_) if (i.pack != XI_PACK_NULL) pack_->release(i.pack);
-        queue_.clear();
+    }
+    // False: the writer is still inside a disk call after the bound.
+    bool wait_stopped() {
+        std::unique_lock<std::mutex> g(mu_);
+        return done_cv_.wait_until(g, stop_at_ + kStall, [&] { return done_; });
+    }
+
+    // Delivery thread: must stay short.
+    void on_event(std::string_view json, xi_pack_handle pack) {
+        const std::string text(json);
+        Doc d(text);
+        yyjson_val* data = yyjson_obj_get(d.root, "data");
+        const std::string kind = str_(d.root, "kind"), boot = str_(d.root, "boot_id");
+        std::lock_guard<std::mutex> g(mu_);
+        if (stopping_) return;
+        if (json.rfind("{\"seq\":", 0) != 0) {   // a notice: the subscription fell behind, or ends behind
+            Item i{Item::Marker};
+            i.boot = boot;
+            i.final = yyjson_is_true(yyjson_obj_get(data, "closing"));   // else it resumes by itself
+            i.text = "{\"type\":\"lost\",\"reason\":" + xi::json_escape(kind) + ",\"boot_id\":" + xi::json_escape(boot) +
+                     ",\"from_seq\":" + num_(data, "resume_from") + ",\"events\":" + num_(data, "lag") +
+                     ",\"closing\":" + (i.final ? "true}" : "false}");
+            if (i.final) ++lost_total_;
+            push_(std::move(i));
+            return;
+        }
+        const uint64_t seq = yyjson_get_uint(yyjson_obj_get(d.root, "seq"));
+        if (kind != "run_result") {   // few and small, and the reader needs every one: no limit
+            push_({kind == "config" ? Item::Config : Item::Uses, text, boot, seq});
+            return;
+        }
+        const bool full = queue_.size() >= kMaxItems;
+        if (full) overloaded_();
+        yyjson_val* prov = yyjson_obj_get(data, "prov");
+        const std::string wf = str_(prov, "workflow"), origin = str_(data, "$origin");
+        const bool foreign = !origin.empty() && origin != xi::pack_contract::kOriginLive && !opt_.non_live;
+        bool filtered = false;
+        if (!foreign && opt_.ok_every != 1 && str_(data, "class") == "ok")
+            filtered = opt_.ok_every <= 0 || ok_seen_[wf]++ % (uint64_t)opt_.ok_every != 0;
+        if (filtered) ++filtered_;
+        if (foreign || filtered) {
+            omit_({boot, wf, filtered ? "filtered" : "non_live"}, yyjson_get_uint(yyjson_obj_get(prov, "wf_seq")), full, seq);
+            return;
+        }
+        if (full) { lose_("overload", boot, seq); return; }
+        Item i{Item::Result, text, boot, seq};
+        if (pack != XI_PACK_NULL) {
+            if (packs_queued_ >= opt_.max_frames) { i.skip = "overload"; overloaded_(); }
+            else { pack_->retain(pack); i.pack = pack; ++packs_queued_; }
+        }
+        push_(std::move(i));
+    }
+
+    void fail(const std::string& what) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (std::exchange(error_, what) != what) report_();
+    }
+
+    // The writer thread.
+    void run() {
+        for (bool more = true; more;) {
+            try { more = step_(); }
+            catch (const std::exception& e) { fail(e.what()); }
+        }
+        if (last_ != XI_PACK_NULL) pack_->release(last_);
+        std::lock_guard<std::mutex> g(mu_);
+        done_ = true;
+        done_cv_.notify_all();
     }
 
 private:
     struct Item {
-        enum Kind { Open, Config, Result } kind;
-        std::string    text;                  // Open: the folder; else the event envelope
+        enum Kind { Open, Config, Uses, Marker, Result } kind;
+        std::string    text;                  // Open: the folder; Marker: the record; else the event envelope
+        std::string    boot;
+        uint64_t       seq = 0;
         xi_pack_handle pack = XI_PACK_NULL;   // our ref
         std::string    skip;                  // why the pack is not here
+        bool           final = false;         // Marker: nothing resumes after this loss
     };
-    static constexpr size_t kMaxItems = 20000;   // events waiting, with or without a pack
+    static constexpr size_t kMaxItems = 20000;   // waiting, with or without a pack
+
+    // ---- under mu_ ------------------------------------------------------------------
+    struct Range { uint64_t from = 0, to = 0; };
+    using OmitKey = std::tuple<std::string, std::string, std::string>;   // boot, workflow, reason
+    struct Lost { std::string boot; uint64_t events = 0, from = 0, to = 0; };
 
     void push_(Item i) {
-        { std::lock_guard<std::mutex> g(mu_); queue_.push_back(std::move(i)); }
+        queue_.push_back(std::move(i));
         cv_.notify_one();
     }
-
-    // Delivery thread: must stay short.
-    void on_event_(const xi::HostEvent& e) {
-        if (e.json.rfind("{\"seq\":", 0) != 0) return;   // a notice; the helper resumes by itself
-        const auto head = e.json.substr(0, 256);
-        const bool config = head.find("\"kind\":\"config\"") != std::string_view::npos;
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            if (stopping_) return;
-            if (queue_.size() >= kMaxItems) { ++skipped_["overload"]; overloaded_(); return; }
-            Item i{config ? Item::Config : Item::Result, std::string(e.json), XI_PACK_NULL, {}};
-            if (!config && e.pack != XI_PACK_NULL) {
-                if (packs_queued_ >= max_frames_) { i.skip = "overload"; overloaded_(); }
-                else { pack_->retain(e.pack); i.pack = e.pack; ++packs_queued_; }
-            }
-            queue_.push_back(std::move(i));
-        }
-        cv_.notify_one();
+    static std::string omit_line_(const OmitKey& k, const Range& r) {
+        return "{\"type\":\"omitted\",\"reason\":" + xi::json_escape(std::get<2>(k)) + ",\"boot_id\":" +
+               xi::json_escape(std::get<0>(k)) + ",\"workflow\":" + xi::json_escape(std::get<1>(k)) +
+               ",\"from\":" + std::to_string(r.from) + ",\"to\":" + std::to_string(r.to) + "}";
     }
-
-    void overloaded_() {   // under mu_
-        overload_at_ = std::chrono::steady_clock::now();
+    // Consecutive ones become one range; the writer takes the open ranges once a second.
+    void omit_(const OmitKey& k, uint64_t wf_seq, bool full, uint64_t seq) {
+        auto [it, fresh] = omit_pending_.try_emplace(k, Range{wf_seq, wf_seq});
+        if (fresh) return;
+        if (wf_seq == it->second.to + 1) { it->second.to = wf_seq; return; }
+        if (full) { lose_("overload", std::get<0>(k), seq); return; }
+        push_({Item::Marker, omit_line_(k, it->second), std::get<0>(k), seq});
+        it->second = {wf_seq, wf_seq};
+    }
+    void lose_(const char* why, const std::string& boot, uint64_t seq) {
+        ++lost_total_;
+        auto& l = lost_pending_[why];
+        if (!l.events++) { l.boot = boot; l.from = seq; }
+        l.from = std::min(l.from, seq);
+        l.to = std::max(l.to, seq);
+    }
+    void overloaded_() {
+        overload_at_ = Clock::now();
         if (!std::exchange(overload_, true)) report_();
+    }
+    // Health row of the instance: frames that were not saved must be seen.
+    void report_() {
+        if (!error_.empty()) health_.report(XI_HEALTH_DEGRADED, "bundle_write_failed", error_.c_str());
+        else if (overload_) health_.report(XI_HEALTH_DEGRADED, "bundle_overload",
+                                           "the saver cannot keep up: frames are skipped (bundle_status counts them)");
+        else health_.report(XI_HEALTH_OK);
     }
 
     // ---- writer thread --------------------------------------------------------------
-    void run_() {
-        for (;;) {
-            Item i;
-            bool late = false;
-            {
-                std::unique_lock<std::mutex> g(mu_);
-                cv_.wait_for(g, std::chrono::seconds(1), [&] { return stopping_ || !queue_.empty(); });
-                // Healthy again only after a while without a skip, so a watcher sees it.
-                if (overload_ && std::chrono::steady_clock::now() - overload_at_ > std::chrono::seconds(3)) {
-                    overload_ = false;
-                    report_();
+    static bool failing_(const char* step) { return test_fail && test_fail(step); }
+
+    struct PackRef {   // releases an item's pack, also when its step throws
+        BundleCore& c;
+        xi_pack_handle h;
+        ~PackRef() {
+            if (h == XI_PACK_NULL) return;
+            std::lock_guard<std::mutex> g(c.mu_);
+            c.pack_->release(h);
+            --c.packs_queued_;
+        }
+    };
+
+    bool step_() {
+        Item i{Item::Marker};
+        bool have = false;
+        {
+            std::unique_lock<std::mutex> g(mu_);
+            cv_.wait_for(g, std::chrono::milliseconds(trash_.empty() ? 1000 : 0), [&] { return stopping_ || !queue_.empty(); });
+            // Healthy again only after a while without a skip, so a watcher sees it.
+            if (overload_ && Clock::now() - overload_at_ > std::chrono::seconds(3)) {
+                overload_ = false;
+                report_();
+            }
+            if (stopping_ && Clock::now() > stop_at_) {   // out of time: say what is cut
+                for (auto& q : queue_) {
+                    if (q.kind != Item::Open && q.kind != Item::Uses) lose_("shutdown", q.boot, q.seq);
+                    if (q.pack != XI_PACK_NULL) { pack_->release(q.pack); --packs_queued_; }
                 }
-                if (queue_.empty()) {
-                    if (stopping_) break;
-                    continue;
-                }
+                queue_.clear();
+            }
+            if (!queue_.empty()) {
                 i = std::move(queue_.front());
                 queue_.pop_front();
-                late = stopping_ && std::chrono::steady_clock::now() > stop_at_;
+                have = true;
+            } else if (stopping_) {
+                g.unlock();
+                end_("shutdown");
+                return false;
             }
-            try {
-                if (i.kind == Item::Open) open_dir_(i.text);
-                else if (!log_.is_open()) {}
-                else if (i.kind == Item::Config) config_event_(i.text);
-                else {
-                    if (late) i.skip = "shutdown";
-                    result_(i);
-                }
-            } catch (const std::exception& e) { fail_(e.what()); }
-            std::lock_guard<std::mutex> g(mu_);
-            if (i.pack != XI_PACK_NULL) { pack_->release(i.pack); --packs_queued_; }
         }
-        if (last_ != XI_PACK_NULL) pack_->release(last_);
+        const PackRef ref{*this, i.pack};
+        if (have && i.kind == Item::Open) {
+            end_("closed");
+            want_ = i.text;
+            if (!want_.empty()) open_dir_();
+            else { std::lock_guard<std::mutex> g(mu_); lost_pending_.clear(); }
+        } else if (have && !want_.empty()) {   // off: what still arrives from before belongs to no bundle
+            try { write_(i); }
+            catch (const std::exception&) {
+                session_lost_ = true;
+                std::lock_guard<std::mutex> g(mu_);
+                if (i.kind != Item::Uses) lose_("write_failed", i.boot, i.seq);
+                throw;
+            }
+        }
+        if (Clock::now() >= tick_) {
+            tick_ = Clock::now() + std::chrono::seconds(1);
+            if (!want_.empty() && ready_()) {
+                flush_pending_();
+                sync_();
+                prune_if_due_();
+            }
+        }
+        for (int n = have ? 2 : 32; n > 0 && !trash_.empty(); --n) {
+            std::error_code ec;
+            fs::remove_all(*trash_.begin(), ec);
+            trash_.erase(trash_.begin());
+        }
+        return true;
+    }
+    void write_(Item& i) {
+        if (!ready_()) throw std::runtime_error("records.jsonl is not open");
+        flush_lost_();
+        switch (i.kind) {
+            case Item::Config: config_event_(i.text); break;
+            case Item::Uses:   uses_event_(i.text); break;
+            case Item::Marker: session_lost_ = session_lost_ || i.final; append_(i.text); break;
+            case Item::Result: result_(i); break;
+            case Item::Open:   break;
+        }
     }
 
-    void open_dir_(const std::string& dir) {
-        if (log_.is_open()) log_.close();
+    // ---- the session: begin ... end ---------------------------------------------------
+    // An open that failed is tried again once a second.
+    bool ready_() {
+        if (log_.is_open() || torn_) return true;
+        if (Clock::now() < retry_) return false;
+        open_dir_();
+        return true;
+    }
+    void open_dir_() {
+        retry_ = Clock::now() + std::chrono::seconds(1);
         configs_.clear();
+        uses_.clear();
+        trash_.clear();
         forget_last_();
-        { std::lock_guard<std::mutex> g(mu_); open_ = false; }
-        if (dir.empty()) return;
-        root_ = u8path_(dir);
+        root_ = u8path_(want_);
         std::error_code ec;
+        if (failing_("open")) throw std::runtime_error("cannot create " + want_);
         for (auto* d : {"frames", "configs", "defs", "scripts"}) {
             fs::create_directories(root_ / d, ec);
-            if (ec) throw std::runtime_error("cannot create " + dir + ": " + ec.message());
+            if (ec) throw std::runtime_error("cannot create " + want_ + ": " + ec.message());
         }
         const auto head = root_ / "bundle.json";
         if (auto have = read_(head)) {
             if (have->find("\"xi.bundle/1\"") == std::string::npos)
-                throw std::runtime_error(dir + " is not an xi.bundle/1 folder");
+                throw std::runtime_error(want_ + " is not an xi.bundle/1 folder");
         } else if (!xi::atomic_write(head, std::string("{\"schema\":\"xi.bundle/1\"}\n")))
-            throw std::runtime_error("cannot write in " + dir);
+            throw std::runtime_error("cannot write in " + want_);
         // A crash can leave half a line: end it, so the next record starts its own.
-        const auto path = root_ / "records.jsonl";
+        log_path_ = root_ / "records.jsonl";
         char last = '\n';
-        if (std::ifstream in(path, std::ios::binary | std::ios::ate); in && in.tellg() > 0) {
+        if (std::ifstream in(log_path_, std::ios::binary | std::ios::ate); in && in.tellg() > 0) {
             in.seekg(-1, std::ios::end);
             in.get(last);
         }
-        log_.open(path, std::ios::binary | std::ios::app);
+        log_.open(log_path_, std::ios::binary | std::ios::app);
         if (last != '\n') log_ << '\n' << std::flush;
-        if (!log_) throw std::runtime_error("cannot open records.jsonl in " + dir);
+        good_ = fs::file_size(log_path_, ec);
+        if (!log_ || ec) {
+            log_.close();
+            log_.clear();
+            throw std::runtime_error("cannot open records.jsonl in " + want_);
+        }
+        bytes_ = disk_bytes_();
+        next_age_check_ = Clock::now();
+        session_lost_ = false;
+        BundleOptions o;
+        { std::lock_guard<std::mutex> g(mu_); o = opt_; }
+        append_("{\"type\":\"begin\",\"ts_ms\":" + std::to_string(xi::wall_ms()) + ",\"ok_every\":" +
+                std::to_string(o.ok_every) + ",\"non_live\":" + (o.non_live ? "true}" : "false}"));
         std::lock_guard<std::mutex> g(mu_);
         open_ = true;
         error_.clear();
         report_();
     }
-
-    void append_(const std::string& line) {
-        log_ << line << '\n' << std::flush;
-        if (!log_) { log_.clear(); throw std::runtime_error("cannot append to records.jsonl (disk full?)"); }
+    void end_(const char* why) {
+        if (log_.is_open() || torn_) {
+            try {
+                flush_pending_();
+                append_("{\"type\":\"end\",\"ts_ms\":" + std::to_string(xi::wall_ms()) + ",\"reason\":\"" + why +
+                        "\",\"complete\":" + (session_lost_ ? "false}" : "true}"));
+                sync_();
+            } catch (const std::exception& e) { fail(e.what()); }   // no `end`: the reader sees that
+        }
+        if (log_.is_open()) log_.close();
+        log_.clear();
+        torn_ = false;
+        std::lock_guard<std::mutex> g(mu_);
+        open_ = false;
+    }
+    void flush_pending_() {
+        flush_lost_();
+        std::map<OmitKey, Range> omit;
+        { std::lock_guard<std::mutex> g(mu_); omit.swap(omit_pending_); }
+        for (auto& [k, r] : omit) append_(omit_line_(k, r));   // one that fails leaves a gap the reader reports
+    }
+    void flush_lost_() {
+        for (;;) {
+            std::string why;
+            Lost l;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (lost_pending_.empty()) return;
+                why = lost_pending_.begin()->first;
+                l = lost_pending_.begin()->second;
+            }
+            session_lost_ = true;
+            append_("{\"type\":\"lost\",\"reason\":" + xi::json_escape(why) + ",\"boot_id\":" + xi::json_escape(l.boot) +
+                    ",\"from_seq\":" + std::to_string(l.from) + ",\"to_seq\":" + std::to_string(l.to) +
+                    ",\"events\":" + std::to_string(l.events) + "}");
+            std::lock_guard<std::mutex> g(mu_);
+            auto it = lost_pending_.find(why);
+            if (it->second.events == l.events) lost_pending_.erase(it);
+            else it->second.events -= l.events;   // more came meanwhile
+        }
     }
 
-    // A config change: what is cached may no longer be the whole picture (an instance that
-    // no generation covers yet), so ask again. Logged: a change that landed DURING a run
-    // explains a difference later.
+    // A record is on disk whole or not at all: what a failed append left behind is cut off
+    // before the next one.
+    void append_(const std::string& line) {
+        if (torn_) {
+            std::error_code ec;
+            fs::resize_file(log_path_, good_, ec);
+            if (ec) throw std::runtime_error("cannot repair records.jsonl: " + ec.message());
+            log_.open(log_path_, std::ios::binary | std::ios::app);
+            if (!log_) { log_.clear(); throw std::runtime_error("cannot open records.jsonl"); }
+            torn_ = false;
+        }
+        if (failing_("append")) {
+            log_ << line.substr(0, line.size() / 2) << std::flush;
+            log_.setstate(std::ios::badbit);
+        } else log_ << line << '\n' << std::flush;
+        if (!log_) {
+            log_.close();
+            log_.clear();
+            torn_ = true;
+            throw std::runtime_error("cannot append to records.jsonl (disk full?)");
+        }
+        good_ += line.size() + 1;
+        bytes_ += line.size() + 1;
+        dirty_ = true;
+    }
+    // Once a second and at the end: a power loss takes at most that much, and the session
+    // then has no `end`.
+    void sync_() {
+        if (!std::exchange(dirty_, false)) return;
+#ifdef _WIN32
+        const HANDLE h = CreateFileW(log_path_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        FlushFileBuffers(h);
+        CloseHandle(h);
+#else
+        if (int f = ::open(log_path_.c_str(), O_RDONLY); f >= 0) { ::fsync(f); ::close(f); }
+#endif
+    }
+
+    // ---- records ----------------------------------------------------------------------
+    // A config change. `began_seq` and `wf_gens` tell the reader which runs it overlapped.
+    // What is cached may no longer be the whole picture (an instance that no generation
+    // covers yet), so ask again.
     void config_event_(const std::string& text) {
         configs_.clear();
         Doc d(text);
         yyjson_val* data = yyjson_obj_get(d.root, "data");
-        if (!yyjson_is_true(yyjson_obj_get(data, "ok"))) return;
-        append_("{\"type\":\"config\"," + ids_(d.root) + ",\"target\":" + xi::json_escape(str_(data, "target")) +
-                ",\"op\":" + xi::json_escape(str_(data, "op")) + ",\"def_gen\":" + num_(data, "def_gen") + "}");
+        std::string line = "{\"type\":\"config\"," + ids_(d.root) + ",\"target\":" + xi::json_escape(str_(data, "target")) +
+                           ",\"op\":" + xi::json_escape(str_(data, "op")) + ",\"def_gen\":" + num_(data, "def_gen");
+        for (const char* k : {"ok", "began_seq", "wf_gens"})
+            if (yyjson_val* v = yyjson_obj_get(data, k)) line += std::string(",\"") + k + "\":" + json_(v);
+        append_(line + "}");
+    }
+    // Which instances a workflow has used: what a reproduction has to create.
+    void put_uses_(yyjson_val* w, const char* name, const std::string& boot, uint64_t script_gen) {
+        const std::string wf = str_(w, name);
+        yyjson_val* complete = yyjson_obj_get(w, "used_complete");
+        const std::string line = "{\"type\":\"uses\",\"boot_id\":" + xi::json_escape(boot) + ",\"script_generation\":" +
+                                 std::to_string(script_gen) + ",\"workflow\":" + xi::json_escape(wf) + ",\"used\":" +
+                                 json_(yyjson_obj_get(w, "used")) +
+                                 (complete && !yyjson_is_true(complete) ? ",\"complete\":false}" : "}");
+        if (auto it = uses_.find(wf); it != uses_.end() && it->second == line) return;
+        append_(line);
+        uses_[wf] = line;
+    }
+    void uses_event_(const std::string& text) {
+        Doc d(text);
+        yyjson_val* data = yyjson_obj_get(d.root, "data");
+        if (yyjson_arr_size(yyjson_obj_get(data, "used")))
+            put_uses_(data, "workflow", str_(d.root, "boot_id"), yyjson_get_uint(yyjson_obj_get(data, "script_generation")));
     }
 
     void result_(Item& i) {
         Doc d(i.text);
         yyjson_val* data = yyjson_obj_get(d.root, "data");
-        if (!yyjson_is_obj(data)) return;
-        const std::string origin = str_(data, "$origin");
-        bool non_live;
-        { std::lock_guard<std::mutex> g(mu_); non_live = non_live_; }
-        if (!origin.empty() && origin != xi::pack_contract::kOriginLive && !non_live) return;
-
         std::string frame, config, why = i.skip;
         if (str_(data, "class") == "dropped") why = "dropped";   // it never ran
         else if (why.empty() && i.pack == XI_PACK_NULL)
@@ -247,7 +521,7 @@ private:
             catch (const std::exception& e) { why = "write_failed"; note = e.what(); }
         }
         if (why.empty()) {
-            try { config = config_(data); }
+            try { config = config_(data, i.boot); }
             catch (const std::exception& e) { why = "no_config"; note = e.what(); }
         }
         std::string line = "{\"type\":\"frame\"," + ids_(d.root);
@@ -255,15 +529,12 @@ private:
         if (!config.empty()) line += ",\"config\":\"" + config + "\"";
         if (!why.empty())    line += ",\"skip\":" + xi::json_escape(why);
         if (!note.empty())   line += ",\"note\":" + xi::json_escape(note);
-        size_t n = 0;
-        char* raw = yyjson_val_write(data, 0, &n);
-        if (raw) { line.append(",\"result\":").append(raw, n); std::free(raw); }
-        append_(line + "}");
+        append_(line + ",\"result\":" + json_(data) + "}");
         std::lock_guard<std::mutex> g(mu_);
         ++records_;
         if (why.empty()) ++frames_; else ++skipped_[why];
-        if (!note.empty()) { error_ = why + ": " + note; report_(); }
-        else if (why.empty() && !error_.empty()) { error_.clear(); report_(); }
+        const std::string error = note.empty() ? (why.empty() ? std::string() : error_) : why + ": " + note;
+        if (std::exchange(error_, error) != error) report_();
     }
 
     // The attached pack as one canonical XEX1-v3 file. Workflows that share a source
@@ -287,18 +558,24 @@ private:
         last_ = XI_PACK_NULL;
     }
 
-    // Content-addressed put. Returns the hash.
+    // Content-addressed put. Returns the hash. A file gets its name only when it is
+    // complete, so one of the right size is the content; it is not read again.
     std::string put_(const char* dir, const char* ext, std::string_view bytes) {
         auto hash = xi::sha256::sha256_bytes(bytes.data(), bytes.size());
         const auto path = root_ / dir / (hash + ext);
-        if (auto have = read_(path); have && *have == bytes) return hash;
-        if (!xi::atomic_write(path, bytes)) throw std::runtime_error(std::string("cannot write ") + dir + "/" + hash + ext);
+        trash_.erase(path);
+        std::error_code ec;
+        if (fs::file_size(path, ec) == bytes.size() && !ec) return hash;
+        if (failing_("put") || !xi::atomic_write(path, bytes))
+            throw std::runtime_error(std::string("cannot write ") + dir + "/" + hash + ext);
+        bytes_ += bytes.size();
         return hash;
     }
 
     // The config snapshot of the run: asked for AFTER the run (get_config_gen) and at the
     // first frame of each generation, so it is far younger than anything retention removes.
-    std::string config_(yyjson_val* result) {
+    // The generation covers the defs, the params, the script and the plugin builds.
+    std::string config_(yyjson_val* result, const std::string& boot) {
         yyjson_val* prov = yyjson_obj_get(result, "prov");
         const std::string wf = str_(prov, "workflow");
         yyjson_val* gen = yyjson_obj_get(prov, "wf_gen");
@@ -317,7 +594,7 @@ private:
         yyjson_val* data = yyjson_obj_get(d.root, "data");
         yyjson_val* script = yyjson_obj_get(data, "script");
 
-        std::set<std::string> plugins;
+        std::map<std::string, std::string> plugins;   // name -> SHA-256 of the DLL that ran
         std::string targets;
         size_t i, n;
         yyjson_val* t;
@@ -328,7 +605,7 @@ private:
             const std::string def(raw, len);
             std::free(raw);
             const auto plugin = str_(t, "plugin");
-            if (!plugin.empty()) plugins.insert(plugin);
+            if (!plugin.empty()) plugins[plugin] = str_(t, "dll_sha256");
             targets += (targets.empty() ? "" : ",") + std::string("{\"name\":") + xi::json_escape(str_(t, "name")) +
                        ",\"plugin\":" + xi::json_escape(plugin) + ",\"def\":\"" + put_("defs", ".json", def) + "\"}";
         }
@@ -341,12 +618,20 @@ private:
             text += "{\"source_hash\":\"" + source + "\",\"main\":" + xi::json_escape(str_(script, "main")) + "}";
         }
         text += ",\"targets\":[" + targets + "],\"plugins\":[" + plugins_json_(plugins) + "]}\n";
+        {
+            const auto l = ctl_.call(xi::ControlClient::command("list_workflows"), 30000);
+            Doc w(l.rsp);
+            yyjson_val* wd = yyjson_obj_get(w.root, "data");
+            yyjson_arr_foreach(yyjson_obj_get(wd, "workflows"), i, n, t)
+                put_uses_(t, "name", boot, yyjson_get_uint(yyjson_obj_get(wd, "script_generation")));
+        }
         return configs_[key] = put_("configs", ".json", text);
     }
 
     void put_script_(const std::string& hash, const fs::path& archive) {
         const auto dest = root_ / "scripts" / hash;
         std::error_code ec;
+        trash_.erase(dest);
         if (fs::is_directory(dest, ec)) return;
         auto tmp = dest;
         tmp += ".tmp";
@@ -356,8 +641,9 @@ private:
         if (ec) throw std::runtime_error("cannot copy the script source: " + ec.message());
     }
 
-    // Name, version and DLL hash of each plugin the config uses.
-    std::string plugins_json_(const std::set<std::string>& names) {
+    // Name, version, DLL hash and declared reach of each plugin the config uses. The hash is
+    // the host's, of the DLL that ran; the plugin's folder may hold a newer one by now.
+    std::string plugins_json_(const std::map<std::string, std::string>& plugins) {
         const auto r = ctl_.call(xi::ControlClient::command("list_plugins"), 30000);
         Doc d(r.rsp);
         std::map<std::string, std::string> folders;
@@ -365,26 +651,166 @@ private:
         yyjson_val* p;
         yyjson_arr_foreach(yyjson_obj_get(d.root, "data"), i, n, p) folders[str_(p, "name")] = str_(p, "folder");
         std::string o;
-        for (auto& name : names) {
-            std::string version, hash;
-            if (auto f = folders.find(name); f != folders.end()) {
+        for (auto& [name, hash] : plugins) {
+            std::string version, flags;
+            if (auto f = folders.find(name); f != folders.end())
                 if (auto manifest = read_(u8path_(f->second) / "plugin.json")) {
                     Doc m(*manifest);
                     version = str_(m.root, "version");
-                    if (auto dll = str_(m.root, "dll"); !dll.empty()) hash = dll_hash_(u8path_(f->second) / u8path_(dll));
+                    if (yyjson_is_true(yyjson_obj_get(m.root, "sink")) || str_(m.root, "role") == "sink") flags += ",\"sink\":true";
+                    if (yyjson_val* x = yyjson_obj_get(m.root, "external"); yyjson_is_bool(x)) flags += ",\"external\":" + json_(x);
                 }
-            }
             o += (o.empty() ? "" : ",") + std::string("{\"name\":") + xi::json_escape(name) +
-                 ",\"version\":" + xi::json_escape(version) + ",\"dll_sha256\":" + xi::json_escape(hash) + "}";
+                 ",\"version\":" + xi::json_escape(version) + ",\"dll_sha256\":" + xi::json_escape(hash) + flags + "}";
         }
         return o;
     }
-    std::string dll_hash_(const fs::path& dll) {
+
+    // ---- retention --------------------------------------------------------------------
+    uint64_t disk_bytes_() const {
+        uint64_t n = 0;
+        std::error_code ec, e2;
+        for (fs::recursive_directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec))
+            if (it->is_regular_file(e2)) n += it->file_size(e2);
+        return n;
+    }
+    void prune_if_due_() {
+        uint64_t max;
+        int64_t age;
+        { std::lock_guard<std::mutex> g(mu_); max = opt_.max_bytes; age = opt_.max_age_ms; }
+        const bool over = max && bytes_ > max;
+        if (!over && !(age && Clock::now() >= next_age_check_)) return;
+        next_age_check_ = Clock::now() + std::chrono::minutes(10);
+        // Below the limit by a step, so this does not run for every frame.
+        prune_(over ? max - std::min<uint64_t>(max / 10, 512u << 20) : 0, age ? xi::wall_ms() - age : 0);
+    }
+
+    struct Rec {
+        size_t at = 0, len = 0;
+        char type = '?';   // first letter of the type; '?' = torn or unknown
+        int64_t ts = 0;
+        uint64_t wf_seq = 0;
+        std::string boot, wf, frame, config;
+    };
+    // Drop the oldest frame records until the folder is at `to_bytes` (0 = no such limit)
+    // and none is older than `cutoff`; the newest always stays. Then every file that no
+    // record and no kept config names. What a kept frame needs is named, so it stays.
+    void prune_(uint64_t to_bytes, int64_t cutoff) {
+        const auto text = read_(log_path_);
+        if (!text) return;
+        std::vector<Rec> recs;
+        std::unordered_map<std::string, size_t> last_use;   // frame file -> its last record
+        uint64_t before = 0;                                // records that earlier passes removed
+        size_t newest = 0;
+        for (size_t at = 0, nl; (nl = text->find('\n', at)) != std::string::npos; at = nl + 1) {
+            Rec r;
+            r.at = at;
+            r.len = nl + 1 - at;
+            Doc d(text->substr(at, nl - at));
+            const auto type = str_(d.root, "type");
+            for (const char* known : {"frame", "config", "uses", "begin", "end", "lost", "omitted", "pruned"})
+                if (type == known) r.type = *known;
+            r.boot = str_(d.root, "boot_id");
+            if (r.type == 'p') before = yyjson_get_uint(yyjson_obj_get(d.root, "records"));
+            if (r.type == 'f') {
+                r.ts = yyjson_get_sint(yyjson_obj_get(d.root, "ts_ms"));
+                r.frame = str_(d.root, "frame");
+                r.config = str_(d.root, "config");
+                yyjson_val* prov = yyjson_obj_get(yyjson_obj_get(d.root, "result"), "prov");
+                r.wf = str_(prov, "workflow");
+                r.wf_seq = yyjson_get_uint(yyjson_obj_get(prov, "wf_seq"));
+                if (!r.frame.empty()) last_use[r.frame] = recs.size();
+                newest = recs.size();
+            }
+            recs.push_back(std::move(r));
+        }
+        size_t cut = 0;   // records before it lose their frames
+        uint64_t freed = 0, gone = 0;
+        for (size_t i = 0; i < newest; ++i) {
+            auto& r = recs[i];
+            if (r.type != 'f') continue;
+            if (!(to_bytes && bytes_ > to_bytes + freed) && !(cutoff && r.ts < cutoff)) break;
+            freed += r.len;
+            std::error_code ec;
+            if (!r.frame.empty() && last_use[r.frame] == i)
+                if (const auto n = fs::file_size(root_ / "frames" / (r.frame + ".xex1"), ec); !ec) freed += n;
+            ++gone;
+            cut = i + 1;
+        }
+        if (!gone) return;
+
+        std::unordered_set<std::string> boots, frames, configs;   // of the kept frames
+        for (size_t i = cut; i < recs.size(); ++i)
+            if (recs[i].type == 'f') {
+                boots.insert(recs[i].boot);
+                frames.insert(recs[i].frame);
+                configs.insert(recs[i].config);
+            }
+        // Where each workflow's records start now: results before that are not a gap.
+        std::map<std::pair<std::string, std::string>, uint64_t> upto;
+        size_t session = 0;
+        for (size_t i = 0; i < cut; ++i) {
+            if (recs[i].type == 'b') session = i;
+            if (recs[i].type != 'f' || !boots.count(recs[i].boot)) continue;
+            auto& u = upto[{recs[i].boot, recs[i].wf}];
+            u = std::max(u, recs[i].wf_seq);
+        }
+        std::string out = "{\"type\":\"pruned\",\"records\":" + std::to_string(before + gone) + ",\"upto\":[";
+        bool first = true;
+        for (auto& [k, n] : upto) {
+            out += std::string(first ? "" : ",") + "{\"boot_id\":" + xi::json_escape(k.first) + ",\"workflow\":" +
+                   xi::json_escape(k.second) + ",\"wf_seq\":" + std::to_string(n) + "}";
+            first = false;
+        }
+        out += "]}\n";
+        // Before the cut stay: config changes and uses of a boot that still has frames, and
+        // the begin and the losses of the session the cut is in. Whole sessions go whole.
+        for (size_t i = 0; i < recs.size(); ++i) {
+            const auto& r = recs[i];
+            const bool context = (r.type == 'c' || r.type == 'u') && boots.count(r.boot);
+            const bool current = i >= session && (r.type == 'b' || r.type == 'l' || r.type == '?');
+            if (r.type != 'p' && (i >= cut || context || current)) out.append(*text, r.at, r.len);
+        }
+        log_.close();
+        torn_ = true;   // opened again at the right size, whichever file it is then
+        if (failing_("prune") || !xi::atomic_write(log_path_, out))
+            throw std::runtime_error("cannot rewrite records.jsonl (retention)");
+        good_ = out.size();
+        { std::lock_guard<std::mutex> g(mu_); pruned_ += gone; }
+
+        // A cached name may have no record yet: what it names is written again when needed.
+        configs_.clear();
+        uses_.clear();
+        forget_last_();
+        std::unordered_set<std::string> defs, scripts;
+        bool whole = true;
+        for (auto& c : configs) {
+            if (c.empty()) continue;
+            const auto t = read_(root_ / "configs" / (c + ".json"));
+            Doc d(t ? *t : std::string());
+            if (!d.root) { whole = false; continue; }
+            scripts.insert(str_(yyjson_obj_get(d.root, "script"), "source_hash"));
+            size_t i, n;
+            yyjson_val* v;
+            yyjson_arr_foreach(yyjson_obj_get(d.root, "targets"), i, n, v) defs.insert(str_(v, "def"));
+        }
+        const auto sweep = [&](const char* dir, const std::unordered_set<std::string>& keep) {
+            std::error_code ec;
+            for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto name = it->path().filename().string();
+                const auto hash = name.substr(0, 64);
+                if (hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos && !keep.count(hash))
+                    trash_.insert(it->path());
+            }
+        };
+        sweep("frames", frames);
+        sweep("configs", configs);
+        if (whole) { sweep("defs", defs); sweep("scripts", scripts); }
+        uint64_t left = disk_bytes_();
         std::error_code ec;
-        const auto key = std::make_pair(dll, fs::last_write_time(dll, ec));
-        if (auto it = dlls_.find(key); it != dlls_.end()) return it->second;
-        auto bytes = read_(dll);
-        return dlls_[key] = bytes ? xi::sha256::sha256_bytes(bytes->data(), bytes->size()) : std::string();
+        for (auto& p : trash_)
+            if (fs::is_regular_file(p, ec)) left -= std::min<uint64_t>(left, fs::file_size(p, ec));
+        bytes_ = left;
     }
 
     // ---- small helpers --------------------------------------------------------------
@@ -401,51 +827,104 @@ private:
         return yyjson_is_str(v) ? std::string(yyjson_get_str(v), yyjson_get_len(v)) : std::string();
     }
     static std::string num_(yyjson_val* o, const char* k) { return std::to_string(yyjson_get_uint(yyjson_obj_get(o, k))); }
+    static std::string json_(yyjson_val* v) {
+        char* raw = v ? yyjson_val_write(v, YYJSON_WRITE_ALLOW_INVALID_UNICODE, nullptr) : nullptr;
+        std::string s = raw ? raw : "null";
+        std::free(raw);
+        return s;
+    }
     static std::string ids_(yyjson_val* e) {
         return "\"boot_id\":" + xi::json_escape(str_(e, "boot_id")) + ",\"seq\":" + num_(e, "seq") + ",\"ts_ms\":" + num_(e, "ts_ms");
     }
     static fs::path u8path_(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
     static std::optional<std::string> read_(const fs::path& p) {
-        std::ifstream in(p, std::ios::binary);
+        std::ifstream in(p, std::ios::binary | std::ios::ate);
         if (!in) return std::nullopt;
-        return std::string(std::istreambuf_iterator<char>(in), {});
-    }
-    void fail_(const std::string& what) {
-        std::lock_guard<std::mutex> g(mu_);
-        error_ = what;
-        report_();
-    }
-    // Under mu_. Health row of the instance: frames that were not saved must be seen.
-    void report_() {
-        if (!error_.empty()) health_.report(XI_HEALTH_DEGRADED, "bundle_write_failed", error_.c_str());
-        else if (overload_) health_.report(XI_HEALTH_DEGRADED, "bundle_overload",
-                                           "the saver cannot keep up: frames are skipped (bundle_status counts them)");
-        else health_.report(XI_HEALTH_OK);
+        std::string s((size_t)in.tellg(), '\0');
+        in.seekg(0);
+        if (!s.empty() && !in.read(s.data(), (std::streamsize)s.size())) return std::nullopt;
+        return s;
     }
 
-    xi::ControlClient     ctl_;
-    xi::EventSubscription sub_;
-    xi::HealthSelf        health_;
-    std::string           dir_;        // entry points only (serialized by the host)
-    std::thread           writer_;
+    xi::ControlClient ctl_;
+    xi::HealthSelf    health_;
 
     std::mutex              mu_;       // everything up to overload_at_
-    std::condition_variable cv_;
+    std::condition_variable cv_, done_cv_;
     std::deque<Item>        queue_;
     const xi_pack_v1*       pack_ = nullptr;
     const xi_pack_v4*       pack4_ = nullptr;
-    int                     max_frames_ = 64, packs_queued_ = 0;
-    bool                    non_live_ = false, open_ = false, overload_ = false, stopping_ = false;
-    uint64_t                records_ = 0, frames_ = 0;
-    std::map<std::string, uint64_t> skipped_;
-    std::string             error_;
-    std::chrono::steady_clock::time_point stop_at_, overload_at_;
+    BundleOptions           opt_;
+    int                     packs_queued_ = 0;
+    bool                    open_ = false, overload_ = false, stopping_ = false, done_ = false;
+    uint64_t                records_ = 0, frames_ = 0, filtered_ = 0, lost_total_ = 0, pruned_ = 0;
+    std::map<std::string, uint64_t> skipped_, ok_seen_;   // by reason; OK results by workflow
+    std::map<OmitKey, Range>    omit_pending_;
+    std::map<std::string, Lost> lost_pending_;            // by reason
+    std::string                 error_;
+    Clock::time_point           stop_at_, overload_at_;
+
+    std::atomic<uint64_t> bytes_{0};   // what the folder holds
 
     // Writer thread only.
-    fs::path       root_;
+    std::string    want_;              // the folder to write to
+    fs::path       root_, log_path_;
     std::ofstream  log_;
+    uint64_t       good_ = 0;          // records.jsonl is whole records up to here
+    bool           torn_ = false;      // log_ is closed: cut the file to `good_`, open it again
+    bool           dirty_ = false;     // appended since the last sync_
+    bool           session_lost_ = false;
+    Clock::time_point  tick_, retry_, next_age_check_;
+    std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
     xi_pack_handle last_ = XI_PACK_NULL;
     std::string    last_hash_;
     std::map<std::string, std::string> configs_;   // workflow + wf_gen -> config hash
-    std::map<std::pair<fs::path, fs::file_time_type>, std::string> dlls_;
+    std::map<std::string, std::string> uses_;      // workflow -> its last `uses` record
+};
+
+class BundleWriter {
+public:
+    ~BundleWriter() { stop(); }
+
+    // From a plugin entry point. Takes effect after what is queued.
+    void configure(const xi_host_api* host, const xi_pack_v1* pack, const xi_pack_v4* pack4, const BundleOptions& o) {
+        if (!pack) return;   // no pack plane: nothing to save
+        if (o.dir.empty()) sub_.unsubscribe();
+        core_->configure(host, pack, pack4, o);
+        if (o.dir.empty()) return;
+        if (!writer_.joinable()) writer_ = xi::spawn_worker("record_save-bundle", [c = core_] { c->run(); });
+        if (sub_.active()) return;
+        const int rc = sub_.subscribe(host, "run_result,config,workflow_state",
+                                      [c = core_](const xi::HostEvent& e) { c->on_event(e.json, e.pack); });
+        if (rc) core_->fail("cannot subscribe to xi.events@1 (" + std::to_string(rc) + ")");
+    }
+    std::string status_json() { return core_->status_json(); }
+
+    // Destructor only: the host has delivered what it could and ended the subscription, and
+    // it wakes a blocked call(). Bounded: kDrain for the queue, kStall for a disk call that
+    // does not return. After that the writer is left behind with its state, and this DLL
+    // stays loaded; should the disk answer, it still records what was cut.
+    void stop() {
+        if (!writer_.joinable()) return;
+        core_->request_stop();
+        if (core_->wait_stopped()) { writer_.join(); return; }
+        std::fprintf(stderr, "[record_save] the disk of the save bundle does not answer: its writer is left behind\n");
+        pin_module_();
+        writer_.detach();
+    }
+
+private:
+    static void pin_module_() {
+#ifdef _WIN32
+        HMODULE m = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&pin_module_), &m);
+#else
+        Dl_info i{};
+        if (dladdr(reinterpret_cast<void*>(&pin_module_), &i) && i.dli_fname) (void)dlopen(i.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+#endif
+    }
+    std::shared_ptr<BundleCore> core_ = std::make_shared<BundleCore>();
+    xi::EventSubscription       sub_;   // entry points only (serialized by the host)
+    std::thread                 writer_;
 };

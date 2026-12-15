@@ -593,6 +593,16 @@ endif()
 add_dependencies(record_save_pack_test record_save)
 add_test(NAME record_save_pack_test COMMAND record_save_pack_test)
 
+# The save bundle's writer under trouble: full queue, torn append, folder that cannot be
+# opened, stalled disk at close, retention. Compiles bundle_writer.hpp itself (its test seam).
+add_executable(bundle_writer_test record_save/tests/bundle_writer_test.cpp)
+target_include_directories(bundle_writer_test PRIVATE
+    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${CMAKE_CURRENT_SOURCE_DIR}/expose/src)
+if(WIN32)
+    target_link_libraries(bundle_writer_test PRIVATE Ws2_32)
+endif()
+add_test(NAME bundle_writer_test COMMAND bundle_writer_test)
+
 # polaris2 P3 — THE CLOSED LOOP (docs/new_gen/10 "persistence parity"): drives
 # BOTH real DLLs — record_save persists a multi-entry pack as cap_000001.xex1,
 # record_replay re-emits it as a sealed Pack off the TriggerBus — and asserts

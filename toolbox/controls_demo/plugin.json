@@ -3,6 +3,7 @@
   "description": "Reference plugin whose def surface is the controls pluginlet (doc 37): declares its params as a $schema UI tree and delegates get_def/set_def to xi::pluginlet::Controls.",
   "dll": "xi-controls_demo.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": true,
   "pluginlets": ["controls"],
   "manifest": {

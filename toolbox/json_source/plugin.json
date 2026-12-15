@@ -3,6 +3,7 @@
   "description": "Configurable JSON data source — each tick emits a sealed pack built from a GUI-edited JSON object (top-level fields → entries, nested values → one canonical msgpack entry)",
   "dll": "xi-json_source.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": true,
   "contracts": {"produces": ["xi.fault/1"], "consumes": []},
   "manifest": {

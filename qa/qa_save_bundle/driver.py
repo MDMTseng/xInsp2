@@ -6,7 +6,8 @@ NG frames, a machine override on `det`, a def change while frames flow and a par
 so the bundle spans several generations of both workflows. Then tools/xi_repro.py:
 
   1. every frame reproduced (exit 0); live project and machine directory untouched
-  2. a tampered def / image: refused by the hash check, and "differs" when that is off
+  2. a tampered def / image: refused by the hash check; with that off nothing that used
+     the changed file counts as reproduced
   3. a torn last record is reported; another plugin DLL = cannot reproduce
   4. overload: frames skipped, counted in bundle_status and in the instance's health,
      recorded as skipped; the inspection itself drops nothing
@@ -83,6 +84,7 @@ def repro(bundle: Path, out: Path, *args: str) -> tuple[int, dict]:
     found = list(out.glob("repro-*.json"))
     assert found, f"no report: {p.stdout}\n{p.stderr}"
     rep = json.loads(found[0].read_text(encoding="utf-8"))
+    rep["frames"] = [json.loads(x) for x in (out / rep["frames_file"]).read_text(encoding="utf-8").splitlines()]
     print(f"  xi_repro {' '.join(args)}: exit {p.returncode}, {rep['summary']}")
     return p.returncode, rep
 
@@ -181,6 +183,8 @@ def main() -> int:
         print(f"{len(recs)} records, {len(files)} frames, {len(configs)} configs")
 
         # --- 1. reproduce ---------------------------------------------------------------
+        types = [json.loads(x)["type"] for x in (bundle / "records.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert types[0] == "begin" and types[-1] == "end" and "lost" not in types, types
         before = digest(proj), digest(machine), digest(bundle)
         code, rep = repro(bundle, tmp / "out")
         assert code == 0 and rep["summary"]["reproduced"] == len(recs), rep["summary"]
@@ -196,7 +200,7 @@ def main() -> int:
         code, rep = repro(bad, tmp / "out", "--workflow", "area", "--limit", str(n))
         assert code == 3 and rep["summary"]["reproduced"] == 0 and "hash" in str(rep["summary"]["reasons"]), rep["summary"]
         code, rep = repro(bad, tmp / "out", "--workflow", "area", "--limit", str(n), "--ignore-hashes")
-        assert code == 1 and rep["summary"]["differs"] > 0, rep["summary"]
+        assert code == 1 and rep["summary"]["differs"] > 0 and not rep["summary"]["reproduced"], rep["summary"]
 
         bad = tmp / "bad_image"
         shutil.copytree(bundle, bad)
@@ -205,6 +209,9 @@ def main() -> int:
         st2 = {f["wf_seq"]: f["status"] for f in rep["frames"]}
         seq = area[2]["result"]["prov"]["wf_seq"]
         assert code == 1 and st2.pop(seq) == "differs" and set(st2.values()) == {"reproduced"}, (seq, rep["summary"])
+
+        code, rep = repro(flood, tmp / "out", "--workflow", "main", "--limit", "3")
+        assert code == 3 and "could not keep up" in str(rep["summary"]["reasons"]), rep["summary"]
 
         # --- 3. a torn record, another DLL -----------------------------------------------
         bad = tmp / "torn"
