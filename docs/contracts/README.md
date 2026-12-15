@@ -58,3 +58,9 @@ format version sits in the asset's own manifest, not in `plugin.json`
 | Asset | Location | Scope |
 |---|---|---|
 | [xi.testset/1](testset.md) | `assets/testsets/<name>/` | Labelled test images and expectations |
+
+## Recorded data
+
+| Contract | Location | Scope |
+|---|---|---|
+| [xi.bundle/1](bundle.md) | any folder (`record_save` `bundle_dir`) | Inspected frames with results and config, to reproduce offline |

@@ -1,6 +1,6 @@
 # Production-ready core — state, audit, overrides, event stream, plugin control
 
-> **Status:** P0a, P0b, P1, P2a, P2b, P3 and P4a shipped (2026-12-15; P0b without workflow provenance, which moved to P2b). The remaining phases are planned. This covers items
+> **Status:** P0a, P0b, P1, P2a, P2b, P3, P4a and P4b shipped (2026-12-15; P0b without workflow provenance, which moved to P2b). This covers items
 > 1–5 of the [production-readiness supplement](./README.md#production-readiness-supplement-2026-12-14)
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
@@ -333,14 +333,16 @@ optional and omitted when unknown:
 every result would cost a string build per frame. Instead:
 
 - Every successful def change bumps that instance's `def_gen` (§2.3).
-- A workflow's `wf_gen` bumps when an instance in its trace changes `def_gen` or
+- A workflow's `wf_gen` bumps when an instance in its trace changes `def_gen`, when a
+  script param or script-declared instance changes (no trace shows who reads it), or
   when the script generation changes. (Not yet when only the trace grows: see the
   P2b-3 note.)
 - The config history (§2.3) maps each `wf_gen` to the full tuple
   `{script_generation, used: [{instance, def_gen, hash}]}`.
 
 On the wire this is one object, **`prov: {workflow, wf_seq, wf_gen}`**,
-expanded by `get_config_gen {workflow, gen}` or from the history files.
+expanded by [`get_config_gen {workflow, gen}`](../reference/ws-protocol.md#get_config_gen)
+(shipped with P4b: the script and every def of the project, not only `used`).
 **Decided:** the field is named `prov`, not `$prov`. The pack-plane `$prov` key
 (`xi_pack_contract.hpp`) already means the hop chain a pack passed through.
 
@@ -526,6 +528,8 @@ it. The only per-machine config is the lib-plugin `--lib-config`
 
 ### 3.2 Per-frame actual settings: contract only
 
+> **Status: shipped (P4b).** Home: [`acq` in `xi.frame/1`](../contracts/frame.md#acq-the-settings-really-used).
+
 The core only sees *image sources*. A camera, `record_replay` and a file
 reader are the same thing to it. "What settings did this image actually use"
 becomes an **optional metadata entry in [`xi.frame/1`](../contracts/frame.md)**:
@@ -540,6 +544,11 @@ through the ordinary command path and is audited (§2.2). Nothing about it is
 camera-specific.
 
 ### 3.3 Save bundle and "restore the scene"
+
+> **Status: shipped (P4b).** Homes: [guide](../guides/save-bundle.md),
+> [`xi.bundle/1`](../contracts/bundle.md). As built: the replay tool is
+> `tools/xi_repro.py`, next to `xi_batch.py`; the saved pack is the *input* pack the
+> script attaches; acceptance is `qa/qa_save_bundle`.
 
 **CT:** acceptance means **offline verdict reproduction**. Saved images +
 def snapshot + script version, run through batch, must give the same OK/NG.
@@ -1022,6 +1031,18 @@ seat changes audited):
 - #21 raw args persisted without redaction: redaction later.
 - #25 dispatch integration coverage: partially done (refused run, seat changes); the rest later.
 
+**P4b done** (`acq`, save bundle, offline reproduction). Core: `get_config_gen` and what it
+needs: `session` and `mark` in the history lines, and a param change that now moves every
+workflow's `wf_gen` (before, two runs with different params could report the same one).
+Nothing on the hot path. Toolbox: `record_save` `bundle_dir` (`bundle_writer.hpp`),
+`record_replay` `emit_file`, `acq` in `mock_camera`, `folder_source` and the SDK
+(`xi_frame.hpp`). Known limits: an `exchange` the script itself makes to change a
+plugin's settings has no generation; the DLL hash is that of the file on disk when the
+config is first saved; files a def names and state across frames are not in the bundle
+([list](../guides/save-bundle.md#what-a-bundle-does-not-hold)). Also shipped: an
+autoloaded machine provider without a `--lib-config` entry gets `set_def("{}")`, so it
+can subscribe before the port opens.
+
 **Deferred P1 review items** (post-merge review of P1/P2a):
 
 - #8 audit kinds survive seat demotion (eligibility captured at `subscribe_events`) and bypass a custom role's `audit_tail` denial: per-role subscribe scoping later, with the permission tightening (CT).
@@ -1043,7 +1064,7 @@ P0 identity + audit + history ─┬─► P1 event journal ─┬─► P3 xi.c
 | **P2b** | **P2b-1 shipped** (table + I/O check + `main` fallback, `list_workflows`, use-trace, workflow state, `wf_seq` + `wf_gen` + `prov`); **P2b-2 shipped** (subscriptions + `$tag` + zero-copy fan-out + per-workflow lanes); **P2b-3 shipped** (`call`/`call_async`, workflow-scoped barrier, `wf_gen` on def change). Full scope: workflows: `XI_WORKFLOW` table + I/O check + `main` fallback, subscriptions + fan-out + per-workflow lanes, `call`/`call_async`, `list_workflows`, use-trace, workflow state, workflow-scoped barrier; `wf_seq` + `wf_gen` + `prov` on run_result | P0 (gens), P1 (publication) |
 | **P3** — **shipped** | `xi.control@1` (pseudo-connection reply routing, deadlock rule, plugin principals); `xi.events@1` + pack refs (§4.2c) + `xi::result_attach` | P0, P1 |
 | **P4a** | machine override merge, `layer`/`layers`, collision warnings — **shipped** | P0 |
-| **P4b** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |
+| **P4b** — **shipped** | `xi.frame/1` `acq`; save-bundle convention in `record_save`; offline reproduction qa acceptance | P2, P3 |
 
 P4a can run in parallel with P1–P3. Each phase updates its home docs in the
 same commit (`reference/ws-protocol.md`, `reference/c-abi.md`, the contract

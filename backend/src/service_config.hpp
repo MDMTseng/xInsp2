@@ -28,15 +28,20 @@
 // Layout under <machine-dir>/history/:
 //   history.lock         exclusive ownership lock (held while open)
 //   defs/<sha256>.json   canonical JSON of a def, written once per hash (verified on read)
-//   index.jsonl          {def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}
+//   index.jsonl          {def_gen, session, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}
 //   scripts.jsonl        {script_generation, project, source, source_hash, dll_hash, archived, ...}
 //   scripts/<hash>/...   the script source tree, archived once per source hash
 //   gens.json            {def_gen, wf_gen}: no generation above these was ever used
-//   workflows.jsonl      {workflow, project, wf_gen, script_generation,
+//   workflows.jsonl      {workflow, project, wf_gen, script_generation, session, mark,
 //                         used:[{instance, def_gen, hash[, retired]}][, cause | causes]}
 //                        (one per workflow per script swap: used [] (traces reset); one per
 //                        def change of a used instance: cause = that change; one per
 //                        commit_group that changed several: causes = all of them)
+//
+// `session` is the project session: the first def_gen that could be issued after the
+// project was opened. An open records every loaded instance again, so the entries of one
+// session are the complete live config. `mark` is the last def_gen that still belongs to
+// the workflow generation BEFORE this line. config_at() resolves a wf_gen with these two.
 // All .jsonl files are append-only between retention passes; open() truncates an
 // unterminated (torn) last line before anything is appended. A `persisted` flip is a
 // new index line.
@@ -353,6 +358,7 @@ struct Entry {
     std::string project, instance, plugin, op, hash, principal, boot_id, from;
     std::string layer = "project";   // P4a: "project" | "machine" | "both" (which layer the change wrote)
     int64_t ts = 0;
+    uint64_t session = 0;            // P4b: the project session (0: an older backend wrote the entry)
     bool persisted = false;
 };
 
@@ -419,6 +425,7 @@ public:
         head_.clear();
         lines_.clear();
         pruned_.clear();
+        session_ = 0;
         if (!lock_.acquire(dir_ / "history.lock"))
             throw std::runtime_error("history directory " + detail::u8(dir_) +
                                      " is locked by another backend process");
@@ -432,7 +439,7 @@ public:
             }
             gen_.n = std::max(gen_.n, e.def_gen);
             const auto k = key_(e.project, e.instance);
-            lines_[k].push_back({e.def_gen, at});
+            lines_[k].push_back({e.def_gen, at, e.session});
             auto& h = head_[k];
             if (e.def_gen >= h.def_gen) h = std::move(e);
         });
@@ -454,7 +461,14 @@ public:
             yyjson_doc_free(d);
         }
         write_marks_(gen_.n + kBlock, wf_gen_.n + kBlock);
+        session_ = gen_.n + 1;
         open_ = true;
+    }
+    // A project was opened, created or closed: what is recorded from here on is another
+    // live config. Call it before the new project's first entry.
+    void begin_session() {
+        std::lock_guard lock(mu_);
+        session_ = gen_.n + 1;
     }
 
     // Orderly end: the exact counters, then the directory lock. No commit after it.
@@ -499,6 +513,7 @@ public:
         e.persisted = persisted;
         if (def) e.hash = sha256::sha256_bytes(def->data(), def->size());
         std::lock_guard lock(mu_);
+        e.session = session_;
         const auto k = key_(project, target);
         if (!def && keep_hash) {
             auto it = head_.find(k);
@@ -522,7 +537,7 @@ public:
         added_.insert(r.e.hash);
         try {
             lines_[key_(r.e.project, r.e.instance)].push_back(
-                {r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e))});
+                {r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e)), r.e.session});
         } catch (const std::exception& ex) { return std::string("index: ") + ex.what(); }
         return {};
     }
@@ -563,7 +578,7 @@ public:
             flip.persisted = true;
             flip.ts = wall_ms();
             flip.boot_id = boot_id_;
-            lines_[k].push_back({flip.def_gen, detail::append_line(dir_ / "index.jsonl", line_(flip))});
+            lines_[k].push_back({flip.def_gen, detail::append_line(dir_ / "index.jsonl", line_(flip)), flip.session});
             e.persisted = true;
             ++n;
         }
@@ -581,8 +596,8 @@ public:
             const auto k = key_(project, target);
             auto it = lines_.find(k);
             if (it != lines_.end())
-                for (auto& [g, off] : it->second)
-                    if (g == gen) { at = off; found = true; break; }
+                for (auto& l : it->second)
+                    if (l.gen == gen) { at = l.at; found = true; break; }
             if (found) lines = read_lines_({at});
             else if (auto p = pruned_.find(k); p != pruned_.end() && gen <= p->second) {
                 err = "generation " + std::to_string(gen) + " of '" + target + "' is no longer in the history: "
@@ -629,7 +644,7 @@ public:
             if (auto it = lines_.find(k); it != lines_.end()) {
                 const auto& v = it->second;
                 std::vector<uint64_t> offs;
-                for (size_t i = v.size() - std::min(limit, v.size()); i < v.size(); ++i) offs.push_back(v[i].second);
+                for (size_t i = v.size() - std::min(limit, v.size()); i < v.size(); ++i) offs.push_back(v[i].at);
                 lines = read_lines_(offs);
             }
             if (auto it = head_.find(k); it != head_.end()) cur = it->second.def_gen;
@@ -650,7 +665,11 @@ public:
     // append_workflows puts on disk. `workflows`: name -> its use-trace. On a failed
     // reservation `gens` holds 0 and `lines` is empty.
     struct Dep { std::string instance; bool retired = false; };   // retired: that instance is gone (§1.2)
-    struct Cause { std::string instance; uint64_t def_gen = 0; };
+    struct Cause {
+        std::string instance;
+        uint64_t def_gen = 0;
+        bool script_wide = false;   // a script param or script-declared instance: no use-trace shows who reads it
+    };
     struct WfBump {
         std::map<std::string, uint64_t> gens;
         std::string lines, error;
@@ -665,6 +684,8 @@ public:
         uint64_t next = first;
         for (auto& [w, used] : workflows) b.gens[w] = first ? next++ : 0;
         if (!first) return b;
+        uint64_t mark = gen_.n;
+        for (auto& c : causes) if (c.def_gen) mark = std::min(mark, c.def_gen - 1);
         for (auto& [w, used] : workflows) {
             auto doc = yyjson_mut_doc_new(nullptr);
             auto obj = yyjson_mut_obj(doc);
@@ -695,6 +716,8 @@ public:
             if (causes.size() > 1) yyjson_mut_obj_add_val(doc, obj, "causes", whys);
             else if (why) yyjson_mut_obj_add_val(doc, obj, "cause", why);
             yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
+            yyjson_mut_obj_add_uint(doc, obj, "session", session_);
+            yyjson_mut_obj_add_uint(doc, obj, "mark", mark);
             yyjson_mut_obj_add_sint(doc, obj, "ts", wall_ms());
             yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
             if (!b.lines.empty()) b.lines += '\n';
@@ -786,6 +809,8 @@ public:
             yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
             yyjson_mut_obj_add_val(doc, obj, "used", yyjson_mut_arr(doc));
             yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
+            yyjson_mut_obj_add_uint(doc, obj, "session", session_);
+            yyjson_mut_obj_add_uint(doc, obj, "mark", gen_.n);   // the swap's own `$script` entry comes after it
             yyjson_mut_obj_add_sint(doc, obj, "ts", ts);
             yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
             if (!wf_lines.empty()) wf_lines += '\n';
@@ -797,6 +822,90 @@ public:
         detail::append_line(dir_ / "scripts.jsonl", script_line);
         if (!wf_lines.empty()) detail::append_line(dir_ / "workflows.jsonl", wf_lines);
         return s;
+    }
+
+    // The complete config a run with (`workflow`, `gen`) had: the script and every
+    // target that has a def (instances, "$param:<name>"), not only the traced ones.
+    // For each target the newest entry of that project session up to the change that
+    // ended the generation: a change of a traced instance or a param ends it, and an
+    // untraced instance was not used before that change, or its use would have put it
+    // in the trace. So ask AFTER the run, and the newest is the one it saw.
+    struct ConfigAt {
+        bool current = false;        // no later generation of this workflow
+        int64_t script_generation = 0;
+        std::string source, source_hash, dll_hash;   // of the script; hashes may be ""
+        std::vector<Entry> targets;
+    };
+    std::optional<ConfigAt> config_at(const std::string& project, const std::string& workflow, uint64_t gen,
+                                      std::string& err) const {
+        ConfigAt out;
+        const std::string name = "generation " + std::to_string(gen) + " of workflow '" + workflow + "'";
+        std::lock_guard lock(mu_);
+        uint64_t session = 0, until = UINT64_MAX;
+        std::string boot;
+        bool found = false;
+        out.current = true;
+        scan_back_(dir_ / "workflows.jsonl", [&](yyjson_val* l) {
+            if (str_(l, "workflow") != workflow || str_(l, "project") != project) return false;
+            const uint64_t g = yyjson_get_uint(yyjson_obj_get(l, "wf_gen"));
+            if (g > gen) {
+                out.current = false;
+                const uint64_t s = yyjson_get_uint(yyjson_obj_get(l, "session"));
+                until = s ? yyjson_get_uint(yyjson_obj_get(l, "mark")) : UINT64_MAX;
+                session = s;   // of the generation that followed; compared below
+                return false;
+            }
+            found = g == gen;
+            if (found) {
+                const uint64_t s = yyjson_get_uint(yyjson_obj_get(l, "session"));
+                if (session != s) until = UINT64_MAX;   // the project was opened again in between
+                session = s;
+                boot = str_(l, "boot_id");
+                out.script_generation = yyjson_get_sint(yyjson_obj_get(l, "script_generation"));
+            }
+            return true;
+        });
+        if (!found) { err = "no " + name + " in this project's history (never recorded, or pruned)"; return std::nullopt; }
+        if (!session) { err = name + " was recorded by an older backend that did not mark project sessions"; return std::nullopt; }
+        scan_back_(dir_ / "scripts.jsonl", [&](yyjson_val* l) {
+            if (yyjson_get_sint(yyjson_obj_get(l, "script_generation")) != out.script_generation ||
+                str_(l, "boot_id") != boot || str_(l, "project") != project) return false;
+            out.source = str_(l, "source");
+            out.source_hash = str_(l, "source_hash");
+            out.dll_hash = str_(l, "dll_hash");
+            return true;
+        });
+        std::map<std::string, uint64_t> at;   // target key -> generation; heads too, a failed write has no line
+        std::vector<uint64_t> offs;
+        const std::string prefix = project + '\x1f';
+        const auto mine = [&](const std::string& k) { return k.compare(0, prefix.size(), prefix) == 0; };
+        for (auto it = lines_.lower_bound(prefix); it != lines_.end() && mine(it->first); ++it) {
+            const Loc* best = nullptr;
+            for (auto& l : it->second)
+                if (l.session == session && l.gen <= until && (!best || l.gen >= best->gen)) best = &l;
+            if (auto p = pruned_.find(it->first);
+                p != pruned_.end() && p->second >= session && p->second <= until && (!best || p->second > best->gen)) {
+                err = name + " is no longer complete: the def of '" + it->first.substr(prefix.size()) +
+                      "' was removed by the history retention";
+                return std::nullopt;
+            }
+            if (best) { at[it->first] = best->gen; offs.push_back(best->at); }
+        }
+        for (auto it = head_.lower_bound(prefix); it != head_.end() && mine(it->first); ++it) {
+            auto& h = it->second;
+            if (h.session == session && h.def_gen <= until && h.def_gen > at[it->first]) {
+                err = name + " is incomplete: def generation " + std::to_string(h.def_gen) + " of '" + h.instance +
+                      "' is not in the history (its write failed)";
+                return std::nullopt;
+            }
+        }
+        const auto lines = read_lines_(offs);
+        for (auto& l : lines) {
+            Entry e;
+            if (!parse_(l, e)) { err = "unreadable index line for " + name; return std::nullopt; }
+            if (!e.hash.empty() && e.instance != "$script") out.targets.push_back(std::move(e));
+        }
+        return out;
     }
 
     // ---- retention -------------------------------------------------------------
@@ -1116,9 +1225,9 @@ private:
                 pruned_ = std::move(pruned);
                 for (auto it = lines_.begin(); it != lines_.end();) {
                     auto& v = it->second;
-                    std::erase_if(v, [&](auto& l) { return l.second < text.size() && !moved.count(l.second); });
-                    for (auto& [g, off] : v)
-                        off = marks.size() + (off < text.size() ? moved[off] : off - text.size() + body.size());
+                    std::erase_if(v, [&](auto& l) { return l.at < text.size() && !moved.count(l.at); });
+                    for (auto& l : v)
+                        l.at = marks.size() + (l.at < text.size() ? moved[l.at] : l.at - text.size() + body.size());
                     it = v.empty() ? lines_.erase(it) : std::next(it);
                 }
             }
@@ -1197,6 +1306,38 @@ private:
         detail::write_durable(file, tmp, bytes);
     }
 
+    static std::string str_(yyjson_val* o, const char* k) {
+        auto v = yyjson_obj_get(o, k);
+        return yyjson_is_str(v) ? std::string(yyjson_get_str(v)) : std::string();
+    }
+    // Newest line first, until `fn` returns true. Under mu_ (a retention pass replaces
+    // the file). Reads only as far back as needed.
+    template <class Fn>
+    static void scan_back_(const fs::path& file, Fn&& fn) {
+        std::ifstream in(file, std::ios::binary | std::ios::ate);
+        if (!in) return;
+        uint64_t pos = (uint64_t)in.tellg();
+        std::string buf;   // the bytes from `pos` up to the last line handled
+        bool done = false;
+        const auto line = [&](std::string_view l) {
+            yyjson_doc* d = l.empty() ? nullptr : yyjson_read(l.data(), l.size(), 0);
+            if (!d) return;
+            done = fn(yyjson_doc_get_root(d));
+            yyjson_doc_free(d);
+        };
+        while (pos && !done) {
+            const size_t n = (size_t)std::min<uint64_t>(pos, 256 * 1024);
+            std::string block(n, '\0');
+            pos -= n;
+            in.seekg((std::streamoff)pos);
+            if (!in.read(block.data(), (std::streamsize)n)) return;
+            buf.insert(0, block);
+            for (size_t nl; !done && (nl = buf.rfind('\n')) != std::string::npos; buf.resize(nl))
+                line(std::string_view(buf).substr(nl + 1));
+        }
+        if (!done && !pos) line(buf);
+    }
+
     // Under mu_: a retention pass moves the offsets.
     std::vector<std::string> read_lines_(const std::vector<uint64_t>& offs) const {
         std::vector<std::string> out;
@@ -1230,6 +1371,7 @@ private:
         yyjson_mut_obj_add_strcpy(doc, obj, "principal", e.principal.c_str());
         yyjson_mut_obj_add_sint(doc, obj, "ts", e.ts);
         yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", e.boot_id.c_str());
+        yyjson_mut_obj_add_uint(doc, obj, "session", e.session);
         yyjson_mut_obj_add_bool(doc, obj, "persisted", e.persisted);
         if (!e.from.empty()) yyjson_mut_obj_add_strcpy(doc, obj, "from", e.from.c_str());
         std::string out = detail::write(doc);
@@ -1257,6 +1399,7 @@ private:
         e.layer = str("layer");
         if (e.layer.empty()) e.layer = "project";
         e.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
+        e.session = yyjson_get_uint(yyjson_obj_get(root, "session"));
         e.persisted = yyjson_get_bool(yyjson_obj_get(root, "persisted"));
         yyjson_doc_free(d);
         return e.def_gen && !e.instance.empty();
@@ -1270,7 +1413,9 @@ private:
     bool open_ = false;
     detail::FileLock lock_;
     std::map<std::string, Entry> head_;
-    std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> lines_;   // key -> (def_gen, byte offset)
+    struct Loc { uint64_t gen = 0, at = 0, session = 0; };
+    std::map<std::string, std::vector<Loc>> lines_;   // key -> its index.jsonl lines (byte offsets)
+    uint64_t session_ = 0;
     std::map<std::string, uint64_t> pruned_;        // key -> newest generation removed by retention
     std::unordered_map<std::string, int> pins_;     // hash -> writers that need its file right now
     std::unordered_set<std::string> added_;         // hashes named by lines appended since the last pass began

@@ -31,6 +31,7 @@
 #define XI_XEX1_PACK_PARSE_HPP
 
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <span>
@@ -272,8 +273,10 @@ inline ParsedFrame parse_frame_v3(const uint8_t* data, size_t size) {
 // The caller (record_replay) turns a !ok result into a sealed $fault; an escaping
 // exception would unwind PAST that fail-loud emit and be swallowed at the pack
 // door, so the untrusted read is size-capped and exception-contained here.
-inline ParsedFrame parse_frame_v3_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+inline ParsedFrame parse_frame_v3_file(const std::filesystem::path& file) {
+    const auto u8 = file.generic_u8string();
+    const std::string path(u8.begin(), u8.end());   // for messages
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
     if (!in) { ParsedFrame r; r.error = "cannot open file: " + path; return r; }
     const std::streamoff size = in.tellg();
     if (size < 0) { ParsedFrame r; r.error = "cannot size file: " + path; return r; }

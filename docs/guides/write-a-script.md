@@ -582,6 +582,10 @@ keep up. WS clients see only the pack id. It returns `false` off a run. In a cal
 workflow it has no effect: return the pack to the caller instead. A run that does not
 call it pays nothing.
 
+To be able to [reproduce a frame offline](./save-bundle.md), attach the **input** pack
+first thing: `xi::result_attach(t.pack())`, in a workflow `xi::result_attach(wf.in)`.
+`record_save` with a `bundle_dir` then saves it with the config of the run.
+
 ## Step markers (`XI_STEP`)
 
 > **Experimental — API may change.** Branch `feat/step-map` (Step Map P0 → P3);
@@ -1037,6 +1041,10 @@ Survives:
   and restores it into the new one, **in memory** (host exports
   `xi_script_kv_get` / `xi_script_kv_set` — byte-length convention, never
   NUL-terminated).
+
+A result that depends on `kv` cannot be reproduced from a
+[save bundle](./save-bundle.md#what-a-bundle-does-not-hold): the store is not in it. If you
+need that, add the values the run read to the pack you attach.
 
 Does NOT survive (deliberately — the project boundary reset is pinned by
 `qa_param_state_isolation`):

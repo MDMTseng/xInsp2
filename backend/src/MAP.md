@@ -74,6 +74,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_event_journal.hpp` | the host event journal (`xi.event/1`). |
 | `xi_expose_gate.hpp` | the expose subscription GENERATION WORD (Step Map D5). |
 | `xi_fault_policy.hpp` | the per-instance POST-FAULT policy vocabulary (adoption-map item 14). |
+| `xi_frame.hpp` | the optional `acq` entry of xi.frame/1 (docs/contracts/frame.md): the settings an image source REALLY used for this frame. |
 | `xi_health.hpp` | the core-owned health / state contract (schema xi.health/1). |
 | `xi_health_mirror.hpp` | the FE health-mirror file write, factored out so it is (a) concurrency-safe and (b) unit-testable without the Engine. |
 | `xi_image.hpp` | the Image type for xInsp2 inspection routines. |
@@ -171,6 +172,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `dispatch_stats` | `cmd_dispatch_stats_` | `backend/src/service_cmd_observability.cpp` |
 | `exchange_instance` | `cmd_exchange_instance_` | `backend/src/service_cmd_dispatch.cpp` |
 | `export_project_plugin` | `cmd_export_project_plugin_` | `backend/src/service_cmd_plugin.cpp` |
+| `get_config_gen` | `cmd_get_config_gen_` | `backend/src/service_main.cpp` |
 | `get_dashboard` | `cmd_get_dashboard_` | `backend/src/service_cmd_project.cpp` |
 | `get_health` | `cmd_get_health_` | `backend/src/service_health.cpp` |
 | `get_history_def` | `cmd_get_history_def_` | `backend/src/service_main.cpp` |

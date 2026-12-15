@@ -154,6 +154,14 @@ int main() {
         CHECK(call_echo(41, &echoed) == XI_CAP_OK && echoed == 42,
               "the machine provider serves the call with no project open");
 
+        // Without a --lib-config entry it still gets one set_def, with {}: the entry
+        // point in which a provider binds xi.control / subscribes to xi.events.
+        auto provider_def = [] {
+            auto i = xi::InstanceRegistry::instance().find("@auto:autolib");
+            return i ? i->get_def() : std::string("gone");
+        };
+        CHECK(provider_def() == "{\"set_defs\":1,\"last\":{}}", "no config entry: set_def({}) at boot");
+
         // Idempotent: a second autoload pass creates nothing new.
         CHECK(pm.autoload_machine_providers() == 0, "autoload is idempotent");
 
@@ -194,6 +202,7 @@ int main() {
         echoed = -1;
         CHECK(call_echo(99, &echoed) == XI_CAP_OK && echoed == 100,
               "machine provider serves again after close_project");
+        CHECK(provider_def() == "{\"set_defs\":1,\"last\":{}}", "a reinstated provider gets its def too");
 
         // ---- 4. crash -> quarantine -> machine-scoped recovery ---------------
         CHECK(call_crash() == XI_CAP_ECRASHED,
@@ -206,6 +215,10 @@ int main() {
         echoed = -1;
         CHECK(call_echo(5, &echoed) == XI_CAP_OK && echoed == 6,
               "the recovered machine provider serves calls again");
+        // With an entry the provider gets exactly that one.
+        pm.set_lib_config({{"autolib", "{\"q\":1}"}});
+        CHECK(pm.reload_machine_provider(xi::QuiesceToken::assert_no_dispatch(), "autolib"), "reload with a config entry");
+        CHECK(provider_def() == "{\"set_defs\":1,\"last\":{\"q\":1}}", "the config entry replaces the empty def");
 
         // ---- 5. teardown sweep: pm destruction drops all registrations -------
     }

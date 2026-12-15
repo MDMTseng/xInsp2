@@ -29,7 +29,7 @@
         <h2>Record Save</h2>
         <xi-badge id="state-pill" variant="counter">disabled</xi-badge>
     </div>
-    <div class="hint">Writes each record as a JSON + one BMP per image, named by the rule below.</div>
+    <div class="hint">Writes each pack it is given as one .xex1 file. A save bundle also keeps every result with its config, for offline reproduction.</div>
 
     <div class="card">
         <div class="card-title">Destination</div>
@@ -42,10 +42,16 @@
             <xi-text id="namingRule" value="frame_{count}"></xi-text>
         </div>
         <div class="tokens">Tokens: <code>{count}</code> (zero-padded), <code>{timestamp}</code> (YYYYMMDD_HHMMSS)</div>
+        <div class="field" style="margin-top:12px">
+            <label for="bundleDir">Save bundle</label>
+            <xi-text id="bundleDir" placeholder="folder (empty = off)"></xi-text>
+        </div>
+        <div class="tokens">Needs <code>xi::result_attach(t.pack())</code> in the script</div>
         <div class="actions">
             <xi-button id="btn-apply">Apply Settings</xi-button>
             <xi-button id="btn-toggle">Enable Saving</xi-button>
             <xi-button id="btn-reset" secondary>Reset Counter</xi-button>
+            <xi-button id="btn-refresh" secondary>Refresh</xi-button>
         </div>
     </div>
 
@@ -56,6 +62,7 @@
             <div class="k">Saves so far</div> <div class="v" id="s-count">0</div>
             <div class="k">Output dir</div>   <div class="v" id="s-dir">(not set)</div>
             <div class="k">Naming</div>       <div class="v" id="s-rule">frame_{count}</div>
+            <div class="k">Bundle</div>       <div class="v" id="s-bundle">off</div>
         </div>
     </div>
 
@@ -68,6 +75,11 @@
     document.getElementById('btn-apply').addEventListener('click', () => {
         send({ command: 'set_output_dir', value: document.getElementById('outputDir').value });
         send({ command: 'set_naming_rule', value: document.getElementById('namingRule').value });
+        send({ command: 'set_bundle_dir', value: document.getElementById('bundleDir').value });
+    });
+    document.getElementById('btn-refresh').addEventListener('click', () => {
+        send({ command: 'get_status' });
+        send({ command: 'bundle_status' });
     });
     document.getElementById('btn-toggle').addEventListener('click', () => {
         send({ command: 'set_enabled', value: !isEnabled });
@@ -77,6 +89,14 @@
     });
 
     function updateUI(s) {
+        if (s.bundle) {
+            const b = s.bundle;
+            const why = Object.entries(b.skipped_by || {}).map(([k, n]) => `${k} ${n}`).join(', ');
+            document.getElementById('s-bundle').textContent = !b.active && !b.error ? 'off'
+                : `${b.frames} frames saved, ${b.skipped} skipped${why ? ` (${why})` : ''}, ${b.queued} waiting${b.error ? ` \u2014 ${b.error}` : ''}`;
+            return;
+        }
+        if (s.bundle_dir !== undefined) document.getElementById('bundleDir').value = s.bundle_dir;
         if (s.output_dir !== undefined) {
             document.getElementById('outputDir').value = s.output_dir;
             document.getElementById('s-dir').textContent = s.output_dir || '(not set)';
@@ -102,6 +122,7 @@
     });
 
     send({ command: 'get_status' });
+    send({ command: 'bundle_status' });
 </script>
 </body>
 </html>

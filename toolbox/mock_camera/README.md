@@ -37,6 +37,7 @@ typings and the docs keys table.
 | output  | `frame`   | `xi/image` blob | emitted RGB frame (3-ch u8) |
 | output  | `seq`     | int | frame counter |
 | output  | `gain`    | double | the gain THIS frame was painted with |
+| output  | `acq`     | map | the settings this frame was made with: `gain`, `width`, `height`, `fps` ([xi.frame/1](../../docs/contracts/frame.md#acq-the-settings-really-used)); not in the decl |
 | door    | `ack`     | string | door reply: echoes the applied command name |
 
 Not in the decl: config `ui_preview` (bool, default **false**) — when on, each
@@ -62,7 +63,7 @@ host.set_def(cam, R"({"width":1280,"height":720,"fps":15})");
 host.exchange(cam, R"({"command":"start"})");
 host.exchange(cam, R"({"command":"set_fps","value":30})");
 // Each dispatched trigger carries ONE sealed Pack — read it via t.pack()
-// (entries {frame, seq, gain}) or drive the control door below.
+// (entries {frame, seq, gain, acq}) or drive the control door below.
 ```
 
 ## Failure shape

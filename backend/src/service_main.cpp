@@ -321,6 +321,8 @@ std::string config_principal_(xi::ws::Server& srv) { return srv.current_identity
 // History identity of the open project: its canonical folder, normalized.
 std::string config_project_() { return xi::config::project_id(g_eng.project_folder); }
 
+void config_begin_session_() { config_history.begin_session(); }
+
 uint64_t config_gen_(const std::string& target) { return config_history.gen(config_project_(), target); }
 
 std::string with_def_gen_(std::string json_obj, uint64_t gen) {
@@ -383,8 +385,11 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
         rec.def_gen = config_history_open.load() ? config_history.gen(rec.project, target) : 0;   // unchanged
     }
     // P2b-3: a new def generation of an instance moves wf_gen of every workflow
-    // that uses it (§1.3). "$param:..." / "$script" are in no use-trace.
-    const bool used = rec.ok && rec.def_gen && !target.empty() && target.front() != '$';
+    // that uses it (§1.3). P4b: a script param and a script-declared instance (no plugin)
+    // are read by script code without a use-trace, so they move every workflow's.
+    // "$script" has its own generations (record_script).
+    const bool used = rec.ok && rec.def_gen && !target.empty() && target != "$script";
+    const bool script_wide = target.rfind("$param:", 0) == 0 || rec.plugin.empty();
     const uint64_t gen = rec.ok ? rec.def_gen : 0;
     auto record = [rec = std::move(rec), res = std::move(res)]() mutable {
         if (res) rec.history_error = config_history.write(*res);
@@ -395,12 +400,12 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
         if (auto* j = journal_()) j->append(xi::journal::kConfig, rec.line());
     };
     if (extra.batch) {
-        if (used) extra.batch->causes.push_back({target, gen});
+        if (used) extra.batch->causes.push_back({target, gen, script_wide});
         extra.batch->writes.push_back(std::move(record));
         return gen;
     }
     xi::config::History::WfBump bump;
-    if (used) bump = wf_defs_changed_({{target, gen}}, extra.from);
+    if (used) bump = wf_defs_changed_({{target, gen, script_wide}}, extra.from);
     record();
     config_write_workflows_(bump);
     return gen;
@@ -553,6 +558,52 @@ static void cmd_get_history_def_(xi::ws::Server& srv, int64_t id, const xp::Pars
     send_rsp_ok(srv, id, out + ",\"def\":" + *def + "}");
 }
 
+// get_config_gen {workflow, gen}: what `prov.wf_gen` of a run_result stands for, as the
+// complete config: the script (and its archived source tree) and the def of every
+// instance and param of the open project (History::config_at).
+static void cmd_get_config_gen_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) {
+    auto wf = xp::get_string_field(cmd->args_json, "workflow");
+    auto gen = xp::get_number_field(cmd->args_json, "gen");
+    if (!wf || !gen || !(*gen >= 1)) return send_rsp_err(srv, id, "get_config_gen: expected {workflow, gen >= 1}");
+    if (!config_history_open.load()) return send_rsp_err(srv, id, "get_config_gen: config history unavailable");
+    std::string err;
+    const auto project = config_project_();
+    auto c = config_history.config_at(project, *wf, (uint64_t)*gen, err);
+    if (!c) return send_rsp_err(srv, id, "get_config_gen: " + err);
+    const auto text = [](std::string& o, const char* key, const std::string& v) {
+        o += std::string(",\"") + key + "\":";
+        if (v.empty()) o += "null"; else xp::json_escape_into(o, v);
+    };
+    std::string out = "{\"workflow\":";
+    xp::json_escape_into(out, *wf);
+    out += ",\"gen\":" + std::to_string((uint64_t)*gen) + ",\"current\":" + (c->current ? "true" : "false");
+    out += ",\"project\":";
+    xp::json_escape_into(out, project);
+    out += ",\"script\":{\"script_generation\":" + std::to_string(c->script_generation);
+    text(out, "source_hash", c->source_hash);
+    text(out, "dll_hash", c->dll_hash);
+    text(out, "main", xi::config::detail::u8(std::filesystem::u8path(c->source).filename()));
+    std::error_code ec;
+    const auto archive = config_history.dir() / "scripts" / c->source_hash;
+    text(out, "archive", !c->source_hash.empty() && std::filesystem::is_directory(archive, ec)
+                             ? xi::config::detail::u8(archive) : std::string());
+    out += "},\"targets\":[";
+    bool first = true;
+    for (auto& e : c->targets) {
+        auto def = config_history.def_of(e, err);
+        if (def && !xi::config::canonical(*def)) { def.reset(); err = "the stored def of '" + e.instance + "' is not JSON"; }
+        if (!def) return send_rsp_err(srv, id, "get_config_gen: " + err);
+        if (!first) out += ',';
+        first = false;
+        out += "{\"name\":";
+        xp::json_escape_into(out, e.instance);
+        out += ",\"plugin\":";
+        xp::json_escape_into(out, e.plugin);
+        out += ",\"def_gen\":" + std::to_string(e.def_gen) + ",\"hash\":\"" + e.hash + "\",\"def\":" + *def + "}";
+    }
+    send_rsp_ok(srv, id, out + "]}");
+}
+
 using HandlerFn = void(*)(xi::ws::Server&, int64_t, const xp::ParsedCmd*);
 static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"ping", cmd_ping_},
@@ -563,6 +614,7 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"unsubscribe_events", cmd_unsubscribe_events_},
     {"history", cmd_history_},
     {"get_history_def", cmd_get_history_def_},
+    {"get_config_gen", cmd_get_config_gen_},
     {"rollback", cmd_rollback_},
     {"crash_reports", cmd_crash_reports_},
     {"clear_crash_reports", cmd_clear_crash_reports_},

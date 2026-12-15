@@ -1,6 +1,7 @@
 # record_save
 
-Saves inspection results to disk. Its data plane is the `xi.pack@1` pack door
+Saves inspection results to disk, in one of two ways or both: packs the script hands it
+(below), or a [save bundle](#save-bundle) of every result. Its data plane is the `xi.pack@1` pack door
 (`XI_PLUGIN_PACK_DOOR`, docs/new_gen/10 gate P3): each sealed pack it receives
 is written as **one `<base>.xex1` file — the canonical XEX1-v3 dump**. (The
 Record-era door that wrote `<base>.json` + `<base>_<key>.bmp` was deleted at
@@ -24,6 +25,8 @@ walk (doc 07 §2 self-description).
 | `naming_rule` | string | `frame_{count}`  | `{count}` / `{timestamp}` tokens |
 | `record_non_live` | bool | `false` | Save tagged non-live packs in the configured directory. By default only absent or explicit `live` passes, and skips leave the file count unchanged. |
 | `enabled`     | bool   | `false`          | the sink writes nothing until enabled |
+| `bundle_dir`  | string | `""`             | folder of a save bundle; `""` = none. Relative to the backend's working directory |
+| `bundle_queue` | int   | `64`             | frames that may wait for the bundle writer (1..4096); each holds its images in memory |
 
 `get_def` also reports the read-only `count`. The sink checks the incoming
 pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md).
@@ -36,8 +39,26 @@ pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md
 | `set_naming_rule` | `value` (string) | set `naming_rule` |
 | `set_enabled`     | `value` (bool)   | set `enabled` |
 | `reset_count`     | —                | `count = 0` |
+| `set_bundle_dir`  | `value` (string) | set `bundle_dir` |
+| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, queued, error}}` |
 
-Every command replies with the current def.
+Every other command replies with the current def.
+
+## Save bundle
+
+With `enabled` and `bundle_dir` set, every live `run_result` is recorded with the pack the
+script attached (`xi::result_attach`) and the config it ran with, as
+[`xi.bundle/1`](../../docs/contracts/bundle.md). Guide:
+[save and reproduce](../../docs/guides/save-bundle.md). The script does not call this
+instance: it subscribes to `xi.events@1` and asks for the config with `get_config_gen`
+through `xi.control@1`.
+
+`on_event` only queues; a writer thread encodes, hashes and writes, so no dispatch thread
+ever waits. `skipped_by` counts records without an image by reason. While frames are
+skipped for `overload`, and for 3 s after, the instance is `degraded` (`bundle_overload`);
+a write error or an unresolved config shows as `bundle_write_failed` until a frame is
+saved again. On destroy the writer gets 2 s to finish what is queued. `record_non_live`
+applies here too. Use one instance per folder.
 
 ## The ack pack
 
@@ -130,6 +151,8 @@ the shared encoder's output, loads it back through the untrusted-disk ingress an
 asserts entries + image pixels are identical (channel/seq lifted), checks a
 truncated file is refused, and checks the image pool + pack registry return to
 baseline.
+
+The save bundle is tested end to end by `qa/qa_save_bundle`.
 
 End to end: `example/` (`python tools/run_qa.py example_record_save`),
 `toolbox/example/` (failures-only capture), and `qa/qa_pack_record_replay/`.

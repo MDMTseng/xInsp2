@@ -618,6 +618,10 @@ public:
 - The helpers need a new `bind()` / `subscribe()` after a reload or an
   `on_fault=reinit` rebuild; doing it in `set_def` covers both.
 
+`toolbox/record_save` (`bundle_writer.hpp`) is a complete saver: a bounded queue, skipped
+frames counted and reported as `degraded`, and the config of each frame through
+[`get_config_gen`](../reference/ws-protocol.md#get_config_gen).
+
 Packs come from [`xi::result_attach`](./write-a-script.md#xiresult_attachpack--hand-the-result-pack-to-a-saver)
 in the script. Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#65-xicontrol1--a-plugin-as-a-control-client) §6.5, §6.6;
 working example: `toolbox/control_probe`.

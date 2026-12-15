@@ -227,6 +227,8 @@ std::optional<std::string> snapshot_def_(const std::string& name);
 // Effective value of a script param (raw JSON token from list_params); takes script_mu.
 std::optional<std::string> param_value_(const std::string& name);
 uint64_t config_gen_(const std::string& target);
+// A project was opened / created / closed (before its first config record).
+void config_begin_session_();
 // Record `name`'s effective def when it differs from its history head (or when
 // `warning` is set). Returns the new def_gen or 0. Used after restores/rebuilds.
 uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
@@ -399,7 +401,7 @@ void wf_project_closed_();
 void wf_instance_gone_(const std::string& name);
 // P2b-3: the instances in `causes` (one renamed from `from` when set) reached new def
 // generations: make a new wf_gen current for every workflow whose trace contains one
-// of them (memory only; the caller writes the returned bump). Config choke point only.
+// of them, or for all when one is script_wide (memory only; the caller writes the returned bump). Config choke point only.
 xi::config::History::WfBump wf_defs_changed_(const std::vector<xi::config::History::Cause>& causes,
                                              const std::string& from);
 // P2b-3 workflow-scoped commit (service_workflows.cpp). The active script's

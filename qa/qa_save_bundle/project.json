@@ -1,0 +1,14 @@
+{
+  "name": "qa_save_bundle",
+  "script": "inspect.cpp",
+  "instances": [
+    { "name": "cam", "plugin": "mock_camera" },
+    { "name": "det", "plugin": "blob_analysis" },
+    { "name": "rec", "plugin": "record_save" }
+  ],
+  "parallelism": { "dispatch_threads": 2, "queue_depth": 256 },
+  "workflows": {
+    "area":  { "subscribe": [{ "source": "cam" }], "queue_depth": 256 },
+    "main":  { "subscribe": [{ "source": "cam" }], "queue_depth": 256 }
+  }
+}

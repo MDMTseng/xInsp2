@@ -752,8 +752,8 @@ command table, role check and audit** as a client's, as principal
   submit from their first `set_def` on. Once shutdown teardown begins nothing runs any
   more: queued commands are cancelled, new ones get `ESTALE`.
 - **Machine providers** (`autoload`) are made after the journal and this interface are
-  connected and before the port opens, so `--lib-config`'s `set_def` may already
-  submit and subscribe. A command runs when the main loop starts; a `--project`
+  connected and before the port opens, so their first `set_def` (the `--lib-config`
+  entry, else `{}`) may already submit and subscribe. A command runs when the main loop starts; a `--project`
   autostart is a project switch and cancels it.
 - **What the host cannot detect.** Waiting in `process()` for a `done()`, joining a
   thread that is in `call()`, or calling while holding a lock `process()` needs

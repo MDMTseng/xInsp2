@@ -7,6 +7,39 @@ layout. Each operator documents its accepted formats. For example,
 `mock_camera` emits RGB and `blob_analysis` requires one-channel `u8`.
 Convert to grayscale before calling the detector and retain the key `frame`.
 
+## `acq`: the settings really used
+
+A source may add an optional top-level map `acq` with the settings this image was really
+taken with: what the device reported, not what was asked for. The source defines the
+content. The core neither reads nor checks it, and a consumer must accept that the map or
+any key is missing. This holds for every image source: a camera, a replay, a file reader.
+
+These keys are a convention, so that tools and people recognise them. Use them when they
+fit, add your own, and nest a map for a device group.
+
+| Key | Meaning |
+|---|---|
+| `exposure_us` | Exposure time in microseconds |
+| `gain` | Gain as the device reports it |
+| `width`, `height`, `offset_x`, `offset_y` | Sensor region in pixels |
+| `pixel_format` | The device's format name |
+| `light` | Lighting channel, or a map of it |
+| `device_ts_us` | Device timestamp in microseconds |
+| `temperature_c` | Sensor temperature |
+
+[`xi_frame.hpp`](../../backend/include/xi/xi_frame.hpp) writes and reads it, in a plugin
+and in a script:
+
+```cpp
+xi::frame::write_acq(out, [&](xi::mp::MapBuilder& a) { a.add("exposure_us", 1200.0).add("gain", 2.0); });
+if (auto a = xi::frame::read_acq(in)) use(a->f64("exposure_us").value_or(0));
+```
+
+`mock_camera` writes the gain, size and rate of each frame. `record_replay` restores the
+saved entry unchanged. `folder_source` copies the `acq` object of a
+[testset item](testset.md). Changing a setting is a config change of the source instance,
+not a write to `acq`.
+
 ## UI projection
 
 Live-view 0.2 sends an XEX1-v3 frame on `ui/<instance>`. Its `img` blob

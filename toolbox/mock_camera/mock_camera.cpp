@@ -10,6 +10,7 @@
 //
 
 #include <xi/xi_abi.hpp>       // xi::Plugin, xi::PackOut, xi::Image, new_pack()/emit()
+#include <xi/xi_frame.hpp>     // xi.frame/1 `acq`: the settings this frame was made with
 #include <xi/xi_mp.hpp>        // canonical msgpack Writer — build the xi/image blob descriptor
 #include <xi/xi_thread.hpp>    // xi::spawn_worker — SEH-safe capture thread
 #include <xi/xi_json.hpp>      // parses set_def/exchange (canonical over cmd.find)
@@ -323,6 +324,9 @@ private:
             xi::PackOut f = new_pack();
             f.i64(keys::kSeq, seq);
             f.f64(keys::kGain, g);
+            xi::frame::write_acq(f, [&](xi::mp::MapBuilder& a) {
+                a.add("gain", g).add("width", (int64_t)w).add("height", (int64_t)h).add("fps", (int64_t)fps);
+            });
             {
                 std::lock_guard<std::mutex> lk(tags_mu_);
                 if (!tags_.empty()) f.str("$tag", tags_[(size_t)seq % tags_.size()]);
