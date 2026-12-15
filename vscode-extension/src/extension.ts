@@ -30,6 +30,7 @@ import { parseHealth, mergeHealthEvent, enteredProblem, failingComponents,
          componentSummary, summarizeFailing,
          STATE_RUNNING, STATE_DEGRADED, STATE_FAULT,
          type HealthSnapshot } from './healthState';
+import { DEV, modeStatus, parseMode, skipReason, type ModeState } from './modeState';
 // The plugin↔its-own-UI webview envelope, shared byte-for-byte with the browser
 // shim (ui-components/src/vscode-shim.mjs) so both sides build the same shape.
 import { statusEnvelope, isExchange } from '../../ui-components/src/exchange-envelope.mjs';
@@ -1090,6 +1091,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     client.on('close', () => {
         output.appendLine('[xinsp2] disconnected');
+        applyMode(DEV);
         stepMap?.onConnection(false);   // before setCurrentProject(undefined): keeps the map, stale
         setCtx('connected', false);
         setCtx('hasProject', false);
@@ -1166,6 +1168,7 @@ export function activate(context: vscode.ExtensionContext) {
             applySkew(classifyHello(msg, extensionVersion));
             myConn = typeof msg.data?.conn === 'number' ? msg.data.conn : -1;
             haveControl = msg.data?.role === 'control';
+            refreshMode();
             if (!haveControl && myConn >= 0) claimControl();   // older backends send no conn/role → nothing to claim
         } else if (msg.type === 'event' && msg.name === 'control_changed') {
             const nowControl = msg.data?.controller === myConn;
@@ -1175,6 +1178,8 @@ export function activate(context: vscode.ExtensionContext) {
             haveControl = nowControl;
             coreViews.setReadOnly(!nowControl);
             if (nowControl) void adoptOpenProject();
+        } else if (msg.type === 'event' && msg.name === 'mode_changed') {
+            refreshMode();
         } else if (msg.type === 'event' && msg.name === 'journal') {
             coreViews.onJournal(msg.data);
         } else if (msg.type === 'event' && msg.name === 'status') {
@@ -1237,6 +1242,7 @@ export function activate(context: vscode.ExtensionContext) {
             // get_health snapshot has confirmed the backend supports the feature
             // (healthSupported !== false), so a stray event can't un-hide the chip
             // on a backend we've classified as too old.
+            if (msg.data?.component?.kind === 'host') refreshMode();   // the bundle or its licence
             if (healthSupported !== false) applyHealth(mergeHealthEvent(lastHealthSnap, parseHealth(msg)));
             coreViews.onBroadcast();
         } else if (msg.type === 'event' && msg.name === 'compile_started') {
@@ -1362,6 +1368,44 @@ export function activate(context: vscode.ExtensionContext) {
         });
     }
 
+    // --- Production mode ---
+    const modeItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 102);
+    modeItem.command = 'xinsp2.setMode';
+    context.subscriptions.push(modeItem);
+    let mode: ModeState = DEV;
+    function applyMode(m: ModeState): void {
+        mode = m;
+        setCtx('production', m.production);
+        setCtx('productionLocked', m.locked);
+        const v = modeStatus(m);
+        if (!v) { modeItem.hide(); return; }
+        modeItem.text = v.text;
+        modeItem.tooltip = v.tooltip;
+        modeItem.backgroundColor = new vscode.ThemeColor(v.alert ? 'statusBarItem.errorBackground' : 'statusBarItem.warningBackground');
+        modeItem.show();
+    }
+    // An older backend does not know the command: dev.
+    function refreshMode(): void {
+        sendCmd('get_mode').then((r: any) => applyMode(r?.ok ? parseMode(r.data) : DEV)).catch(() => {});
+    }
+    /** What the extension does by itself is not tried in production mode, so it raises no error. */
+    function skipInProduction(cmd: string): boolean {
+        const why = skipReason(mode, cmd);
+        if (why) output.appendLine(`[xinsp2] ${cmd} not sent, ${why}`);
+        return why !== '';
+    }
+    context.subscriptions.push(
+        vscode.commands.registerCommand('xinsp2.setMode', async (want?: string) => {
+            if (!client?.connected) { vscode.window.showWarningMessage('xInsp2: not connected'); return; }
+            if (mode.locked) { vscode.window.showInformationMessage('xInsp2: this is an exported bundle. It has no dev mode.'); return; }
+            const to = want === 'dev' || want === 'production' ? want : mode.production ? 'dev' : 'production';
+            const r = await sendCmd('set_mode', { mode: to }).catch((e: any) => ({ ok: false, error: e.message } as any));
+            if (!r.ok) { vscode.window.showErrorMessage(`xInsp2: ${r.error}`); return; }
+            applyMode(parseMode(r.data));
+            vscode.window.setStatusBarMessage(to === 'dev' ? 'xInsp2: dev mode' : 'xInsp2: production mode, as in an exported bundle', 5000);
+        })
+    );
+
     // --- Commands ---
 
     context.subscriptions.push(
@@ -1386,6 +1430,12 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         vscode.commands.registerCommand('xinsp2.compile', async () => {
+            if (skipInProduction('compile_and_load')) {   // hidden there, but a keybinding still reaches it
+                const back = 'Go Back to Dev Mode';
+                const pick = await vscode.window.showWarningMessage('xInsp2: nothing is compiled in production mode.', ...(mode.locked ? [] : [back]));
+                if (pick === back) await vscode.commands.executeCommand('xinsp2.setMode', 'dev');
+                return;
+            }
             const editor = vscode.window.activeTextEditor;
             if (!editor) {
                 vscode.window.showWarningMessage('xInsp2: open a .cpp file first');
@@ -1489,6 +1539,11 @@ export function activate(context: vscode.ExtensionContext) {
             pluginBrowserPanel.webview.onDidReceiveMessage(async (msg: any) => {
                 try {
                     if (msg.type === 'refresh') { refresh(); return; }
+                    // The others write project.json and open the project again.
+                    if (mode.production && msg.type !== 'reveal') {
+                        vscode.window.showWarningMessage('xInsp2: plugins cannot be changed in production mode.');
+                        return;
+                    }
                     if (msg.type === 'add') {
                         const label = String(msg.path).split('/').pop()!;
                         writePj((pj) => { pj.plugins[label] = { path: msg.path, compile: !!msg.compile }; });
@@ -2803,6 +2858,10 @@ export function activate(context: vscode.ExtensionContext) {
             // Compile the script itself — whether the user saved inspect.cpp or a
             // file it pulls in.
             const compilePath = currentScriptPath || doc.fileName;
+            if (skipInProduction('compile_and_load')) {
+                vscode.window.setStatusBarMessage('xInsp2: saved, not compiled (production mode)', 4000);
+                return;
+            }
             output.appendLine(`[xinsp2] auto-compile: ${doc.fileName} → script ${compilePath}`);
             try {
                 const rsp = await sendCmd('compile_and_load', { path: compilePath });
@@ -2844,7 +2903,7 @@ export function activate(context: vscode.ExtensionContext) {
             const ext = path.extname(doc.fileName).toLowerCase();
             if (!['.cpp', '.cc', '.cxx', '.hpp', '.h'].includes(ext)) return;
             const pname = pluginNameForFile(doc.fileName);
-            if (!pname) return;
+            if (!pname || skipInProduction('recompile_project_plugin')) return;
             // Debounce: cancel any pending rebuild for this plugin and
             // re-arm. 250ms is enough to coalesce multi-file saves.
             const prev = recompileTimers.get(pname);
