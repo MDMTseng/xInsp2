@@ -10,6 +10,10 @@
 // the same once-per-run I/O check as a triggered run, and its use() trace is
 // attributed to the whole call chain.
 //
+// A call that fails takes back the ordered-sink commands it (or what it called)
+// pushed: they are staged, so nothing has left yet. A push or exchange to an instance
+// that is not a sink has already happened and stays.
+//
 // Lifetime: the script generation cannot change under a run (every swap quiesces
 // dispatch) and a call never outlives the run that made it (CallDrain), so the
 // callable table and the trampolines stay valid for the whole call.
@@ -24,10 +28,12 @@
 
 #include "service_cmds.hpp"
 #include <xi/xi_pack_abi.hpp>
+#include <xi/xi_pack_contract.hpp>   // is_fault / propagate_fault
 #include <xi/xi_script_loader.hpp>
 #include <xi/xi_seh.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_wf_call.hpp>
+#include <xi/xi_wf_gate.hpp>
 #include <xi/xi_workflow_table.hpp>
 
 static_assert(XI_WF_CALL_CRASHED == XI_SYS_CRASHED && XI_WF_CALL_BAD_IO == XI_SYS_BAD_IO);
@@ -81,6 +87,11 @@ bool resolve_(const char* name, const RunContext* c, Target& t, Outcome& o) {
         o.fail(XI_WF_CALL_CYCLE, "call_cycle:" + path);
         return false;
     }
+    // The first call of `t` by this workflow waits out a commit that holds `t`.
+    if (!xi::wf::CommitGate::instance().call(c->wf_node, t.rt)) {
+        o.fail(XI_WF_CALL_CANCELLED, "commit_failed");
+        return false;
+    }
     return true;
 }
 
@@ -97,6 +108,15 @@ void crashed_(Outcome& o, const std::string& wf, const std::string& what, long l
 // Never throws: a callee crash is the caller's `code`, not the caller's crash.
 void invoke_(const Target& t, xi_pack_handle in, const RunContext& caller, const xi::wf::CallNode& node,
              bool async, Outcome& o) {
+    auto& packs = xi::PackRegistry::instance();
+    if (xi::pack_contract::is_fault(xi::pack_v1_iface(), in)) {
+        // Like an instance's pack door: a fault never enters the callee, the same
+        // fault goes on (with this hop in its provenance).
+        const auto why = xi::pack_contract::str_entry(xi::pack_v1_iface(), in, xi::pack_contract::kFault);
+        o.fail(XI_WF_CALL_FAULT_INPUT, "fault_input:" + std::string(why ? *why : "fault"));
+        o.out = xi::pack_contract::propagate_fault(xi::pack_v1_iface(), in, t.rt->name.c_str());
+        return;
+    }
     t.rt->calls.fetch_add(1, std::memory_order_relaxed);
     RunContext ctx;
     ctx.run_id      = caller.run_id;
@@ -104,11 +124,11 @@ void invoke_(const Target& t, xi_pack_handle in, const RunContext& caller, const
     ctx.result_slot = &o.verdict;
     ctx.owner_tid   = async ? std::thread::id{} : caller.owner_tid;   // {} = push() rejected everywhere
     ctx.had_trigger = caller.had_trigger;
-    ctx.wf_node     = {nullptr, &node};   // a link: CallPool::cancel matches on &node
+    ctx.wf_node.parent = &node;   // a link: CallPool::cancel matches on &node
     ctx.trig        = caller.trig;
 
     xi_trigger_view view{};
-    view.is_active  = 1;
+    view.is_active  = ctx.trig ? 1 : 0;         // the run's trigger, not the fact of being called
     view.run_id     = (int64_t)ctx.run_id;
     view.frame_path = ctx.frame_path.c_str();
     view.pack       = in;                       // borrowed: the caller holds it
@@ -125,7 +145,7 @@ void invoke_(const Target& t, xi_pack_handle in, const RunContext& caller, const
         ~Install() { g_run_ctx = prev; }
     } install(&ctx);
 
-    auto& packs = xi::PackRegistry::instance();
+    const size_t staged = g_staged.size();      // what this call pushes goes behind it
     try {
         // Async calls the callee starts end with it.
         xi::wf::CallDrain calls(wf_call_pool_(), &ctx.wf_node);
@@ -133,6 +153,14 @@ void invoke_(const Target& t, xi_pack_handle in, const RunContext& caller, const
         if (bad.empty()) {
             t.decl->fn(&view, (int32_t)ctx.run_id, &o.out);
             bad = xi::wf::check_outputs(o.out != XI_PACK_NULL ? packs.pack(o.out) : nullptr, *t.decl);
+            // A callee that saw the cancel and returned early left outputs unset: that
+            // is the cancellation. So is the end of one that declares no outputs, since
+            // nothing tells that it completed. A complete reply is delivered, and a
+            // wrong type stays the error it is.
+            if ((t.decl->outputs.empty() || bad.rfind("missing_output:", 0) == 0) && xi::wf::chain_cancelled(node)) {
+                o.fail(XI_WF_CALL_CANCELLED, "cancelled");
+                bad.clear();
+            }
         }
         if (!bad.empty()) o.fail(XI_WF_CALL_BAD_IO, std::move(bad));
     } catch (const xi::seh_exception& e) {
@@ -149,6 +177,9 @@ void invoke_(const Target& t, xi_pack_handle in, const RunContext& caller, const
         packs.release(o.out);   // outputs of a failed call are never handed out
         o.out = XI_PACK_NULL;
     }
+    // ... and neither are its sink commands. On another thread than the run's there
+    // are none (push() is refused there), so this is the dispatch thread's queue.
+    if (o.code != XI_WF_CALL_OK) truncate_staged_emits_(staged);
 }
 
 struct AsyncCall final : xi::wf::CallTask {
@@ -189,10 +220,6 @@ struct AsyncCall final : xi::wf::CallTask {
             invoke_(c.target, c.in, *c.caller, c.node, /*async=*/true, c.o);
         };
         enter(&token, body, this);
-        // A callee that saw the cancel and returned early left outputs unset: that
-        // is the cancellation, not an I/O bug. A complete result is still delivered.
-        if (o.code == XI_WF_CALL_BAD_IO && token.cancelled.load(std::memory_order_relaxed))
-            o.fail(XI_WF_CALL_CANCELLED, "cancelled");
         drop_input_();
     }
 };
@@ -203,7 +230,9 @@ void call_(const char* name, xi_pack_handle in, xi_wf_result_sink sink, void* us
     Target t;
     const RunContext* c = g_run_ctx;
     if (resolve_(name, c, t, o)) {
-        const xi::wf::CallNode node{t.rt, &c->wf_node};
+        xi::wf::CallNode node;
+        node.wf = t.rt;
+        node.parent = &c->wf_node;
         invoke_(t, in, *c, node, /*async=*/false, o);
     }
     o.deliver(sink, user);
@@ -220,10 +249,14 @@ void* start_(const char* name, xi_pack_handle in, xi_wf_task_enter enter) {
     if (in != XI_PACK_NULL) { xi::PackRegistry::instance().retain_untagged(in); a->in = in; }
     a->caller     = c;
     a->owner      = &c->wf_node;
-    a->node       = {a->target.rt, &c->wf_node};
+    a->node.wf     = a->target.rt;
+    a->node.parent = &c->wf_node;
     a->pool_owner = (uint32_t)xi::ImagePool::current_owner();
     a->enter      = enter;
-    wf_call_pool_().start(a);
+    if (wf_call_pool_().start(a) == xi::wf::CallPool::Started::Full) {
+        a->o.fail(XI_WF_CALL_QUEUE_FULL, "call_queue_full");
+        a->drop_input_();
+    }
     return handle.release();
 }
 
@@ -233,7 +266,7 @@ void get_(void* h, xi_wf_result_sink sink, void* user) {
     wf_call_pool_().wait(task_(h));
     task_(h)->o.deliver(sink, user);
 }
-int32_t ready_(void* h) { return wf_call_pool_().ready(*task_(h)) ? 1 : 0; }
+int32_t ready_(void* h) { return wf_call_pool_().ready(task_(h)) ? 1 : 0; }
 void cancel_(void* h) { wf_call_pool_().cancel(task_(h)); }
 void release_(void* h) {
     wf_call_pool_().cancel(task_(h));
@@ -247,8 +280,8 @@ const xi_wf_calls* wf_calls_iface_() {
     return &t;
 }
 
-// Bounded: half the cores, 2..8 threads, 256 queued (then the caller runs its
-// call itself). Leaked: script statics may release a handle during exit.
+// Bounded: half the cores, 2..8 threads, 256 unfinished calls per run (then
+// call_async is refused). Leaked: script statics may release a handle during exit.
 xi::wf::CallPool& wf_call_pool_() {
     static auto* const p = new xi::wf::CallPool(
         std::clamp((int)std::thread::hardware_concurrency() / 2, 2, 8), 256,

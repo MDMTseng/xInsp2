@@ -114,6 +114,22 @@ public:
         return count_.load() == 0;
     }
 
+    // Wait for zero as long as runs keep finishing: false once `stall_ms` passed
+    // without one. For a caller that can refuse its operation on a wedged run, but
+    // must not mistake a long backlog of serialized one-shots for one.
+    bool drain_while_progressing(int stall_ms = 50000) {
+        int seen = count_.load();
+        int64_t deadline = xi::mono_ms() + stall_ms;
+        for (;;) {
+            const int n = count_.load();
+            if (n == 0) return true;
+            if (n < seen) deadline = xi::mono_ms() + stall_ms;
+            seen = n;
+            if (xi::mono_ms() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
 private:
     std::atomic<int>  count_{0};
     std::atomic<bool> shutting_{false};

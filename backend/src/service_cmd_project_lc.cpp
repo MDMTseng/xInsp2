@@ -564,11 +564,9 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // close_project is sent during continuous mode.)
         // Health contract: if dispatch was live, the quiesce below drains it →
         // mark `draining` before the pool teardown, `boot` after.
-        {
-            xi::SysState s = xi::health().state();
-            if (s == xi::SysState::Running || s == xi::SysState::Degraded)
-                xi::health().set_state(xi::SysState::Draining);
-        }
+        const xi::SysState live = xi::health().state();
+        const bool draining = live == xi::SysState::Running || live == xi::SysState::Degraded;
+        if (draining) xi::health().set_state(xi::SysState::Draining);
         // O2 (round-10 red-team): the detached-launch pause stays HELD across the teardown
         // below. close_project() FreeLibrary's the plugin DLLs; a source-emit thread that
         // already snapshotted the bus sink (before the quiesce's clear_sink) could otherwise
@@ -577,7 +575,10 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // skip_resume() after close_project() only skips the continuous-resume (no project
         // to stream); the pause itself is released by the guard's destructor at scope end —
         // the old dismiss()'s early unpause is no longer expressible.
-        auto close_guard = quiesce_dispatch_for_lifecycle_op_("close_project", &srv);
+        auto close_guard = [&] {
+            try { return quiesce_dispatch_for_lifecycle_op_("close_project", &srv); }
+            catch (...) { if (draining) xi::health().set_state(live); throw; }   // refused: still running
+        }();
         // Wave-2 #3: drop the bus's captured sink (it points at `srv`) BEFORE
         // the plugin DLLs are unloaded — otherwise the stale sink can fire into
         // a torn-down project — and clear the script replay shadows + kv, which

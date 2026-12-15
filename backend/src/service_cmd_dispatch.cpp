@@ -333,10 +333,12 @@ static void refresh_script_def_cache_(const std::string& name, const std::option
 // Returns the new def_gen, or 0 when nothing was recorded as a change.
 static uint64_t record_transition_(const std::string& principal, const std::string& name, const std::string& op,
                                    const std::optional<std::string>& before, const std::optional<std::string>& after,
-                                   bool* recorded = nullptr) {
+                                   bool* recorded = nullptr, ConfigBatch* batch = nullptr,
+                                   const std::string& warning = {}) {
     if (recorded) *recorded = false;
+    ConfigExtra extra; extra.batch = batch;
     if (!before || !after) {
-        ConfigExtra extra; extra.ok = false;
+        extra.ok = false;
         extra.error = std::string("def snapshot unavailable ") + (before ? "after" : "before") + " " + op +
                       "; change not verified";
         apply_config_change_(principal, name, op, before, after, extra);
@@ -346,7 +348,50 @@ static uint64_t record_transition_(const std::string& principal, const std::stri
     if (same_def_(*before, *after)) return 0;
     if (recorded) *recorded = true;
     refresh_script_def_cache_(name, after);
-    return apply_config_change_(principal, name, op, before, after);
+    extra.warning = warning;
+    return apply_config_change_(principal, name, op, before, after, extra);
+}
+
+// Did commit() put the prepared def live? XI_PLUGIN_STAGED's commit export swallows
+// an exception and the v12 ABI has no status (docs/roadmap/abi-v13.md), so the host
+// reads the effective def back. get_def may legitimately add fields, round or drop
+// some, so only a clear sign fails the commit: the def did not move at all AND
+// contradicts the prepared one. Any other difference is reported as a warning.
+enum class CommitCheck { Applied, NotApplied, Unclear };
+// 0: `have` carries every field of `want`; 1: some are absent; 2: some differ.
+static int def_diff_(yyjson_val* want, yyjson_val* have) {
+    if (yyjson_is_num(want) && yyjson_is_num(have)) {
+        const double a = yyjson_get_num(want), b = yyjson_get_num(have);   // float32 fields round
+        return std::fabs(a - b) <= 1e-6 * std::max({1.0, std::fabs(a), std::fabs(b)}) ? 0 : 2;
+    }
+    if (yyjson_get_type(want) != yyjson_get_type(have)) return 2;
+    size_t i, n;
+    yyjson_val *k, *v;
+    int r = 0;
+    if (yyjson_is_obj(want)) {
+        yyjson_obj_foreach(want, i, n, k, v) {
+            yyjson_val* h = yyjson_obj_getn(have, yyjson_get_str(k), yyjson_get_len(k));
+            r = std::max(r, h ? def_diff_(v, h) : 1);
+        }
+        return r;
+    }
+    if (yyjson_is_arr(want)) {
+        if (yyjson_arr_size(want) != yyjson_arr_size(have)) return 2;
+        yyjson_arr_foreach(want, i, n, v) r = std::max(r, def_diff_(v, yyjson_arr_get(have, i)));
+        return r;
+    }
+    return yyjson_equals(want, have) ? 0 : 2;
+}
+static CommitCheck check_commit_(const std::string& prepared, const std::optional<std::string>& before,
+                                 const std::string& after) {
+    auto parse = [](const std::string& s) {
+        return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(s.data(), s.size(), 0), yyjson_doc_free);
+    };
+    auto want = parse(prepared), have = parse(after);
+    if (!want || !have) return CommitCheck::Unclear;
+    const int d = def_diff_(yyjson_doc_get_root(want.get()), yyjson_doc_get_root(have.get()));
+    if (d == 0) return CommitCheck::Applied;
+    return d == 2 && before && same_def_(*before, after) ? CommitCheck::NotApplied : CommitCheck::Unclear;
 }
 
 // Exchange commands the core itself sends to SCRIPT instances (the orchestration
@@ -469,6 +514,9 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
 // Script instances: the def last staged by prepare_one_, verified at commit.
 // Command thread only.
 static std::unordered_map<std::string, std::string> g_script_prepared;
+// Staged plugin instances: the same, with the instance it was staged on (a removed
+// and recreated one has nothing staged).
+static std::unordered_map<std::string, std::pair<std::weak_ptr<xi::InstanceBase>, std::string>> g_staged_defs;
 
 // Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
 // success `data` is the reply payload, on failure `err` the error text.
@@ -516,6 +564,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 xi::health().set_lifecycle(*iname, prior);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
+                if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str};
                 if (ok) return true;
                 set_inst_state(*iname, InstState::Faulted, "prepare returned false");
                 err = "prepare returned false";
@@ -612,6 +661,19 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         auto folder = xp::get_string_field(parsed->args_json, "folder");
         std::string data, err;
         uint64_t gen = 0;
+        // A plugin without a staging slot applies prepare() at once. Hold the workflows
+        // that use it (their frames queue) until the new wf_gen is current, so no run
+        // works with the new def under the old generation.
+        WorkflowBarrier barrier;
+        DispatchPoolGuard guard;
+        auto inst = xi::InstanceRegistry::instance().find(*iname);
+        auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        if (adapter && !adapter->staged()) {
+            std::vector<std::string> one{*iname};
+            const auto h = barrier.hold(one, {}, /*from_trace=*/false, err);
+            if (h == WorkflowBarrier::Hold::Failed) return send_rsp_err(srv, id, "prepare_instance: " + err);
+            if (h == WorkflowBarrier::Hold::NeedGlobal) guard = quiesce_dispatch_for_lifecycle_op_("prepare_instance", &srv);
+        }
         if (!prepare_recorded_(config_principal_(srv), *iname, def_str, folder, "prepare_instance", data, err, gen))
             return send_rsp_err(srv, id, err);
         // Backend instances reply {} + def_gen; script instances keep their exchange reply.
@@ -627,12 +689,14 @@ struct CommitOutcome {
     uint64_t def_gen = 0;
     bool recorded = false;
     std::optional<std::string> after;   // effective def after the commit (ok only)
+    std::string warning;                // live, but not exactly the prepared def
 };
-// `record` false: the caller (rollback) writes the one record itself.
+// `record` false: the caller (rollback) writes the one record itself. With `batch`
+// the records are collected there and nothing is written to disk here.
 static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>& targets,
                                                   const std::vector<std::optional<std::string>>& before,
                                                   const std::string& principal, const std::string& op,
-                                                  bool record = true) {
+                                                  ConfigBatch* batch, bool record = true) {
         std::vector<CommitOutcome> out(targets.size());
         for (size_t i = 0; i < targets.size(); ++i) {
             std::string r; bool ok = false;
@@ -663,6 +727,20 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     r = em; ok = false;
                 } else if (gr.kind == PluginCallResult::Kind::Threw) {
                     r = "{\"error\":\"" + gr.what + "\"}"; ok = false;
+                }
+                auto st = g_staged_defs.find(targets[i]);
+                if (st != g_staged_defs.end()) {
+                    if (ok && st->second.first.lock() == inst) {
+                        const auto chk = check_commit_(st->second.second, before[i], r);
+                        if (chk == CommitCheck::NotApplied) {
+                            ok = false;
+                            r = "{\"error\":\"commit did not apply the prepared def (the effective def is unchanged and "
+                                "differs from it; did commit() throw? see the backend log)\"}";
+                        } else if (chk == CommitCheck::Unclear) {
+                            out[i].warning = "the effective def differs from the prepared one";
+                        }
+                    }
+                    g_staged_defs.erase(st);
                 }
             } else {
                 // Script-side instances keep the exchange convention.
@@ -719,21 +797,22 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             out[i].def_gen = config_gen_(targets[i]);
             if (!record) continue;
             if (!ok) {
-                ConfigExtra extra; extra.ok = false; extra.error = "commit failed";
+                ConfigExtra extra; extra.ok = false; extra.error = "commit failed"; extra.batch = batch;
                 apply_config_change_(principal, targets[i], op, before[i], std::nullopt, extra);
                 out[i].recorded = true;
             } else if (uint64_t g = record_transition_(principal, targets[i], op, before[i], out[i].after,
-                                                       &out[i].recorded)) {
+                                                       &out[i].recorded, batch, out[i].warning)) {
                 out[i].def_gen = g;
             }
         }
         return out;
 }
 
-// Build the commit_group-shaped reply; on any failure leave dispatch stopped.
+// Resume dispatch (on any failure leave it stopped), then write `batch` to disk and
+// send the commit_group-shaped reply.
 static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& guard,
                            const std::vector<std::string>& targets, const std::vector<CommitOutcome>& outs,
-                           std::string extra_fields = {}) {
+                           ConfigBatch* batch, std::string extra_fields = {}) {
         std::string results = "[";
         bool any_fail = false;
         for (size_t i = 0; i < targets.size(); ++i) {
@@ -742,10 +821,14 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             results += ",\"ok\":"; results += outs[i].ok ? "true" : "false";
             results += ",\"def_gen\":" + std::to_string(outs[i].def_gen);
             results += ",\"result\":"; results += outs[i].result.empty() ? "null" : outs[i].result;
+            if (!outs[i].warning.empty()) { results += ",\"warning\":"; xp::json_escape_into(results, outs[i].warning); }
             results += "}";
             if (!outs[i].ok) any_fail = true;
         }
         results += "]";
+        if (any_fail) guard.skip_resume();   // see PARTIAL COMMIT below
+        guard.resume();
+        if (batch) config_batch_write_(*batch);
         std::string status = any_fail ? "partial" : "committed";
         std::string data = "{\"status\":\"" + status + "\"" + extra_fields + ",\"results\":" + results + "}";
         if (any_fail) {
@@ -765,16 +848,14 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             // NOTE: this fixes the dishonest resume + result status only; the all-or-none
             // commit SEMANTICS (targets still commit sequentially, no rollback of the
             // ones that took) are the deferred atomic-recipe rework and are unchanged.
-            guard.skip_resume();
             set_status_internal("@commit",
                 "config fault: partial commit — dispatch stopped, operator intervention required");
             send_rsp_err(srv, id,
                 "one or more commits failed — partial commit, dispatch stopped (config fault latched)",
                 data);
         } else {
-            // All committed — clear any prior latched commit fault and let `guard`
-            // resume dispatch at the prior fps at end-of-scope (config switch must not
-            // halt streaming).
+            // All committed — clear any prior latched commit fault; dispatch already
+            // resumed at the prior fps (config switch must not halt streaming).
             set_status_internal("@commit", "ok");
             send_rsp_ok(srv, id, data);
         }
@@ -785,9 +866,10 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
 // when the scope cannot be known or there is no lane to hold: dispatch is not
 // continuous (one-shots carry no separately drainable workflow), or a target is
 // not a live backend instance (script instances are in no use-trace).
-static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, const std::vector<std::string>& targets,
-                                 const std::vector<std::optional<std::string>>& before,
-                                 const std::string& principal, const std::string& workflow) {
+// `from_trace`: the targets are whatever the workflow's trace holds once it is drained.
+static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<std::string> targets,
+                                 std::vector<std::optional<std::string>> before,
+                                 const std::string& principal, const std::string& workflow, bool from_trace) {
         bool scoped = g_eng.continuous.load();
         for (auto& t : targets)
             if (!dynamic_cast<xi::CAbiInstanceAdapter*>(xi::InstanceRegistry::instance().find(t).get())) scoped = false;
@@ -798,24 +880,50 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, const std::vec
             for (auto& n : *held) { if (s.back() != '[') s += ","; xp::json_escape_into(s, n); }
             return s + "]";
         };
-        if (!scoped) {
-            auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
-            auto outs = commit_targets_(targets, before, principal, "commit_group");
-            return finish_commit_(srv, id, guard, targets, outs, fields("global", nullptr));
-        }
+        // The drain may have found more targets: snapshot those now.
+        auto retarget = [&](std::vector<std::string> now) {
+            std::vector<std::optional<std::string>> b;
+            for (auto& t : now) {
+                auto it = std::find(targets.begin(), targets.end(), t);
+                b.push_back(it != targets.end() ? before[it - targets.begin()] : snapshot_def_(t));
+            }
+            targets = std::move(now);
+            before = std::move(b);
+        };
+        ConfigBatch batch;
         WorkflowBarrier barrier;
         std::string err;
-        if (!barrier.hold(targets, workflow, err)) return send_rsp_err(srv, id, "commit_group: " + err);
-        auto outs = commit_targets_(targets, before, principal, "commit_group");
+        if (scoped) {
+            auto now = targets;
+            const auto h = barrier.hold(now, workflow, from_trace, err);
+            if (h == WorkflowBarrier::Hold::Failed) return send_rsp_err(srv, id, "commit_group: " + err);
+            scoped = h == WorkflowBarrier::Hold::Ok;
+            if (scoped) retarget(std::move(now));
+        }
+        if (!scoped) {
+            auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
+            std::vector<std::string> now;
+            if (from_trace && wf_trace_instances_(workflow, now, err)) retarget(std::move(now));
+            auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
+            config_batch_publish_(batch);
+            return finish_commit_(srv, id, guard, targets, outs, &batch, fields("global", nullptr));
+        }
+        auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
+        config_batch_publish_(batch);   // before any run can use the new defs
         bool failed = false;
         for (auto& o : outs) failed = failed || !o.ok;
         // A partial commit leaves ALL dispatch stopped, like the global barrier. Stop
-        // it while the lanes are still held, so no frame runs on the half-applied set.
+        // it while the lanes are still held and the gate is closed, so no frame runs
+        // on the half-applied set; a run that waits at the gate is turned away (its
+        // use() fails) so that it can end.
         DispatchPoolGuard guard;   // inert unless a partial commit stops dispatch
-        if (failed) guard = quiesce_dispatch_for_lifecycle_op_("partial commit_group", &srv);
+        if (failed) {
+            barrier.refuse();
+            guard = quiesce_dispatch_for_lifecycle_op_("partial commit_group", &srv);
+        }
         const auto held = barrier.held();
         barrier.release();
-        finish_commit_(srv, id, guard, targets, outs, fields("workflow", &held));
+        finish_commit_(srv, id, guard, targets, outs, &batch, fields("workflow", &held));
 }
 
 void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -848,18 +956,29 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         auto add_target = [&](const std::string& n) {
             if (seen.insert(n).second) targets.push_back(n);
         };
+        // A selector that is present but selects nothing sensible is an error, never
+        // "absent": an orchestrator whose filter came out empty must not get a wider
+        // commit than it asked for.
+        std::string bad;
         if (yyjson_doc* adoc = yyjson_read(parsed->args_json.c_str(),
                                            parsed->args_json.size(), 0)) {
-            yyjson_val* arr = yyjson_obj_get(yyjson_doc_get_root(adoc), "instances");
-            if (yyjson_is_arr(arr)) {
+            yyjson_val* root = yyjson_doc_get_root(adoc);
+            if (yyjson_val* arr = yyjson_obj_get(root, "instances")) {
                 size_t _i, _n; yyjson_val* it;
-                yyjson_arr_foreach(arr, _i, _n, it) {
-                    const char* s = yyjson_get_str(it);
-                    if (yyjson_is_str(it) && s) add_target(s);
+                if (!yyjson_is_arr(arr) || yyjson_arr_size(arr) == 0) bad = "instances";
+                else yyjson_arr_foreach(arr, _i, _n, it) {
+                    if (yyjson_is_str(it) && yyjson_get_len(it)) add_target(yyjson_get_str(it));
+                    else bad = "instances";
                 }
             }
+            for (const char* k : {"group", "plugin", "workflow"})
+                if (yyjson_val* v = yyjson_obj_get(root, k); v && !yyjson_is_str(v)) bad = k;
             yyjson_doc_free(adoc);
         }
+        if (!bad.empty())
+            return send_rsp_err(srv, id, "commit_group: \"" + bad + "\" must be " +
+                                (bad == "instances" ? "a non-empty array of instance names" : "a string") +
+                                "; leave it out to select by something else");
         auto group_sel  = xp::get_string_field(parsed->args_json, "group");
         auto plugin_sel = xp::get_string_field(parsed->args_json, "plugin");
         if (group_sel || plugin_sel) {
@@ -870,11 +989,13 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             }
         }
         auto wf_sel = xp::get_string_field(parsed->args_json, "workflow");
+        bool from_trace = false;
         if (wf_sel) {
             std::string err;
             if (!wf_declared_(*wf_sel)) err = "unknown workflow '" + *wf_sel + "'";
             else if (targets.empty() && !group_sel && !plugin_sel) {
                 std::vector<std::string> used;
+                from_trace = true;
                 if (wf_trace_instances_(*wf_sel, used, err)) for (auto& u : used) add_target(u);
             }
             if (!err.empty()) { send_rsp_err(srv, id, "commit_group: " + err); return; }
@@ -889,10 +1010,13 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         for (auto& t : targets) before.push_back(snapshot_def_(t));
         // DRAIN-BARRIER: after this returns there is provably no process() running
         // (pool stopped + workers joined + in-flight cmd:run drained via g_eng.run_mu).
-        if (wf_sel) return commit_group_scoped_(srv, id, targets, before, principal, *wf_sel);
+        if (wf_sel)
+            return commit_group_scoped_(srv, id, std::move(targets), std::move(before), principal, *wf_sel, from_trace);
         auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
-        auto outs = commit_targets_(targets, before, principal, "commit_group");
-        finish_commit_(srv, id, guard, targets, outs);
+        ConfigBatch batch;
+        auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
+        config_batch_publish_(batch);
+        finish_commit_(srv, id, guard, targets, outs, &batch);
 }
 
 // rollback {instance, to_gen}: re-apply a stored def of the OPEN project through the
@@ -935,7 +1059,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         std::vector<CommitOutcome> outs;
         if (inst) {
             if (!staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) return fail(err);
-            outs = commit_targets_(targets, before, principal, "rollback", /*record=*/false);
+            outs = commit_targets_(targets, before, principal, "rollback", nullptr, /*record=*/false);
         } else {
             // Script instance: apply the def with the script's own setter inside the
             // barrier and verify it took (review #2) — the exchange prepare/commit
@@ -969,7 +1093,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             ConfigExtra extra; extra.ok = false; extra.error = "rollback commit failed: " + outs[0].result;
             apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
         }
-        finish_commit_(srv, id, guard, targets, outs,
+        finish_commit_(srv, id, guard, targets, outs, nullptr,
                        ",\"instance\":" + [&] { std::string q; xp::json_escape_into(q, *iname); return q; }() +
                        ",\"to_gen\":" + std::to_string((uint64_t)*to) +
                        ",\"from_gen\":" + std::to_string(from_gen) +

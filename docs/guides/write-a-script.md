@@ -248,7 +248,9 @@ XI_WORKFLOW(main, XI_IN(image, img)) {
 
 - **The result** (`xi::CallResult`) is the callee's outputs (`pack`) or an error:
   `code` is 0 or one of the codes below, `reason` names the cause, and `pack` is
-  then a fault pack (`$fault` `workflow_call`, `$fault_detail` = `reason`). A
+  then a fault pack (`$fault` `workflow_call`, `$fault_detail` = `reason`). Passing
+  that pack on keeps failing: an instance or a workflow that gets a fault pack does
+  not run and hands the same fault back. A
   failing callee never throws into the caller. Check it: an ignored error is
   silent apart from the log line of a crash.
 
@@ -258,28 +260,40 @@ XI_WORKFLOW(main, XI_IN(image, img)) {
   | `XI_WF_CALL_CRASHED` (−999002) | the callee crashed or threw; also logged with the caller's `run_id` |
   | `XI_WF_CALL_NOT_DECLARED` (−999101) | no such `XI_WORKFLOW` (a legacy `XI_INSPECT_ENTRY` `main` has no pack I/O and is not callable) |
   | `XI_WF_CALL_CYCLE` (−999102) | recursion, see below |
-  | `XI_WF_CALL_CANCELLED` (−999103) | cancelled before it produced its outputs |
+  | `XI_WF_CALL_CANCELLED` (−999103) | cancelled before it produced its outputs. A cancelled callee that declares no outputs always reports this: nothing tells that it completed. A wrong input or output type stays `BAD_IO`. `commit_failed`: refused because a config commit failed half way and dispatch is stopping |
   | `XI_WF_CALL_NO_RUN` (−999104) | called outside a live run (a `spawn_worker` body, a static) or on a host without calls |
+  | `XI_WF_CALL_QUEUE_FULL` (−999105) | `call_async` only: this run already has 256 unfinished calls |
+  | `XI_WF_CALL_FAULT_INPUT` (−999106) | the input is a fault pack (`fault_input:<$fault>`); `pack` is that fault, with this hop in `$prov` |
 
 - **The verdict stays the caller's.** Only the triggered run emits a `run_result`.
   What the callee passes to `xi::result()` comes back as `has_verdict` / `verdict` /
   `verdict_msg`; the caller decides what to do with it. A call takes no `wf_seq`
   and does not move the callee's `state` (`list_workflows` counts `calls`).
+- **A failed call takes back its sink commands.** What the callee (and anything it
+  called) staged with `use(sink).push()` is dropped when the call returns an error,
+  so a crashed or rejected callee never actuates. Commands of the caller and of
+  successful calls stay. A `process()` / `exchange()` on an ordinary instance has
+  already happened and is not undone.
 - **The callee sees the caller's run:** the same `xi::run_id()`, frame path and
-  trigger identity; `wf.in` is the pack you passed, not the trigger's. Instances
+  trigger identity (`wf.t.is_active()` is false when the run has no trigger);
+  `wf.in` is the pack you passed, not the trigger's. Instances
   it uses count as used by the caller too (health, switch scope, `wf_gen`).
 - **No recursion.** A call to a workflow that is already on the call chain
   (directly or through others, sync or async) is refused at once with
   `call_cycle:a>b>a`. The body does not run.
-- **`call_async`** runs on a bounded host pool (half the cores, 2 to 8 threads;
-  256 waiting calls, past that the caller runs its call itself). `get()` on a call
-  no thread has started runs it on the waiting thread, so nested async calls do not
-  deadlock. The callee may run in parallel with the caller and with itself: guard
+- **`call_async`** runs on a bounded host pool (half the cores, 2 to 8 threads) and
+  never on the calling thread. A run may have 256 unfinished calls; the next one is
+  refused at once with `XI_WF_CALL_QUEUE_FULL`: collect results first, or use
+  `call()`. `get()` on a call no thread has started runs it on the waiting thread,
+  so nested async calls do not deadlock. `ready()` does not wait for a running call;
+  polling it inside an async call adds a pool thread when all are busy, so a child
+  always gets to run. `get()` on a temporary future returns the result by value. The callee may run in parallel with the caller and with itself: guard
   its statics. `use(sink).push()` is rejected in an async call, as in `xi::async`;
   return the pack and push it from the caller.
 - **`f.cancel()`** affects only that call and what it called in turn. A call not yet
-  started never runs; a running one must poll `xi::cancellation_requested()`. If it
-  finishes with complete outputs anyway, you get them.
+  started never runs; a running one must poll `xi::cancellation_requested()`, and
+  what it starts after the cancel does not run either. If it finishes with complete
+  outputs anyway, you get them.
 - **An async call ends with the run (or call) that started it.** Dropping the
   handle cancels it; whatever is still open when the starter ends, also by crashing,
   is cancelled and waited for. A callee that does not poll delays the end of the run.

@@ -349,7 +349,7 @@ void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t 
             if (!kept) {
                 WorkflowRt* rt = reg.get(old.name);
                 rt->present.store(false, std::memory_order_relaxed);
-                rt->trace.reset();
+                rt->reset_trace();
                 rt->clear_error();
                 g_pub.erase(old.name);
                 events.push_back(body(old, "removed", rt->gen.load(std::memory_order_relaxed)));
@@ -364,8 +364,7 @@ void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t 
             for (auto& old : g_decls) if (old.name == d.name) prev = &old;
             auto g = gens.find(d.name);
             rt->gen.store(g != gens.end() ? g->second : 0, std::memory_order_relaxed);   // 0 = no history
-            rt->trace.reset();   // a script reload resets the trace (§1.2)
-            rt->trace_grew.store(false, std::memory_order_relaxed);
+            rt->reset_trace();   // a script reload resets the trace (§1.2)
             rt->clear_error();
             rt->present.store(true, std::memory_order_relaxed);
             const char* change = !prev ? "added"
@@ -382,10 +381,9 @@ void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t 
 void wf_after_run_(WorkflowRt* wf, uint64_t wf_seq, bool sys_fail) {
     if (!wf || wf_seq == 0) return;   // no published result: the state does not move
     bool edge = wf->publish_outcome(wf_seq, sys_fail);
-    if (wf->trace_grew.load(std::memory_order_relaxed)) {
-        wf->trace_grew.store(false, std::memory_order_relaxed);
-        edge = true;
-    }
+    // Any workflow's trace: a run also grows the traces of the workflows it calls.
+    auto& grew = xi::wf::trace_growth();
+    if (grew.load(std::memory_order_relaxed) && grew.exchange(false, std::memory_order_relaxed)) edge = true;
     if (edge) reconciler_().post();
 }
 
@@ -416,8 +414,7 @@ void wf_project_closed_() {
         // index is compacted (capacity is per project, not per process).
         std::lock_guard<std::mutex> lk(g_mu);
         for (auto* rt : xi::wf::Registry::instance().all()) {
-            rt->trace.reset();
-            rt->trace_grew.store(false, std::memory_order_relaxed);
+            rt->reset_trace();
         }
         xi::wf::TraceIndex::instance().compact();
     }
@@ -432,29 +429,26 @@ void wf_instance_gone_(const std::string& name) {
     wf_reconcile_();
 }
 
-void wf_instance_def_changed_(const std::string& name, const std::string& from, uint64_t def_gen) {
-    bool any = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);   // serializes concurrent bumps: gen only moves forward
-        auto& reg = xi::wf::Registry::instance();
-        std::map<std::string, std::vector<std::string>> hit;
-        for (auto& d : g_decls) {
-            const Snap s = snap_(*reg.get(d.name));
-            std::vector<std::string> used;
-            bool uses = s.overflow;   // incomplete trace: conservatively a user
-            for (auto& u : s.used) {
-                used.push_back(u.name);
-                if (u.name == name || (!from.empty() && u.name == from)) uses = true;
-            }
-            if (uses) hit.emplace(d.name, std::move(used));
+xi::config::History::WfBump wf_defs_changed_(const std::vector<xi::config::History::Cause>& causes,
+                                             const std::string& from) {
+    std::lock_guard<std::mutex> lk(g_mu);   // serializes concurrent bumps: gen only moves forward
+    auto& reg = xi::wf::Registry::instance();
+    std::map<std::string, std::vector<xi::config::History::Dep>> hit;
+    for (auto& d : g_decls) {
+        const Snap s = snap_(*reg.get(d.name));
+        std::vector<xi::config::History::Dep> used;
+        bool uses = s.overflow;   // incomplete trace: conservatively a user
+        for (auto& u : s.used) {
+            used.push_back({u.name, u.retired});
+            if (u.retired) continue;   // that instance is gone; one that has its name now is another one
+            if (!from.empty() && u.name == from) uses = true;
+            for (auto& c : causes) if (u.name == c.instance) uses = true;
         }
-        if (!hit.empty())
-            for (auto& [w, g] : config_bump_workflows_(hit, name, def_gen)) {
-                reg.get(w)->gen.store(g, std::memory_order_relaxed);
-                any = true;
-            }
+        if (uses) hit.emplace(d.name, std::move(used));
     }
-    if (any) wf_reconcile_async_();   // workflow_state carries the new wf_gen
+    auto bump = config_reserve_workflows_(hit, causes);
+    for (auto& [w, g] : bump.gens) reg.get(w)->gen.store(g, std::memory_order_relaxed);
+    return bump;
 }
 
 bool wf_declared_(const std::string& name) {
@@ -463,15 +457,26 @@ bool wf_declared_(const std::string& name) {
     return false;
 }
 
-std::set<std::string> wf_touching_(const std::vector<std::string>& targets) {
+std::set<std::string> wf_touching_(const std::vector<std::string>& targets, const std::string& also) {
     std::set<std::string> out;
     std::lock_guard<std::mutex> lk(g_mu);
+    auto& reg = xi::wf::Registry::instance();
     for (auto& d : g_decls) {
-        const Snap s = snap_(*xi::wf::Registry::instance().get(d.name));
-        bool hit = s.used.empty() || s.overflow;
+        const Snap s = snap_(*reg.get(d.name));
+        bool hit = s.overflow || d.name == also || (s.used.empty() && s.laned);
         for (auto& u : s.used)
-            if (std::find(targets.begin(), targets.end(), u.name) != targets.end()) hit = true;
+            if (!u.retired && std::find(targets.begin(), targets.end(), u.name) != targets.end()) hit = true;
         if (hit) out.insert(d.name);
+    }
+    for (bool more = true; more;) {
+        more = false;
+        for (auto& d : g_decls) {
+            if (out.count(d.name)) continue;
+            const auto& callees = reg.get(d.name)->callees;
+            bool hit = callees.overflow();
+            for (auto& h : out) hit = hit || callees.has(reg.get(h)->index);
+            if (hit) { out.insert(d.name); more = true; }
+        }
     }
     return out;
 }

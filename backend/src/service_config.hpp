@@ -13,9 +13,13 @@
 // def_gen comes from ONE global, monotonically increasing counter that resumes
 // from the index after a restart. Each target's generation is the counter value
 // of its latest change, so per-target generations increase but are not
-// contiguous. A generation whose index write FAILED is still consumed in memory
-// (the live change happened) and reported via the audit record's history_error;
-// it is absent from the index and may be reissued after a restart.
+// contiguous. A generation whose index write FAILED is still consumed (the live
+// change happened) and reported via the audit record's history_error; it is absent
+// from the index. No generation, def or workflow, is ever handed out twice: each
+// counter only moves inside a block whose end is durable in gens.json before the
+// first number of the block is used. A clean close() writes the exact counters; after
+// a crash open() resumes past the block, which leaves a gap. When no block can be
+// reserved (a full disk) there is no generation to give: 0, with the error.
 //
 // Ownership: open() takes an exclusive lock on history/history.lock for the
 // object's lifetime. A second backend on the same machine dir fails open() and
@@ -27,9 +31,12 @@
 //   index.jsonl          {def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}
 //   scripts.jsonl        {script_generation, project, source, source_hash, dll_hash, archived, ...}
 //   scripts/<hash>/...   the script source tree, archived once per source hash
-//   workflows.jsonl      {workflow, project, wf_gen, script_generation, used:[{instance, def_gen, hash}][, cause]}
+//   gens.json            {def_gen, wf_gen}: no generation above these was ever used
+//   workflows.jsonl      {workflow, project, wf_gen, script_generation,
+//                         used:[{instance, def_gen, hash[, retired]}][, cause | causes]}
 //                        (one per workflow per script swap: used [] (traces reset); one per
-//                        def change of a used instance: cause = that change)
+//                        def change of a used instance: cause = that change; one per
+//                        commit_group that changed several: causes = all of them)
 // All .jsonl files are append-only; open() truncates an unterminated (torn) last
 // line before anything is appended. A `persisted` flip is a new index line.
 
@@ -337,7 +344,7 @@ public:
         std::lock_guard lock(mu_);
         dir_ = std::move(dir);
         boot_id_ = std::move(boot_id);
-        gen_ = wf_gen_ = 0;
+        gen_ = wf_gen_ = {};
         head_.clear();
         lines_.clear();
         if (!lock_.acquire(dir_ / "history.lock"))
@@ -347,7 +354,7 @@ public:
         detail::for_each_line(text, [&](std::string_view line, uint64_t at) {
             Entry e;
             if (!parse_(line, e)) return;
-            gen_ = std::max(gen_, e.def_gen);
+            gen_.n = std::max(gen_.n, e.def_gen);
             const auto k = key_(e.project, e.instance);
             lines_[k].push_back({e.def_gen, at});
             auto& h = head_[k];
@@ -356,33 +363,53 @@ public:
         auto wf = detail::load_repaired(dir_ / "workflows.jsonl");
         detail::for_each_line(wf, [&](std::string_view line, uint64_t) {
             if (yyjson_doc* d = yyjson_read(line.data(), line.size(), 0)) {
-                wf_gen_ = std::max(wf_gen_, (uint64_t)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(d), "wf_gen")));
+                wf_gen_.n = std::max(wf_gen_.n, (uint64_t)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(d), "wf_gen")));
                 yyjson_doc_free(d);
             }
         });
         detail::load_repaired(dir_ / "scripts.jsonl");
+        std::error_code ec;
+        if (fs::exists(dir_ / "gens.json", ec)) {
+            auto marks = detail::read_file(dir_ / "gens.json");
+            yyjson_doc* d = marks ? yyjson_read(marks->data(), marks->size(), 0) : nullptr;
+            if (!d) throw std::runtime_error("cannot read " + detail::u8(dir_ / "gens.json"));
+            gen_.n = std::max(gen_.n, (uint64_t)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(d), "def_gen")));
+            wf_gen_.n = std::max(wf_gen_.n, (uint64_t)yyjson_get_uint(yyjson_obj_get(yyjson_doc_get_root(d), "wf_gen")));
+            yyjson_doc_free(d);
+        }
+        write_marks_(gen_.n + kBlock, wf_gen_.n + kBlock);
         open_ = true;
     }
 
-    // Release the directory lock (tests; the backend keeps it for its lifetime).
+    // Orderly end: the exact counters, then the directory lock. No commit after it.
     void close() {
         std::lock_guard lock(mu_);
+        if (open_) {
+            try { write_marks_(gen_.n, wf_gen_.n); }
+            catch (const std::exception&) {}   // the reserved block stays: a gap, no reuse
+        }
         lock_.release();
         open_ = false;
     }
 
     const fs::path& dir() const { return dir_; }
 
-    // The one def_gen bump. `def` is canonical JSON, or nullopt when the target
-    // no longer has a def (removed). `keep_hash` reuses the target's current hash
-    // (a change that does not alter the def). The def blob is made durable before
-    // the index entry; on an I/O failure the generation is still consumed in
-    // memory and returned with `error` set (no index entry is written).
-    Commit commit(const std::string& project, const std::string& target, const std::string& plugin,
-                  const std::string& op, const std::string& principal, const std::optional<std::string>& def,
-                  bool persisted, const std::string& from = {}, bool keep_hash = false,
-                  const std::string& layer = "project") {
+    // The one def_gen bump, in two steps: reserve() makes the generation current in
+    // memory (no file I/O but a block reservation), write() puts it on disk. `def` is
+    // canonical JSON, or nullopt when the target no longer has a def (removed).
+    // `keep_hash` reuses the target's current hash (a change that does not alter the
+    // def).
+    struct Reserved {
         Entry e;
+        std::optional<std::string> def;
+        std::string error;
+    };
+    Reserved reserve(const std::string& project, const std::string& target, const std::string& plugin,
+                     const std::string& op, const std::string& principal, std::optional<std::string> def,
+                     bool persisted, const std::string& from = {}, bool keep_hash = false,
+                     const std::string& layer = "project") {
+        Reserved r;
+        Entry& e = r.e;
         e.layer = layer.empty() ? "project" : layer;
         e.project = project;
         e.instance = target;
@@ -393,25 +420,39 @@ public:
         e.from = from;
         e.ts = wall_ms();
         e.persisted = persisted;
-        Commit c;
-        if (def) {
-            e.hash = sha256::sha256_bytes(def->data(), def->size());
-            try { put_blob_(e.hash, *def); }   // outside mu_: content-addressed, unique tmp
-            catch (const std::exception& ex) { c.error = std::string("def store: ") + ex.what(); }
-        }
+        if (def) e.hash = sha256::sha256_bytes(def->data(), def->size());
         std::lock_guard lock(mu_);
         const auto k = key_(project, target);
         if (!def && keep_hash) {
             auto it = head_.find(k);
             if (it != head_.end()) e.hash = it->second.hash;
         }
-        e.def_gen = c.gen = ++gen_;
-        if (c.error.empty()) {
-            try { lines_[k].push_back({e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(e))}); }
-            catch (const std::exception& ex) { c.error = std::string("index: ") + ex.what(); }
+        e.def_gen = take_(gen_, 1, r.error);
+        if (e.def_gen) head_[k] = e;
+        r.def = std::move(def);
+        return r;
+    }
+    // The def blob is durable before the index entry. Returns the error ("" = both
+    // are on disk); the generation is consumed either way.
+    std::string write(const Reserved& r) {
+        if (!r.error.empty()) return r.error;
+        if (r.def) {
+            try { put_blob_(r.e.hash, *r.def); }   // outside mu_: content-addressed, unique tmp
+            catch (const std::exception& ex) { return std::string("def store: ") + ex.what(); }
         }
-        head_[k] = std::move(e);
-        return c;
+        std::lock_guard lock(mu_);
+        try {
+            lines_[key_(r.e.project, r.e.instance)].push_back(
+                {r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e))});
+        } catch (const std::exception& ex) { return std::string("index: ") + ex.what(); }
+        return {};
+    }
+    Commit commit(const std::string& project, const std::string& target, const std::string& plugin,
+                  const std::string& op, const std::string& principal, const std::optional<std::string>& def,
+                  bool persisted, const std::string& from = {}, bool keep_hash = false,
+                  const std::string& layer = "project") {
+        auto r = reserve(project, target, plugin, op, principal, def, persisted, from, keep_hash, layer);
+        return {r.e.def_gen, write(r)};
     }
 
     uint64_t gen(const std::string& project, const std::string& target) const {
@@ -515,47 +556,70 @@ public:
         return out + "]}";
     }
 
-    // An instance used by `workflows` got a new def generation: give each of them
-    // a new wf_gen and append one workflows.jsonl line per workflow, whose `used`
-    // maps the generation to the defs it ran with. `workflows`: name -> the
-    // instances in its use-trace. Generations are reserved before the appends, so
-    // a failed write (reported in `error`) leaves a gap, never a reused number.
-    std::map<std::string, uint64_t> bump_workflows(const std::string& project, int64_t script_generation,
-                                                   const std::map<std::string, std::vector<std::string>>& workflows,
-                                                   const std::string& cause, uint64_t cause_gen, std::string& error) {
-        std::lock_guard lock(mu_);
+    // Instances used by `workflows` got new def generations (`causes`): give each
+    // workflow ONE new wf_gen. Memory only: `lines` (one workflows.jsonl line per
+    // workflow, whose `used` maps the generation to the current defs) is what
+    // append_workflows puts on disk. `workflows`: name -> its use-trace. On a failed
+    // reservation `gens` holds 0 and `lines` is empty.
+    struct Dep { std::string instance; bool retired = false; };   // retired: that instance is gone (§1.2)
+    struct Cause { std::string instance; uint64_t def_gen = 0; };
+    struct WfBump {
         std::map<std::string, uint64_t> gens;
-        for (auto& [w, used] : workflows) gens[w] = ++wf_gen_;
-        try {
-            for (auto& [w, used] : workflows) {
-                auto doc = yyjson_mut_doc_new(nullptr);
-                auto obj = yyjson_mut_obj(doc);
-                yyjson_mut_doc_set_root(doc, obj);
-                yyjson_mut_obj_add_strcpy(doc, obj, "workflow", w.c_str());
-                yyjson_mut_obj_add_uint(doc, obj, "wf_gen", gens[w]);
-                yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
-                auto arr = yyjson_mut_arr(doc);
-                for (auto& n : used) {
-                    auto it = head_.find(key_(project, n));
-                    auto u = yyjson_mut_arr_add_obj(doc, arr);
-                    yyjson_mut_obj_add_strcpy(doc, u, "instance", n.c_str());
-                    yyjson_mut_obj_add_uint(doc, u, "def_gen", it == head_.end() ? 0 : it->second.def_gen);
-                    add_hash_(doc, u, "hash", it == head_.end() ? std::string() : it->second.hash);
-                }
-                yyjson_mut_obj_add_val(doc, obj, "used", arr);
-                auto why = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_strcpy(doc, why, "instance", cause.c_str());
-                yyjson_mut_obj_add_uint(doc, why, "def_gen", cause_gen);
-                yyjson_mut_obj_add_val(doc, obj, "cause", why);
-                yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
-                yyjson_mut_obj_add_sint(doc, obj, "ts", wall_ms());
-                yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
-                std::string line = detail::write(doc);
-                yyjson_mut_doc_free(doc);
-                detail::append_line(dir_ / "workflows.jsonl", line);
+        std::string lines, error;
+    };
+    WfBump reserve_workflows(const std::string& project, int64_t script_generation,
+                             const std::map<std::string, std::vector<Dep>>& workflows,
+                             const std::vector<Cause>& causes) {
+        std::lock_guard lock(mu_);
+        WfBump b;
+        const uint64_t first = take_(wf_gen_, workflows.size(), b.error);
+        uint64_t next = first;
+        for (auto& [w, used] : workflows) b.gens[w] = first ? next++ : 0;
+        if (!first) return b;
+        for (auto& [w, used] : workflows) {
+            auto doc = yyjson_mut_doc_new(nullptr);
+            auto obj = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, obj);
+            yyjson_mut_obj_add_strcpy(doc, obj, "workflow", w.c_str());
+            yyjson_mut_obj_add_uint(doc, obj, "wf_gen", b.gens[w]);
+            yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
+            auto arr = yyjson_mut_arr(doc);
+            for (auto& n : used) {
+                // A retired dependency is not the instance that has its name now.
+                auto it = n.retired ? head_.end() : head_.find(key_(project, n.instance));
+                auto u = yyjson_mut_arr_add_obj(doc, arr);
+                yyjson_mut_obj_add_strcpy(doc, u, "instance", n.instance.c_str());
+                yyjson_mut_obj_add_uint(doc, u, "def_gen", it == head_.end() ? 0 : it->second.def_gen);
+                add_hash_(doc, u, "hash", it == head_.end() ? std::string() : it->second.hash);
+                if (n.retired) yyjson_mut_obj_add_bool(doc, u, "retired", true);
             }
-        } catch (const std::exception& ex) { error = ex.what(); }
-        return gens;
+            yyjson_mut_obj_add_val(doc, obj, "used", arr);
+            auto whys = yyjson_mut_arr(doc);
+            yyjson_mut_val* why = nullptr;
+            for (auto& c : causes) {
+                why = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, why, "instance", c.instance.c_str());
+                yyjson_mut_obj_add_uint(doc, why, "def_gen", c.def_gen);
+                if (causes.size() > 1) yyjson_mut_arr_append(whys, why);
+            }
+            if (causes.size() > 1) yyjson_mut_obj_add_val(doc, obj, "causes", whys);
+            else if (why) yyjson_mut_obj_add_val(doc, obj, "cause", why);
+            yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
+            yyjson_mut_obj_add_sint(doc, obj, "ts", wall_ms());
+            yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
+            if (!b.lines.empty()) b.lines += '\n';
+            b.lines += detail::write(doc);
+            yyjson_mut_doc_free(doc);
+        }
+        return b;
+    }
+    // One open + flush for the whole bump. Returns the error, "" = written.
+    std::string append_workflows(const WfBump& b) {
+        if (!b.error.empty() || b.lines.empty()) return b.error;
+        std::lock_guard lock(mu_);
+        try { detail::append_line(dir_ / "workflows.jsonl", b.lines); }
+        catch (const std::exception& ex) { return ex.what(); }
+        return {};
     }
 
     // Script swap: archive the snapshot taken before the compile (once per hash),
@@ -596,11 +660,12 @@ public:
         if (!dll.empty() && fs::is_regular_file(dll, ec)) s.dll_hash = sha256::sha256_file(detail::u8(dll));
 
         std::lock_guard lock(mu_);
-        uint64_t next = wf_gen_;
-        for (auto& w : workflows) s.wf_gens[w] = ++next;
         // Reserve BEFORE the individually fallible appends below (#7): a failed
         // append leaves a gap in wf_gen, never a reused number.
-        wf_gen_ = next;
+        std::string err;
+        uint64_t next = take_(wf_gen_, workflows.size(), err);
+        if (!err.empty()) throw std::runtime_error(err);
+        for (auto& w : workflows) s.wf_gens[w] = next++;
         if (auto it = s.wf_gens.find("main"); it != s.wf_gens.end()) s.wf_gen = it->second;
         auto doc = yyjson_mut_doc_new(nullptr);
         auto obj = yyjson_mut_obj(doc);
@@ -619,7 +684,7 @@ public:
         std::string script_line = detail::write(doc);
         yyjson_mut_doc_free(doc);
 
-        std::vector<std::string> wf_lines;
+        std::string wf_lines;
         for (auto& w : workflows) {
             doc = yyjson_mut_doc_new(nullptr);
             obj = yyjson_mut_obj(doc);
@@ -631,16 +696,41 @@ public:
             yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
             yyjson_mut_obj_add_sint(doc, obj, "ts", ts);
             yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
-            wf_lines.push_back(detail::write(doc));
+            if (!wf_lines.empty()) wf_lines += '\n';
+            wf_lines += detail::write(doc);
             yyjson_mut_doc_free(doc);
         }
 
         detail::append_line(dir_ / "scripts.jsonl", script_line);
-        for (auto& l : wf_lines) detail::append_line(dir_ / "workflows.jsonl", l);
+        if (!wf_lines.empty()) detail::append_line(dir_ / "workflows.jsonl", wf_lines);
         return s;
     }
 
 private:
+    static constexpr uint64_t kBlock = 256;
+    struct Counter { uint64_t n = 0, limit = 0; };   // last used; end of the durable block
+
+    void write_marks_(uint64_t def_end, uint64_t wf_end) {
+        const auto file = dir_ / "gens.json";
+        auto tmp = file;
+        tmp += "." + unique_() + ".tmp";
+        detail::write_durable(file, tmp, "{\"def_gen\":" + std::to_string(def_end) +
+                                         ",\"wf_gen\":" + std::to_string(wf_end) + "}");
+        gen_.limit = def_end;
+        wf_gen_.limit = wf_end;
+    }
+    // The first of `count` new numbers, or 0 + err when no block can be reserved.
+    uint64_t take_(Counter& c, size_t count, std::string& err) {
+        if (c.n + count > c.limit) {
+            auto end = [&](Counter& x) { return &x == &c ? x.n + count + kBlock : x.limit; };
+            try { write_marks_(end(gen_), end(wf_gen_)); }
+            catch (const std::exception& ex) { err = std::string("no generation reserved: ") + ex.what(); return 0; }
+        }
+        const uint64_t first = c.n + 1;
+        c.n += count;
+        return first;
+    }
+
     static std::string key_(const std::string& project, const std::string& target) {
         return project + '\x1f' + target;
     }
@@ -729,7 +819,7 @@ private:
     mutable std::mutex mu_;
     fs::path dir_;
     std::string boot_id_;
-    uint64_t gen_ = 0, wf_gen_ = 0;
+    Counter gen_, wf_gen_;   // def_gen, wf_gen
     std::atomic<uint64_t> tmp_seq_{0};
     bool open_ = false;
     detail::FileLock lock_;

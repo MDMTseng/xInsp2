@@ -11,15 +11,23 @@
 //     owner calls drain(&node) before the node dies; what has not finished is
 //     cancelled and waited for. So a task may borrow its owner chain.
 //   * No deadlock on nesting: get() on a task nobody started runs it on the
-//     waiting thread, so a waiter only ever waits for a RUNNING task.
-//   * cancel() reaches one task and what it started itself, nothing else.
-// One mutex guards all task state; it is never held while a task runs.
+//     waiting thread, so a waiter only ever waits for a RUNNING task. A pool
+//     thread that polls ready() while every other one is busy adds a thread.
+//   * cancel() reaches one task and what it started itself, nothing else — also
+//     what it starts afterwards: a child of a cancelled task never runs.
+//   * start() never runs the task on the caller: past max_per_run unfinished calls
+//     of one run it refuses, so the backlog stays bounded and the caller knows.
+// One mutex guards all task state; it is never held while a task runs or gives up
+// its input. Each run keeps its own list of tasks, so a run pays for its own calls
+// only: a scope that started none drains with one load of its own counter.
+//
+// Completion is published by the release decrement of the owner's ScopeTasks::own,
+// the last thing the pool does to a scope; drain() reads it with acquire.
 //
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,13 +40,6 @@
 #include "xi_workflow_table.hpp"   // WorkflowRt
 
 namespace xi::wf {
-
-// The use-trace of a call is attributed to every workflow on the chain: their
-// runs depend on it (§1.2). One extra load + branch per use() outside a call.
-inline void note_use_chain(const CallNode& n, uint32_t idx) {
-    for (const CallNode* c = &n; c; c = c->parent)
-        if (c->wf) c->wf->note_use(idx);
-}
 
 // "a>b>a" when calling `callee` from `n` would close a cycle, else "". (Frames
 // without a workflow are links only.)
@@ -62,75 +63,100 @@ public:
 protected:
     friend class CallPool;
     virtual void execute() = 0;         // run it; must not throw
-    virtual void never_ran() = 0;       // cancelled before it started (pool mutex held)
+    virtual void never_ran() = 0;       // cancelled before it started
 private:
-    enum class State { Queued, Running, Done };
-    State state_ = State::Queued;
+    enum class State { Idle, Queued, Running, Ending, Done };   // Ending: cancelled, never_ran() pending
+    State                     state_ = State::Idle;
+    const CallNode*           root_  = nullptr;
+    std::shared_ptr<CallTask> self_;                          // while unfinished
+    CallTask *live_prev_ = nullptr, *live_next_ = nullptr;    // the run's unfinished tasks
+    CallTask *q_prev_ = nullptr, *q_next_ = nullptr;          // the queue
 };
 using CallTaskPtr = std::shared_ptr<CallTask>;
 
 class CallPool {
 public:
+    enum class Started { Queued, Cancelled, Full };
+
     // `on_thread` runs once on each pool thread (SEH translator, stack reserve).
-    CallPool(int threads, size_t max_queue, void (*on_thread)() = nullptr)
-        : want_(std::max(1, threads)), max_queue_(max_queue), on_thread_(on_thread) {}
+    CallPool(int threads, size_t max_per_run, void (*on_thread)() = nullptr)
+        : want_(std::max(1, threads)), max_per_run_(max_per_run), on_thread_(on_thread) {}
     ~CallPool() { stop_threads(); }
     CallPool(const CallPool&) = delete;
     CallPool& operator=(const CallPool&) = delete;
 
-    // Queue `t` (owner + node.parent set). A full queue runs it right here: that
-    // is the back-pressure, the backlog stays bounded.
-    void start(const CallTaskPtr& t) {
-        bool here = false;
+    // Queue `t` (owner + node.parent set). Cancelled = the caller's own call was
+    // cancelled: `t` is finished through never_ran(). Full = `t` is finished and the
+    // caller sets its outcome (it is the only one who knows `t`).
+    Started start(const CallTaskPtr& t) {
+        t->node.cancelled = &t->token.cancelled;
+        Started r = Started::Queued;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            live_.push_back(t);
-            live_n_.store(live_.size(), std::memory_order_relaxed);
-            if (q_.size() < max_queue_ && ensure_threads_locked_()) {
-                q_.push_back(t);
-            } else {
-                t->state_ = CallTask::State::Running;
-                here = true;
+            t->root_ = &root_of(*t->owner);
+            // cancel() marks a task under this mutex: either it finds `t` in the
+            // run's list, or `t` finds the mark here.
+            if (chain_cancelled(*t->owner)) r = Started::Cancelled;
+            else if (t->root_->tasks.run >= max_per_run_ || !ensure_threads_locked_()) r = Started::Full;
+            else {
+                link_locked_(t);
+                push_locked_(t.get());
             }
+            if (r != Started::Queued) t->state_ = CallTask::State::Done;
         }
-        if (here) run_(t);
-        else cv_.notify_one();
+        if (r == Started::Queued) cv_.notify_one();
+        else if (r == Started::Cancelled) {
+            t->token.cancelled.store(true, std::memory_order_relaxed);
+            t->never_ran();
+        }
+        return r;
     }
     // An already finished task (a refused call).
     static void finished(CallTask& t) { t.state_ = CallTask::State::Done; }
 
     void wait(const CallTaskPtr& t) {
         std::unique_lock<std::mutex> lk(mu_);
-        if (t->state_ == CallTask::State::Queued) {
-            unqueue_locked_(t.get());
-            t->state_ = CallTask::State::Running;
-            lk.unlock();
-            run_(t);
-            return;
-        }
-        done_.wait(lk, [&] { return t->state_ == CallTask::State::Done; });
+        if (t->state_ == CallTask::State::Done) return;
+        if (t->state_ == CallTask::State::Queued) { run_here_(lk, t); return; }
+        t->root_->tasks.done.wait(lk, [&] { return t->state_ == CallTask::State::Done; });
     }
-    bool ready(const CallTask& t) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return t.state_ == CallTask::State::Done;
+    // Never waits for a running call. Polled from a pool thread, it makes sure the
+    // task can start: with no thread free for it, one is added (they stay until
+    // stop_threads); past the thread cap the poll runs the task itself.
+    bool ready(const CallTaskPtr& t) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (t->state_ == CallTask::State::Done) return true;
+        if (t->state_ == CallTask::State::Queued && on_pool_() == this && idle_ == 0 && starting_ == 0) {
+            if (threads_.size() >= want_ + kExtraThreads || !add_thread_locked_()) {
+                run_here_(lk, t);
+                return true;
+            }
+        }
+        return false;
     }
     void cancel(const CallTaskPtr& t) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (t->state_ == CallTask::State::Done) return;
-        // Its own descendants first: their chains run through t->node.
-        if (t->state_ == CallTask::State::Running) cancel_under_locked_(&t->node);
-        cancel_one_locked_(t);
+        Dropped drop;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (t->state_ != CallTask::State::Queued && t->state_ != CallTask::State::Running) return;
+            if (t->state_ == CallTask::State::Running) cancel_under_locked_(&t->node, *t->root_, drop);
+            cancel_one_locked_(t.get(), drop);
+        }
+        finish_dropped_(drop);
     }
     // Cancel + wait out everything started (directly or not) under `scope`. Call
-    // before `scope` dies, on every path. Free when no async call is live.
+    // before `scope` dies, on every path. One load when `scope` started nothing.
     void drain(const CallNode* scope) {
-        if (live_n_.load(std::memory_order_relaxed) == 0) return;
+        if (scope->tasks.own.load(std::memory_order_acquire) == 0) return;
+        const CallNode& root = root_of(*scope);
+        Dropped drop;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cancel_under_locked_(scope, root, drop);
+        }
+        finish_dropped_(drop);
         std::unique_lock<std::mutex> lk(mu_);
-        cancel_under_locked_(scope);
-        done_.wait(lk, [&] {
-            for (auto& l : live_) if (l->owner == scope) return false;
-            return true;
-        });
+        root.tasks.done.wait(lk, [&] { return scope->tasks.own.load(std::memory_order_acquire) == 0; });
     }
     // Join the pool threads; they restart on the next start(). No task may be live.
     void stop_threads() {
@@ -141,74 +167,120 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = false;
     }
-    size_t live() const { return live_n_.load(std::memory_order_relaxed); }
+    size_t live() const { std::lock_guard<std::mutex> lk(mu_); return live_n_; }
+    size_t threads() const { std::lock_guard<std::mutex> lk(mu_); return threads_.size(); }
 
 private:
+    static constexpr size_t kExtraThreads = 64;
+    using Dropped = std::vector<CallTaskPtr>;
+
+    static const CallPool*& on_pool_() { static thread_local const CallPool* p = nullptr; return p; }
+
+    bool add_thread_locked_() {
+        try { threads_.emplace_back([this] { loop_(); }); }
+        catch (const std::system_error&) { return false; }
+        ++starting_;
+        return true;
+    }
     bool ensure_threads_locked_() {
-        while ((int)threads_.size() < want_) {
-            try { threads_.emplace_back([this] { loop_(); }); }
-            catch (const std::system_error&) { break; }
-        }
+        while (threads_.size() < want_ && add_thread_locked_()) {}
         return !threads_.empty();
     }
     void loop_() {
+        on_pool_() = this;
         if (on_thread_) on_thread_();
+        bool first = true;
         for (;;) {
             CallTaskPtr t;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
-                if (q_.empty()) return;
-                t = std::move(q_.front());
-                q_.pop_front();
+                if (first) { --starting_; first = false; }
+                ++idle_;
+                cv_.wait(lk, [&] { return stop_ || q_head_; });
+                --idle_;
+                if (!q_head_) return;
+                t = q_head_->self_;
+                unqueue_locked_(t.get());
                 t->state_ = CallTask::State::Running;
             }
             run_(t);
         }
     }
+    void run_here_(std::unique_lock<std::mutex>& lk, const CallTaskPtr& t) {
+        unqueue_locked_(t.get());
+        t->state_ = CallTask::State::Running;
+        lk.unlock();
+        run_(t);
+    }
     void run_(const CallTaskPtr& t) {
         t->execute();
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            finish_locked_(t.get());
-        }
-        done_.notify_all();
+        std::lock_guard<std::mutex> lk(mu_);
+        finish_locked_(t.get());
     }
+    // `t` is kept alive by the caller. The owner (and with it the whole run) may be
+    // gone the moment `own` drops, so that is the last access to either.
     void finish_locked_(CallTask* t) {
         t->state_ = CallTask::State::Done;
-        live_.erase(std::find_if(live_.begin(), live_.end(), [&](auto& l) { return l.get() == t; }));
-        live_n_.store(live_.size(), std::memory_order_relaxed);
+        ScopeTasks& run = t->root_->tasks;
+        (t->live_prev_ ? t->live_prev_->live_next_ : run.head) = t->live_next_;
+        if (t->live_next_) t->live_next_->live_prev_ = t->live_prev_;
+        --run.run;
+        --live_n_;
+        run.done.notify_all();   // waiters re-check under mu_
+        t->self_.reset();
+        t->owner->tasks.own.fetch_sub(1, std::memory_order_release);
+    }
+    void link_locked_(const CallTaskPtr& t) {
+        ScopeTasks& run = t->root_->tasks;
+        t->self_ = t;
+        t->live_next_ = run.head;
+        if (run.head) run.head->live_prev_ = t.get();
+        run.head = t.get();
+        ++run.run;
+        ++live_n_;
+        t->owner->tasks.own.fetch_add(1, std::memory_order_relaxed);
+    }
+    void push_locked_(CallTask* t) {
+        t->state_ = CallTask::State::Queued;
+        t->q_prev_ = q_tail_;
+        (q_tail_ ? q_tail_->q_next_ : q_head_) = t;
+        q_tail_ = t;
     }
     void unqueue_locked_(CallTask* t) {
-        auto it = std::find_if(q_.begin(), q_.end(), [&](auto& l) { return l.get() == t; });
-        if (it != q_.end()) q_.erase(it);
+        (t->q_prev_ ? t->q_prev_->q_next_ : q_head_) = t->q_next_;
+        (t->q_next_ ? t->q_next_->q_prev_ : q_tail_) = t->q_prev_;
+        t->q_prev_ = t->q_next_ = nullptr;
     }
-    void cancel_one_locked_(CallTaskPtr t) {
+    void cancel_one_locked_(CallTask* t, Dropped& drop) {
         t->token.cancelled.store(true, std::memory_order_relaxed);
         if (t->state_ != CallTask::State::Queued) return;
-        unqueue_locked_(t.get());
-        t->never_ran();
-        finish_locked_(t.get());
-        done_.notify_all();
+        unqueue_locked_(t);
+        t->state_ = CallTask::State::Ending;
+        drop.push_back(t->self_);
     }
-    // Every live task whose owner chain passes through `scope`. The chains are
-    // readable: a live task's owners are alive (drain).
-    void cancel_under_locked_(const CallNode* scope) {
-        std::vector<CallTaskPtr> hit;
-        for (auto& l : live_)
+    // Every unfinished task of the run whose owner chain passes through `scope`. The
+    // chains are readable: a live task's owners are alive (drain).
+    void cancel_under_locked_(const CallNode* scope, const CallNode& root, Dropped& drop) {
+        for (CallTask* l = root.tasks.head; l; l = l->live_next_)
             for (const CallNode* c = l->owner; c; c = c->parent)
-                if (c == scope) { hit.push_back(l); break; }
-        for (auto& h : hit) cancel_one_locked_(h);
+                if (c == scope) { cancel_one_locked_(l, drop); break; }
+    }
+    // never_ran() releases packs and images: outside the mutex.
+    void finish_dropped_(Dropped& drop) {
+        if (drop.empty()) return;
+        for (auto& t : drop) t->never_ran();
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& t : drop) finish_locked_(t.get());
     }
 
-    const int                want_;
-    const size_t             max_queue_;
+    const size_t             want_;
+    const size_t             max_per_run_;
     void (*const             on_thread_)();
     mutable std::mutex       mu_;
-    std::condition_variable  cv_, done_;
-    std::deque<CallTaskPtr>  q_;
-    std::vector<CallTaskPtr> live_;      // queued + running
-    std::atomic<size_t>      live_n_{0};
+    std::condition_variable  cv_;
+    CallTask                *q_head_ = nullptr, *q_tail_ = nullptr;
+    size_t                   live_n_ = 0;          // queued + running, all runs
+    size_t                   idle_ = 0, starting_ = 0;
     std::vector<std::thread> threads_;
     bool                     stop_ = false;
 };

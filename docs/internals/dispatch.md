@@ -190,12 +190,22 @@ verdict slot).
   the recursion guard (`call_cycle`). Outside a call the walk is one extra branch.
 - **Resolution.** One atomic load of the callable table (swapped with the script,
   dispatch quiesced), no `script_mu`.
-- **Async.** `CallPool`: one mutex, 2–8 lazily started threads, a bounded queue. A
-  waiter runs an unstarted call itself, so waiters only ever wait for RUNNING calls.
+- **Failure.** `invoke_` remembers the length of the staged-sink queue and truncates
+  back to it when the call fails (`truncate_staged_emits_`), nested calls included.
+- **Async.** `CallPool`: one mutex, 2–8 lazily started threads, at most 256 unfinished
+  calls per run (then `start` refuses; it never runs a call on the caller). A
+  waiter runs an unstarted call itself, so waiters only ever wait for RUNNING calls;
+  a pool thread that polls `ready()` with no thread free adds one. Each run keeps its
+  own intrusive list of calls: cancel and drain look at that run's calls only, and
+  enqueue, dequeue and completion are O(1). `never_ran()` (pack release) runs outside
+  the mutex. `start()` checks the caller chain for a cancelled call under the mutex
+  `cancel()` marks under, so a child cannot slip in behind a cancel. Completion is
+  published by the release decrement of the owner frame's counter, the pool's last
+  access to that frame.
   `CallDrain` ends every call before the scope (run or call) that started it: on the
   crash path it runs while the script unwinds, still under the run's watchdog. This
   is why a task may borrow the caller's `RunContext` and why no task can outlive a
-  script generation. When no async call is live it costs the run one relaxed load.
+  script generation. A run that started none pays one load of its own counter.
 - **Teardown.** Every lifecycle quiesce and shutdown joins the pool threads after the
   runs are drained, so none survives into a DLL unload.
 
@@ -206,10 +216,51 @@ contract: [ws-protocol](../reference/ws-protocol.md#commit_group). It sets
 `GroupLane::held` (under the lane's `mu`) on the lanes of the affected workflows:
 workers stop taking frames, producers keep queueing under the lane's policy. It
 then waits for `running == 0`; `running` is raised under the same lock as the pop,
-so a taken frame is never missed. It recomputes the affected set until it is
-stable, because a trace can grow while runs drain. Lanes, workers, routing and
+so a taken frame is never missed. Lanes, workers, routing and
 every other workflow stay untouched. The global lifecycle quiesce
-(`quiesce_dispatch_for_lifecycle_op_`) is unchanged and remains the fallback.
+(`quiesce_dispatch_for_lifecycle_op_`) remains the fallback.
+
+**The gate.** Holding lanes is not enough: a workflow that is not held could reach a
+target for the first time, or call a held workflow, in the middle of the commit.
+`CommitGate` (`xi_wf_gate.hpp`) closes that. The first `use()` of an instance by a
+workflow and the first call of a workflow by a workflow set a trace bit
+(`WorkflowRt::trace` / `callees`), and those bits are only set under the gate mutex.
+The barrier computes the held set under the same mutex. So such a first time is
+either seen by the scan (its workflow is held and its run drained) or it waits at the
+gate until the commit is done and then sees only new definitions. Once the bit is
+set, a use costs one relaxed load and a branch.
+
+- A run whose ROOT workflow is held passes, or the drain would deadlock. If it goes
+  through a workflow that is not held, that workflow's bit is set only at release, so
+  its own runs still stop.
+- Held = the named workflow, the ones whose trace has a target or is incomplete,
+  the ones with a lane and an empty trace, and everything that has called one of
+  those. The set only grows, and a waiting run whose workflow becomes held goes on.
+- `{workflow}` alone resolves its targets again after each drain, until nothing
+  changes: a draining run may use an instance for the first time.
+- A commit that fails half way turns waiting runs away (the use returns a refusal,
+  a call returns `commit_failed`) so that dispatch can stop without any run seeing
+  the half-applied set.
+- The time a run waits does not count against its watchdog deadline.
+
+**Wait order.** The control thread takes gate mutex → workflow table mutex →
+registries, lane mutexes alone, and waits with none of them held: first for
+one-shots (gate still open), then for the runs of held lanes. A held run never waits
+at the gate. It may wait for its own async calls (an unstarted one runs on the
+waiter) or for a plugin's `CallScope`, whose holder is inside plugin code and so not
+at the gate. A waiting run holds no host lock. The one edge the host cannot see is a
+lock the script holds across a `use()`: when a run waits at the gate and the drain
+makes no progress for 2 s, the barrier gives up and the global one is used.
+
+**Generations.** The new `def_gen`s and one new `wf_gen` per touched workflow become
+current in memory inside the barrier; the history and journal writes follow after the
+lanes run again (`ConfigBatch`).
+
+**A stuck run.** `quiesce_dispatch_for_lifecycle_op_` waits for one-shots as long as
+they keep finishing. When none finishes for 50 s it throws: the command fails,
+nothing was changed, dispatch resumes. (Shutdown hard-exits instead.) A one-shot
+binds its workflow at admission but takes the declaration together with the script
+module when it runs, so one that was admitted across a reload runs the new script.
 
 ## 4. Ordered output — `result_order` + staged sinks
 

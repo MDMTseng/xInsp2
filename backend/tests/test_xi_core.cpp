@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -302,6 +303,24 @@ static void test_inflight_runs() {
         CHECK(wedged.drain(5000));         // (so the false above wasn't spurious)
         CHECK(wedged.inflight() == 0);
         CHECK(stuck_ran.load() == 1);
+    }
+
+    // A lifecycle op waits as long as serialized runs keep finishing, however long the
+    // backlog, and gives up only when none does.
+    {
+        xi::InflightRuns q;
+        std::mutex one;
+        std::atomic<bool> last{false};
+        for (int i = 0; i < 6; ++i)
+            CHECK(q.launch([&] {
+                std::lock_guard<std::mutex> lk(one);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }));
+        CHECK(q.drain_while_progressing(800));   // 1200 ms of backlog, 200 ms apart
+        CHECK(q.launch([&] { while (!last.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); }));
+        CHECK(!q.drain_while_progressing(100));
+        last = true;
+        CHECK(q.drain_while_progressing(5000));
     }
 
     // Reversible pause (lifecycle quiesce): while paused launch() bails like a

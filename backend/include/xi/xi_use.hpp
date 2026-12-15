@@ -479,13 +479,15 @@ public:
     // resulting Trigger (and every copy) stays valid on any thread and past the
     // end of the originating dispatch — no thread_local, no thunk.
     explicit Trigger(const xi_trigger_view* v) {
-        if (!v || !v->is_active || !v->host) return;
+        if (!v || !v->host) return;
+        // An inactive view still carries the run: run_id, frame_path and (a workflow
+        // called from an untriggered run) the input pack.
         auto d = std::make_shared<Data>();
-        d->active                = true;
+        d->active                = v->is_active != 0;
         d->info.id               = v->id;
         d->info.timestamp_us     = v->timestamp_us;
         d->info.dequeued_at_us   = v->dequeued_at_us;
-        d->info.is_active        = 1;
+        d->info.is_active        = d->active ? 1 : 0;
         d->run_id                = (long long)v->run_id;
         if (v->frame_path) d->frame_path = v->frame_path;
         if (v->leader_source) d->leader = v->leader_source;

@@ -172,14 +172,23 @@ int main() {
         CHECK(h2.def_at(P, "cam", 2, err) == d2);
         // P2b-3: a used instance's def change gives each workflow its own new gen +
         // one line whose `used` names the defs; the counter is the shared one.
-        std::string berr;
-        auto g = h2.bump_workflows(P, 5, {{"main", {"cam", "gone"}}, {"side", {"cam"}}}, "cam", 12, berr);
-        CHECK(berr.empty() && g.size() == 2 && g["main"] == 6 && g["side"] == 7);
+        auto bump = h2.reserve_workflows(P, 5, {{"main", {{"cam"}, {"gone"}}}, {"side", {{"cam"}}}}, {{"cam", 12}});
+        auto& g = bump.gens;
+        CHECK(g.size() == 2 && g["main"] == 6 && g["side"] == 7);
+        CHECK(lines(dir / "workflows.jsonl").size() == 5);         // nothing on disk yet
+        CHECK(h2.append_workflows(bump).empty());
         auto wl = lines(dir / "workflows.jsonl");
         CHECK(wl.back().find("\"workflow\":\"side\",\"wf_gen\":7,\"script_generation\":5,\"used\":[{\"instance\":\"cam\",\"def_gen\":12,\"hash\":\"" +
                              h2.hash(P, "cam")) != std::string::npos);
         CHECK(wl.back().find("\"cause\":{\"instance\":\"cam\",\"def_gen\":12}") != std::string::npos);
         CHECK(wl[wl.size() - 2].find("{\"instance\":\"gone\",\"def_gen\":0,\"hash\":null}") != std::string::npos);
+        // One commit that changed several instances: one gen per workflow, all causes;
+        // a retired dependency is not resolved to the instance that has its name now.
+        auto multi = h2.reserve_workflows(P, 5, {{"main", {{"cam", true}, {"cam2"}}}}, {{"cam2", 8}, {"x", 9}});
+        CHECK(multi.gens["main"] == 8 && h2.append_workflows(multi).empty());
+        wl = lines(dir / "workflows.jsonl");
+        CHECK(wl.back().find("{\"instance\":\"cam\",\"def_gen\":0,\"hash\":null,\"retired\":true}") != std::string::npos);
+        CHECK(wl.back().find("\"causes\":[{\"instance\":\"cam2\",\"def_gen\":8},{\"instance\":\"x\",\"def_gen\":9}]") != std::string::npos);
         h2.close();
         }
         // Torn trailing lines (crash mid-append) in index.jsonl and workflows.jsonl:
@@ -192,7 +201,7 @@ int main() {
         h3.open(dir, "boot-3");
         CHECK(h3.gen(P, "cam") == 12);
         CHECK(h3.commit(P, "cam", "probe", "set_instance_def", "alice", d1, false).gen == 13);
-        CHECK(h3.record_script(P, 6, SourceSnapshot{}, {}, "host").wf_gen == 8);
+        CHECK(h3.record_script(P, 6, SourceSnapshot{}, {}, "host").wf_gen == 9);
         h3.close();
         }
         {
@@ -201,12 +210,50 @@ int main() {
         CHECK(h4.gen(P, "cam") == 13);
         CHECK(h4.def_at(P, "cam", 13, err) == d1);
         CHECK(h4.commit(P, "cam", "probe", "set_instance_def", "alice", d2, false).gen == 14);
-        CHECK(h4.record_script(P, 7, SourceSnapshot{}, {}, "host").wf_gen == 9);
+        CHECK(h4.record_script(P, 7, SourceSnapshot{}, {}, "host").wf_gen == 10);
         size_t n13 = 0;
         for (auto& l : lines(dir / "index.jsonl")) n13 += l.find("\"def_gen\":13,") != std::string::npos;
         CHECK(n13 == 1);
         for (auto& l : lines(dir / "index.jsonl")) CHECK(canonical(l).has_value());
         h4.close();
+        }
+
+        // No generation is handed out twice after a restart, also when its write failed
+        // and the process then died without close().
+        {
+        const auto d2dir = root / "history2";
+        uint64_t last_def = 0, last_wf = 0;
+        auto h = std::make_unique<History>();
+        h->open(d2dir, "b1");
+        h->commit(P, "cam", "probe", "set_instance_def", "a", d1, false);
+        // Both files turn unwritable: a directory takes their place.
+        fs::remove(d2dir / "index.jsonl");
+        fs::create_directories(d2dir / "index.jsonl");
+        fs::create_directories(d2dir / "workflows.jsonl");
+        auto c = h->commit(P, "cam", "probe", "set_instance_def", "a", d2, false);
+        CHECK(c.gen == 2 && !c.error.empty());
+        auto b = h->reserve_workflows(P, 1, {{"w1", {{"cam"}}}, {"w2", {{"cam"}}}}, {{"cam", 2}});
+        CHECK(b.gens["w2"] == 2 && !h->append_workflows(b).empty());
+        last_def = c.gen; last_wf = b.gens["w2"];
+        h.reset();                                        // a crash: no close()
+        fs::remove_all(d2dir / "index.jsonl");
+        fs::remove_all(d2dir / "workflows.jsonl");
+        h = std::make_unique<History>();
+        h->open(d2dir, "b2");
+        CHECK(h->commit(P, "cam", "probe", "set_instance_def", "a", d1, false).gen > last_def);
+        CHECK(h->reserve_workflows(P, 1, {{"w1", {}}}, {{"cam", 3}}).gens["w1"] > last_wf);
+        // With no block to take from, a change gets no generation, never a risky one.
+        fs::remove(d2dir / "gens.json");
+        fs::create_directories(d2dir / "gens.json" / "blocker");
+        uint64_t prev = 0;
+        for (int i = 0; i < 1000; ++i) {
+            auto r = h->reserve(P, "cam", "probe", "set_instance_def", "a", d1, false);
+            if (r.e.def_gen == 0) { CHECK(!r.error.empty()); prev = 0; break; }
+            CHECK(prev == 0 || r.e.def_gen == prev + 1);
+            prev = r.e.def_gen;
+        }
+        CHECK(prev == 0);
+        h.reset();
         }
 
         // Config audit record: embedded JSON under the cap, text prefix above it.

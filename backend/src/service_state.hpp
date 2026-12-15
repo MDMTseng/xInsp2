@@ -119,7 +119,6 @@ struct GroupLane;
 struct WfRoute {
     std::shared_ptr<GroupLane>          lane;   // null when no lane is spawned (one-shot / start window)
     xi::wf::WorkflowRt*                 wf = nullptr;     // immortal
-    std::shared_ptr<const xi::wf::Decl> decl;   // resolved at bind (null = legacy `main` entry)
     std::vector<std::string>            tags;   // empty = every frame
 };
 struct WfSourceRoutes {
@@ -284,6 +283,9 @@ extern thread_local std::vector<StagedEmit> g_staged;
 
 // staged-sink drain / flush (definitions in service_sinks.cpp).
 void drain_staged_emits_();
+// Drop (undelivered) every item staged after the first `keep`: a failed
+// xi::workflow call takes back what it pushed.
+void truncate_staged_emits_(size_t keep);
 void flush_staged_emits_(int64_t run_id);
 // RAII backstop: drains any staged-but-unflushed sink calls on scope exit.
 struct StagedEmitGuard { ~StagedEmitGuard() { drain_staged_emits_(); } };
@@ -291,6 +293,7 @@ struct StagedEmitGuard { ~StagedEmitGuard() { drain_staged_emits_(); } };
 // Watchdog slot arm/disarm (definitions in service_sinks.cpp).
 int  wd_arm(int64_t deadline);
 void wd_disarm(int slot);
+void wd_on_park_(const xi::wf::CallNode& root, bool begin);
 extern thread_local const xi::TriggerEvent* g_current_trigger;
 
 struct RunResult { int code = 0; std::string msg; bool set = false; };

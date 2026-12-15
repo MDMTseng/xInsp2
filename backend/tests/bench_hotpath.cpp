@@ -79,6 +79,7 @@
 #include "xi/xi_trigger_bus.hpp"
 #include "xi/xi_use.hpp"              // xi_trigger_view (the workflow entry's view)
 #include "xi/xi_workflow_table.hpp"
+#include "xi/xi_wf_gate.hpp"
 #include "xi/xi_wf_subscribe.hpp"     // P2b-2 fan-out (the real one the sink uses)
 
 #include <algorithm>
@@ -333,7 +334,9 @@ static Result run_scenario(const Config& cfg) {
                 // check (steady state: no growth), wf_seq fetch_add + the
                 // workflow/prov tags on the body (emit_run_result).
                 const uint64_t wf_gen = wf_main->gen.load(std::memory_order_relaxed);
-                wf_main->note_use(wf_idx);
+                xi::wf::CallNode wf_node;   // one frame per run, in its RunContext
+                wf_node.wf = wf_main;
+                xi::wf::CommitGate::instance().use(wf_node, wf_idx);
                 {
                     std::string body;
                     body.reserve(400);

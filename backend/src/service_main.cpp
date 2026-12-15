@@ -80,6 +80,7 @@ namespace xp = xi::proto;
 #include "service_identity.hpp"
 #include "service_audit.hpp"
 #include <xi/xi_event_journal.hpp>
+#include <xi/xi_wf_gate.hpp>         // CommitGate::on_park = wd_on_park_
 #include "service_config.hpp"
 #include <xi/xi_health.hpp>
 
@@ -348,8 +349,11 @@ std::string config_plugin_of_(const std::string& target) {
 // Rule (review #6): a change that went live always consumes a generation. When the
 // history write fails the generation still bumps in memory, the reply carries it,
 // the audit record gets `history_error`, and stderr says so loudly. With history
-// disabled (startup failure / another backend owns the dir) def_gen is 0 and the
-// audit record says why.
+// disabled (startup failure / another backend owns the dir) or no generation left to
+// reserve, def_gen is 0 and the audit record says why.
+// Order: the def_gen and the wf_gen of every workflow that uses the target become
+// current in memory FIRST, then come the file writes — a run that starts while the
+// disk is busy already reports the new wf_gen.
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,
                               const ConfigExtra& extra) {
@@ -367,40 +371,67 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     rec.ok = extra.ok;
     rec.error = extra.error;
     rec.warning = extra.warning;
+    std::optional<xi::config::History::Reserved> res;
     if (rec.ok && config_history_open.load()) {
-        auto c = config_history.commit(rec.project, target, rec.plugin, op, principal, rec.new_def,
-                                       extra.persisted, extra.from, extra.keep_hash, extra.layer);
-        rec.def_gen = c.gen;
-        if (!c.error.empty()) {
-            rec.history_error = c.error;
-            std::fprintf(stderr, "[xinsp2] ERROR: config change '%s' on '%s' is LIVE as def_gen %llu but its "
-                         "history entry was NOT written: %s\n", op.c_str(), target.c_str(),
-                         (unsigned long long)c.gen, c.error.c_str());
-        }
+        res = config_history.reserve(rec.project, target, rec.plugin, op, principal, rec.new_def,
+                                     extra.persisted, extra.from, extra.keep_hash, extra.layer);
+        rec.def_gen = res->e.def_gen;
     } else if (rec.ok) {
         rec.def_gen = 0;
         rec.history_error = "config history unavailable";
     } else {
         rec.def_gen = config_history_open.load() ? config_history.gen(rec.project, target) : 0;   // unchanged
     }
-    if (auto* j = journal_()) j->append(xi::journal::kConfig, rec.line());
     // P2b-3: a new def generation of an instance moves wf_gen of every workflow
     // that uses it (§1.3). "$param:..." / "$script" are in no use-trace.
-    if (rec.ok && rec.def_gen && !target.empty() && target.front() != '$')
-        wf_instance_def_changed_(target, extra.from, rec.def_gen);
-    return rec.ok ? rec.def_gen : 0;
+    const bool used = rec.ok && rec.def_gen && !target.empty() && target.front() != '$';
+    const uint64_t gen = rec.ok ? rec.def_gen : 0;
+    auto record = [rec = std::move(rec), res = std::move(res)]() mutable {
+        if (res) rec.history_error = config_history.write(*res);
+        if (res && !rec.history_error.empty())
+            std::fprintf(stderr, "[xinsp2] ERROR: config change '%s' on '%s' is LIVE as def_gen %llu but its "
+                         "history entry was NOT written: %s\n", rec.op.c_str(), rec.target.c_str(),
+                         (unsigned long long)rec.def_gen, rec.history_error.c_str());
+        if (auto* j = journal_()) j->append(xi::journal::kConfig, rec.line());
+    };
+    if (extra.batch) {
+        if (used) extra.batch->causes.push_back({target, gen});
+        extra.batch->writes.push_back(std::move(record));
+        return gen;
+    }
+    xi::config::History::WfBump bump;
+    if (used) bump = wf_defs_changed_({{target, gen}}, extra.from);
+    record();
+    config_write_workflows_(bump);
+    return gen;
 }
 
-std::map<std::string, uint64_t> config_bump_workflows_(
-        const std::map<std::string, std::vector<std::string>>& workflows, const std::string& cause, uint64_t cause_gen) {
-    if (!config_history_open.load()) return {};
-    std::string err;
-    auto gens = config_history.bump_workflows(config_project_(),
-        g_eng.script_generation.load(std::memory_order_relaxed), workflows, cause, cause_gen, err);
+xi::config::History::WfBump config_reserve_workflows_(
+        const std::map<std::string, std::vector<xi::config::History::Dep>>& workflows,
+        const std::vector<xi::config::History::Cause>& causes) {
+    if (workflows.empty() || !config_history_open.load()) return {};
+    return config_history.reserve_workflows(config_project_(),
+        g_eng.script_generation.load(std::memory_order_relaxed), workflows, causes);
+}
+
+void config_write_workflows_(const xi::config::History::WfBump& bump) {
+    if (bump.gens.empty()) return;
+    const std::string err = config_history.append_workflows(bump);
     if (!err.empty())
-        std::fprintf(stderr, "[xinsp2] ERROR: workflow generations after a change of '%s' are live but were NOT "
-                     "written to the history: %s\n", cause.c_str(), err.c_str());
-    return gens;
+        std::fprintf(stderr, "[xinsp2] ERROR: new workflow generations are live but were NOT written to the "
+                     "history: %s\n", err.c_str());
+    wf_reconcile_async_();   // workflow_state carries the new wf_gen, after the config record
+}
+
+void config_batch_publish_(ConfigBatch& b) {
+    if (!b.causes.empty()) b.bump = wf_defs_changed_(b.causes, {});
+    b.causes.clear();
+}
+void config_batch_write_(ConfigBatch& b) {
+    for (auto& w : b.writes) w();
+    b.writes.clear();
+    config_write_workflows_(b.bump);
+    b.bump = {};
 }
 
 // Record the effective def of `name` when it differs from its history head (after
@@ -1085,6 +1116,7 @@ int main(int argc, char** argv) {
                              "[xinsp2] WARNING: ============================================================\n", e.what());
     }
 
+    xi::wf::CommitGate::instance().on_park = wd_on_park_;
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);
     if (g_eng.watchdog_ms.load() > 0) {
         std::fprintf(stderr, "[xinsp2] watchdog enabled: %d ms per inspect\n", g_eng.watchdog_ms.load());
@@ -1490,6 +1522,7 @@ int main(int argc, char** argv) {
     controlled_shutdown_teardown_();
     wf_shutdown_();     // P2b-1: stop + join the workflow reconcile worker before the journal closes
     journal_close_();   // subscribers use srv: stopped before it; `shutdown` is the last event
+    if (config_history_open.exchange(false)) config_history.close();   // exact generation counters on disk
     srv.stop();
     std::fprintf(stderr, "[xinsp2] shutdown complete\n");
     return 0;

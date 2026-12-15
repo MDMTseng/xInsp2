@@ -18,7 +18,7 @@
 #include "service_guard.hpp"          // guarded_plugin_call (the plugin-entry fault boundary)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_use.hpp>
-#include <xi/xi_wf_call.hpp>           // note_use_chain (P2b-3)
+#include <xi/xi_wf_gate.hpp>           // CommitGate (P2b-3)
 
 // Records a per-instance process() crash (via g_eng.plugin_mgr()) so a crash loop
 // is visible via get_state. note_instance_crash_ declared in service_cmds.hpp,
@@ -127,11 +127,13 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
 thread_local std::vector<StagedEmit> g_staged;
 
 // P2b-1 use-trace (production-ready-core.md §1.2): record that the running
-// workflow used this instance. Steady state: a TLS read, one relaxed load and a
-// branch; the fetch_or happens only the first time a workflow uses an instance.
-static inline void wf_note_use_(const xi::CAbiInstanceAdapter* a) {
+// workflow used this instance (its callers included, P2b-3). Steady state: a TLS
+// read, one relaxed load and a branch. The first use by a workflow goes through
+// CommitGate and may wait there for a commit; false = refused (that commit failed
+// half way, dispatch is stopping): the instance must not be entered.
+static inline bool wf_note_use_(const xi::CAbiInstanceAdapter* a) {
     const RunContext* c = g_run_ctx;
-    if (c && a) xi::wf::note_use_chain(c->wf_node, a->trace_idx());   // callers included (P2b-3)
+    return !c || !a || xi::wf::CommitGate::instance().use(c->wf_node, a->trace_idx());
 }
 
 // ---- polaris2 gate P2: expose-from-script (use(sink).push(pack)) ----------------
@@ -192,7 +194,7 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     if (!inst) return -1;
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!a || !a->has_pack_door()) return -4;
-    wf_note_use_(a);
+    if (!wf_note_use_(a)) return -3;
     if (a->is_sink()) {
         // Our staged ref: the script's own ScriptPack ref may die right after
         // push() returns, so retain BEFORE returning. Balanced by
@@ -235,7 +237,7 @@ int use_exchange_cb(const char* name, const char* cmd,
     // quarantine/reinit state — guarded_plugin_call skips the gates/policy for
     // a null adapter but keeps the culprit stamp + catch + stack recovery.
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    wf_note_use_(adapter);
+    if (!wf_note_use_(adapter)) return -3;
     int n = 0;
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "exchange()",
                                  /*gate_quarantined=*/true, [&] {
@@ -292,7 +294,7 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter) return -4;                       // non-C-ABI instance: no door
-    wf_note_use_(adapter);
+    if (!wf_note_use_(adapter)) return -3;
     // U3: static misuse — checked BEFORE the fault gates (the plugin is never
     // entered, no health/quarantine state is touched).
     if (adapter->is_sink()) return -5;
@@ -430,6 +432,24 @@ int wd_arm(int64_t deadline) {   // decl in header
     return -1;
 }
 void wd_disarm(int slot) { if (slot >= 0) g_eng.wd_deadlines[slot].store(0); }   // decl in header
+// CommitGate::on_park: time a run waits for someone else's commit is not its own. The
+// deadline is put out of reach while any of its threads waits, then moved by the time
+// waited. Runs under the gate mutex.
+void wd_on_park_(const xi::wf::CallNode& root, bool begin) {   // decl in header
+    static constexpr int64_t kNever = INT64_MAX;
+    static struct { int waiting = 0; int64_t deadline = 0, since = 0; } park[WD_SLOTS];
+    if (root.wd_slot < 0) return;
+    auto& p = park[root.wd_slot];
+    auto& slot = g_eng.wd_deadlines[root.wd_slot];
+    if (begin) {
+        if (p.waiting++) return;
+        p.since = xi::mono_ms();
+        p.deadline = slot.exchange(kNever);
+    } else if (--p.waiting == 0) {
+        int64_t expect = kNever;
+        slot.compare_exchange_strong(expect, p.deadline + (xi::mono_ms() - p.since));
+    }
+}
 // (The watchdog loop scans the slots inline now — it needs the per-slot deadline
 // values to snapshot which inspects it targeted, so a fresh frame that overruns
 // during the grace isn't mistaken for the originally-stuck one. See the monitor
@@ -589,9 +609,10 @@ CurrentTriggerScope::~CurrentTriggerScope() {
 // Drain WITHOUT delivering — release every staged item's pack ref. The backstop for
 // paths that staged but won't flush (no script, inspect crash, early return):
 // StagedEmitGuard runs it on scope exit.
-void drain_staged_emits_() {   // decl in header
-    for (auto& it : g_staged) release_trigger_event_(it.rec);
-    g_staged.clear();
+void drain_staged_emits_() { truncate_staged_emits_(0); }   // decl in header
+void truncate_staged_emits_(size_t keep) {   // decl in header
+    for (size_t i = keep; i < g_staged.size(); ++i) release_trigger_event_(g_staged[i].rec);
+    if (g_staged.size() > keep) g_staged.resize(keep);
 }
 // StagedEmitGuard struct moved to service_state.hpp.
 

@@ -64,6 +64,16 @@ Delete the field and the legacy branch of `xi::Plugin::compress()`
 (`xi_abi.hpp:616–627`). Use the SDK helper or resolve `xi.preview@1` directly
 and handle an unavailable encoder.
 
+### Let `commit` return a status — pending
+
+`xi_plugin_commit` is `void`, and the export `XI_PLUGIN_STAGED` generates swallows an
+exception (`xi_abi.hpp`), so the host cannot tell a failed commit from a good one. On
+v12 it compares `get_def()` with the prepared def (`check_commit_` in
+`service_cmd_dispatch.cpp`), which can only warn when a plugin normalizes its def.
+Change the export to `int xi_plugin_commit(void* inst)` (0 = live, as
+`xi_plugin_prepare`), return nonzero from the macro's catch blocks, and drop the
+comparison.
+
 ### Return UTF-8 instance folders — pending
 
 Windows currently narrows the filesystem path through the ANSI code page

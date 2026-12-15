@@ -897,7 +897,7 @@ Read-only (observers may call it).
 | `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`, `reason_code` = `<instance>:<reason>`; or it was removed / renamed since it was used, `reason_code` = `<instance>:dependency_missing`, until the trace is rebuilt by the next script swap or project open), `ok` |
 | `switching` | a workflow-scoped [`commit_group`](#commit_group) is holding its lane. Commands run one at a time, so a WS client sees `true` in the `workflow_state` events around the barrier rather than in this reply |
 | `calls` | how many times it ran through `xi::workflow(..).call` / `call_async` since boot. Calls take no `wf_seq` and do not move `state` |
-| `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result`. `wf_gen` advances on every script swap and whenever an instance in `used` gets a new `def_gen` (any command that records a config change; a commit that changes several used instances advances it once per instance) |
+| `wf_gen` / `wf_seq` | its generation, and the last `wf_seq` it stamped on a `run_result`. `wf_gen` advances on every script swap and whenever an instance in `used` gets a new `def_gen` (any command that records a config change; a `commit_group` that changes several used instances advances it once). It is current before the new def can be used by a new run, except for an `exchange_instance` that changes the def: the host only learns of that when the exchange returns |
 | `used` | its runtime use-trace (instances `use()`d by its runs, including through workflows it called; reset on script swap and project open/close) |
 
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
@@ -1308,7 +1308,8 @@ background staging slot, off the critical path — the live config keeps running
 (backend instances; a script instance returns its exchange reply). For a
 plugin that opted into the ABI v7 `XI_PLUGIN_STAGED` path this calls its **ungated**
 `prepare()` (runs concurrent with `process()`); otherwise it falls back to a gated
-`set_def` (immediate swap — the tier-1 path). Pair with `commit_group` to swap the
+`set_def` (immediate swap — the tier-1 path, with the workflows that use the instance
+held and their frames queued meanwhile). Pair with `commit_group` to swap the
 staged config in frame-perfectly. Resolves backend instances first, then script-
 loaded ones (which keep the `exchange {command:"prepare"}` convention).
 A staged plugin's live def does not change at prepare, so no config record is
@@ -1325,6 +1326,14 @@ at the prior fps — a config switch must not stop the stream.
 "workflow"?: "top_insp", "cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
 Each target whose live def changed gets one config record (`op:"commit_group"`)
 and a new `def_gen`. A failed target gets an `ok:false` record.
+A selector that is present must select something: an empty `instances`, one with an
+entry that is not a name, or a non-string `group` / `plugin` / `workflow` is an error,
+never read as "absent".
+The host reads the effective def back after `commit()`, since a staged plugin cannot
+report a failure (an exception is only logged). A target whose def did not change and
+contradicts the prepared one failed. When the def did change, or lacks prepared
+fields, but is not exactly the prepared one, the target is `ok` and carries a
+`"warning"` (so does its config record): `get_def` may normalize.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
 script-loaded ones.
 
@@ -1351,24 +1360,30 @@ holds only the workflows the targets touch; every other workflow keeps running a
 loses no frame.
 
 - **Targets.** `instances` / `group` / `plugin` select them as above. `workflow`
-  alone targets every instance in that workflow's use-trace; an empty or incomplete
-  trace is an error (name the instances).
+  alone targets every instance in that workflow's use-trace, including what its last
+  runs add while they are drained; an empty or incomplete trace is an error (name the
+  instances).
 - **Held:** the named workflow, plus every workflow whose use-trace contains a
-  target (so a **shared** instance holds all its users), plus every workflow whose
-  trace is empty or incomplete (unknown = touches everything). Use through called
-  workflows counts. The trace only knows branches that have executed: a workflow
-  whose never-yet-taken branch uses a target is not held; its call is then ordered
-  against `commit()` by the instance gate only.
+  target (so a **shared** instance holds all its users), plus every routed workflow
+  whose trace is empty or incomplete (unknown = touches everything), plus every
+  workflow that has called one of those. Use through called workflows counts.
+- **Never mixed.** No run, of any workflow, sees a part of the commit. A run of a
+  workflow that is not held and reaches a target for the first time (a branch never
+  taken before), or calls a held workflow for the first time, waits there until the
+  commit is done. That wait does not count against its watchdog budget. If the commit
+  fails, the waiting `use()` / call is refused instead.
 - **While held** its triggers queue under its own `queue_depth` / `overflow` (an
   overflow emits the usual `XI_SYS_DROPPED`); a held `block` / depth-0 lane parks
   its source, and so that source's other subscribers. Runs after the barrier carry
   the new `wf_gen`.
 - **Fallback.** The global barrier above is used when dispatch is not continuous
   (one-shots and `cmd:run` are not separable by workflow) or when a target is not a
-  live backend instance (a script instance is in no use-trace). One-shots left over
-  from before `start` are waited out in either case.
+  live backend instance (a script instance is in no use-trace), or when the held runs
+  do not finish while another run waits for the commit (the script holds a lock of its
+  own across a `use()`). One-shots left over from before `start` are waited out in
+  either case.
 - **Reply** adds `"barrier": "workflow"|"global"` and `"held_workflows": ["top_insp",
-  ...]` (`"*"` with the global barrier). `workflow_state` events carry `switching:
+  ...]` (the ones whose lane was held; `"*"` with the global barrier). `workflow_state` events carry `switching:
   true` for the held workflows during the barrier.
 - If a held run does not finish within 50 s nothing is committed and the lanes are
   released (`ok:false`). A **partial** commit stops ALL dispatch, as above.
@@ -2045,9 +2060,11 @@ across boots and per-target generations increase but are not contiguous. A
 change that went live always consumes a generation: if the history write fails
 (disk full, unwritable store) the reply still carries the new `def_gen`, the
 config record carries `history_error`, stderr logs an `ERROR`, and the index has
-no entry for it (after a restart that number may be issued again). With history
-disabled `def_gen` is `0` and the record says `history_error:"config history
-unavailable"`.
+no entry for it. No `def_gen` or `wf_gen` is ever issued twice, also after a restart:
+the counters only move inside a block that is on disk first (`gens.json`). A clean
+shutdown stores the exact counters; after a crash they resume past the block, which
+leaves a gap of at most a few hundred. With history disabled, or when no block can be
+reserved, `def_gen` is `0` and the record's `history_error` says why.
 
 **Ownership.** The backend holds an exclusive lock on
 `<machine-dir>/history/history.lock` for its lifetime. A second backend on the
@@ -2060,10 +2077,11 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 |---|---|
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
+| `gens.json` | `{def_gen, wf_gen}`: no higher generation was ever used |
 | `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"` or `"machine"` (older lines without it read as `"project"`); `hash:null` = no def (removed) |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
-| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`. Trace growth alone does not advance `wf_gen` |
+| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen` |
 
 On open the backend truncates an unterminated (torn) last line of each `.jsonl`
 file, so the next append starts a clean line.
