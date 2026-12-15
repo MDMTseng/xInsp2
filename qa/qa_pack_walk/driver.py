@@ -4,16 +4,16 @@ matrix rows "generic walk", "typed-schema reads", "cross-thread capture";
 docs/new_gen/12-pack-parity-matrix.md).
 
 mock_camera runs in PACK MODE; the inspect script proves, per pack, that
-(1) the generic for_each walk sees exactly {seq:i64, gain:f64, frame:image}
-(gain is the ex-feedback closed-loop echo), (2) typed-
+(1) the generic for_each walk sees exactly {seq:i64, gain:f64, acq:mp,
+frame:image} (gain is the ex-feedback closed-loop echo), (2) typed-
 schema (ScriptTypedPack) reads equal the string-keyed reads, and (3) a
 ScriptPack captured BY VALUE into a worker thread stays valid (checksums
 agree). The script contains no xi::Record and this driver observes ONLY
 run_result events — pack-only end to end.
 
 Asserts:
-  1. >= 5 ok verdicts, each with a parseable "walk ..." message showing n=3,
-     keys covering seq+gain+frame, tags=1, typed==string seq AND gain, xthread=1.
+  1. >= 5 ok verdicts, each with a parseable "walk ..." message showing n=4,
+     keys covering seq+gain+acq+frame, tags=1, typed==string seq AND gain, xthread=1.
   2. NO ng verdicts.
   3. seq strictly increasing in arrival order.
 
@@ -116,7 +116,7 @@ def main() -> int:
             fails.append(f"too few pack-only ok verdicts (got {len(oks)}, want >=5)")
         for n, keys, tags, seq, typed, gain, gtyped, xthread in oks:
             keyset = set(keys.split(","))
-            if n != 3 or keyset != {"seq", "gain", "frame"}:
+            if n != 4 or keyset != {"seq", "gain", "acq", "frame"}:
                 fails.append(f"generic walk wrong: n={n} keys={keys}")
                 break
             if tags != 1:

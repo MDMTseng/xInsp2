@@ -63,7 +63,7 @@ host.set_def(cam, R"({"width":1280,"height":720,"fps":15})");
 host.exchange(cam, R"({"command":"start"})");
 host.exchange(cam, R"({"command":"set_fps","value":30})");
 // Each dispatched trigger carries ONE sealed Pack — read it via t.pack()
-// (entries {frame, seq, gain}) or drive the control door below.
+// (entries {frame, seq, gain, acq}) or drive the control door below.
 ```
 
 ## Failure shape
