@@ -275,7 +275,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return with_live_keys_locked_(name, plugin, def);
     }
-    // Why the last rename_instance could not move the machine override ("" = moved / none).
+    // Why the machine override refused the last rename_instance ("" = it did not).
     const std::string& override_rename_error() const { return override_rename_error_; }
 
     void set_lib_config(std::unordered_map<std::string, std::string> cfg) {
@@ -616,11 +616,16 @@ private:
     struct LiveKeys { std::string plugin; std::optional<std::string> keys; };
     std::unordered_map<std::string, LiveKeys> live_keys_;
     bool reopening_ = false;   // open_project for a discard: live_keys_ stays
+    // Names given since the working copy was opened or committed: a discard takes them back,
+    // with the override and the live keys.
+    struct Rename { std::string from, to, plugin; };
+    std::vector<Rename> renames_;
+    void undo_renames_locked_();
     void keep_live_keys_locked_(const InstanceInfo& ii);
     std::string with_live_keys_locked_(const std::string& name, const std::string& plugin, const std::string& def);
     // P2b-2 review #13: the instance rename the next save_project_locked applies
     // to the persisted workflows block (set + cleared inside rename_instance).
-    std::pair<std::string, std::string> source_rename_;       // P4a: last rename's override-move failure ("" = ok)
+    std::pair<std::string, std::string> source_rename_;
     // P4a: merge the machine override (if any) into `cfg` for instance `name`;
     // records the project layer, pushes mismatch/collision warnings. Returns the
     // effective def to hand to set_def.

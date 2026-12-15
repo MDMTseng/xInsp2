@@ -496,6 +496,114 @@ int main(int argc, char** argv) {
         for (auto& f : fs::directory_iterator(b.dir / "frames")) named += frames(b.dir).count(f.path().filename().string().substr(0, 64)) != 0;
         CHECK(named == s.frames);
     }
+    const auto quality_of = [](const fs::path& dir) {   // of the one JPEG file
+        for (auto& f : fs::directory_iterator(dir / "frames"))
+            if (const auto b = load(f.path()); f.path().extension() == ".xex1j" && b.size() > 5) return (int)b[5];
+        return 0;
+    };
+    const auto set_quality = [](Bundle& b, int ok, int ng) {
+        b.opt.keep_ok = ok;
+        b.opt.keep_ng = ng;
+        b.core->configure(&b.api, fi, xi::pack_v4_iface(), b.opt);
+    };
+    {   // The settings change while the writer is behind: each frame is kept, and each
+        // session described, as it was when the frame came.
+        std::promise<void> go;
+        auto wait = go.get_future().share();
+        BundleCore::test_fail = [&](const char* s) { if (std::string_view(s) == "open") wait.wait(); return false; };
+        Bundle b("behind", quality(kLossless, kLossless));
+        const auto p = pack({{300, 200, 1, 1}}, 1), q = pack({{300, 200, 1, 1}}, 2);
+        b.result(true, p);
+        set_quality(b, 80, 80);
+        b.result(true, q);
+        go.set_value();
+        CHECK(finished(b));
+        BundleCore::test_fail = {};
+        EXPECT(b, "jz");
+        const auto t = b.text();
+        const auto first = t.find("\"compress\":{\"ok\":\"lossless\""), then = t.find("\"compress\":{\"ok\":\"jpeg:80\"");
+        CHECK(first != std::string::npos && then != std::string::npos && first < then && read(t).lost == 0);
+        b.stop();
+        fi->release(p);
+        fi->release(q);
+    }
+    {   // The `begin` of new settings cannot be written: nothing is saved until it is, and
+        // nothing as the old settings said.
+        std::atomic<bool> broken{false};
+        std::atomic<int> appends{0}, refused{0};
+        BundleCore::test_fail = [&](const char* s) {   // `end` still fits
+            return std::string_view(s) == "append" && broken && ++appends > 1 && ++refused;
+        };
+        Bundle b("no_begin", quality(80, 80));
+        xi_pack_handle p[3];
+        for (int i = 0; i < 3; ++i) p[i] = pack({{300, 200, 1, 1}}, i);
+        b.result(true, p[0]);
+        CHECK(finished(b));
+        EXPECT(b, "j");
+        broken = true;
+        set_quality(b, kLossless, kLossless);
+        CHECK(until([&] { return refused > 0; }));
+        b.result(true, p[1]);
+        CHECK(until([&] { return number(b, "lost") == 1; }));
+        CHECK(files(b.dir, ".xex1") == 0 && b.core->status_json().find("\"active\":false") != std::string::npos);
+        broken = false;
+        CHECK(until([&] { return b.core->status_json().find("\"active\":true") != std::string::npos; }));
+        b.result(true, p[2]);
+        CHECK(finished(b));
+        EXPECT(b, "jz");
+        b.stop();
+        BundleCore::test_fail = {};
+        const auto s = read(b.text());
+        CHECK(s.begins == 2 && s.ends == 2 && s.complete == 1 && !s.torn && s.frames == 2 && s.why.at("write_failed") == 1);
+        for (auto h : p) fi->release(h);
+    }
+    {   // Retention removes a frame the compressor is at, and the same image comes back as an
+        // NG: the JPEG of the old one does not replace it.
+        std::promise<void> go;
+        auto wait = go.get_future().share();
+        std::atomic<bool> held{false};
+        Bundle b("again_exact", quality(80, kLossless));
+        FrameCompressor::test_fail = [&](const char* s) { if (std::string_view(s) == "write" && !held.exchange(true)) wait.wait(); return false; };
+        const auto p = pack({{300, 200, 1, 1}}, 1), newest = pack({{300, 200, 1, 1}}, 2);
+        b.result(true, p);
+        CHECK(until([&] { return held.load(); }));
+        b.result(false, newest);
+        b.settle();
+        CHECK(files(b.dir, ".xex1") == 2);
+        b.opt.max_bytes = 1;
+        b.core->configure(&b.api, fi, xi::pack_v4_iface(), b.opt);
+        CHECK(until([&] { return files(b.dir, ".xex1") == 1; }));
+        b.opt.max_bytes = 0;
+        b.core->configure(&b.api, fi, xi::pack_v4_iface(), b.opt);
+        b.result(false, p);
+        b.settle();
+        CHECK(files(b.dir, ".xex1") == 2);
+        go.set_value();
+        CHECK(finished(b));
+        FrameCompressor::test_fail = {};
+        EXPECT(b, "zz");
+        CHECK(files(b.dir, ".xex1j") == 0 && files(b.dir, ".tmp") == 0);
+        COUNTED(b);
+        b.stop();
+        fi->release(p);
+        fi->release(newest);
+    }
+    {   // A JPEG is used again only for a result that asks for no better one.
+        Bundle b("better", quality(30, kLossless));
+        const auto p = pack({{300, 200, 1, 1}});
+        b.result(true, p);
+        CHECK(finished(b) && quality_of(b.dir) == 30);
+        for (int q : {95, 50}) {
+            set_quality(b, q, kLossless);
+            b.result(true, p);
+            CHECK(finished(b));
+            EXPECT(b, "j");
+            CHECK(quality_of(b.dir) == 95 && files(b.dir, ".xex1") == 0);
+        }
+        COUNTED(b);
+        b.stop();
+        fi->release(p);
+    }
     {   // A bundle from before: no `compress` in its `begin`, so its frames stay raw.
         g_compress = false;
         Bundle old("old");

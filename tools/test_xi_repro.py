@@ -344,6 +344,23 @@ class Judging(unittest.TestCase):
         self.assertEqual(judge(5, relaxed=["another DLL"]), xr.SAME_CODE)
         self.assertEqual(judge(-5, relaxed=["another DLL"]), xr.DIFFERS)
 
+    def test_details(self):
+        was = {"code": -2, "msg": "scratch at 10", "class": "ng", "run_id": 1}
+        self.assertEqual(xr.details(was, {**was, "run_id": 9}), {})
+        other = xr.details(was, {**was, "msg": "dent at 90", "reason_code": "x"})
+        self.assertEqual(other, {"msg": ["scratch at 10", "dent at 90"], "reason_code": [None, "x"]})
+        lines = []
+        with tempfile.TemporaryDirectory() as d:
+            rep = xr.Report(Path(d) / "f.jsonl", lines.append)
+            for status, det in ((xr.REPRODUCED, {}), (xr.REPRODUCED, other), (xr.SAME_CODE, other)):
+                rep.add({"status": status, "details": det, "reason": "r", "code": -2, "workflow": "w", "wf_seq": 1})
+            rep.close()
+            written = [json.loads(x).get("details") for x in (Path(d) / "f.jsonl").read_text().splitlines()]
+        self.assertEqual((rep.status[xr.REPRODUCED], rep.details, written), (2, 1, [{}, other, other]))
+        self.assertTrue(len(lines) == 1 and "dent at 90" in lines[0], lines)
+        s = {"frames": 2, xr.REPRODUCED: 2, xr.DIFFERS: 0, xr.DETAILS_DIFFER: 1, "bundle_problems": []}
+        self.assertEqual((xr.exit_code(s), xr.exit_code(s, ignore_details=True)), (1, 0))
+
     def test_same_def(self):
         self.assertEqual(xr.same_def({"a": 1, "b": [1, 2]}, {"b": [1.0, 2], "a": 1}), [])
         self.assertEqual(xr.same_def({"a": 1, "b": {"c": True}}, {"a": 2, "b": {"c": 1}, "d": 0}), ["a", "b.c", "d"])
@@ -351,7 +368,7 @@ class Judging(unittest.TestCase):
     def test_exit_code(self):
         def code(r, u, d, c, problems=()):
             return xr.exit_code({"frames": r + u + d + c, xr.REPRODUCED: r, xr.SAME_CODE: u, xr.DIFFERS: d, xr.CANNOT: c,
-                                 "bundle_problems": list(problems)})
+                                 xr.DETAILS_DIFFER: 0, "bundle_problems": list(problems)})
         self.assertEqual([code(3, 0, 0, 0), code(3, 1, 1, 1), code(3, 0, 0, 1), code(3, 1, 0, 0), code(3, 0, 0, 0, ["lost"]),
                           code(0, 0, 0, 0)], [0, 1, 3, 3, 3, 3])
 

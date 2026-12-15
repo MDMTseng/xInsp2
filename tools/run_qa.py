@@ -285,12 +285,13 @@ def main() -> int:
     nfail = sum(1 for _, o, _ in results if o in ("FAIL", "TIMEOUT"))
     nskip = sum(1 for _, o, _ in results if o == "SKIP")
     nknown = sum(1 for _, o, _ in results if o == "KNOWN-FAIL")
-    nflaky = sum(1 for _, o, _ in results if o in ("KNOWN-FLAKY", "FLAKY-PASS"))
+    nflaky = sum(1 for _, o, _ in results if o == "FLAKY-PASS")
+    nflaked = sum(1 for _, o, _ in results if o == "KNOWN-FLAKY")
     nunexp = sum(1 for _, o, _ in results if o == "UNEXPECTED-PASS")
     # Wall time is now < sum-of-durations because of the parallel phase; report both.
     wall = sum(d for _, _, d in results)
     print(f"\n=== {npass} passed, {nfail} failed, {nskip} skipped, "
-          f"{nknown} known-fail, {nflaky} flaky, {nunexp} unexpected-pass "
+          f"{nknown} known-fail, {nflaky} flaky passed, {nflaked} flaky failed, {nunexp} unexpected-pass "
           f"({len(results)} total, {wall:.0f}s cpu) ===")
     if nfail:
         failed = [(n, o, d) for n, o, d in results if o in ("FAIL", "TIMEOUT")]

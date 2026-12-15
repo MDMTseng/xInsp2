@@ -33,17 +33,9 @@ The live list is **[`qa/qa_known_failing.txt`](../qa/qa_known_failing.txt)**
 entirely and treats every failure as fatal — the raw truth, and the eventual
 clean-suite gate once the quarantine is empty.
 
-## What's in it today, and who empties it
+## What's in it today
 
-Twelve of the thirteen are **dead-API scripts**: their `inspect.cpp` still uses
-the retired `VAR(...)` / `EMIT(...)` macros and the legacy
-`xi_inspect_entry(int frame)` entry, all removed from the SDK headers, so they no
-longer compile (`C3861 'EMIT'/'VAR' not found`, `C2065 'frame' undeclared`).
-Rewriting or deleting those scripts is **adoption-map item 4** ("fix or delete
-the 32 dead-API scripts") — a separate branch. As item 4 lands, each fixed test
-starts passing, trips the `UNEXPECTED PASS` guard, and its line comes out. The
-one non-dead-API entry (`qa_lifecycle_teardown`) is a separate pre-existing
-failure on master with no dead-API tokens; its owner is still to be assigned.
+Nothing. The dead-API scripts it began with were ported; the notes at the end of the file
+say why the last timing-sensitive ones came out.
 
-**End state:** the quarantine shrinks to empty, and the gate's qa stage flips to
-`--strict`.
+**End state:** the gate's qa stage flips to `--strict`.

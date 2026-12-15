@@ -7,7 +7,8 @@ so the bundle spans several generations of both workflows. Then tools/xi_repro.p
 
   1. every frame reproduced (exit 0); live project and machine directory untouched
   2. a tampered def / image: refused by the hash check; with that off nothing that used
-     the changed file counts as reproduced
+     the changed file counts as reproduced; the same code with another message is
+     reproduced, but reported and not exit 0
   3. a torn last record is reported; another plugin DLL = cannot reproduce
   4. overload: frames skipped, counted in bundle_status and in the instance's health,
      recorded as skipped; the inspection itself drops nothing
@@ -271,6 +272,21 @@ def main() -> int:
         # Compressed, a changed file does not even open.
         want = (1, "differs") if how == ".xex1" else (3, "cannot_reproduce")
         assert (code, st2.pop(seq)) == want and set(st2.values()) == {"reproduced"}, (seq, how, rep["summary"])
+
+        bad = tmp / "other_message"
+        shutil.copytree(bundle, bad)
+        seq, lines = area[1]["result"]["prov"]["wf_seq"], []
+        for x in map(json.loads, (bad / "records.jsonl").read_text(encoding="utf-8").splitlines()):
+            if x["type"] == "frame" and (x["result"]["workflow"], x["result"]["prov"]["wf_seq"]) == ("area", seq):
+                x["result"]["msg"] = "scratch at 10,20"
+            lines.append(json.dumps(x) + "\n")
+        (bad / "records.jsonl").write_text("".join(lines), encoding="utf-8", newline="")
+        for flag, want in ((), 1), (("--ignore-details",), 0):
+            code, rep = repro(bad, tmp / "out", "--workflow", "area", *flag)
+            said = {f["wf_seq"]: f["details"]["msg"] for f in rep["frames"] if f["details"]}
+            s = rep["summary"]
+            assert (code, s["reproduced_details_differ"]) == (want, 1) and s["reproduced"] == s["frames"], (code, s)
+            assert list(said) == [seq] and said[seq] == ["scratch at 10,20", area[1]["result"]["msg"]], said
 
         code, rep = repro(flood, tmp / "out", "--workflow", "main", "--limit", "3")
         assert code == 3 and "could not keep up" in str(rep["summary"]["reasons"]), rep["summary"]

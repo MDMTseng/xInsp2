@@ -78,8 +78,9 @@ frames of 5 MB per second.
 **such a frame is never `reproduced`**. The same code is `same_code_unverified`, another one
 `cannot_reproduce`. Common is `bundle_compress_ok: "jpeg:80"` with `bundle_compress_ng:
 "lossless"`: a long history to look at, and every NG exact. A frame that an OK and an NG result
-share is kept as the NG one needs it. 16 bit images are never made lossy. A change
-of these settings counts for new frames; what was saved before stays as it was meant to be.
+share is kept as the NG one needs it, and a JPEG of a lower quality than asked for is made again. 16 bit images are never made lossy. A change
+of these settings counts for the frames that come after it; one that still waits to be written, or was saved
+before, stays as it was meant to be.
 
 On a change of the folder, the filter or the compression, and when the project closes, the recording ends
 with a record that says whether it is complete. Closing takes at most about 5 s, also when
@@ -111,6 +112,14 @@ backend or the machine directory, and does not pass `XINSP*` environment variabl
 | `differs` | it ran and gave another code |
 | `cannot_reproduce` | with the reason |
 
+`reproduced` is about the code. The same code can hide another finding, so the message, the class and the
+`reason_code` are compared as well: a difference is in the frame's line (`details: {"msg":
+[recorded, got]}`) and in the summary (`reproduced_details_differ`), and the exit code is `1`. A script whose
+message has a time or a counter in it differs each time: use `--ignore-details`. The values of
+[declared outputs](write-a-script.md#workflows--xi_workflow-named-entries-with-declared-io) are not compared: the host hands them
+only to a calling workflow, so neither the `run_result` nor the bundle has them. Put what must be
+compared into the message.
+
 Checked before a frame counts as `reproduced`: the hashes of the image (unpacked, if it is compressed), script, defs and
 plugin DLLs; every def and param, read back from the running backend; that no setting was
 changed while the recorded frame ran; that the script calls no instance that is missing
@@ -119,7 +128,7 @@ here; that the result belongs to this very frame (its trigger id). A script that
 
 The report is printed and written to `repro-<time>.json` (`xi.repro/1`), with one line per
 frame in `repro-<time>.frames.jsonl`. Exit code: `0` every frame reproduced **and** the
-bundle accounts for every result of its recording; `1` some differ; `3` none differ, but
+bundle accounts for every result of its recording; `1` some differ, in the code or only in the details; `3` none differ, but
 some are not reproduced or results are missing; `2` nothing was run.
 
 ### What it creates: real equipment stays alone

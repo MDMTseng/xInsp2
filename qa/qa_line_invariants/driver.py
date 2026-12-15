@@ -4,6 +4,8 @@ qa_line_invariants — what a running line promises while an operator works on i
 One numbered source, one workflow, one ordered sink, all in-project plugins built
 by the backend with the documented defaults. Checks, each on its own:
 
+  0. accounting: from outside, emitted == results + drop markers + counters, whatever
+     happened to the frame (ws-protocol.md "What became of a frame").
   1. conservation: every emitted frame reaches the sink or is counted as dropped
      while set_instance_def / commit_group are sent (ws-protocol.md `run_result`:
      "one Result per trigger with no gaps").
@@ -94,7 +96,7 @@ def checks(c, proj: Path, fails: list[str]) -> None:
         return e1 - e0, (e1 - e0) - (r1 - r0) - (x1 - x0), d1 - d0
 
     c.open_project(str(proj))
-    c.compile_and_load(str(proj / "inspect.cpp"), timeout=300)
+    accounting(c, proj, status, fails)
 
     n, lost, dis = stream(lambda: None)
     print(f"baseline: {n} frames, {lost} without sink delivery or drop, {dis} out of order")
@@ -149,6 +151,50 @@ def checks(c, proj: Path, fails: list[str]) -> None:
     if row["health"] == "ok" or row["crash_count"] < 1:
         fails.append(f"a crash in exchange() is not on the health row: {row['health']}, crash_count {row['crash_count']}")
     c.call("set_instance_def", {"name": "op", "def": {"thr": 1}})
+
+
+def accounting(c, proj: Path, status, fails: list[str]) -> None:
+    results: list[dict] = []
+    inner = c._handle_text
+
+    def seen(m):
+        if m.get("type") == "event" and m.get("name") == "run_result" and m["data"].get("source") == "cam":
+            results.append(m["data"])
+        inner(m)
+
+    c._handle_text = seen
+    load = lambda name: c.compile_and_load(str(proj / name), timeout=300)  # noqa: E731
+    burst = lambda n: c.exchange_instance("cam", {"command": "burst", "n": n})  # noqa: E731
+    other = (proj / "inspect.cpp").read_text(encoding="utf-8").replace("XI_WORKFLOW(insp", "XI_WORKFLOW(renamed")
+    (proj / "other.cpp").write_text(other, encoding="utf-8")
+    counters = ("not_ready_lifetime", "unrouted_lifetime", "dropped_lifetime")
+    s0 = c.call("dispatch_stats")
+    e0 = status("cam")["emitted"]
+    burst(20)             # no script yet
+    load("inspect.cpp")
+    burst(300)            # more than the queue takes, and the rest is queued when its workflow goes
+    load("other.cpp")
+    burst(30)             # nobody subscribes
+    load("inspect.cpp")
+    burst(5)
+    c.wait_idle(30)
+    c.ping()              # every result sent before this reply has been read
+    time.sleep(0.2)
+    c._handle_text = inner
+    s1 = c.call("dispatch_stats")
+    emitted = status("cam")["emitted"] - e0
+    not_ready, unrouted, dropped = (s1[k] - s0[k] for k in counters)
+    markers = sum(r["class"] == "dropped" for r in results)
+    ran = len(results) - markers
+    why = sorted({r.get("reason_code") for r in results if r["class"] == "dropped"})
+    print(f"accounting: {emitted} emitted = {ran} results + {markers} drop markers {why} "
+          f"+ {not_ready} not ready + {unrouted} unrouted")
+    if emitted != 355 or emitted != ran + markers + not_ready + unrouted:
+        fails.append("accounting: the sum does not match")
+    if (not_ready, unrouted) != (20, 30) or dropped != markers or why != ["queue_full", "workflow_not_declared"]:
+        fails.append(f"accounting: a frame is counted under another name: dropped_lifetime +{dropped}")
+    if len({r["trigger_id"] for r in results}) != len(results):
+        fails.append("accounting: a frame has two results")
 
 
 if __name__ == "__main__":

@@ -569,7 +569,8 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         using RR = xi::PluginManager::RenameResult;
         RR rr = g_eng.plugin_mgr().rename_instance(_rn_guard.token(), *old_name, *new_name);
         if (rr == RR::Rejected) {
-            send_rsp_err(srv, id, "rename failed — name in use or instance missing");
+            const std::string& why = g_eng.plugin_mgr().override_rename_error();
+            send_rsp_err(srv, id, "rename failed — " + (why.empty() ? std::string("name in use or instance missing") : why));
         } else {
             // Ok OR NotPersisted: the runtime + folder were renamed. rename_instance
             // already migrated the host-tracked state inside the same locked op, so
@@ -600,9 +601,6 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             extra.batch = &batch;
             extra.from = *old_name;
             extra.persisted = gone.persisted;
-            // P4a: the machine override moved with it; a failed move is a caveat.
-            if (!g_eng.plugin_mgr().override_rename_error().empty())
-                extra.warning = "machine override not moved: " + g_eng.plugin_mgr().override_rename_error();
             uint64_t gen = apply_config_change_(config_principal_(srv), *new_name, "rename_instance",
                                                 std::nullopt, snapshot_def_(*new_name), extra);
             config_batch_publish_(batch);

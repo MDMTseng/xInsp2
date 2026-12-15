@@ -107,7 +107,7 @@ struct RunOutcome {
 static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                                     int64_t run_id, const std::string& frame_path,
                                     RunOutcome& out, xi::wf::WorkflowRt* wf,
-                                    const std::shared_ptr<const xi::wf::Decl>* decl, const EmitGate* lane) {
+                                    const std::shared_ptr<const xi::wf::Decl>* decl, RunContextScope& run_ctx) {
     // P2b-2: the lane's workflow (null / `main` = the unchanged legacy path).
     out.wf = wf ? wf : wf_main_rt_();
     out.s.is_main = out.wf == wf_main_rt_();
@@ -157,18 +157,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         out.rr_trigger_hex = trigger_id_hex(g_current_trigger->id);   // additive: this run's trigger id
     }
 
-    // A4 explicit per-run context: install run_id + frame_path (+ the verdict slot
-    // and dispatch-thread identity) for the WHOLE inspect, replacing the ambient
-    // run_id/frame_path TLS the host used to push into the script. It is PROPAGATED
-    // BY VALUE onto xi::async / xi::parallel_for / xi::spawn_worker workers, so
-    // xi::run_id() / xi::current_frame_path() / xi::result() are correct on any
-    // thread (closing the spawn gap) and fail loud off a run. had_trigger records
-    // whether this frame carried a trigger (g_current_trigger set by the dispatch's
-    // CurrentTriggerScope), driving the off-thread read/push detection. The scope
-    // spans the inspect call below and unwinds when this function returns.
-    RunContextScope run_ctx((long long)run_id, frame_path, g_current_trigger != nullptr);
     run_ctx.ctx.wf_node.wf = out.wf;   // P2b-1 use-trace target (propagates with the context)
-    run_ctx.ctx.wf_node.lane = lane;   // a frame this run emits into its own lane never waits (enqueue_into_lane_)
 
     emit_run_event_(srv, run_id, "run_started");
 
@@ -202,6 +191,10 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         void disarm() { wd_disarm(slot); slot = -1; }
         ~WdSlot() { disarm(); }
     } wd(g_eng.watchdog_ms.load());
+    struct NoSlot {   // the context outlives the slot, which another run may have by then
+        RunContext& c;
+        ~NoSlot() { c.wf_node.wd_slot = -1; }
+    } no_slot{run_ctx.ctx};
     run_ctx.ctx.wf_node.wd_slot = wd.slot;   // a wait for a commit (CommitGate) does not count against it
     // Stamp this dispatch thread's crash breadcrumb so a fault inside
     // the inspect (the most common crash site) names the run + phase
@@ -434,10 +427,6 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
                             "\"ms\":" + std::to_string((long long)dt_ms) +
                             ",\"inspect_compute_us\":" + std::to_string((long long)out.dt_us));
         }
-        // No per-run TLS to clear here anymore: the A4 RunContext is scoped to
-        // run_inspection_compute_ (RunContextScope) and was already torn down when
-        // that function returned — so the next run starts clean by construction,
-        // and off-inspect reads fail loud instead of seeing a stale value.
     } else {
         // Inspect failed (crash/throw) — still emit one Result so the stream
         // has no gap. BREAKING: the numeric code is now XI_SYS_CRASHED (was 0/NA),
@@ -481,8 +470,20 @@ void run_one_inspection(xi::ws::Server& srv, int frame_hint,
     // that straddles the seam, so it stays in the driver, never inside a half.
     StagedEmitGuard staged_guard;
 
+    // A4 explicit per-run context: run_id + frame_path (+ the verdict slot and the
+    // dispatch thread's identity). It is PROPAGATED BY VALUE onto xi::async /
+    // xi::parallel_for / xi::spawn_worker workers, so xi::run_id() /
+    // xi::current_frame_path() / xi::result() are correct on any thread and fail loud off
+    // a run. had_trigger says whether this frame carried a trigger, which drives the
+    // off-thread read/push detection.
+    // It stays until the staged sinks are flushed. They run on this thread
+    // while this run holds its worker: a sink that emits into the run's own lane must be
+    // recognized there and not wait for itself (enqueue_into_lane_).
+    RunContextScope run_ctx((long long)run_id, frame_path, g_current_trigger != nullptr);
+    run_ctx.ctx.wf_node.lane = gate;
+
     RunOutcome out;
-    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf, decl, gate))
+    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf, decl, run_ctx))
         return;   // no script loaded — turn + staged_guard dtors run (unchanged early-out)
 
     emit_run_outcome_(srv, run_id, turn, out);

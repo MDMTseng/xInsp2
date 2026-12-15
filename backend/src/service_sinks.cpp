@@ -568,7 +568,7 @@ void release_trigger_event_(xi::TriggerEvent& ev) {   // decl in header (cross-T
 CurrentTriggerScope::CurrentTriggerScope(xi::TriggerEvent& ev) : ev_(ev) {
     g_current_trigger = &ev;
     // F4: the "this run carried a trigger" signal now rides the A4 RunContext
-    // (RunContextScope, installed by run_inspection_compute_ with had_trigger =
+    // (RunContextScope, installed by run_one_inspection with had_trigger =
     // g_current_trigger != null) instead of a separate marker set here — so the
     // scopes stay decoupled and there is one carrier. g_current_trigger remains
     // thread_local + not propagated (its off-thread nullness is what the read

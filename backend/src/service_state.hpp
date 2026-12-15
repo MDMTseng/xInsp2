@@ -328,7 +328,7 @@ extern thread_local RunResult g_run_result;
 // ---- A4 explicit per-run context -------------------------------------------
 // The ONE explicit carrier that retired the ambient run_id / frame_path TLS and
 // the g_trigger_ctx_ relational marker. Installed on the dispatch thread by
-// RunContextScope for the whole inspect, and carried onto workers so
+// RunContextScope for the whole run (the flush of its staged sinks included), and carried onto workers so
 // xi::run_id() / xi::current_frame_path() / xi::result() are correct on ANY
 // worker thread (closing the spawn gap) and FAIL LOUD off a run (g_run_ctx ==
 // nullptr — the single presence check). TWO propagation shapes, by worker
