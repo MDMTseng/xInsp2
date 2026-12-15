@@ -62,6 +62,11 @@ version is removed.
 (loopback, or one of its own addresses) and the handshake has no proxy header. Nothing the client
 says turns a remote connection into a local one.
 
+**Files of a package.** `get_asset {package}` looks the folder up in the package report of the last
+scan or open, checks the name against the listed paths (`Package::offers`), and puts the file into
+the store like any other read without a put. So pieces and hashes work the same, and retention
+removes the blob when nobody has read it for 10 minutes. The core reads nothing of the content.
+
 **Locks.** `Plane::mu_` before `Store::mu_`, `Store::adopt_mu_` before `Store::mu_`. No file
 content is read under either `mu_`. Nothing here runs per frame.
 

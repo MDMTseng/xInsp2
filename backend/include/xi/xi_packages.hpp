@@ -44,6 +44,20 @@ struct Package {
     bool project = false, loose = false;
     std::vector<std::string> produces, consumes, errors;
     std::vector<std::pair<std::string, fs::path>> plugins;
+    std::vector<std::string> plets, assets;   // as listed: folders and files relative to `path`
+
+    // Is `file` (relative, with `/`) one that the package offers to clients: listed under
+    // `plets` or `assets`, or in a folder that is?
+    bool offers(const fs::path& file) const {
+        for (auto* list : {&plets, &assets})
+            for (auto& s : *list) {
+                const fs::path rel(std::u8string(s.begin(), s.end()));
+                if (s.empty() || !path_is_contained(path, rel)) continue;
+                const auto in = (path / file).lexically_normal().lexically_relative((path / rel / "").lexically_normal());
+                if (!in.empty() && *in.begin() != "..") return true;
+            }
+        return false;
+    }
 };
 
 inline Package read(const fs::path& dir, bool project, bool loose = false) {
@@ -68,6 +82,10 @@ inline Package read(const fs::path& dir, bool project, bool loose = false) {
             if (auto s = yyjson_get_str(v)) result.emplace_back(s);
         return result;
     };
+    if (!loose) {
+        p.plets = strings(yyjson_obj_get(root, "plets"));
+        p.assets = strings(yyjson_obj_get(root, "assets"));
+    }
     auto name = field("name");
     if (!name.empty()) p.name = name;
     p.version = field("version");
@@ -187,6 +205,11 @@ struct Report {
             for (size_t i = 0; i < p.errors.size(); ++i) {
                 if (i) out += ",";
                 pm_json_escape(out, p.errors[i]);
+            }
+            out += "],\"plets\":[";
+            for (size_t i = 0; i < p.plets.size(); ++i) {
+                if (i) out += ",";
+                pm_json_escape(out, p.plets[i]);
             }
             out += "]}";
         }
