@@ -10,6 +10,7 @@
 // Uses ws's per-message `Authorization` option on handshake, which exercises
 // the same HTTP handshake path a browser / remote VS Code would take.
 //
+import { withMachineDir } from './helpers/client.mjs';
 import { spawn } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,7 @@ const exe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
 function pickPort() { return 40000 + Math.floor(Math.random() * 20000); }
 
 function startBackend(args) {
-    const p = spawn(exe, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(exe, withMachineDir(args), { stdio: ['ignore', 'pipe', 'pipe'] });
     p.stderr.on('data', d => process.stderr.write(`[be] ${d}`));
     return p;
 }

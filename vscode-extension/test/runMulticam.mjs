@@ -8,6 +8,7 @@
 //   5. Read back the run_result verdicts (the vars frame is gone; the verdict
 //      carries matched/mismatch per dispatched event)
 //
+import { withMachineDir } from './helpers/client.mjs';
 import { spawn } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const exe = resolve(__dirname, '../../backend/build/Release/xinsp-backend.exe');
 const port = 30000 + Math.floor(Math.random() * 20000);
 
-const backend = spawn(exe, [`--port=${port}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+const backend = spawn(exe, withMachineDir([`--port=${port}`]), { stdio: ['ignore', 'pipe', 'pipe'] });
 backend.stderr.on('data', d => process.stderr.write(d));
 await new Promise(r => setTimeout(r, 2500));
 

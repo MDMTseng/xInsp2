@@ -229,6 +229,12 @@ the exit code.)
 
 Run all: `cd vscode-extension && node --test test/*.test.mjs` (they launch
 `build/Release/xinsp-backend.exe` — rebuild Release after a backend change).
+That runs the files in parallel; add `--test-concurrency=1` for a serial run.
+Every backend a test spawns gets its own temp `--machine-dir` (`spawnBackend()` in
+`test/helpers/client.mjs` and `ui-components/test/backend-exe.mjs`; `withMachineDir`
+for a hand-rolled spawn), so parallel files never share the exclusive history lock
+or write into `<bin>/../machine`. Pass `--machine-dir` yourself when a test reads
+that state or needs it across a restart.
 
 | Suite | Coverage |
 |---|---|

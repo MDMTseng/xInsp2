@@ -8,6 +8,7 @@
 // 3. Invoke xinsp-runner.exe on the project folder.
 // 4. Parse the JSON report it wrote; assert shape + per-frame content.
 //
+import { withMachineDir } from './helpers/client.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,7 @@ const runnerExe  = resolve(__dirname, '../../backend/build/Release/xinsp-runner.
 
 // ---- Stage: build a tiny project via the backend, then shut it down ----
 const port = 40000 + Math.floor(Math.random() * 20000);
-const backend = spawn(backendExe, [`--port=${port}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+const backend = spawn(backendExe, withMachineDir([`--port=${port}`]), { stdio: ['ignore', 'pipe', 'pipe'] });
 backend.stderr.on('data', d => process.stderr.write(`[be] ${d}`));
 await new Promise(r => setTimeout(r, 2500));
 
