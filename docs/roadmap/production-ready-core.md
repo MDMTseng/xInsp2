@@ -5,6 +5,9 @@
 > as one design, because they depend on each other: state changes travel on the
 > event stream, audit needs identity, and provenance needs the config history.
 > Roles and principles: [`../architecture-roles.md`](../architecture-roles.md).
+> Items 6–8 have their own designs: [`project-assets.md`](./project-assets.md),
+> [`export-and-production-mode.md`](./export-and-production-mode.md),
+> [`plets-in-packages.md`](./plets-in-packages.md).
 > CT decisions of 2026-12-14 are binding and are quoted as **CT**.
 
 ## Ground rules
