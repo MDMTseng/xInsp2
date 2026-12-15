@@ -7,7 +7,9 @@ This tool rebuilds an isolated project per config in a temporary folder, starts 
 backend on a temporary machine directory, sends the saved packs through record_replay
 one by one, and reports each frame as
 
-  reproduced            everything the result depends on was checked, and the code is the same
+  reproduced            everything the result depends on was checked, and the code is the same.
+                        When its message, class or reason_code is another one, the frame says so
+                        (`details`) and counts as reproduced_details_differ, too
   same_code_unverified  the same code, but under conditions that are not the recorded ones
                         (an image kept as JPEG is one) or could not be checked: not a
                         reproduction, the reason says why
@@ -25,7 +27,7 @@ Usage:
                            [--limit N] [--create INSTANCE] [--allow-undeclared PLUGIN]
                            [--skip INSTANCE] [--keep]
 Exit code: 0 every frame reproduced and the bundle accounts for every result; 1 some
-differ; 3 none differ, but some are not reproduced or results are missing from the bundle;
+differ, also in their details only (--ignore-details: that is fine); 3 none differ, but some are not reproduced or results are missing from the bundle;
 2 nothing was run (bad bundle, no backend).
 
 Guide: docs/guides/save-bundle.md. Stdlib + the repo's xinsp2 client.
@@ -54,11 +56,13 @@ from xi_batch import REPO, BatchAbort, _free_port, _import_live, connect  # noqa
 
 SCHEMA = "xi.repro/1"
 REPRODUCED, SAME_CODE, DIFFERS, CANNOT = "reproduced", "same_code_unverified", "differs", "cannot_reproduce"
+DETAILS_DIFFER = "reproduced_details_differ"   # of the reproduced ones
 REPLAY_PLUGIN = "record_replay"
 SAVER_PLUGIN = "record_save"
 DEFAULT_SOURCE = "xi_replay"          # for a run whose trigger had no named source
 PROVIDER = "@auto:"                   # a machine capability provider in a config's targets
 FRAME_EXT = (".xex1", ".xex1z", ".xex1j")
+DETAILS = ("msg", "class", "reason_code")   # what a result says beside its code
 SHOWN = 50                            # frames printed one by one; the report file has all
 SKIP_TEXT = {
     "overload": "frame skipped: the saver could not keep up",
@@ -749,6 +753,7 @@ class Report:
         self.f = open(path, "w", encoding="utf-8")
         self.status: Counter = Counter()
         self.reasons: dict[str, Counter] = {CANNOT: Counter(), SAME_CODE: Counter()}
+        self.details = 0   # reproduced frames with other details
         self.shown = 0
 
     def add(self, item: dict) -> None:
@@ -757,9 +762,14 @@ class Report:
         if item["status"] in self.reasons:
             c = self.reasons[item["status"]]
             c[item["reason"] if item["reason"] in c or len(c) < 200 else "(other reasons)"] += 1
-        if item["status"] == DIFFERS:
+        other = item["status"] == REPRODUCED and bool(item.get("details"))
+        self.details += other
+        if item["status"] == DIFFERS or other:
             self.shown += 1
-            if self.shown <= SHOWN:
+            if self.shown <= SHOWN and other:
+                self.log(f"  same code {item['code']}, other details: {item['workflow']} wf_seq {item['wf_seq']}: "
+                         + "; ".join(f"{k} recorded {was!r}, got {got!r}" for k, (was, got) in item["details"].items()))
+            elif self.shown <= SHOWN:
                 self.log(f"  differs: {item['workflow']} wf_seq {item['wf_seq']}: recorded {item['code']} ({item['msg']}), "
                          f"got {item['got']} ({item.get('got_msg')})" + (f" [{item['reason']}]" if item["reason"] else ""))
             elif self.shown == SHOWN + 1:
@@ -776,6 +786,11 @@ def item_of(r: dict) -> dict:
             "wf_seq": prov.get("wf_seq"), "wf_gen": prov.get("wf_gen"), "source": res.get("source") or DEFAULT_SOURCE,
             "frame": r.get("frame"), "config": r.get("config"), "code": res.get("code"), "msg": res.get("msg"),
             "status": CANNOT, "reason": "", "got": None}
+
+
+def details(recorded: dict, got: dict) -> dict:
+    """What the two results say differently beside the code: name -> [recorded, got]."""
+    return {k: [recorded.get(k), got.get(k)] for k in DETAILS if recorded.get(k) != got.get(k)}
 
 
 def judge(item: dict, invalid: list[str], relaxed: list[str]) -> None:
@@ -856,6 +871,7 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                             rec = next(todo, None)
                             break
                         item["got"], item["got_msg"] = res.get("code"), res.get("msg")
+                        item["details"] = details(rec["result"], res)
                         invalid = [x for x in (
                             f"the image was kept as JPEG (quality {lossy}), its pixels are not the recorded ones" if lossy else "",
                             t.overlap(workflow, item["wf_gen"] or 0, item["seq"] or 0),
@@ -883,13 +899,14 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
 def summary(b: Bundle, rep: Report) -> dict:
     st = rep.status
     return {"frames": sum(st.values()), **{k: st[k] for k in (REPRODUCED, SAME_CODE, DIFFERS, CANNOT)},
+            DETAILS_DIFFER: rep.details,
             "reasons": dict(rep.reasons[CANNOT]), "unverified": dict(rep.reasons[SAME_CODE]),
             "bundle_problems": b.problems(), "lost_events": dict(b.lost), "results_unaccounted": b.unaccounted,
             "torn_records": b.torn, "omitted": dict(b.omitted), "pruned_records": b.pruned}
 
 
-def exit_code(s: dict) -> int:
-    if s[DIFFERS]:
+def exit_code(s: dict, ignore_details: bool = False) -> int:
+    if s[DIFFERS] or (s[DETAILS_DIFFER] and not ignore_details):
         return 1
     return 0 if s[REPRODUCED] and s[REPRODUCED] == s["frames"] and not s["bundle_problems"] else 3
 
@@ -897,6 +914,8 @@ def exit_code(s: dict) -> int:
 def print_summary(s: dict, notes: list[str], log=print) -> None:
     log(f"\n{s['frames']} frames: {s[REPRODUCED]} reproduced, {s[SAME_CODE]} same code but unverified, "
         f"{s[DIFFERS]} differ, {s[CANNOT]} cannot be reproduced")
+    if s[DETAILS_DIFFER]:
+        log(f"  {s[DETAILS_DIFFER]} of the reproduced ones have another message, class or reason code than the recorded result")
     for why, n in s["unverified"].items():
         log(f"  same code, not a reproduction {n}: {why}")
     for why, n in s["reasons"].items():
@@ -929,6 +948,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=20.0, help="per frame, seconds")
     ap.add_argument("--allow-plugin-mismatch", action="store_true", help="run although a plugin is not the recorded one")
     ap.add_argument("--allow-def-mismatch", action="store_true", help="run although a def or param could not be restored")
+    ap.add_argument("--ignore-details", action="store_true",
+                    help="exit 0 also when a reproduced frame has another message, class or reason_code")
     ap.add_argument("--ignore-hashes", action="store_true", help="run although bundle files do not match their hash")
     ap.add_argument("--backend-exe", default=str(REPO / "backend" / "build" / "Release" / "xinsp-backend.exe"))
     ap.add_argument("--backend-arg", action="append", default=[], help="extra backend flag; no frame counts as reproduced then")
@@ -957,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
         "notes": b.notes, "frames_file": rep.file.name}, indent=1), encoding="utf-8")
     print_summary(s, b.notes)
     print(f"wrote {path}")
-    return exit_code(s)
+    return exit_code(s, a.ignore_details)
 
 
 if __name__ == "__main__":

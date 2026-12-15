@@ -23,7 +23,7 @@ def change under load and a param change; `tools/xi_repro.py` must give the same
 every frame and leave the live project and machine directory untouched. A tampered def or
 image, a torn record and another plugin DLL must not pass, and an overloaded saver must
 skip, count and report frames without holding up the line; a frame kept as JPEG is never
-reproduced; below the free-space floor it saves
+reproduced, and the same code with another message is reported; below the free-space floor it saves
 nothing and says so. `qa/qa_save_bundle_hard` has the
 conditions a replay cannot restore: a param tuned while frames flow, a changed capability
 provider, a plugin rebuilt with the same def, a renamed instance, a gateway declared
