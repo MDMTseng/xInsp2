@@ -370,6 +370,10 @@ def case_FE_E9() -> list[str]:
     f: list[str] = []
     scratch = ROOT / "_fe_cfg"
     scratch.mkdir(exist_ok=True)
+    # The FE opens be_log some time after its own start: a log left by the last run would
+    # be taken for this run's.
+    for old in scratch.glob("be?.log*"):
+        old.unlink()
 
     # ----- Phase A: fe.json honoured -----------------------------------
     portA = free_port()

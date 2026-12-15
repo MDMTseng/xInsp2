@@ -132,6 +132,7 @@ struct LegacyRoute {
 struct RoutingSnap {
     bool wf_mode   = false;   // the project has a `workflows` block
     bool has_lanes = false;   // dispatch is up
+    bool held      = false;   // no lanes because a half-applied configuration holds dispatch
     std::shared_ptr<GroupLane> manual_lane;   // where cmd:run goes: the lane of `main`
     // wf_mode: per source (incl. the generic timer source "$timer") the
     // DECLARED subscribers. A subscription to a workflow the active script does

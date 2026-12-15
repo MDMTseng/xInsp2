@@ -188,6 +188,7 @@ LiveDef live_def_(const std::string& name);
 void config_fault_settle_();
 void config_fault_renamed_(const std::string& from, const std::string& to);
 void config_fault_clear_();
+void config_fault_project_gone_();   // the faults belonged to a project that is replaced or closed
 bool config_fault_();
 std::string config_fault_text_();   // the instances of the held groups, for messages
 void cmd_accept_partial_commit_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

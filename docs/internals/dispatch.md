@@ -147,7 +147,8 @@ replaces the template's masks, `[]` clears them), so a group IS a lane config.
   plus the default route for unknown sources and timer ticks — the exact old
   `instance_group()` + `lane_for_` result, resolved once.
 - `has_lanes`: whether dispatch is up. Without lanes a frame is counted (`not_ready_lifetime`:
-  no script yet), or marked `config_fault` when a partial commit holds dispatch.
+  no script yet), or marked `config_fault` when a partial commit holds dispatch. The snapshot
+  itself says so (`held`): the fault flag falls a moment before the new lanes are published.
 - `manual_lane`: the lane `cmd:run` goes to (`main`'s; legacy: the default route).
 
 The sink (installed once, at boot) does one atomic load, then `route_`: one hash

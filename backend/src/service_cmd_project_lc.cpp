@@ -196,7 +196,7 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
         const bool reopened = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
         health_project_replaced_(reopened);   // P2a rows (keeps survivors on failure)
         if (reopened) {
-            config_fault_clear_();   // every def was loaded again
+            config_fault_project_gone_();   // every def was loaded again
             config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
@@ -484,7 +484,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         health_project_replaced_(created);   // P2a: drop the replaced project's rows (only if replaced)
         const bool unloaded = created && unload_script_for_project_switch_();   // P2b-2 #2: never run the replaced project's script
         if (created) {
-            config_fault_clear_();
+            config_fault_project_gone_();
             set_timer_interval_(0);
             xi::health().set_state(xi::SysState::ProjectLoaded);
             g_eng.project_folder = *folder;   // history identity of the new project
@@ -532,7 +532,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         health_project_replaced_(opened);
         const bool unloaded = opened && unload_script_for_project_switch_();   // P2b-2 #2: never run the previous project's script
         if (opened) {
-            config_fault_clear_();   // every def was loaded again
+            config_fault_project_gone_();   // every def was loaded again
             // F5: advisory single-writer stamp. If another LIVE backend already
             // owns this canonical, warn — two writers to one project clobber each
             // other when a working-copy commit mirrors over the canonical. A stale
@@ -638,7 +638,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         auto clients_switch = reset_project_boundary_state_();
         health_instances_stopping_();
         g_eng.plugin_mgr().close_project(close_guard.token());
-        config_fault_clear_();
+        config_fault_project_gone_();
         set_timer_interval_(0);
         clear_inst_state();   // instances are gone — drop host-tracked state
         // P2b-3: the script belongs to the closed project, like on open/create.

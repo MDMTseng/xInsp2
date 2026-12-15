@@ -12,7 +12,7 @@ import { withBackend } from './helpers/client.mjs';
 import { tmpProject } from './helpers/tmp.mjs';
 import { session as wfSession, writeProject, slash, sleep } from './helpers/wf_session.mjs';
 
-// Emits every period_ms on its own thread ("on" / "off"), and once per pack-door call.
+// Emits every period_us (below 1000: it spins, a sleep is too coarse) on its own thread ("on" / "off"), and once per pack-door call.
 const CAM = `
 #include <xi/xi_abi.hpp>
 #include <xi/xi_json.hpp>
@@ -30,7 +30,11 @@ public:
         const int us = d["period_us"].as_int(4000);
         if (cmd == "on" && !on_) {
             on_ = true;
-            th_ = std::thread([this, us] { while (on_) { one(); std::this_thread::sleep_for(std::chrono::microseconds(us)); } });
+            th_ = std::thread([this, us] { while (on_) {
+                one();
+                if (us >= 1000) { std::this_thread::sleep_for(std::chrono::microseconds(us)); continue; }
+                for (auto t = std::chrono::steady_clock::now() + std::chrono::microseconds(us); std::chrono::steady_clock::now() < t;) {}
+            } });
         }
         if (cmd == "off") { on_ = false; if (th_.joinable()) th_.join(); }
         return xi::Json::object().set("n", n_.load()).dump();
@@ -241,6 +245,37 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
 
 const LINE = (cfg) => ({ parallelism: { dispatch_threads: 1, ...cfg } });
 
+// The fault flag falls before the lanes are published. A frame that comes in between was
+// counted as "no script yet", without a marker. No plugin code runs in that window, so it
+// cannot be latched: a frame every 100 us or so and 40 turns hit it.
+test('a frame that comes while a hold ends is run or marked', { timeout: 300000 }, async () => {
+    const dir = project('edge', `${HEAD}
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
+XI_WORKFLOW(insp) { (void)wf; both(); }
+`, { workflows: { insp: { subscribe: [{ source: 'cam' }], max_parallel: 2, queue_depth: 8 } } });
+    await withBackend(async (c) => {
+        const s = session(c);
+        await load(s, dir);
+        const before = await s.ok('dispatch_stats');
+        const { n: n0 } = await ex(s, 'cam', { command: 'on', period_us: 100 });
+        for (let i = 0; i < 40; ++i) {
+            await s.ok('prepare_instance', { name: 'a', def: { v: 7 } });
+            await s.ok('prepare_instance', { name: 'b', def: { v: 7, fail: true } });
+            assert.equal((await s.cmd('commit_group', { instances: ['a', 'b'] })).ok, false);
+            if (i % 2) await s.ok('accept_partial_commit');
+            else for (const name of ['a', 'b']) await s.ok('set_instance_def', { name, def: { v: 7 } });
+            assert.equal(await state(s), 'running');
+        }
+        const { n } = await ex(s, 'cam', { command: 'off' });
+        assert.ok(n - n0 > 1000, 'the source was fast: ' + (n - n0));
+        for (let i = 0; i < 100 && !(await s.ok('dispatch_stats')).idle; ++i) await sleep(50);
+        const st = await s.ok('dispatch_stats');
+        assert.equal(st.idle, true);
+        assert.equal(st.not_ready_lifetime - before.not_ready_lifetime, 0, 'a script is loaded all the time');
+        assert.equal(st.unrouted_lifetime - before.unrouted_lifetime, 0);
+    });
+});
+
 test('cmd:run next to a fast source: capacity, order and reply hold', { timeout: 300000 }, async () => {
     const dir = project('admit', `${HEAD}
 XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; std::this_thread::sleep_for(std::chrono::milliseconds(1)); xi::result(1, "r"); }
@@ -258,7 +293,7 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; std::this_thread::sleep_for(s
         c.drainText = () => drain().map(note);
         const s = session(c);
         await load(s, dir);
-        await ex(s, 'cam', { command: 'on', period_us: 100 });
+        await ex(s, 'cam', { command: 'on', period_us: 1000 });
         let launched = 0;
         for (let i = 0; i < 400; ++i) {
             const r = await s.cmd('run');

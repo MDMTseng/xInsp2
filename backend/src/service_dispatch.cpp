@@ -895,6 +895,10 @@ void config_fault_add_(FaultGroup g) {
     g_config_fault.store(true, std::memory_order_release);
 }
 void config_fault_clear_() { config_fault_put_({}); }
+void config_fault_project_gone_() {
+    config_fault_clear_();
+    publish_routing_();   // the next project's early frames are not ready, not held
+}
 void config_fault_touch_(const std::string& instance) {
     if (config_fault_()) g_fault.touched.insert(instance);
 }
@@ -1117,6 +1121,7 @@ void publish_routing_() {
         dgs = g_eng.default_group_snapshot;
         rs->has_lanes = g_eng.lanes_spawned;
     }
+    rs->held = !rs->has_lanes && config_fault_();
     const auto& pj = g_eng.plugin_mgr().project();
     rs->wf_mode = pj.has_workflows;
     for (auto& l : lanes) if (l->wf == wf_main_rt_()) { rs->manual_lane = l; break; }
@@ -1165,7 +1170,9 @@ void publish_routing_() {
 static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
                    bool count_unrouted) {
     TriggerEventReleaser guard(ev);   // every exit below that does not hand it off
-    const bool held = config_fault_();
+    // The snapshot remembers the hold: when it ends, the flag falls before the lanes are
+    // published, and a frame that comes in between must still get its marker.
+    const bool held = rs.held || config_fault_();
     if (!rs.has_lanes && !held) {   // no script yet, or the project is being replaced
         if (count_unrouted) ++g_eng.not_ready_lifetime;
         return;
