@@ -225,7 +225,7 @@ export class XiClient {
       const p = this._pending.get(msg.id);
       if (p) {
         this._pending.delete(msg.id);
-        if (msg.ok) p.resolve(this._parseData(msg.data));
+        if (msg.ok) p.resolve({ ...msg, data: this._parseData(msg.data) });
         else p.reject(new Error(msg.error || "command failed"));
       }
       return;
@@ -256,7 +256,9 @@ export class XiClient {
   }
 
   // --- request/response ---------------------------------------------------
-  cmd(name, args) {
+  cmd(name, args) { return this.reply(name, args).then((r) => r.data); }
+  // The whole rsp: some replies carry more next to `data` (list_plugins: `packages`).
+  reply(name, args) {
     const id = ++this._id;
     return new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject });
