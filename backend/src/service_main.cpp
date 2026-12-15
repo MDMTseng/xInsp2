@@ -482,10 +482,7 @@ void config_wc_discard_() { config_wc_pending.clear(); }
 std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err,
                                           std::string* plugin) {
     if (!config_history_open.load()) { err = "config history unavailable"; return std::nullopt; }
-    auto e = config_history.entry_at(config_project_(), target, gen, err);
-    if (!e) return std::nullopt;
-    if (plugin) *plugin = e->plugin;
-    return config_history.def_of(*e, err);
+    return config_history.def_at(config_project_(), target, gen, err, plugin);
 }
 
 uint64_t config_record_script_(const std::string& principal, int64_t script_generation,
@@ -1162,6 +1159,7 @@ int main(int argc, char** argv) {
     }
 
     xi::wf::CommitGate::instance().on_park = wd_on_park_;
+    xi::wf::CommitGate::instance().control = std::this_thread::get_id();   // runs every command
     g_eng.watchdog_ms = xi::cli::parse_watchdog_ms(argc, argv);
     if (g_eng.watchdog_ms.load() > 0) {
         std::fprintf(stderr, "[xinsp2] watchdog enabled: %d ms per inspect\n", g_eng.watchdog_ms.load());

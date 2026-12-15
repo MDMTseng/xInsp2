@@ -517,7 +517,15 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
 static std::unordered_map<std::string, std::string> g_script_prepared;
 // Staged plugin instances: the same, with the instance it was staged on (a removed
 // and recreated one has nothing staged).
-static std::unordered_map<std::string, std::pair<std::weak_ptr<xi::InstanceBase>, std::string>> g_staged_defs;
+// `abandoned`: the operation that staged it failed before its commit. The plugin cannot
+// be told to forget it (no such export in ABI v12), so the host does not call commit()
+// until something else is prepared.
+struct StagedDef {
+    std::weak_ptr<xi::InstanceBase> inst;
+    std::string def;
+    bool abandoned = false;
+};
+static std::unordered_map<std::string, StagedDef> g_staged_defs;
 
 // Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
 // success `data` is the reply payload, on failure `err` the error text.
@@ -681,6 +689,16 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         send_rsp_ok(srv, id, data == "{}" ? with_def_gen_(data, gen) : data);
 }
 
+// The def of a backend instance; nullopt when the plugin cannot give it now.
+static std::optional<std::string> read_def_(const std::shared_ptr<xi::InstanceBase>& inst) {
+    auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+    std::optional<std::string> def;
+    auto r = guarded_plugin_call(inst->name().c_str(), adapter, inst->plugin_name(), "get_def()",
+                                 /*gate_quarantined=*/false,
+                                 [&] { def = adapter ? adapter->read_def() : std::optional<std::string>(inst->get_def()); });
+    return r.ok() ? def : std::nullopt;
+}
+
 // Commit `targets` inside an already-held drain barrier (the body of
 // cmd:commit_group) and route each target whose live def changed through the choke
 // point. `before` holds the pre-barrier snapshots. Replies via finish_commit_.
@@ -691,6 +709,7 @@ struct CommitOutcome {
     bool recorded = false;
     std::optional<std::string> after;   // effective def after the commit (ok only)
     std::string warning;                // live, but not exactly the prepared def
+    bool unreadable = false;            // backend instance: get_def() gave nothing after the commit
 };
 // `record` false: the caller (rollback) writes the one record itself. With `batch`
 // the records are collected there and nothing is written to disk here.
@@ -717,10 +736,20 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 // operator re-enable for an on_fault=refuse quarantine (the
                 // quarantine error message itself names commit_group) — gating
                 // it would make quarantine unrecoverable via its own remedy.
+                auto st = g_staged_defs.find(targets[i]);
+                if (st != g_staged_defs.end() && st->second.inst.lock() != inst) {
+                    g_staged_defs.erase(st);
+                    st = g_staged_defs.end();
+                }
+                const bool abandoned = st != g_staged_defs.end() && st->second.abandoned;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
                 auto gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
                                               "commit()", /*gate_quarantined=*/false, [&] {
-                    inst->commit(); r = inst->get_def(); ok = true;
+                    if (!abandoned) inst->commit();
+                    auto d = adapter ? adapter->read_def() : std::optional<std::string>(inst->get_def());
+                    out[i].unreadable = !d;
+                    r = d.value_or("{}");
+                    ok = true;
                 });
                 if (gr.kind == PluginCallResult::Kind::Crashed) {
                     char em[256];
@@ -729,10 +758,14 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 } else if (gr.kind == PluginCallResult::Kind::Threw) {
                     r = "{\"error\":\"" + gr.what + "\"}"; ok = false;
                 }
-                auto st = g_staged_defs.find(targets[i]);
-                if (st != g_staged_defs.end()) {
-                    if (ok && st->second.first.lock() == inst) {
-                        const auto chk = check_commit_(st->second.second, before[i], r);
+                // get_def() worked before and does not now: nobody knows what is live.
+                if (ok && out[i].unreadable && before[i] && !same_def_(*before[i], "{}")) {
+                    ok = false;
+                    r = "{\"error\":\"the def could not be read back after commit(); whether it applied is unknown\"}";
+                }
+                if (st != g_staged_defs.end() && !abandoned) {
+                    if (ok) {
+                        const auto chk = check_commit_(st->second.def, before[i], r);
                         if (chk == CommitCheck::NotApplied) {
                             ok = false;
                             r = "{\"error\":\"commit did not apply the prepared def (the effective def is unchanged and "
@@ -862,11 +895,28 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
         }
 }
 
+// The commit under the global barrier: `guard` holds dispatch, its runs are drained.
+static void commit_group_global_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& guard,
+                                 const std::vector<std::string>& targets,
+                                 const std::vector<std::optional<std::string>>& before,
+                                 const std::string& principal, std::string extra_fields = {}) {
+        std::string err;
+        WorkflowBarrier threads;   // script threads outside any run are not drained by `guard`
+        if (!threads.hold_untraced(targets, err)) return send_rsp_err(srv, id, "commit_group: " + err);
+        ConfigBatch batch;
+        auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
+        config_batch_publish_(batch);
+        for (auto& o : outs) if (!o.ok) threads.refuse();
+        threads.release();
+        finish_commit_(srv, id, guard, targets, outs, &batch, std::move(extra_fields));
+}
+
 // P2b-3: commit_group {workflow}. Holds only the workflows a target touches while
 // the others keep running. Falls back to the global barrier ("barrier":"global")
 // when the scope cannot be known or there is no lane to hold: dispatch is not
-// continuous (one-shots carry no separately drainable workflow), or a target is
-// not a live backend instance (script instances are in no use-trace).
+// continuous (one-shots carry no separately drainable workflow), a target is
+// not a live backend instance (script instances are in no use-trace), or it is reached
+// by something no trace shows (WorkflowBarrier::hold).
 // `from_trace`: the targets are whatever the workflow's trace holds once it is drained.
 static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<std::string> targets,
                                  std::vector<std::optional<std::string>> before,
@@ -903,11 +953,12 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<st
         }
         if (!scoped) {
             auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
-            std::vector<std::string> now;
-            if (from_trace && wf_trace_instances_(workflow, now, err)) retarget(std::move(now));
-            auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
-            config_batch_publish_(batch);
-            return finish_commit_(srv, id, guard, targets, outs, &batch, fields("global", nullptr));
+            if (from_trace) {   // what the last runs added counts too; unknown = no commit
+                std::vector<std::string> now;
+                if (!wf_trace_instances_(workflow, now, err)) return send_rsp_err(srv, id, "commit_group: " + err);
+                retarget(std::move(now));
+            }
+            return commit_group_global_(srv, id, guard, targets, before, principal, fields("global", nullptr));
         }
         auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
         config_batch_publish_(batch);   // before any run can use the new defs
@@ -1014,10 +1065,7 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         if (wf_sel)
             return commit_group_scoped_(srv, id, std::move(targets), std::move(before), principal, *wf_sel, from_trace);
         auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
-        ConfigBatch batch;
-        auto outs = commit_targets_(targets, before, principal, "commit_group", &batch);
-        config_batch_publish_(batch);
-        finish_commit_(srv, id, guard, targets, outs, &batch);
+        commit_group_global_(srv, id, guard, targets, before, principal);
 }
 
 // rollback {instance, to_gen}: re-apply a stored def of the OPEN project through the
@@ -1032,6 +1080,9 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
 //    override file, the rest to the project layer, so merge(project, machine) is the
 //    stored def after a save and reopen too. The file is written first and put back
 //    when any later step fails; the one record says layer "both".
+//  - Success means the def was read back and it moved. A def that cannot be read, before
+//    or after, fails the rollback; a failure after the commit puts the old def back (and
+//    says when it could not), and what was staged for it can never go live later.
 void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         auto iname = xp::get_string_field(parsed->args_json, "instance");
         auto to = xp::get_number_field(parsed->args_json, "to_gen");
@@ -1052,27 +1103,57 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         const std::string principal = config_principal_(srv);
         const uint64_t from_gen = config_gen_(*iname);
         std::vector<std::string> targets{*iname};
-        std::vector<std::optional<std::string>> before{snapshot_def_(*iname)};
+        std::vector<std::optional<std::string>> before{inst ? read_def_(inst) : snapshot_def_(*iname)};
         OverridePlan plan;
         bool plan_written = false;
         const auto layer = [&] { return plan.write ? "both" : "project"; };
-        auto fail = [&](const std::string& e) {
-            if (plan_written) override_finish_plan_(*iname, plan, false);
+        // Undo what the rollback did outside the live slot.
+        auto unstage = [&] { if (staged) g_staged_defs[*iname] = {inst, {}, /*abandoned=*/true}; };
+        auto restore_override = [&](std::string& e) {
+            if (plan_written && !override_finish_plan_(*iname, plan, false))
+                e += "; the machine override file could not be put back";
+        };
+        auto fail = [&](std::string e) {
+            restore_override(e);
             ConfigExtra extra; extra.ok = false; extra.error = e; extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], *def, extra);
             send_rsp_err(srv, id, "rollback: " + e);
         };
+        if (inst && !before[0]) return fail("the current def of '" + *iname + "' cannot be read; nothing was changed");
         if (inst && (!override_plan_rollback_(*iname, current_plugin, *def, plan, err) ||
                      !override_commit_plan_(*iname, plan, err)))
             return fail(err);
         plan_written = plan.write;
         std::string data;
-        if (staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) return fail(err);
-        auto guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv);
+        if (staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) { unstage(); return fail(err); }
+        DispatchPoolGuard guard;
+        try { guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv); }
+        catch (const std::exception& e) { unstage(); return fail(e.what()); }   // an inspection is stuck
         std::vector<CommitOutcome> outs;
         if (inst) {
-            if (!staged && !prepare_one_(*iname, *def, std::nullopt, data, err)) return fail(err);
-            outs = commit_targets_(targets, before, principal, "rollback", nullptr, /*record=*/false);
+            auto is_before = [&] { auto d = read_def_(inst); return d && same_def_(*d, *before[0]); };
+            const bool prepared = staged || prepare_one_(*iname, *def, std::nullopt, data, err);
+            if (!prepared && is_before()) return fail(err);   // refused: nothing happened
+            if (prepared) outs = commit_targets_(targets, before, principal, "rollback", nullptr, /*record=*/false);
+            else { outs.resize(1); outs[0].result = "{\"error\":" + xi::json_escape(err) + "}"; }
+            auto bad = [&](const char* why) {
+                outs[0].ok = false;
+                outs[0].result = std::string("{\"error\":\"") + why + "\"}";
+            };
+            if (outs[0].ok && outs[0].unreadable) bad("the def could not be read back; whether the rollback applied is unknown");
+            else if (outs[0].ok && same_def_(*before[0], outs[0].result) &&
+                     check_commit_(*def, std::nullopt, outs[0].result) != CommitCheck::Applied)
+                bad("the effective def did not change and is not the requested generation");
+            if (!outs[0].ok) {
+                bool back = is_before();
+                if (!back && prepare_one_(*iname, *before[0], std::nullopt, data, err)) {
+                    commit_targets_(targets, before, principal, "rollback", nullptr, /*record=*/false);
+                    back = is_before();
+                }
+                unstage();
+                set_inst_state(*iname, InstState::Faulted, "rollback failed");
+                outs[0].warning = back ? "the previous def is live" : "the previous def could not be put back for certain";
+            }
         } else {
             // Script instance: apply the def with the script's own setter inside the
             // barrier and verify it took (review #2) — the exchange prepare/commit
@@ -1099,13 +1180,15 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             outs[0].ok = false;
             outs[0].result = "{\"error\":\"effective def unreadable after rollback\"}";
         }
-        if (plan_written) override_finish_plan_(*iname, plan, outs[0].ok);
+        if (outs[0].ok && plan_written) override_finish_plan_(*iname, plan, true);
         if (outs[0].ok) {
             refresh_script_def_cache_(*iname, outs[0].after);
             ConfigExtra extra; extra.layer = layer();
             outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], outs[0].after, extra);
         } else {
             ConfigExtra extra; extra.ok = false; extra.error = "rollback commit failed: " + outs[0].result;
+            restore_override(outs[0].warning);
+            if (!outs[0].warning.empty()) extra.error += "; " + outs[0].warning;
             extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
         }

@@ -432,18 +432,24 @@ public:
     WorkflowBarrier& operator=(const WorkflowBarrier&) = delete;
     // `also`: a workflow held regardless of its trace. `from_trace`: `targets` are the
     // instances in its trace; they are resolved again after each drain. Failed + err: a
-    // run did not finish in time. NeedGlobal: a held run and a run waiting at the gate
-    // seem to wait for each other (a lock in the script). Nothing stays held on either.
+    // run did not finish in time, or the trace is incomplete now. NeedGlobal: a target is
+    // also reached by something no trace shows (it provides a capability, or was used
+    // outside a run), or a held run and a run waiting at the gate seem to wait for each
+    // other (a lock in the script). Nothing stays held on either.
     Hold hold(std::vector<std::string>& targets, const std::string& also, bool from_trace, std::string& err);
-    // The commit failed half way: no waiting run may go on into a target. Follow with
-    // a full dispatch stop, then release().
+    // Threads no barrier can drain (CommitGate::Untraced): none is inside a target from
+    // here to release(). Part of hold(); under the global barrier call it once the runs
+    // are drained. False + err: one did not leave in time.
+    bool hold_untraced(const std::vector<std::string>& targets, std::string& err);
+    // The commit failed half way: nothing that waits may go on into a target. Follow
+    // with a full dispatch stop, then release().
     void refuse();
     void release();
     const std::set<std::string>& held() const { return names_; }
 private:
     std::set<std::string> names_;
     std::vector<std::shared_ptr<GroupLane>> lanes_;
-    bool active_ = false;
+    bool active_ = false, untraced_ = false;
 };
 
 // Shutdown: stop + join the reconcile worker; no workflow journal writes after.

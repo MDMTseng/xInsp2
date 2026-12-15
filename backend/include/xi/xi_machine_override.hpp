@@ -432,9 +432,14 @@ public:
     // `effective` unchanged when there is no applicable override.
     std::string project_layer(const std::string& name, const std::string& plugin, const std::string& effective) const {
         auto o = get(name);
-        if (!o || o->plugin != plugin || is_empty_object(o->patch)) return effective;
+        return o ? project_layer(name, plugin, effective, *o) : effective;
+    }
+    // The same with the override file already read.
+    std::string project_layer(const std::string& name, const std::string& plugin, const std::string& effective,
+                              const Override& o) const {
+        if (o.plugin != plugin || is_empty_object(o.patch)) return effective;
         auto proj = project(name);
-        auto out = unmerge(effective, o->patch, proj ? *proj : o->base);
+        auto out = unmerge(effective, o.patch, proj ? *proj : o.base);
         return out ? *out : effective;
     }
 
@@ -446,7 +451,10 @@ private:
         if (dir_.empty() || !valid_name(name)) return std::nullopt;
         const auto path = path_(name);
         std::error_code ec;
-        if (!std::filesystem::exists(path, ec)) return std::nullopt;
+        if (!std::filesystem::exists(path, ec)) {
+            if (ec && err) *err = "cannot read override file " + u8_(path) + ": " + ec.message();
+            return std::nullopt;
+        }
         std::ifstream f(path, std::ios::binary);
         std::stringstream ss; ss << f.rdbuf();
         const std::string text = ss.str();

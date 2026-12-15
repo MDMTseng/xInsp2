@@ -23,6 +23,7 @@
 #include <xi/xi_wf_subscribe.hpp>     // P2b-2 $tag filter + zero-copy fan-out
 #include <xi/xi_wf_call.hpp>          // P2b-3 call pool teardown
 #include <xi/xi_wf_gate.hpp>          // P2b-3 CommitGate (WorkflowBarrier)
+#include <xi/xi_cap_abi.hpp>          // CapRegistry::provides (WorkflowBarrier)
 #include <xi/xi_pack_abi.hpp>         // PackRegistry::live_frames (teardown line)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -574,8 +575,46 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
 //                   queued one runs on the waiter) and for a CallScope, whose holder
 //                   is inside plugin code and so not at the gate.
 //   a waiting run:  holds the gate mutex only inside the cv wait; no CallScope.
+//   an untraced use: (a thread without a run) waits for the commit itself, never for a
+//                   drain; the control thread waits for it only once the runs are done.
 // A lock the script itself holds across a use() is the one edge the host cannot see:
 // hold() gives up (NeedGlobal) when the drain stalls while some run waits.
+static xi::CAbiInstanceAdapter* adapter_of_(const std::string& name) {
+    return dynamic_cast<xi::CAbiInstanceAdapter*>(xi::InstanceRegistry::instance().find(name).get());
+}
+
+// Can something that is in no use-trace reach one of `targets`? A capability is called
+// by whatever plugin wants it; an instance used outside a run may serve a run the trace
+// does not name.
+static bool reached_untraced_(const std::vector<std::string>& targets) {
+    for (auto& t : targets)
+        if (auto* a = adapter_of_(t); a && (a->untraced().ever.load() || xi::CapRegistry::instance().provides(a->owner_id())))
+            return true;
+    return false;
+}
+
+bool WorkflowBarrier::hold_untraced(const std::vector<std::string>& targets, std::string& err) {
+    // A worker inside ANY plugin may call a capability: with a provider among the
+    // targets, all instances are closed to it.
+    std::vector<const xi::wf::UntracedUse*> uses;
+    bool provider = false;
+    for (auto& t : targets)
+        if (auto* a = adapter_of_(t)) {
+            uses.push_back(&a->untraced());
+            provider = provider || xi::CapRegistry::instance().provides(a->owner_id());
+        }
+    if (provider) {
+        uses.clear();
+        for (auto& p : xi::InstanceRegistry::instance().list())
+            if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(p.get())) uses.push_back(&a->untraced());
+    }
+    untraced_ = true;
+    if (xi::wf::CommitGate::instance().close_untraced(std::move(uses), std::chrono::seconds(50))) return true;
+    err = "a script thread outside any run is stuck inside an instance; nothing was committed";
+    release();
+    return false;
+}
+
 WorkflowBarrier::Hold WorkflowBarrier::hold(std::vector<std::string>& targets, const std::string& also,
                                             bool from_trace, std::string& err) {
     constexpr int64_t kStalledMs = 2000;
@@ -584,7 +623,7 @@ WorkflowBarrier::Hold WorkflowBarrier::hold(std::vector<std::string>& targets, c
     { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); all = g_eng.lanes; }
     active_ = true;
     auto give_up = [&](Hold h) {
-        if (h == Hold::Failed) err = "the affected workflows did not finish their runs in time; nothing was committed";
+        if (h == Hold::Failed && err.empty()) err = "the affected workflows did not finish their runs in time; nothing was committed";
         release();
         return h;
     };
@@ -593,17 +632,12 @@ WorkflowBarrier::Hold WorkflowBarrier::hold(std::vector<std::string>& targets, c
     g_eng.inflight.pause();
     if (!g_eng.inflight.drain_while_progressing()) return give_up(Hold::Failed);
     const int64_t deadline = xi::mono_ms() + 50000;   // like InflightRuns::drain
-    auto trace_targets = [&] {
-        std::vector<std::string> t = targets;
-        std::string ignored;
-        if (from_trace) { t.clear(); if (!wf_trace_instances_(also, t, ignored)) t = targets; }
-        return t;
-    };
+    err.clear();
     for (;;) {
+        if (reached_untraced_(targets)) return give_up(Hold::NeedGlobal);
         std::vector<uint32_t> idx;
         for (auto& t : targets)
-            if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(xi::InstanceRegistry::instance().find(t).get()))
-                idx.push_back(a->trace_idx());
+            if (auto* a = adapter_of_(t)) idx.push_back(a->trace_idx());
         // Close the gate and find the workflows to hold in ONE step: a first use is
         // either in the traces read here, or waits until release().
         std::set<std::string> touched;
@@ -633,16 +667,28 @@ WorkflowBarrier::Hold WorkflowBarrier::hold(std::vector<std::string>& targets, c
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         // The drained runs may have used more instances (from_trace), and a trace
-        // that grew before the gate closed may touch more: until nothing changes.
-        auto now_targets = trace_targets();
-        if (!grew && now_targets == targets) return Hold::Ok;
+        // that grew before the gate closed may touch more: until nothing changes. A
+        // trace that overflowed meanwhile no longer names what they used: no commit.
+        std::vector<std::string> now_targets;
+        if (!from_trace) now_targets = targets;
+        else if (!wf_trace_instances_(also, now_targets, err)) return give_up(Hold::Failed);
+        if (!grew && now_targets == targets) break;
         targets = std::move(now_targets);
     }
+    if (!hold_untraced(targets, err)) return Hold::Failed;
+    // A first untraced use may have come in while the runs were drained.
+    if (reached_untraced_(targets)) return give_up(Hold::NeedGlobal);
+    return Hold::Ok;
 }
 
-void WorkflowBarrier::refuse() { xi::wf::CommitGate::instance().refuse(); }
+void WorkflowBarrier::refuse() {
+    if (untraced_) xi::wf::CommitGate::instance().refuse_untraced();
+    if (active_) xi::wf::CommitGate::instance().refuse();
+}
 
 void WorkflowBarrier::release() {
+    if (untraced_) xi::wf::CommitGate::instance().open_untraced();
+    untraced_ = false;
     if (!active_) return;
     active_ = false;
     xi::wf::CommitGate::instance().release();   // waiting runs go on: with the new defs after a commit

@@ -1329,7 +1329,9 @@ once and is recorded as `op:"prepare_instance"`.
 Orchestrator **drain-barrier**: call the first-class `commit()` on a GROUP of
 instances atomically w.r.t. inspection runs. The host quiesces dispatch + drains
 in-flight runs so no `process()` is mid-flight, commits every target in that one
-no-process window (no run ever sees a half-committed group), then resumes dispatch
+no-process window (no run ever sees a half-committed group; a script thread outside any
+run waits at its `use()` meanwhile, see
+[dispatch](../internals/dispatch.md#3c-workflow-scoped-barrier-p2b-3)), then resumes dispatch
 at the prior fps — a config switch must not stop the stream.
 `args: { "instances"?: ["a","b"], "group"?: "line1", "plugin"?: "binarize",
 "workflow"?: "top_insp", "cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
@@ -1342,7 +1344,8 @@ The host reads the effective def back after `commit()`, since a staged plugin ca
 report a failure (an exception is only logged). A target whose def did not change and
 contradicts the prepared one failed. When the def did change, or lacks prepared
 fields, but is not exactly the prepared one, the target is `ok` and carries a
-`"warning"` (so does its config record): `get_def` may normalize.
+`"warning"` (so does its config record): `get_def` may normalize. A target whose def
+can no longer be read after the commit failed: whether it applied is unknown.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
 script-loaded ones.
 
@@ -1370,8 +1373,8 @@ loses no frame.
 
 - **Targets.** `instances` / `group` / `plugin` select them as above. `workflow`
   alone targets every instance in that workflow's use-trace, including what its last
-  runs add while they are drained; an empty or incomplete trace is an error (name the
-  instances).
+  runs add while they are drained; an empty or incomplete trace, also one that becomes
+  incomplete during the drain, is an error (name the instances) and commits nothing.
 - **Held:** the named workflow, plus every workflow whose use-trace contains a
   target (so a **shared** instance holds all its users), plus every routed workflow
   whose trace is empty or incomplete (unknown = touches everything), plus every
@@ -1387,7 +1390,9 @@ loses no frame.
   the new `wf_gen`.
 - **Fallback.** The global barrier above is used when dispatch is not continuous
   (one-shots and `cmd:run` are not separable by workflow) or when a target is not a
-  live backend instance (a script instance is in no use-trace), or when the held runs
+  live backend instance (a script instance is in no use-trace), or when it is reached by
+  something no trace shows (it provides a capability, or the script has used it from a
+  thread outside any run), or when the held runs
   do not finish while another run waits for the commit (the script holds a lock of its
   own across a `use()`). One-shots left over from before `start` are waited out in
   either case.
@@ -2137,7 +2142,10 @@ keeps the store over its bound:
 
 The `.jsonl` files are rewritten first (temp file, fsync, rename; changes made meanwhile
 are carried over), files are deleted after that. A crash at any point loses nothing that
-is named; the next pass removes what was left over. A pruned generation is gone from
+is named; the next pass removes what was left over. When a file's size or a folder
+cannot be read, the pass ends before it changes anything; an unreadable line is kept
+with every hash it contains; and a def that `get_history_def` / `rollback` has looked up
+stays until it is read. A pruned generation is gone from
 `history`, and `get_history_def` / `rollback` answer `generation N of '<name>' is no
 longer in the history: entries up to generation M were removed by the history retention`.
 
@@ -2239,10 +2247,19 @@ project layer. So `merge(project, machine)` is the stored def now and after the 
 reply and the record say `layer:"both"` (else `"project"`). The override file is on
 disk at once; the project layer is live and written by the next save, like any other
 project edit. The file is written before the def is applied and put back when a later
-step fails, and a file that cannot be written refuses the rollback: after a failure
-both layers are what they were.
+step fails. A file that cannot be read or written refuses the rollback: unreadable is
+not "no override".
 
-A partial failure halts dispatch exactly like `commit_group`. Writes exactly one
+**Both layers or none.** The rollback succeeds only when the def was read back and moved.
+It fails with nothing changed when the current def cannot be read, when an inspection is
+stuck (none finished in 50 s), or when the plugin refuses the def. When the commit ran but
+the def did not change, or cannot be read back, the host puts the old def back; the
+result's `warning` says whether that worked (`the previous def is live` /
+`could not be put back for certain`). What a failed rollback staged in a
+`XI_PLUGIN_STAGED` plugin never goes live: `commit_group` leaves that instance alone until
+the next `prepare_instance`.
+
+A failure after the commit began halts dispatch exactly like `commit_group`. Writes exactly one
 config record with `op:"rollback"` (also when the def already matches). Only
 instances can be rolled back (not `$param:` / `$script`). Mutating: control seat +
 role. For `commit_group` on a script instance, the effective def after `commit`
