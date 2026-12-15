@@ -14,6 +14,8 @@
 //   - output_dir: where to save files
 //   - naming_rule: pattern with {count}, {timestamp} placeholders
 //   - enabled: toggle saving on/off
+//   - bundle_dir: a folder for a save bundle (bundle_writer.hpp): every result with the
+//     pack the script attached and the config it ran with. Independent of the pack door.
 //
 
 #include <xi/xi_abi.hpp>
@@ -21,7 +23,9 @@
 #include <xi/xi_pack_contract.hpp>  // reserved keys: xi::pack_contract::kChannel/kSeq
 #include "yyjson.h"   // parses def commands with yyjson
 #include "xex1_pack_dump.hpp"  // xi::xex1::encode_pack_v3 — the shared pack->v3 dump
+#include "bundle_writer.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -135,22 +139,24 @@ public:
                 enabled_ = yyjson_get_bool(v);
             } else if (command == "reset_count") {
                 save_count_ = 0;
+            } else if (command == "set_bundle_dir" && v && yyjson_is_str(v)) {
+                bundle_dir_ = yyjson_get_str(v);
+            } else if (command == "bundle_status") {
+                yyjson_doc_free(doc);
+                return "{\"bundle\":" + bundle_.status_json() + "}";
             }
+            if (command != "get_status") apply_bundle_();
         }
         yyjson_doc_free(doc);
         return get_def();
     }
 
     std::string get_def() const override {
-        char buf[1024];
-        std::snprintf(buf, sizeof(buf),
-            R"({"output_dir":"%s","naming_rule":"%s","enabled":%s,"record_non_live":%s,"count":%d})",
-            escape_for_json(output_dir_).c_str(),
-            escape_for_json(naming_rule_).c_str(),
-            enabled_ ? "true" : "false",
-            record_non_live_ ? "true" : "false",
-            save_count_);
-        return buf;
+        const auto yes = [](bool b) { return b ? "true" : "false"; };
+        return "{\"output_dir\":" + xi::json_escape(output_dir_) + ",\"naming_rule\":" + xi::json_escape(naming_rule_) +
+               ",\"enabled\":" + yes(enabled_) + ",\"record_non_live\":" + yes(record_non_live_) +
+               ",\"bundle_dir\":" + xi::json_escape(bundle_dir_) + ",\"bundle_queue\":" + std::to_string(bundle_queue_) +
+               ",\"count\":" + std::to_string(save_count_) + "}";
     }
 
     bool set_def(const std::string& json) override {
@@ -161,7 +167,11 @@ public:
         yyjson_val* nr = yyjson_obj_get(p, "naming_rule"); if (nr && yyjson_is_str(nr)) naming_rule_ = yyjson_get_str(nr);
         if (auto* v = yyjson_obj_get(p, "record_non_live")) record_non_live_ = yyjson_is_true(v);
         yyjson_val* en = yyjson_obj_get(p, "enabled"); if (en) enabled_ = yyjson_get_bool(en);
+        if (auto* v = yyjson_obj_get(p, "bundle_dir"); v && yyjson_is_str(v)) bundle_dir_ = yyjson_get_str(v);
+        if (auto* v = yyjson_obj_get(p, "bundle_queue"); yyjson_is_num(v))
+            bundle_queue_ = (int)std::clamp(yyjson_get_num(v), 1.0, 4096.0);
         yyjson_doc_free(doc);
+        apply_bundle_();
         return true;
     }
 
@@ -171,6 +181,14 @@ private:
     bool enabled_ = false;
     bool record_non_live_ = false;
     int save_count_ = 0;
+    std::string bundle_dir_;
+    int bundle_queue_ = 64;
+    BundleWriter bundle_;
+
+    void apply_bundle_() {
+        bundle_.configure(host(), pack_iface(), pack4_iface(), enabled_ ? bundle_dir_ : std::string(),
+                          bundle_queue_, record_non_live_);
+    }
 
     static std::string render_filename(const std::string& pattern, int count) {
         std::string out;
@@ -198,15 +216,6 @@ private:
         return out;
     }
 
-    static std::string escape_for_json(const std::string& s) {
-        std::string out;
-        for (char c : s) {
-            if (c == '"' || c == '\\') { out.push_back('\\'); }
-            if (c == '\n') { out += "\\n"; continue; }
-            out.push_back(c);
-        }
-        return out;
-    }
 };
 
 XI_PLUGIN_IMPL(RecordSave)
