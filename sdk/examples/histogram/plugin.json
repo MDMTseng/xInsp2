@@ -3,6 +3,7 @@
   "description": "Compute grayscale intensity histogram + mean/stddev/peak",
   "dll": "histogram.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": true,
   "manifest": {
     "inputs": [{ "key": "src", "type": "image" }],

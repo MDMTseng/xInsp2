@@ -3,6 +3,7 @@
   "description": "Minimal image source using the blessed emit() path — pushes one sealed xi.pack@1 pack per tick into the pipeline",
   "dll": "trigger_source.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "manifest": {
     "inputs": [],

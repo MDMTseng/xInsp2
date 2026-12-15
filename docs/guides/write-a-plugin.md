@@ -630,9 +630,11 @@ public:
 - The helpers need a new `bind()` / `subscribe()` after a reload or an
   `on_fault=reinit` rebuild; doing it in `set_def` covers both.
 
-A plugin that acts on something outside the backend (a PLC, a light, another system) says
-[`"external": true`](../reference/c-abi.md#7-plugin-manifest--pluginjson) in `plugin.json`, one that does not
-`false`: an offline tool then knows what it must not create.
+Every plugin says in `plugin.json` whether it works with something outside the backend (a
+PLC, a light, another system, files of its own):
+[`"external": true` or `false`](../reference/c-abi.md#7-plugin-manifest--pluginjson). An
+offline replay creates only those that say `false`. The templates write it (`true` for the expert one, the place for a
+camera; `sdk/scaffold.mjs --external true|false` chooses): change it when the code changes.
 
 `toolbox/record_save` (`bundle_writer.hpp`) is a complete saver: a bounded queue, skipped
 frames counted and reported as `degraded`, a marker for everything lost, and the config of each frame through

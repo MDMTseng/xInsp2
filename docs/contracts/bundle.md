@@ -21,7 +21,8 @@ and stored once: a thousand frames of one config name one snapshot, and workflow
 share a source share the frame. `<source_hash>` is the
 [history](../reference/ws-protocol.md#config-history-and-rollback)'s hash of the tree: for
 each file in path order its name, `\0`, its size in decimal, `\0`, its bytes. The folder
-can move. One writer per folder at a time; a later session appends to it.
+can move. One writer per folder at a time; a later session appends to it. A writer counts and
+removes only files named as above, and leaves others alone.
 
 **Crash safety.** A file is complete on disk (temp file, flush, rename) before the record
 that names it is appended. So a crash leaves at most a last line that is not valid JSON
@@ -48,7 +49,7 @@ from. A reader ignores types and fields it does not know.
 | `uses` | `boot_id`, `script_generation`, `workflow`, `used`: the instances the workflow had used so far. `complete: false` = the list is a part. Written when it grows |
 | `begin` | a recording starts: `ts_ms`, `ok_every`, `non_live` (the settings that decide what is recorded) |
 | `end` | it ends: `ts_ms`, `reason`, `complete` |
-| `omitted` | results that were not wanted: `reason` (`filtered`, `non_live`), `boot_id`, `workflow`, `from`..`to` (`wf_seq`, both included). Not a loss |
+| `omitted` | results that were not wanted: `reason` (`filtered`, `non_live`), `boot_id`, `workflow`, `from`..`to` (`wf_seq`, both included). Not a loss, except `low_disk`: wanted, but the disk was almost full. That recording is not `complete` |
 | `lost` | host events without a record: `reason`, `boot_id`, `events`, `from_seq`[, `to_seq`]. `overload`: not even the event could be queued; `write_failed`; `shutdown`: cut when the time to finish was over; `events_lost`: the host ended the subscription, which fell behind. After the last one the writer resumes at `from_seq`: nothing is lost when a later record of that boot has a `seq` >= `from_seq`. With `closing: true` nothing follows |
 | `pruned` | always the first line: `records` frames were removed by the size or age limit, `upto: [{boot_id, workflow, wf_seq}]` = where the rest starts; a hole before that is not a loss |
 
@@ -57,6 +58,7 @@ There is one `frame` record per wanted live result, also when its image was not 
 | `skip` | Meaning |
 |---|---|
 | `overload` | the writer was too far behind |
+| `low_disk` | it was waiting when the disk became almost full. Later ones are in an `omitted` range |
 | `no_pack` | the script attached no pack |
 | `pack_expired` | the host no longer held the pack |
 | `dropped` | the run never happened: its queue dropped the frame |

@@ -3,6 +3,7 @@
   "description": "xi.ui.egress — the LIVE-UI egress service-middleware lib plugin (docs/new_gen/31). NO data plane: it never emits and nothing routes to it. On create it registers the capability xi.ui.egress (push a preview image to a UI channel — writes a latest-wins retained slot and returns immediately, never blocking the lane). An own timer thread at the UI rate (default 30fps) flushes each channel's slot: content-keyed LRU dedup -> dispatch by descriptor 't' (xi/image u8 -> xi.jpeg.encode at q80, >2MP box-downscaled to <=1MP; xi/jpeg pass-through; unknown -> metadata card) -> hand to expose (pure transport). Fail-open at every seam: no jpeg cap -> raw fallback; no subscriber -> drop at zero cost.",
   "dll": "xi-ui_egress.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "lib": true,
   "_lib_doc": "lib plugin marker (doc 14/31): a capability provider + service middleware, not a pipeline stage — do not wire it as an input/output of anything; create one instance and let producers reach xi.ui.egress by capability name through the host funnel.",

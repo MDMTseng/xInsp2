@@ -143,6 +143,9 @@ class Completeness(Folder):
         self.assertEqual(self.problems(BEGIN, rec()), 1)                     # no end
         self.assertEqual(self.problems(BEGIN, rec(), BEGIN, rec(wf_seq=2), END), 1)
         self.assertEqual(self.problems(rec(), {"type": "end"}), 1)           # it says it is not complete
+        low = {"type": "omitted", "reason": "low_disk", "boot_id": "b", "workflow": "w", "from": 2, "to": 8}
+        b = self.bundle(BEGIN, rec(wf_seq=1), low, rec(wf_seq=9), {"type": "end", "complete": False})
+        self.assertEqual((b.problems(), b.omitted), (["7 events lost: low_disk"], {}))
         lost = {"type": "lost", "reason": "overload", "boot_id": "b", "from_seq": 5, "events": 3}
         self.assertEqual(self.bundle(BEGIN, rec(), lost, END).problems(), ["3 events lost: overload"])
 
@@ -204,7 +207,7 @@ class Overlap(Folder):
 class Planning(Folder):
     OK = {"external": False}
 
-    def plan(self, targets, used, manifests, create=(), skip=(), source="cam", complete=True, plugins=()):
+    def plan(self, targets, used, manifests, create=(), skip=(), source="cam", complete=True, plugins=(), allow=()):
         h = self.put("defs", ".json", b'{"output_dir":"C:/line","bundle_dir":"C:/b","enabled":true}')
         cfg = self.config(targets=[{"name": n, "plugin": p, "def": h} for n, p in targets], plugins=list(plugins))
         uses = {"type": "uses", "boot_id": "b", "script_generation": 1, "workflow": "w", "used": list(used)}
@@ -213,13 +216,14 @@ class Planning(Folder):
         r = rec(frame="f", config=cfg)
         r["result"]["source"] = source
         b = self.bundle(BEGIN, r, *([uses] if used is not None and manifests is not None else []), END)
-        a = argparse.Namespace(create=list(create), skip=list(skip))
+        a = argparse.Namespace(create=list(create), skip=list(skip), allow_undeclared=list(allow))
+        self.b = b
         return xr.Plan(b, b.config(cfg), (cfg, "w"), manifests or {}, a, Path("T"))
 
     def test_only_what_was_used(self):
-        p = self.plan([("cam", "c"), ("det", "d"), ("idle", "d"), ("@auto:codec", "codec")], ["det"], {"d": self.OK, "codec": {}})
+        p = self.plan([("cam", "c"), ("det", "d"), ("idle", "d"), ("@auto:codec", "codec")], ["det"], {"d": self.OK, "codec": self.OK})
         self.assertEqual(list(p.create), ["xi_auto_codec", "det"])     # the provider first
-        self.assertEqual((p.sources, p.undeclared, p.relaxed), (["cam"], {"codec"}, []))
+        self.assertEqual((p.sources, p.relaxed), (["cam"], []))
 
     def test_sinks_and_gateways(self):
         t = [("det", "d"), ("plc", "gw"), ("view", "expose")]
@@ -236,6 +240,31 @@ class Planning(Folder):
     def test_external_provider(self):
         with self.assertRaisesRegex(xr.Cannot, "external"):
             self.plan([("@auto:gw", "gw")], [], {"gw": {"external": True}})
+
+    def test_undeclared(self):
+        t = [("det", "d"), ("a", "plain"), ("@auto:codec", "codec"), ("idle", "other")]
+        m = {"d": self.OK, "plain": {}, "codec": {}, "other": {}}
+        with self.assertRaisesRegex(xr.Cannot, r"@auto:codec \(codec\), a \(plain\).*--allow-undeclared"):
+            self.plan(t, ["det", "a"], m)            # all of them at once; `idle` was not used
+        self.assertEqual(self.b.undeclared, {"plain", "codec"})
+        self.setUp()
+        with self.assertRaisesRegex(xr.Cannot, "codec"):
+            self.plan(t, ["det", "a"], m, allow=["plain"])
+        for kw in ({"allow": ["plain", "codec"]}, {"allow": ["codec"], "create": ["a"]}):
+            self.setUp()
+            p = self.plan(t, ["det", "a"], m, **kw)
+            self.assertEqual((sorted(p.create), len(p.relaxed)), (["a", "det", "xi_auto_codec"], 2))   # never `reproduced`
+        self.setUp()
+        with self.assertRaisesRegex(xr.Cannot, "outside the backend"):     # it is no way around external: true
+            self.plan([("plc", "gw")], ["plc"], {"gw": {"external": True}}, allow=["gw"])
+
+    def test_declared_since_the_recording_or_only_then(self):
+        for m, rec_ in (({"d": self.OK}, {"name": "d"}), ({"d": {}}, {"name": "d", "external": False})):
+            self.setUp()
+            self.assertEqual(list(self.plan([("det", "d")], ["det"], m, plugins=[rec_]).create), ["det"])
+
+    def test_an_undeclared_sink_is_still_a_sink(self):
+        self.assertEqual(self.plan([("view", "v")], ["view"], {"v": {"sink": True}}).absent, {"view": True})
 
     def test_create_on_request_is_not_a_reproduction(self):
         p = self.plan([("plc", "gw")], ["plc"], {"gw": {"external": True}}, create=["plc"])
@@ -257,7 +286,8 @@ class Planning(Folder):
             self.plan([("cam", "c")], ["cam"], {"c": self.OK})
 
     def test_the_saver_writes_into_the_temporary_folder(self):
-        p = self.plan([("rec", xr.SAVER_PLUGIN)], ["rec"], {xr.SAVER_PLUGIN: {}})
+        p = self.plan([("rec", xr.SAVER_PLUGIN)], ["rec"], {xr.SAVER_PLUGIN: {"external": True}})
+        self.assertEqual(p.relaxed, [])
         self.assertEqual((p.create["rec"]["config"]["output_dir"], p.create["rec"]["config"]["bundle_dir"]),
                          ("T/record_save/rec", ""))
 
@@ -268,6 +298,19 @@ class Planning(Folder):
         env = xr.clean_env()
         self.assertFalse([k for k in env if k.startswith("XINSP")])
         self.assertEqual(env["KEEP_ME"], "1")
+
+
+class Declarations(unittest.TestCase):
+    def test_every_shipped_plugin_says_whether_it_is_external(self):
+        repo = Path(__file__).resolve().parent.parent
+        files = [p for d in ("toolbox", "sdk") for p in (repo / d).rglob("plugin.json*")
+                 if not {"build", "node_modules"} & set(p.relative_to(repo).parts)]
+        self.assertGreater(len(files), 25)
+        missing = []
+        for p in files:
+            if not isinstance(json.loads(p.read_text(encoding="utf-8")).get("external"), bool):
+                missing.append(p.relative_to(repo).as_posix())
+        self.assertEqual(missing, [])
 
 
 class Judging(unittest.TestCase):

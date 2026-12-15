@@ -3,6 +3,7 @@
   "description": "Counts process() calls; UI shows running total, offers Reset",
   "dll": "counter.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": true,
   "manifest": {
     "inputs": [],

@@ -3,6 +3,7 @@
   "description": "Report a missing frame.",
   "dll": "package_probe.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "manifest": {"inputs": [], "outputs": []}
 }

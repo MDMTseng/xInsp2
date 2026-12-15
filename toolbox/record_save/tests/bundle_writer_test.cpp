@@ -34,7 +34,19 @@ static int32_t call_(uint64_t, const char* cmd, xi_control_done_fn reply, void* 
     return 1;
 }
 static const xi_control_v1 g_control = {[]() -> uint64_t { return 1; }, nullptr, &call_};
-static const void* iface_(const char* name, uint32_t) { return std::string(name) == "xi.control" ? &g_control : nullptr; }
+static std::atomic<int32_t> g_health{XI_HEALTH_OK};
+static std::atomic<bool> g_low_disk{false};   // the reason of the last report
+static const xi_health_v1 g_health_iface = {[]() -> uint64_t { return 1; },
+    [](uint64_t, int32_t s, const char* why, const char*) -> int32_t {
+        g_low_disk = std::string(why) == "bundle_low_disk";
+        g_health = s;
+        return 0;
+    }, nullptr};
+static const void* iface_(const char* name, uint32_t) {
+    const std::string n = name;
+    if (n == "xi.health") return &g_health_iface;
+    return n == "xi.control" ? &g_control : nullptr;
+}
 
 struct Bundle {
     fs::path dir;
@@ -45,8 +57,8 @@ struct Bundle {
     uint64_t seq = 0, wf_seq = 0;
     int gen = 1;
 
-    explicit Bundle(const char* name, BundleOptions o = {}) : dir(fs::path("bwt") / name), opt(o) {
-        fs::remove_all(dir);
+    explicit Bundle(const char* name, BundleOptions o = {}, bool fresh = true) : dir(fs::path("bwt") / name), opt(o) {
+        if (fresh) fs::remove_all(dir);
         host.get_interface = &iface_;
         opt.dir = dir.generic_string();
         if (!o.max_frames || o.max_frames == 64) opt.max_frames = 100000;
@@ -120,8 +132,13 @@ static Seen read(const std::string& text) {
 int main() {
     xi::install_pack_abi();
     fi = xi::pack_v1_iface();
+    static std::atomic<uint64_t> disk_free{100ull << 30}, disk_size{400ull << 30};   // not this machine's
+    BundleCore::space = [](const fs::path&) { return std::optional(fs::space_info{disk_size, disk_free, disk_free}); };
+    const auto tick = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1400)); };   // the writer looks once a second
+    const auto has = [](Bundle& b, const char* what) { return b.core->status_json().find(what) != std::string::npos; };
     fs::create_directories("bwt_src");
     std::ofstream("bwt_src/inspect.cpp") << "// source\n";
+    fs::remove_all("bwt");   // what a failed run left
     const auto live = [] { return xi::PackRegistry::instance().live_frames(); };
     const auto base = live();
 
@@ -267,6 +284,102 @@ int main() {
         for (auto& f : fs::directory_iterator(b.dir / "configs")) { (void)f; ++configs; }
         CHECK(configs <= 2 && fs::exists(b.dir / "scripts" / std::string(64, 'a') / "inspect.cpp"));   // the first one is gone
         CHECK(live() == base);
+    }
+    {   // The default limit: a tenth of the disk, at most 50 GB. An unknown disk: 50 GB.
+        for (auto [size, want] : {std::pair{400ull, 40ull}, {4000ull, 50ull}}) {
+            disk_size = size << 30;
+            Bundle b("auto");
+            b.settle();
+            CHECK(has(b, ("\"max_bytes\":" + std::to_string(want << 30) + ",").c_str()));
+            b.stop();
+        }
+        const auto real = std::exchange(BundleCore::space, [](const fs::path&) { return std::optional<fs::space_info>(); });
+        Bundle b("auto");
+        b.result(true);
+        b.settle();
+        CHECK(has(b, ("\"max_bytes\":" + std::to_string(50ull << 30) + ",").c_str()) && has(b, "\"frames\":1,") && g_health == XI_HEALTH_OK);
+        b.stop();
+        BundleCore::space = real;
+    }
+    {   // The disk runs full and is emptied again: nothing is saved meanwhile, it shows, and
+        // the recording says so. Just above the floor is not enough to go on.
+        Bundle b("low");
+        b.result(true);
+        b.settle();
+        CHECK(g_health == XI_HEALTH_OK);
+        disk_free = (5ull << 30) - 1;
+        tick();
+        const auto files = [&] { return std::distance(fs::directory_iterator(b.dir / "frames"), fs::directory_iterator()); };
+        for (int i = 0; i < 5; ++i) b.result(i % 2);
+        b.settle();
+        CHECK(g_health == XI_HEALTH_DEGRADED && g_low_disk && files() == 1 && live() <= base + 1);
+        CHECK(has(b, "\"low_disk\":5") && has(b, "\"low_disk\":true"));
+        disk_free = (5ull << 30) + 1;
+        tick();
+        b.result(true);
+        CHECK(has(b, "\"low_disk\":6"));
+        disk_free = 6ull << 30;
+        tick();
+        CHECK(g_health == XI_HEALTH_OK);
+        b.result(true);
+        b.stop();
+        const auto s = read(b.text());
+        CHECK(s.frames == 2 && s.omitted.at("low_disk") == 6 && s.covered.size() == 8 && s.ends == 1 && !s.complete);
+        CHECK(live() == base);
+        disk_free = 1;
+        BundleOptions o;
+        o.min_free = 0;
+        Bundle off("nofloor", o);
+        off.result(true);
+        off.stop();
+        CHECK(read(off.text()).frames == 1 && read(off.text()).complete == 1);
+        Bundle from_start("low_start");
+        from_start.settle();
+        from_start.result(true);
+        from_start.stop();
+        CHECK(read(from_start.text()).frames == 0 && read(from_start.text()).omitted.at("low_disk") == 1 && g_health == XI_HEALTH_OK);
+        disk_free = 100ull << 30;
+    }
+    {   // Files it did not write do not count against the limit and stay.
+        BundleOptions o;
+        o.max_bytes = 200000;
+        const fs::path dir = "bwt/foreign";
+        const fs::path mine[] = {dir / "photo.bmp", dir / "frames/note.txt", dir / ("frames/" + std::string(64, 'b') + ".png"),
+                                 dir / "scripts/mine/a.cpp"};
+        for (auto& f : mine) {
+            fs::create_directories(f.parent_path());
+            std::ofstream(f, std::ios::binary) << std::string(300000, 'm');
+        }
+        Bundle b("foreign", o, false);
+        for (int i = 0; i < 20; ++i) b.result(true, "live", 20000);
+        b.settle();
+        tick();
+        tick();
+        b.stop();
+        const auto s = read(b.text());
+        CHECK(s.pruned > 5 && s.frames >= 6 && s.frames == 20 - s.pruned);   // 20 frames in 200000 bytes: 8 or 9 stay
+        for (auto& f : mine) CHECK(fs::file_size(f) == 300000);
+        fs::create_directories("bwt/other");
+        std::ofstream("bwt/other/records.jsonl", std::ios::binary) << "{}\n";
+        Bundle c("other", {}, false);
+        c.settle();
+        CHECK(has(c, "not a bundle's"));
+        c.stop();
+        CHECK(read(c.text()).begins == 0 && c.text() == "{}\n");
+    }
+    {   // Results without a frame: records.jsonl has its own limit.
+        BundleCore::max_log = 30000;
+        Bundle b("log");
+        for (int i = 0; i < 400; ++i) b.core->on_event(
+            "{\"seq\":" + std::to_string(++b.seq) + ",\"boot_id\":\"B\",\"ts_ms\":1,\"kind\":\"run_result\",\"data\":{\"code\":1,\"class\":\"ok\","
+            "\"prov\":{\"workflow\":\"w\",\"wf_seq\":" + std::to_string(++b.wf_seq) + ",\"wf_gen\":1}}}", XI_PACK_NULL);
+        b.settle();
+        tick();
+        tick();
+        b.stop();
+        BundleCore::max_log = 512ull << 20;
+        const auto s = read(b.text());
+        CHECK(b.text().size() <= 30000 && s.pruned > 100 && s.frames == 400 - s.pruned && s.covered.count(400) && s.complete == 1);
     }
     if (!g_failures) { fs::remove_all("bwt"); fs::remove_all("bwt_src"); }
     std::printf(g_failures ? "bundle_writer_test: %d FAILED\n" : "bundle_writer_test: ok\n", g_failures);
