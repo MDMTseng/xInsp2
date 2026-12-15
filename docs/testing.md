@@ -697,7 +697,8 @@ Precise wording so the baselines aren't over-read:
   workflow into an ordered sink while it sends `set_instance_def` / `commit_group` /
   stop / start: every frame is delivered or counted as dropped, the sink order holds,
   a crash in an in-project plugin reaches its health row, a renamed instance is
-  `ready`.
+  `ready`. And the [accounting](reference/ws-protocol.md#event--backend-to-client) from outside: emitted == results + drop
+  markers + `not_ready_lifetime` + `unrouted_lifetime`, with frames of every kind.
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`

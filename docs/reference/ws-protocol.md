@@ -245,8 +245,24 @@ It fires once per run (before `run_finished`) **and** once per
 | `project_closed` | was queued when the project was replaced or closed |
 | `workflow_not_declared` | was queued for a workflow that the newly loaded script no longer declares |
 
-A frame of a project with no script loaded yet (`not_ready_lifetime`), and one that no subscription accepts
-(`unrouted_lifetime`), is not a trigger and gets no result.
+**What became of a frame.** A frame that no workflow takes is not a trigger: it gets no
+`run_result` and no record of its own, only a counter in [`dispatch_stats`](#dispatch_stats).
+Every emitted frame is in exactly one of these:
+
+| The frame | Where it shows |
+|---|---|
+| ran, or crashed, or broke the workflow's I/O | one `run_result` per workflow that subscribes to it |
+| accepted by a workflow, but never ran (table above) | one `run_result` with `class: "dropped"` per such workflow; each adds 1 to `dropped_lifetime` |
+| came while dispatch was down: no script loaded yet, the project is being opened, replaced or closed | `not_ready_lifetime` |
+| no subscription accepts it: source not subscribed, no `tag` matched, or only workflows the script does not declare | `unrouted_lifetime` |
+| came after the lanes stopped at backend shutdown | `frames_dropped=N` in the `teardown:` line on stderr; nobody is connected any more |
+
+So for a source whose frames go to one workflow, between two moments with `idle: true`:
+**emitted == results + drop markers + `not_ready_lifetime` + `unrouted_lifetime`**. With
+several workflows per frame count the distinct `trigger_id`s instead of the results. Results of
+other triggers (`run`, timer) have another `source` or none. The two counters are totals over
+all sources. How many frames a source emitted is its own to say. Timer ticks are not counted.
+`qa/qa_line_invariants` checks this sum.
 
 **Workflow tags (P2b-1).** Every `run_result` (drops included) names the
 [workflow](#list_workflows) that ran and its provenance by reference:
