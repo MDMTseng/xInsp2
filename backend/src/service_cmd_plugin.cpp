@@ -59,6 +59,15 @@ void cmd_list_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                 }
                 out += "]";
             }
+            // Which exchange commands a client may poll (neither audited nor control-only).
+            if (!p.readonly_commands.empty()) {
+                out += ",\"readonly_commands\":[";
+                for (size_t k = 0; k < p.readonly_commands.size(); ++k) {
+                    if (k) out += ",";
+                    out += "\"" + esc(p.readonly_commands[k]) + "\"";
+                }
+                out += "]";
+            }
             out += ",\"loaded\":" + std::string(p.handle ? "true" : "false");
             // cmake/prebuilt plugins get the per-item "Rebuild" action in the
             // extension's Plugin Browser (rebuild_plugins {plugins:[name]}).

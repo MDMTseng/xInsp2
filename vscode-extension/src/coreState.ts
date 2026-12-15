@@ -98,16 +98,20 @@ export function instanceBadge(row: InstanceRow | undefined): string {
     return row.lifecycle && row.lifecycle !== 'ready' ? lifecycleLabel(row.lifecycle) : '';
 }
 
+/** The on/off switch of the instance in words (switchView in stopAll.ts). */
+export interface SwitchText { on?: boolean; text: string; tip: string; alert: boolean }
+
 export function instanceView(row: InstanceRow | undefined, plugin: string, status: string,
-                             usedBy: string[]): ItemView {
+                             usedBy: string[], sw?: SwitchText): ItemView {
     const badge = instanceBadge(row);
     const custom = row?.custom ?? '';
     const description = [
-        badge, plugin, custom, status !== custom ? status : '',
+        badge, sw?.text, plugin, custom, status !== custom ? status : '',
         usedBy.length ? `used by ${usedBy.join(', ')}` : '',
     ].filter(Boolean).join(' · ');
 
     const tip = plugin ? [`Plugin: ${plugin}`] : [];
+    if (sw) tip.push(sw.tip);
     if (row) {
         if (row.lifecycle) tip.push(`Lifecycle: ${lifecycleLabel(row.lifecycle)}`);
         if (row.service) {
@@ -123,16 +127,19 @@ export function instanceView(row: InstanceRow | undefined, plugin: string, statu
     }
     if (status) tip.push(`Status: ${status}`);
     if (usedBy.length) tip.push(`Used by ${usedBy.length > 1 ? 'workflows' : 'workflow'}: ${usedBy.join(', ')}`);
-    return { ...instanceIcon(row), description, tooltip: tip.join('\n') };
+    return { ...instanceIcon(row, sw), description, tooltip: tip.join('\n') };
 }
 
-function instanceIcon(row: InstanceRow | undefined): { icon: string; color?: string } {
+function instanceIcon(row: InstanceRow | undefined, sw?: SwitchText): { icon: string; color?: string } {
     if (!row || (!row.service && !row.lifecycle)) return { icon: 'symbol-class' };
     if (row.service === 'fault') return { icon: 'error', color: BAD };
     if (row.service === 'unavailable') return { icon: 'circle-slash', color: BAD };
     if (row.service !== 'ok') return { icon: 'warning', color: WARN };
     if (row.lifecycle === 'starting' || row.lifecycle === 'warming') return { icon: 'sync' };
     if (row.lifecycle === 'stopping') return { icon: 'stop-circle' };
+    // Healthy, but the green tick would say "working": only for a switch that is on.
+    if (sw?.alert) return { icon: 'warning', color: WARN };
+    if (sw && !sw.on) return { icon: 'circle-outline' };
     return { icon: 'pass', color: GOOD };
 }
 
@@ -163,7 +170,9 @@ export interface Workflow {
     health: string;      // ok | degraded | unknown
     reason_code: string;
     wf_gen: number;
+    wf_seq: number;      // grows with every published result
     used: string[];
+    idle?: boolean;      // set by the view: the lanes are up and no frame came lately
 }
 
 const parseIo = (v: unknown): WorkflowIo => {
@@ -191,8 +200,22 @@ export function parseWorkflows(data: unknown): Workflow[] {
         health: str(w.health),
         reason_code: str(w.reason_code),
         wf_gen: num(w.wf_gen),
+        wf_seq: num(w.wf_seq),
         used: strs(w.used),
     }));
+}
+
+// "Running" only says that the lanes are up, which is always so once a script is loaded.
+const IDLE_MS = 3000;
+/** Mark the workflows that had no frame for IDLE_MS. `seen`: the last change of each wf_seq. */
+export function markIdle(list: Workflow[], seen: Map<string, { seq: number; at: number }>, now: number): void {
+    for (const w of list) {
+        const busy = w.lanes.some((l) => l.running > 0 || l.queue_now > 0);
+        const last = seen.get(w.name);
+        // The first look has nothing to compare with: idle until a frame is seen.
+        if (!last || last.seq !== w.wf_seq || busy) seen.set(w.name, { seq: w.wf_seq, at: last || busy ? now : -Infinity });
+        w.idle = now - seen.get(w.name)!.at > IDLE_MS;
+    }
 }
 
 /** Fold one `workflow_state` journal event in. False = unknown workflow (re-pull the list). */
@@ -223,7 +246,8 @@ const reasonOf = (w: Workflow) => (w.reason_code ? ` (${w.reason_code})` : '');
 
 export function workflowView(w: Workflow): ItemView {
     const dropped = droppedOf(w);
-    const state = WF_STATE[w.state] ?? w.state;
+    const idle = w.state === 'running' && w.idle === true;
+    const state = idle ? 'Idle' : WF_STATE[w.state] ?? w.state;
     const description = [
         state,
         w.health === 'degraded' ? `Degraded${w.reason_code ? `: ${w.reason_code}` : ''}` : '',
@@ -231,7 +255,7 @@ export function workflowView(w: Workflow): ItemView {
     ].filter(Boolean).join(' · ');
     const tooltip = [
         `Workflow: ${w.name}${w.legacy ? ' (script without a workflow table)' : ''}`,
-        `State: ${state}`,
+        `State: ${state}${idle ? ' (ready, no frame lately)' : ''}`,
         `Health: ${WF_HEALTH[w.health] ?? w.health}${reasonOf(w)}`,
         `Generation: ${w.wf_gen}`,
         w.lanes.length ? `Dropped since start: ${dropped}` : '',
@@ -239,7 +263,7 @@ export function workflowView(w: Workflow): ItemView {
     let icon: { icon: string; color?: string } = { icon: 'circle-outline' };
     if (w.state === 'error') icon = { icon: 'error', color: BAD };
     else if (w.health === 'degraded') icon = { icon: 'warning', color: WARN };
-    else if (w.state === 'running') icon = { icon: 'play-circle', color: GOOD };
+    else if (w.state === 'running' && !idle) icon = { icon: 'play-circle', color: GOOD };
     else if (w.health === 'ok') icon = { icon: 'pass', color: GOOD };
     return { ...icon, description, tooltip };
 }
@@ -275,7 +299,7 @@ export function workflowDetails(w: Workflow): DetailView[] {
 
 // ---- open_project_warnings ---------------------------------------------------
 
-export type WarningKind = 'collision' | 'orphan' | 'mismatch' | 'other';
+export type WarningKind = 'collision' | 'orphan' | 'mismatch' | 'ignored' | 'other';
 export interface ProjectWarning {
     kind: WarningKind;
     instance: string;
@@ -294,6 +318,8 @@ export function parseWarnings(data: unknown): ProjectWarning[] {
             return { ...base, kind: 'orphan' as const, title: 'Override without an instance' };
         const hit = /^machine override collision:.*? key '(.*)' since /.exec(reason);
         if (hit) return { ...base, kind: 'collision' as const, key: hit[1], title: `Project changed overridden "${hit[1]}"` };
+        const ign = /^machine override ignored in this project: (.*?) \(machine_only\)/.exec(reason);
+        if (ign) return { ...base, kind: 'ignored' as const, title: `Set in another project, ignored here: ${ign[1].replace(/'/g, '')}` };
         if (/^machine override not applied/.test(reason))
             return { ...base, kind: 'mismatch' as const, title: 'Override not applied' };
         return { ...base, kind: 'other' as const, title: reason };

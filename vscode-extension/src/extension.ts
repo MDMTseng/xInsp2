@@ -921,6 +921,8 @@ export function activate(context: vscode.ExtensionContext) {
         tree: treeProvider,
         pluginOf: (name) => instanceMap.get(name),
         isScriptInstance: (name) => scriptInstances.has(name),
+        instances: () => instanceMap,
+        instancesVisible: () => instancesView.visible,
         log: (line) => output.appendLine(line),
     });
     let lastConnected = false;
@@ -1764,17 +1766,15 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('xinsp2.stopAll', async () => {
             if (!client?.connected) { vscode.window.showWarningMessage('xInsp2: not connected'); return; }
             try {
-                const plugins = await sendCmd('list_plugins');
-                const r = await stopAll([...instanceMap].map(([name, plugin]) => ({ name, plugin })),
-                    Array.isArray(plugins.data) ? plugins.data : [],
-                    (name, cmd) => sendCmd('exchange_instance', { name, cmd }));
+                const r = await stopAll((name, args) => sendCmd(name, args));
+                void coreViews.pullSwitches();
                 const text = `xInsp2: Stop All: ${stopAllText(r)}`;
                 output.appendLine(text);
                 if (r.failed.length) vscode.window.showErrorMessage(text);
                 else if (r.outputs.length || r.sources.length) vscode.window.setStatusBarMessage(text, 5000);
                 else vscode.window.showWarningMessage(text);
             } catch (e: any) {
-                vscode.window.showErrorMessage(`xInsp2: Stop All failed: ${e?.message || e}`);
+                vscode.window.showErrorMessage(`xInsp2: Stop All failed, nothing was switched off: ${e?.message || e}`);
             }
         })
     );
@@ -1786,7 +1786,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (!client?.connected) { vscode.window.showWarningMessage('xInsp2: not connected'); return; }
             const accept = 'Accept As Is';
             const choice = await vscode.window.showWarningMessage('Accept the half-applied configuration?',
-                { modal: true, detail: 'A configuration commit failed and left some instances with the new settings and some with the old ones. '
+                { modal: true, detail: 'A configuration commit or a recipe failed half way and left some instances with the new settings and some with the old ones. '
                     + 'Inspection is held. Accepting runs it with this mix; the decision is recorded with your name.' }, accept);
             if (choice !== accept) return;
             const rsp = await sendCmd('accept_partial_commit').catch((e: any) => ({ ok: false, error: e?.message }));

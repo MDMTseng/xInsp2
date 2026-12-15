@@ -85,6 +85,26 @@
         "title": "xInsp2: Accept Half-Applied Configuration..."
       },
       {
+        "command": "xinsp2.enableOutput",
+        "title": "xInsp2: Enable Output...",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "xinsp2.disableOutput",
+        "title": "xInsp2: Disable Output",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "xinsp2.startSource",
+        "title": "xInsp2: Start Source",
+        "icon": "$(debug-start)"
+      },
+      {
+        "command": "xinsp2.stopSource",
+        "title": "xInsp2: Stop Source",
+        "icon": "$(debug-stop)"
+      },
+      {
         "command": "xinsp2.createProject",
         "title": "xInsp2: Create Project",
         "icon": "$(new-folder)"
@@ -335,23 +355,43 @@
       ],
       "view/item/context": [
         {
+          "command": "xinsp2.enableOutput",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance.output.(off|unknown)$/ && !xinsp2.readOnly",
+          "group": "inline@0"
+        },
+        {
+          "command": "xinsp2.disableOutput",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance.output.(on|unknown)$/ && !xinsp2.readOnly",
+          "group": "inline@0"
+        },
+        {
+          "command": "xinsp2.startSource",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance.source.(off|unknown)$/ && !xinsp2.readOnly",
+          "group": "inline@0"
+        },
+        {
+          "command": "xinsp2.stopSource",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance.source.(on|unknown)$/ && !xinsp2.readOnly",
+          "group": "inline@0"
+        },
+        {
           "command": "xinsp2.openInstanceUI",
-          "when": "view == xinsp2.instances && viewItem == instance",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance/",
           "group": "inline@1"
         },
         {
           "command": "xinsp2.openInstanceConfig",
-          "when": "view == xinsp2.instances && viewItem == instance",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance/",
           "group": "inline@2"
         },
         {
           "command": "xinsp2.renameInstance",
-          "when": "view == xinsp2.instances && viewItem == instance && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance/ && !xinsp2.readOnly",
           "group": "inline@3"
         },
         {
           "command": "xinsp2.removeInstance",
-          "when": "view == xinsp2.instances && viewItem == instance && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && viewItem =~ /^instance/ && !xinsp2.readOnly",
           "group": "inline@4"
         },
         {
@@ -380,6 +420,22 @@
         {
           "command": "xinsp2.takeControl",
           "when": "xinsp2.connected && xinsp2.readOnly"
+        },
+        {
+          "command": "xinsp2.enableOutput",
+          "when": "false"
+        },
+        {
+          "command": "xinsp2.disableOutput",
+          "when": "false"
+        },
+        {
+          "command": "xinsp2.startSource",
+          "when": "false"
+        },
+        {
+          "command": "xinsp2.stopSource",
+          "when": "false"
         }
       ]
     },
@@ -420,7 +476,11 @@
         },
         "xinsp2.backendMode": {
           "type": "string",
-          "enum": ["managed", "auto", "attach"],
+          "enum": [
+            "managed",
+            "auto",
+            "attach"
+          ],
           "default": "managed",
           "enumDescriptions": [
             "The extension spawns + respawns the backend itself, on its own free port (dev default; each project window is independent).",
@@ -479,7 +539,11 @@
         },
         "xinsp2.stepMap.language": {
           "type": "string",
-          "enum": ["auto", "zh-TW", "en"],
+          "enum": [
+            "auto",
+            "zh-TW",
+            "en"
+          ],
           "enumDescriptions": [
             "Follow the VS Code display language (Chinese → Traditional Chinese, anything else → English)",
             "Traditional Chinese (繁體中文)",

@@ -947,7 +947,8 @@ when present, preserving the [manifest values](./c-abi.md#71-contribution-points
 including mixed string and object requirements.
 
 `pluginlets` (doc 37) is present only when `plugin.json` declares a
-`"pluginlets"` list; `prebuilt` marks `build: cmake`/prebuilt plugins (the
+`"pluginlets"` list, and `readonly_commands` (the exchange commands that an observer may
+send, and any client may poll) only when it declares those; `prebuilt` marks `build: cmake`/prebuilt plugins (the
 extension offers a per-plugin Rebuild for them); `origin` is `project` or
 `global`.
 

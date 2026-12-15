@@ -260,7 +260,7 @@ that state or needs it across a restart.
 |---|---|
 | `protocol.test.mjs` | TS protocol mirror parses C++ fixtures |
 | `health_state.test.mjs` / `run_outcome.test.mjs` / `version_compat.test.mjs` | pure TS models (`healthState.ts`, `runOutcome.ts`, `versionCompat.ts`) vs the shared `protocol/fixtures/*.json` goldens |
-| `stop_all.test.mjs` | Stop All (`stopAll.ts`): every output confirmed off before the first source, failures reported |
+| `stop_all.test.mjs` | Stop All (`stopAll.ts`): every output confirmed off before the first source, failures reported, the list fetched anew and an incomplete one refused; the switch states in words |
 | `core_state.test.mjs` / `instance_config.test.mjs` | view models of the Instances / Workflows views and the instance settings page (`npm run test:corestate`): state texts and icons, events, warnings, layers, edits, history rows, diff, older-backend replies |
 | `ws_core_views.test.mjs` | the same models on a live backend: instance and workflow state from the journal, machine / project edits, collision + orphan warnings, stored defs, rollback, what an observer may read |
 | `backend_mode.test.mjs` | `resolveBackendMode` managed/attach/auto decision (FE/BE ownership) |

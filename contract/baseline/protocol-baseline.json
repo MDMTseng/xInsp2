@@ -423,7 +423,7 @@
       }
     },
     "rsp-load-project.schema.json": {
-      "sha256": "ed2c70809d3fbf9cefef95a9c1c02314f10380875ee44d3f32450f9761517543",
+      "sha256": "e0a37cb228edfdd7b357bd3e9cc4d52e0e98a5892590f8c36f70c6d46c44f753",
       "shape": {
         "$id": "https://xinsp.dev/contract/schemas/rsp-load-project.schema.json",
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -432,6 +432,10 @@
           "data": {
             "additionalProperties": true,
             "properties": {
+              "dispatch": {
+                "const": "held",
+                "type": "string"
+              },
               "instance_warnings": {
                 "items": {
                   "type": "string"

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { instanceView, type InstanceRow, type ProjectWarning } from './coreState';
+import { switchView, type SwitchState } from './stopAll';
 
 interface InstanceItem {
     name: string;
@@ -50,6 +51,13 @@ export class InstanceTreeProvider implements vscode.TreeDataProvider<TreeItem> {
         this._onDidChange.fire();
     }
 
+    // On/off state of the instances whose plugin has a switch (coreViews.ts).
+    private switches = new Map<string, SwitchState>();
+    setSwitches(switches: Map<string, SwitchState>): void {
+        this.switches = switches;
+        this._onDidChange.fire();
+    }
+
     // Rows without a registered instance: the core lists what failed to load.
     private failedToLoad(): InstanceRow[] {
         return [...this.rows.values()].filter(r =>
@@ -90,15 +98,17 @@ export class InstanceTreeProvider implements vscode.TreeDataProvider<TreeItem> {
         if (element.kind === 'instance') {
             const { name, plugin } = element.data;
             const ti = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.None);
-            const v = instanceView(this.rows.get(name), plugin, this.statuses[name] ?? '', this.usedBy.get(name) ?? []);
+            const sw = element.missing ? undefined : this.switches.get(name);
+            const v = instanceView(this.rows.get(name), plugin, this.statuses[name] ?? '', this.usedBy.get(name) ?? [], sw && switchView(sw));
             ti.id = `instance:${name}`;
             ti.description = v.description;
             const warned = this.warnings.filter(w => w.instance === name && w.kind !== 'orphan').map(w => `Warning: ${w.reason}`);
             ti.tooltip = [v.tooltip, ...warned].filter(Boolean).join('\n');
             ti.accessibilityInformation = { label: `${name}, ${v.description}` };
             ti.iconPath = new vscode.ThemeIcon(v.icon, v.color ? new vscode.ThemeColor(v.color) : undefined);
-            if (element.missing) { ti.contextValue = 'instanceFailed'; return ti; }
-            ti.contextValue = 'instance';
+            if (element.missing) { ti.contextValue = 'failed'; return ti; }
+            // The menus match ^instance and, for the switch, its suffix.
+            ti.contextValue = !sw ? 'instance' : `instance.${sw.kind}.${sw.on === undefined ? 'unknown' : sw.on ? 'on' : 'off'}`;
             ti.command = {
                 command: 'xinsp2.openInstanceUI',
                 title: 'Open UI',

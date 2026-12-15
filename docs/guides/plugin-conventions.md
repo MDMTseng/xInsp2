@@ -146,7 +146,13 @@ in the plugin's [sidecar](../internals/comms-sidecar.md) and in the wiring.
 ### Stop all
 
 VS Code's **Stop All** switches every `"output"` off first and then every `"source"`, and
-reports each one that did not confirm.
+reports each one that did not confirm. It asks the backend for the instances each time; when
+it cannot get the complete list it says so and switches nothing.
+
+The Instances view shows the switch of each instance (`Output off`, `Source on`), with a
+button for it in the window that holds control. An output that is off while frames are blocked
+gets a warning with the count. It polls `get_status`, so list that in `readonly_commands`:
+without it the row says "state unknown".
 
 ## ROI that follows a locator
 
