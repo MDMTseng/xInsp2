@@ -2018,9 +2018,12 @@ a malformed file logs a warning and the defaults apply):
 {"segment_bytes":67108864,"ring_size":4096,
  "main":{"max_bytes":1073741824,"max_age_days":30},
  "audit":{"max_bytes":268435456,"max_age_days":365},
+ "history":{"max_bytes":1073741824,"max_age_days":365},
  "subscriber":{"max_events":4096,"max_bytes":67108864,"stall_ms":2000},
  "pack_ref_bytes":268435456}
 ```
+
+`history` bounds the [config history](#config-history-and-rollback), not the journal.
 
 `subscriber.max_events` also bounds how far an in-process `xi.events@1` subscriber may
 lag; `max_bytes` / `stall_ms` apply to WS only. `pack_ref_bytes` is the budget for
@@ -2090,14 +2093,14 @@ reserved, `def_gen` is `0` and the record's `history_error` says why.
 same machine directory runs with history disabled (loud startup warning; its
 changes are audited, not versioned, and `history` / `rollback` fail).
 
-**History layout** under `<machine-dir>/history/` (all `.jsonl` files append-only):
+**History layout** under `<machine-dir>/history/` (`.jsonl` files are append-only between retention passes):
 
 | Path | Content |
 |---|---|
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
 | `gens.json` | `{def_gen, wf_gen}`: no higher generation was ever used |
-| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed) |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
 | `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen` |
@@ -2115,7 +2118,25 @@ heads a save wrote: `save_instance_config` (without a working copy), `save_proje
 (its params and script instances), and `commit_working_copy` (the instances it
 saves, targets saved into the scratch since the last commit, and the removals it
 mirrors). Unsaved heads of other targets and other projects are untouched.
-Rotation and retention are not implemented yet.
+
+**Retention.** A background thread prunes at startup and then once an hour. The bounds
+are `history.max_age_days` (default 365) and `history.max_bytes` (default 1 GiB, all
+files together) in [`events.json`](#event-journal-files-and-eventsjson); `0` = no
+bound. A generation goes when its change (not its later `persisted` line) is older than
+the age bound, or, oldest first, while the store is over the size bound: then it is cut
+to 90 % of the bound, but nothing from the last 10 minutes. Always kept, also when that
+keeps the store over its bound:
+
+- the newest generation of every target (also of a removed instance or another project),
+- the newest line of every workflow, the newest script of every project, and the script
+  of every kept `workflows.jsonl` line,
+- every def and script source that a kept line or a current def names.
+
+The `.jsonl` files are rewritten first (temp file, fsync, rename; changes made meanwhile
+are carried over), files are deleted after that. A crash at any point loses nothing that
+is named; the next pass removes what was left over. A pruned generation is gone from
+`history`, and `get_history_def` / `rollback` answer `generation N of '<name>' is no
+longer in the history: entries up to generation M were removed by the history retention`.
 
 ### Machine base overrides
 
@@ -2158,6 +2179,13 @@ oldest first] }`. The newest `limit` index lines for the target (also
 `$param:<name>`, `$script`) in the open project, or in `project` when given. Only
 those lines are read (the backend keeps a per-target line index). Control seat;
 like `audit_tail` it is not on the observer list.
+
+### `get_history_def`
+`args: { "instance": "cam0", "gen": 17 }` → `data: { "instance", "gen", "plugin",
+"def": {...} }`: the effective def stored for that generation of the target (also
+`$param:<name>`, `$script`) in the open project. `plugin` is the one it was recorded
+for. Error when the generation is unknown, pruned, has no def (a removal), or its blob is
+missing or does not match its SHA-256. Control seat, like `history`.
 
 ### `rollback`
 `args: { "instance": "cam0", "to_gen": 17 }` → `data: { "status", "instance",

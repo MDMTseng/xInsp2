@@ -1022,7 +1022,7 @@ add_test(NAME config_history COMMAND test_config_history)
 add_executable(test_machine_override tests/test_machine_override.cpp)
 target_link_libraries(test_machine_override PRIVATE xi_core)
 add_test(NAME machine_override COMMAND test_machine_override)
-set_tests_properties(config_history PROPERTIES TIMEOUT 20)
+set_tests_properties(config_history PROPERTIES TIMEOUT 60)
 
 add_executable(test_event_journal tests/test_event_journal.cpp)
 target_link_libraries(test_event_journal PRIVATE xi_core)

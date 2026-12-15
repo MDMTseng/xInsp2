@@ -4,7 +4,8 @@ dedup; rollback through prepare/commit (audited op:rollback); persisted flips on
 save; script swap archives the source tree once per hash. Plus the P0b review
 fixes: exchange routing, tier-1 rollback inside the drain barrier, script-instance
 rollback + recompile replay, per-project identity, persistence negatives across
-projects and crash-recovered scratch, and the second-backend history lock."""
+projects and crash-recovered scratch, and the second-backend history lock; the stored
+def of a generation (get_history_def) and retention at startup."""
 import json
 import os
 from pathlib import Path
@@ -238,6 +239,20 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         h = ok(ws, "history", instance="sw", limit=2)
         assert h["def_gen"] == g3 and [e["def_gen"] for e in h["entries"]] == [g2, g3]
         assert all(e["layer"] == "project" and e["boot_id"] for e in h["entries"])
+
+        # The stored def of a generation, also while another one is live.
+        d = ok(ws, "get_history_def", instance="sw", gen=g1)
+        assert (d["instance"], d["gen"], d["plugin"], d["def"]["value"]) == ("sw", g1, "config_swap_probe", 1), d
+        r = cmd(ws, "get_history_def", instance="sw", gen=999999)
+        assert not r["ok"] and "no generation 999999" in r["error"], r
+        assert not cmd(ws, "get_history_def", instance="sw")["ok"]
+        store = machine / "history" / "defs" / f"{index(machine)[-1]['hash']}.json"
+        good = store.read_bytes()
+        store.write_text('{"value":3}')
+        r = cmd(ws, "get_history_def", instance="sw", gen=g3)
+        assert not r["ok"] and "hash mismatch" in r["error"], r
+        store.write_bytes(good)
+        t.step("sw", "get_history_def", changes=0)
 
         # Rollback to g1 (value 1) through prepare -> commit, audited as op:rollback.
         rb = ok(ws, "rollback", instance="sw", to_gen=g1)
@@ -486,4 +501,29 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
             assert ok(ws2, "create_instance", name="x", plugin="config_swap_probe")["def_gen"] == 0
         assert len(index(machine)) == n_idx
         assert ok(ws, "history", instance="wc2")["entries"]
+
+    # Retention: at startup, off the command thread, with the bounds of events.json.
+    rows = [e for e in index(machine) if e["instance"] == "wc2" and e["project"].endswith("/proj")]
+    first, newest = rows[0]["def_gen"], rows[-1]["def_gen"]
+    for e in (entries := index(machine)):
+        e["ts"] -= 20 * 86400000
+    (machine / "history" / "index.jsonl").write_bytes(
+        "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries).encode())
+    with backend(machine) as ws:
+        time.sleep(0.5)
+        assert len(index(machine)) == len(entries)            # the default keeps a year
+    (machine / "events.json").write_text(json.dumps(dict(history=dict(max_age_days=10))))
+    with backend(machine) as ws:
+        ok(ws, "open_project", folder=str(proj))
+        for _ in range(100):
+            r = cmd(ws, "get_history_def", instance="wc2", gen=first)
+            if not r["ok"]:
+                break
+            time.sleep(.05)
+        assert "no longer in the history" in r["error"], r
+        r = cmd(ws, "rollback", instance="wc2", to_gen=first)
+        assert not r["ok"] and "no longer in the history" in r["error"], r
+        assert ok(ws, "get_history_def", instance="wc2", gen=newest)["def"]["value"] == 77
+        h = ok(ws, "history", instance="wc2")["entries"]
+        assert h and all(e["def_gen"] >= newest for e in h), h
     print("ws_config_history: OK")

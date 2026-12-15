@@ -37,17 +37,34 @@
 //                        (one per workflow per script swap: used [] (traces reset); one per
 //                        def change of a used instance: cause = that change; one per
 //                        commit_group that changed several: causes = all of them)
-// All .jsonl files are append-only; open() truncates an unterminated (torn) last
-// line before anything is appended. A `persisted` flip is a new index line.
+// All .jsonl files are append-only between retention passes; open() truncates an
+// unterminated (torn) last line before anything is appended. A `persisted` flip is a
+// new index line.
+//
+// Retention (start_retention): a background thread prunes at startup, then once an
+// hour. A line goes when it is older than max_age_days, or, oldest first, while the
+// store is over max_bytes. Always kept: the newest generation of every target, the
+// newest line of every workflow, the newest script of every project and the script of
+// every kept workflows.jsonl line. A def blob or script archive is deleted only when no
+// kept line and no current head names it. The .jsonl files are rewritten first (tmp +
+// fsync + rename), files are deleted after that: a crash at any point leaves at most
+// unreferenced files, which the next pass removes. A pruned index.jsonl starts with one
+// {pruned_to, project, instance} line per target that lost entries: the newest
+// generation removed (no def_gen, so older backends skip it).
 
 #include <xi/xi_clock.hpp>
 #include <xi/xi_sha256.hpp>
 #include <yyjson.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -56,6 +73,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -131,18 +151,32 @@ inline std::optional<std::string> read_file(const fs::path& file) {
     return ss.str();
 }
 
+inline std::FILE* open_write(const fs::path& p) {
+    std::FILE* f = nullptr;
+#ifdef _WIN32
+    if (_wfopen_s(&f, p.c_str(), L"wb") != 0) f = nullptr;
+#else
+    f = std::fopen(p.c_str(), "wb");
+#endif
+    return f;
+}
+
+inline bool flush_to_disk(std::FILE* f) {
+    if (std::fflush(f) != 0) return false;
+#ifdef _WIN32
+    return _commit(_fileno(f)) == 0;
+#else
+    return ::fsync(::fileno(f)) == 0;
+#endif
+}
+
 // Write `bytes` to `tmp`, flush + close with error checks, then rename onto
 // `file` (replacing it). Throws on any failure; the tmp file never survives one.
 inline void write_durable(const fs::path& file, const fs::path& tmp, std::string_view bytes) {
     fs::create_directories(file.parent_path());
     std::error_code ec;
     {
-        std::FILE* f = nullptr;
-#ifdef _WIN32
-        if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0) f = nullptr;
-#else
-        f = std::fopen(tmp.c_str(), "wb");
-#endif
+        std::FILE* f = open_write(tmp);
         if (!f) throw std::runtime_error("cannot create " + u8(tmp));
         const bool wrote = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
         const bool flushed = std::fflush(f) == 0;
@@ -322,8 +356,45 @@ struct Entry {
     bool persisted = false;
 };
 
+// How long the history is kept; 0 = no bound.
+struct Retention {
+    int64_t  max_age_days = 365;
+    uint64_t max_bytes = 1ull << 30;
+};
+
+// The optional "history":{"max_age_days":N,"max_bytes":N} of <machine-dir>/events.json
+// (the other keys belong to the event journal). False + err = `r` unchanged.
+inline bool load_retention(const fs::path& file, Retention& r, std::string& err) {
+    std::error_code ec;
+    if (!fs::exists(file, ec)) return true;
+    auto text = detail::read_file(file);
+    yyjson_doc* d = text ? yyjson_read(text->data(), text->size(), 0) : nullptr;
+    auto root = yyjson_doc_get_root(d);
+    bool ok = yyjson_is_obj(root);
+    if (!ok) err = "events.json: not a JSON object";
+    auto h = yyjson_obj_get(root, "history");
+    if (h && !yyjson_is_obj(h)) { ok = false; err = "events.json: history is not an object"; }
+    Retention next = r;
+    auto num = [&](const char* key, auto& out, double hi) {
+        auto v = yyjson_obj_get(h, key);
+        if (!v) return;
+        const double n = yyjson_is_num(v) ? yyjson_get_num(v) : -1;
+        if (n < 0 || n > hi || n != std::floor(n)) {
+            ok = false;
+            err = std::string("events.json: bad history.") + key;
+        } else out = (std::remove_reference_t<decltype(out)>)n;
+    };
+    num("max_age_days", next.max_age_days, 1e6);
+    num("max_bytes", next.max_bytes, 1e15);
+    yyjson_doc_free(d);
+    if (ok) r = next;
+    return ok;
+}
+
 class History {
 public:
+    History() = default;
+    ~History() { stop_retention(); }
     struct Script {
         std::string source_hash, dll_hash;
         uint64_t wf_gen = 0;                        // `main`'s generation (0 = no main)
@@ -347,13 +418,18 @@ public:
         gen_ = wf_gen_ = {};
         head_.clear();
         lines_.clear();
+        pruned_.clear();
         if (!lock_.acquire(dir_ / "history.lock"))
             throw std::runtime_error("history directory " + detail::u8(dir_) +
                                      " is locked by another backend process");
         auto text = detail::load_repaired(dir_ / "index.jsonl");
         detail::for_each_line(text, [&](std::string_view line, uint64_t at) {
             Entry e;
-            if (!parse_(line, e)) return;
+            if (!parse_(line, e)) {
+                std::string key;
+                if (uint64_t g = read_pruned_(line, key)) pruned_[key] = std::max(pruned_[key], g);
+                return;
+            }
             gen_.n = std::max(gen_.n, e.def_gen);
             const auto k = key_(e.project, e.instance);
             lines_[k].push_back({e.def_gen, at});
@@ -383,6 +459,7 @@ public:
 
     // Orderly end: the exact counters, then the directory lock. No commit after it.
     void close() {
+        stop_retention();
         std::lock_guard lock(mu_);
         if (open_) {
             try { write_marks_(gen_.n, wf_gen_.n); }
@@ -436,11 +513,13 @@ public:
     // are on disk); the generation is consumed either way.
     std::string write(const Reserved& r) {
         if (!r.error.empty()) return r.error;
+        Pin pin(*this, r.e.hash);
         if (r.def) {
             try { put_blob_(r.e.hash, *r.def); }   // outside mu_: content-addressed, unique tmp
             catch (const std::exception& ex) { return std::string("def store: ") + ex.what(); }
         }
         std::lock_guard lock(mu_);
+        added_.insert(r.e.hash);
         try {
             lines_[key_(r.e.project, r.e.instance)].push_back(
                 {r.e.def_gen, detail::append_line(dir_ / "index.jsonl", line_(r.e))});
@@ -496,18 +575,25 @@ public:
                                   std::string& err) const {
         uint64_t at = 0;
         bool found = false;
+        std::vector<std::string> lines;
         {
             std::lock_guard lock(mu_);
-            auto it = lines_.find(key_(project, target));
+            const auto k = key_(project, target);
+            auto it = lines_.find(k);
             if (it != lines_.end())
                 for (auto& [g, off] : it->second)
                     if (g == gen) { at = off; found = true; break; }
+            if (found) lines = read_lines_({at});
+            else if (auto p = pruned_.find(k); p != pruned_.end() && gen <= p->second) {
+                err = "generation " + std::to_string(gen) + " of '" + target + "' is no longer in the history: "
+                      "entries up to generation " + std::to_string(p->second) + " were removed by the history retention";
+                return std::nullopt;
+            }
         }
         if (!found) {
             err = "no generation " + std::to_string(gen) + " for '" + target + "' in this project";
             return std::nullopt;
         }
-        auto lines = read_lines_({at});
         Entry e;
         if (lines.empty() || !parse_(lines[0], e)) { err = "index line for generation " + std::to_string(gen) + " unreadable"; return std::nullopt; }
         return e;
@@ -535,20 +621,22 @@ public:
     // {"project":..,"instance":..,"def_gen":<current>,"entries":[newest `limit`
     // index lines, oldest first]}. Reads only those lines (per-target offsets).
     std::string entries_json(const std::string& project, const std::string& target, size_t limit) const {
-        std::vector<uint64_t> offs;
+        std::vector<std::string> lines;
         uint64_t cur = 0;
         {
             std::lock_guard lock(mu_);
             const auto k = key_(project, target);
             if (auto it = lines_.find(k); it != lines_.end()) {
                 const auto& v = it->second;
+                std::vector<uint64_t> offs;
                 for (size_t i = v.size() - std::min(limit, v.size()); i < v.size(); ++i) offs.push_back(v[i].second);
+                lines = read_lines_(offs);
             }
             if (auto it = head_.find(k); it != head_.end()) cur = it->second.def_gen;
         }
         std::string out = "{\"def_gen\":" + std::to_string(cur) + ",\"entries\":[";
         bool first = true;
-        for (auto& l : read_lines_(offs)) {
+        for (auto& l : lines) {
             if (!first) out += ',';
             first = false;
             out += l;
@@ -566,6 +654,7 @@ public:
     struct WfBump {
         std::map<std::string, uint64_t> gens;
         std::string lines, error;
+        std::vector<std::string> hashes;   // the defs `lines` names; pinned until append_workflows
     };
     WfBump reserve_workflows(const std::string& project, int64_t script_generation,
                              const std::map<std::string, std::vector<Dep>>& workflows,
@@ -591,6 +680,7 @@ public:
                 yyjson_mut_obj_add_strcpy(doc, u, "instance", n.instance.c_str());
                 yyjson_mut_obj_add_uint(doc, u, "def_gen", it == head_.end() ? 0 : it->second.def_gen);
                 add_hash_(doc, u, "hash", it == head_.end() ? std::string() : it->second.hash);
+                if (it != head_.end()) { b.hashes.push_back(it->second.hash); ++pins_[it->second.hash]; }
                 if (n.retired) yyjson_mut_obj_add_bool(doc, u, "retired", true);
             }
             yyjson_mut_obj_add_val(doc, obj, "used", arr);
@@ -617,6 +707,7 @@ public:
     std::string append_workflows(const WfBump& b) {
         if (!b.error.empty() || b.lines.empty()) return b.error;
         std::lock_guard lock(mu_);
+        for (auto& h : b.hashes) { added_.insert(h); unpin_(h); }
         try { detail::append_line(dir_ / "workflows.jsonl", b.lines); }
         catch (const std::exception& ex) { return ex.what(); }
         return {};
@@ -634,6 +725,7 @@ public:
         Script s;
         std::error_code ec;
         s.source_hash = src.hash;
+        Pin pin(*this, src.hash);
         if (!s.source_hash.empty()) {
             auto dest = dir_ / "scripts" / s.source_hash;
             if (!fs::exists(dest, ec)) {
@@ -701,13 +793,366 @@ public:
             yyjson_mut_doc_free(doc);
         }
 
+        added_.insert(s.source_hash);
         detail::append_line(dir_ / "scripts.jsonl", script_line);
         if (!wf_lines.empty()) detail::append_line(dir_ / "workflows.jsonl", wf_lines);
         return s;
     }
 
+    // ---- retention -------------------------------------------------------------
+    struct Pruned { size_t entries = 0, workflows = 0, scripts = 0, files = 0; };
+
+    // Prune on a background thread: now, then every `every`. Call after open(). A failed
+    // pass is logged and tried again next time.
+    void start_retention(Retention r, std::chrono::milliseconds every = std::chrono::hours(1)) {
+        stop_retention();
+        retention_thread_ = std::thread([this, r, every] {
+            for (;;) {
+                try {
+                    const auto p = prune(r);
+                    if (p.entries + p.workflows + p.scripts)
+                        std::fprintf(stderr, "[xinsp2] config history: retention removed %zu index, %zu workflow and "
+                                     "%zu script lines, %zu files\n", p.entries, p.workflows, p.scripts, p.files);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[xinsp2] WARNING: config history retention: %s (tried again later)\n", e.what());
+                }
+                std::unique_lock lk(stop_mu_);
+                if (stop_cv_.wait_for(lk, every, [&] { return stop_.load(); })) return;
+            }
+        });
+    }
+    void stop_retention() {
+        if (!retention_thread_.joinable()) return;
+        { std::lock_guard lk(stop_mu_); stop_ = true; }
+        stop_cv_.notify_all();
+        retention_thread_.join();
+        stop_ = false;
+    }
+
+    // Test seam: called after each step a crash could follow.
+    std::function<void(const char* step)> on_prune_step;
+
+    // One retention pass. Reading and rewriting run without the history mutex; it is
+    // held only to take the file sizes, to swap a rewritten file in (plus what was
+    // appended meanwhile) and for each single deletion.
+    Pruned prune(const Retention& r, int64_t now = wall_ms()) {
+        struct Line {
+            int64_t ts = 0;
+            bool keep = false;                 // whatever its age
+            uint64_t gen = 0;                  // index.jsonl
+            std::string key, script;           // what "newest" is counted per; the script generation
+            std::vector<std::string> hashes;   // defs (scripts.jsonl: the source archive)
+            uint64_t bytes = 0;
+        };
+        enum { Index, Workflows, Scripts };
+        Pruned out;
+        const fs::path files[3] = {dir_ / "index.jsonl", dir_ / "workflows.jsonl", dir_ / "scripts.jsonl"};
+        uint64_t size[3];
+        std::unordered_set<std::string> heads;   // def hashes of the current heads
+        {
+            std::lock_guard lock(mu_);
+            added_.clear();
+            for (int i = 0; i < 3; ++i) {
+                std::error_code ec;
+                const auto n = fs::file_size(files[i], ec);
+                size[i] = ec ? 0 : (uint64_t)n;
+            }
+            for (auto& [k, e] : head_) heads.insert(e.hash);
+        }
+        std::vector<Line> lines[3];
+        for (int i = 0; i < 3; ++i) {
+            const auto text = read_prefix_(files[i], size[i]);
+            size[i] = text.size();
+            detail::for_each_line(text, [&](std::string_view line, uint64_t) {
+                if (!stop_) lines[i].push_back(parse_line_<Line>(line, i == Index, i == Workflows));
+            });
+            if (stop_) return out;
+            std::unordered_map<std::string, size_t> newest;
+            std::map<std::pair<std::string, uint64_t>, int64_t> changed;   // a generation is as old as its change,
+            for (size_t n = 0; n < lines[i].size(); ++n) {                 // not as its later persisted flip
+                auto& l = lines[i][n];
+                if (l.keep) continue;
+                if (i == Index) l.ts = changed.try_emplace({l.key, l.gen}, l.ts).first->second;
+                auto [it, first] = newest.try_emplace(l.key, n);
+                if (!first && l.gen >= lines[i][it->second].gen) it->second = n;
+            }
+            for (auto& l : lines[i])
+                if (!l.keep) l.keep = &l == &lines[i][newest[l.key]] ||
+                                      (i == Index && l.gen == lines[i][newest[l.key]].gen);
+        }
+        std::unordered_map<std::string, uint64_t> defs, archives;   // on disk: hash -> bytes
+        std::vector<fs::path> litter;                               // temp files of a crash
+        scan_files_(defs, archives, litter);
+
+        // Which lines and files stay when everything older than `cut` goes.
+        struct Plan {
+            std::vector<char> keep[3];
+            std::unordered_set<std::string> defs, archives;
+            uint64_t bytes = 0;
+        };
+        auto plan_for = [&](int64_t cut) {
+            Plan p;
+            std::unordered_set<std::string> scripts;
+            for (int i : {Index, Workflows, Scripts}) {
+                for (auto& l : lines[i]) {
+                    const bool keep = l.keep || l.ts >= cut || (i == Scripts && scripts.count(l.script));
+                    p.keep[i].push_back(keep);
+                    if (!keep) continue;
+                    p.bytes += l.bytes;
+                    if (i == Workflows) scripts.insert(l.script);
+                    for (auto& h : l.hashes) (i == Scripts ? p.archives : p.defs).insert(h);
+                }
+            }
+            p.defs.insert(heads.begin(), heads.end());
+            for (auto& h : p.defs) if (auto it = defs.find(h); it != defs.end()) p.bytes += it->second;
+            for (auto& h : p.archives) if (auto it = archives.find(h); it != archives.end()) p.bytes += it->second;
+            return p;
+        };
+        const int64_t cut = r.max_age_days > 0 ? now - r.max_age_days * 86400000 : INT64_MIN;
+        Plan plan = plan_for(cut);
+        if (r.max_bytes && plan.bytes > r.max_bytes) {
+            // Over the cap: the earliest cut that gets below 90 % of it (the bytes kept only
+            // shrink as the cut moves on), or the latest one when nothing does. The last
+            // minutes always stay: a change that is live may still be writing its lines.
+            std::vector<int64_t> cuts;
+            for (auto& v : lines)
+                for (auto& l : v) if (!l.keep && l.ts >= cut) cuts.push_back(std::min(l.ts + 1, now - kMinAgeMs));
+            std::sort(cuts.begin(), cuts.end());
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            size_t lo = 0, hi = cuts.empty() ? 0 : cuts.size() - 1;
+            while (lo < hi && !stop_) {
+                const size_t mid = (lo + hi) / 2;
+                if (plan_for(cuts[mid]).bytes <= r.max_bytes / 10 * 9) hi = mid; else lo = mid + 1;
+            }
+            if (!cuts.empty() && cuts[lo] > cut) plan = plan_for(cuts[lo]);
+        }
+
+        size_t* dropped[3] = {&out.entries, &out.workflows, &out.scripts};
+        for (int i : {Workflows, Scripts, Index}) {
+            if (stop_) return out;
+            const auto n = std::count(plan.keep[i].begin(), plan.keep[i].end(), char(0));
+            if (!n) continue;
+            std::map<std::string, uint64_t> gone;   // target -> newest generation removed
+            if (i == Index)
+                for (size_t k = 0; k < lines[i].size(); ++k)
+                    if (!plan.keep[i][k]) { auto& g = gone[lines[i][k].key]; g = std::max(g, lines[i][k].gen); }
+            swap_lines_(files[i], size[i], plan.keep[i], i == Index ? &gone : nullptr);
+            *dropped[i] = (size_t)n;
+        }
+
+        // Files last, each under the mutex: not one that a change names again or is
+        // writing right now.
+        auto remove = [&](const fs::path& p, const std::string& hash) {
+            if (stop_) return;
+            std::error_code ec;
+            fs::path trash = p;
+            trash += ".trash";
+            {
+                std::lock_guard lock(mu_);
+                if (pins_.count(hash) || added_.count(hash)) return;
+                fs::rename(p, trash, ec);
+                if (ec) return;   // in use: the next pass
+            }
+            fs::remove_all(trash, ec);
+            ++out.files;
+            step_("file");
+        };
+        for (auto& [h, n] : defs) if (!plan.defs.count(h)) remove(dir_ / "defs" / (h + ".json"), h);
+        for (auto& [h, n] : archives) if (!plan.archives.count(h)) remove(dir_ / "scripts" / h, h);
+        for (auto& p : litter) { std::error_code ec; fs::remove_all(p, ec); }
+        return out;
+    }
+
 private:
     static constexpr uint64_t kBlock = 256;
+    static constexpr int64_t kMinAgeMs = 10 * 60 * 1000;
+
+    void step_(const char* s) { if (on_prune_step) on_prune_step(s); }
+
+    // While it lives, retention does not delete the file of `hash`.
+    struct Pin {
+        Pin(History& owner, std::string hash) : h(owner), s(std::move(hash)) {
+            std::lock_guard lock(h.mu_);
+            ++h.pins_[s];
+        }
+        ~Pin() {
+            std::lock_guard lock(h.mu_);
+            h.unpin_(s);
+        }
+        Pin(const Pin&) = delete;
+        Pin& operator=(const Pin&) = delete;
+        History& h;
+        std::string s;
+    };
+    void unpin_(const std::string& s) {
+        if (auto it = pins_.find(s); it != pins_.end() && --it->second == 0) pins_.erase(it);
+    }
+
+    // One line of a history file as retention sees it. A line it does not understand
+    // is kept.
+    template <class Line>
+    static Line parse_line_(std::string_view line, bool index, bool workflow) {
+        Line l;
+        l.bytes = line.size() + 1;
+        yyjson_doc* d = yyjson_read(line.data(), line.size(), 0);
+        auto root = yyjson_doc_get_root(d);
+        auto str = [](yyjson_val* o, const char* k) {
+            auto v = yyjson_obj_get(o, k);
+            return yyjson_is_str(v) ? std::string(yyjson_get_str(v)) : std::string();
+        };
+        const auto project = str(root, "project");
+        l.ts = yyjson_get_sint(yyjson_obj_get(root, "ts"));
+        l.keep = !yyjson_is_int(yyjson_obj_get(root, "ts"));
+        if (index) {
+            l.gen = yyjson_get_uint(yyjson_obj_get(root, "def_gen"));
+            l.keep = l.keep || !l.gen;
+            l.key = key_(project, str(root, "instance"));
+            l.hashes = {str(root, "hash")};
+        } else {
+            l.script = project + '\x1f' + str(root, "boot_id") + '\x1f' +
+                       std::to_string(yyjson_get_sint(yyjson_obj_get(root, "script_generation")));
+            l.key = workflow ? key_(project, str(root, "workflow")) : project;
+            if (!workflow) l.hashes = {str(root, "source_hash")};
+            size_t i, n;
+            yyjson_val* u;
+            yyjson_arr_foreach(yyjson_obj_get(root, "used"), i, n, u) l.hashes.push_back(str(u, "hash"));
+        }
+        yyjson_doc_free(d);
+        return l;
+    }
+
+    // The complete lines in the first `n` bytes of `file`.
+    static std::string read_prefix_(const fs::path& file, uint64_t n) {
+        std::string s((size_t)n, '\0');
+        if (!n) return s;
+        std::ifstream in(file, std::ios::binary);
+        if (!in.read(s.data(), (std::streamsize)n)) throw std::runtime_error("cannot read " + detail::u8(file));
+        const auto nl = s.rfind('\n');
+        s.resize(nl == std::string::npos ? 0 : nl + 1);
+        return s;
+    }
+
+    void scan_files_(std::unordered_map<std::string, uint64_t>& defs, std::unordered_map<std::string, uint64_t>& archives,
+                     std::vector<fs::path>& litter) const {
+        auto is_hash = [](std::string_view s) {
+            return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+        };
+        auto scan = [&](const fs::path& dir, auto&& take) {
+            std::error_code ec;
+            for (fs::directory_iterator it(dir, ec), end; !ec && it != end && !stop_; it.increment(ec)) {
+                const auto name = detail::u8(it->path().filename());
+                if (take(*it, name)) continue;
+                if (name.ends_with(".trash") ||
+                    (name.ends_with(".tmp") && name.find("." + boot_id_ + "-") == std::string::npos))
+                    litter.push_back(it->path());
+            }
+        };
+        scan(dir_ / "defs", [&](const fs::directory_entry& e, const std::string& name) {
+            if (!name.ends_with(".json") || !is_hash(std::string_view(name).substr(0, name.size() - 5))) return false;
+            std::error_code ec;
+            const auto n = e.file_size(ec);
+            defs[name.substr(0, 64)] = ec ? 0 : (uint64_t)n;
+            return true;
+        });
+        scan(dir_ / "scripts", [&](const fs::directory_entry& e, const std::string& name) {
+            if (!is_hash(name)) return false;
+            uint64_t n = 0;
+            std::error_code ec, ec2;
+            for (fs::recursive_directory_iterator f(e.path(), ec), end; !ec && f != end; f.increment(ec))
+                if (f->is_regular_file(ec2)) n += (uint64_t)f->file_size(ec2);
+            archives[name] = n;
+            return true;
+        });
+    }
+
+    // Replace `file` by its kept lines: its first `size` bytes are filtered here (one
+    // `keep` per line); what was appended since is copied under the mutex, then fsync +
+    // rename. `gone` (index.jsonl only): the newest generation removed per target.
+    void swap_lines_(const fs::path& file, uint64_t size, const std::vector<char>& keep,
+                     const std::map<std::string, uint64_t>* gone) {
+        const auto text = read_prefix_(file, size);
+        std::string body, marks;
+        std::unordered_map<uint64_t, uint64_t> moved;   // old -> new offset in `body`
+        std::map<std::string, uint64_t> pruned;
+        size_t n = 0;
+        detail::for_each_line(text, [&](std::string_view line, uint64_t at) {
+            if (!keep.at(n++)) return;
+            std::string key;
+            if (gone && read_pruned_(line, key)) return;   // written anew below
+            moved[at] = body.size();
+            body.append(line);
+            body += '\n';
+        });
+        if (gone) {
+            { std::lock_guard lock(mu_); pruned = pruned_; }
+            for (auto& [k, g] : *gone) pruned[k] = std::max(pruned[k], g);
+            for (auto& [k, g] : pruned) marks += pruned_line_(k, g) + '\n';
+        }
+        auto tmp = file;
+        tmp += ".prune.tmp";
+        std::FILE* f = detail::open_write(tmp);
+        if (!f) throw std::runtime_error("cannot create " + detail::u8(tmp));
+        auto put = [&](const std::string& s) { return std::fwrite(s.data(), 1, s.size(), f) == s.size(); };
+        bool ok = put(marks) && put(body) && detail::flush_to_disk(f);   // the bulk, not under the mutex
+        step_("written");
+        {
+            std::lock_guard lock(mu_);
+            if (ok) {
+                std::ifstream in(file, std::ios::binary | std::ios::ate);
+                const auto end = in ? (uint64_t)in.tellg() : 0;
+                std::string tail(end > text.size() ? (size_t)(end - text.size()) : 0, '\0');
+                in.seekg((std::streamoff)text.size());
+                ok = in && in.read(tail.data(), (std::streamsize)tail.size()) && put(tail) && detail::flush_to_disk(f);
+            }
+            ok = (std::fclose(f) == 0) && ok;
+            std::error_code ec;
+            if (ok) fs::rename(tmp, file, ec);
+            if (!ok || ec) {
+                const std::string why = ok ? ec.message() : "write failed";
+                fs::remove(tmp, ec);
+                throw std::runtime_error("cannot rewrite " + detail::u8(file) + ": " + why);
+            }
+            if (gone) {
+                pruned_ = std::move(pruned);
+                for (auto it = lines_.begin(); it != lines_.end();) {
+                    auto& v = it->second;
+                    std::erase_if(v, [&](auto& l) { return l.second < text.size() && !moved.count(l.second); });
+                    for (auto& [g, off] : v)
+                        off = marks.size() + (off < text.size() ? moved[off] : off - text.size() + body.size());
+                    it = v.empty() ? lines_.erase(it) : std::next(it);
+                }
+            }
+        }
+#ifndef _WIN32
+        if (int d = ::open(file.parent_path().c_str(), O_RDONLY); d >= 0) { ::fsync(d); ::close(d); }
+#endif
+        step_("swapped");
+    }
+
+    static std::string pruned_line_(const std::string& key, uint64_t gen) {
+        const auto sep = key.find('\x1f');
+        auto doc = yyjson_mut_doc_new(nullptr);
+        auto obj = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, obj);
+        yyjson_mut_obj_add_uint(doc, obj, "pruned_to", gen);
+        yyjson_mut_obj_add_strncpy(doc, obj, "project", key.data(), sep);
+        yyjson_mut_obj_add_strcpy(doc, obj, "instance", key.c_str() + sep + 1);
+        std::string out = detail::write(doc);
+        yyjson_mut_doc_free(doc);
+        return out;
+    }
+    // The generation of a {pruned_to, project, instance} line; 0 = another line.
+    static uint64_t read_pruned_(std::string_view line, std::string& key) {
+        if (!line.starts_with("{\"pruned_to\"")) return 0;
+        yyjson_doc* d = yyjson_read(line.data(), line.size(), 0);
+        auto root = yyjson_doc_get_root(d);
+        const uint64_t gen = yyjson_get_uint(yyjson_obj_get(root, "pruned_to"));
+        auto p = yyjson_obj_get(root, "project"), t = yyjson_obj_get(root, "instance");
+        const bool ok = yyjson_is_str(p) && yyjson_is_str(t);
+        if (ok) key = key_(yyjson_get_str(p), yyjson_get_str(t));
+        yyjson_doc_free(d);
+        return ok ? gen : 0;
+    }
     struct Counter { uint64_t n = 0, limit = 0; };   // last used; end of the durable block
 
     void write_marks_(uint64_t def_end, uint64_t wf_end) {
@@ -752,6 +1197,7 @@ private:
         detail::write_durable(file, tmp, bytes);
     }
 
+    // Under mu_: a retention pass moves the offsets.
     std::vector<std::string> read_lines_(const std::vector<uint64_t>& offs) const {
         std::vector<std::string> out;
         if (offs.empty()) return out;
@@ -825,6 +1271,13 @@ private:
     detail::FileLock lock_;
     std::map<std::string, Entry> head_;
     std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> lines_;   // key -> (def_gen, byte offset)
+    std::map<std::string, uint64_t> pruned_;        // key -> newest generation removed by retention
+    std::unordered_map<std::string, int> pins_;     // hash -> writers that need its file right now
+    std::unordered_set<std::string> added_;         // hashes named by lines appended since the last pass began
+    std::thread retention_thread_;
+    std::mutex stop_mu_;
+    std::condition_variable stop_cv_;
+    std::atomic<bool> stop_{false};
 };
 
 // The `config` audit record (one per choke-point call). old/new are embedded as
