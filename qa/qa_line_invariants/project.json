@@ -1,0 +1,18 @@
+{
+  "schema": "xi.project/1",
+  "name": "qa_line_invariants",
+  "script": "inspect.cpp",
+  "plugins": {
+    "count_cam": { "path": "count_cam", "compile": true },
+    "order_sink": { "path": "order_sink", "compile": true },
+    "tunable": { "path": "tunable", "compile": true }
+  },
+  "workflows": {
+    "insp": { "subscribe": [{ "source": "cam" }], "max_parallel": 2, "queue_depth": 100, "result_order": "arrival" }
+  },
+  "instances": [
+    { "name": "cam", "plugin": "count_cam" },
+    { "name": "sink", "plugin": "order_sink" },
+    { "name": "op", "plugin": "tunable" }
+  ]
+}

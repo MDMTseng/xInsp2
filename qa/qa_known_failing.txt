@@ -28,6 +28,7 @@
 # --- rebuilt 2026-07-02 on polaris_master (two strict runs; P4's example ports
 # --- cleared the 12 dead-API quarantines - 21/25 now pass strict) ---
 qa_reentrancy: flaky historically, passed every full run since rendezvous fix 66e5814d. Remove after 3 more clean gates.
+qa_line_invariants: dogfood 2026-12-15, deterministic - frames vanish without a drop marker while a command quiesces dispatch; sink order breaks across stop/start; a crash in an /EHa plugin never reaches health/on_fault; rename leaves lifecycle at starting. Remove when all four are fixed.
 #
 # UN-QUARANTINED 2026-07-15 on qa/flaky-trio (root-caused + fixed, kept SERIAL):
 #   * qa_cpu_affinity: the multi-core-SPREAD check was a fixed 4s window that

@@ -1,0 +1,1 @@
+{"name": "order_sink", "description": "Ordered sink that checks frame order", "dll": "order_sink.dll", "factory": "xi_plugin_create", "readonly_commands": ["get_status"], "sink": true}

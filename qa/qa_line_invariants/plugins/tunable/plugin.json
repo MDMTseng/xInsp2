@@ -1,0 +1,1 @@
+{"name": "tunable", "description": "Config op that can crash on demand", "dll": "tunable.dll", "factory": "xi_plugin_create", "readonly_commands": ["get_status"]}

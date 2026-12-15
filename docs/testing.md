@@ -674,6 +674,11 @@ Precise wording so the baselines aren't over-read:
   `xi.ui.egress` provider (incl. a short SSO channel name), zero allocations
   over 200 steady-state runs, and a microbench printed against the design's Hot
   path cost table. The same fixtures are decoded by `ui-components/test/step-trace.mjs`.
+- **Line invariants** — `qa/qa_line_invariants/` streams numbered frames through one
+  workflow into an ordered sink while it sends `set_instance_def` / `commit_group` /
+  stop / start: every frame is delivered or counted as dropped, the sink order holds,
+  a crash in an in-project plugin reaches its health row, a renamed instance is
+  `ready`. Quarantined until those defects are fixed.
 - **local_image_source auto mode** — `qa/qa_local_auto/` proves the reused
   "local" source self-emitting a folder on a timer (auto-update).
 - **BE-served dashboard** — `qa/qa_get_dashboard/` proves `cmd:get_dashboard`
