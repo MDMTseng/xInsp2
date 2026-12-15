@@ -193,8 +193,8 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
             const bool began = std::filesystem::exists(std::filesystem::path(g_eng.plugin_mgr().canonical_path()) / xi::wc::kCommittedDir, ec);
             send_rsp_err(srv, id, began
                 ? "the project could not be written completely (a file is in use, or the disk is full or read-only). The working "
-                  "copy has everything: commit again. What this commit began, the next commit, discard or open finishes as it "
-                  "was committed"
+                  "copy has everything: commit again. What was begun (this commit, or an earlier one that has to be finished "
+                  "first), the next commit, discard or open finishes as it was committed"
                 : "nothing was committed: the working copy could not be copied (a file in it is in use, or the disk is full)");
         }
 }
