@@ -283,7 +283,7 @@ export class XiClient {
     if (folder !== undefined) args.folder = folder;
     return this.cmd("prepare_instance", args);
   }
-  // sel: { instances?, group?, plugin? }
+  // sel: { instances?, group?, plugin?, workflow? }  (workflow = scoped barrier, ws-protocol.md)
   commitGroup(sel)                { return this.cmd("commit_group", sel); }
   run(args)                       { return this.cmd("run", args); }
   // Take the control seat (ws-protocol.md "Seats"). Resolves {conn, role, previous};

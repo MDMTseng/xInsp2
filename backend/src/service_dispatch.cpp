@@ -21,6 +21,8 @@
 #include "service_cmds.hpp"
 #include <xi/xi_workflow_table.hpp>   // P2b-1 wf_main_rt_()
 #include <xi/xi_wf_subscribe.hpp>     // P2b-2 $tag filter + zero-copy fan-out
+#include <xi/xi_wf_call.hpp>          // P2b-3 call pool teardown
+#include <xi/xi_pack_abi.hpp>         // PackRegistry::live_frames (teardown line)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
@@ -464,10 +466,11 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
                     xi::TriggerEvent ev; bool have = false; int64_t rid = 0; int64_t eseq = -1;
                     {
                         std::unique_lock<std::mutex> lk(lane->mu);
-                        lane->cv.wait(lk, [lane] { return !lane->q.empty() || !g_eng.continuous.load(); });
+                        lane->cv.wait(lk, [lane] { return (!lane->q.empty() && !lane->held) || !g_eng.continuous.load(); });
                         if (!g_eng.continuous.load()) break;
                         if (!lane->q.empty()) {
                             ev = std::move(lane->q.front()); lane->q.pop_front(); have = true;
+                            lane->running.fetch_add(1);
                             // depth=0 rendezvous: advance the take-generation UNDER lk
                             // (paired with a depth=0 producer's under-lk snapshot) so a
                             // producer parked in the rendezvous learns ITS event was taken.
@@ -510,7 +513,6 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
                             std::this_thread::sleep_for(std::chrono::microseconds(w > 20000 ? 20000 : w));
                     }
                     ev.dequeued_at_us = xi::wall_us();
-                    lane->running.fetch_add(1);
                     int frame_seq = (int)rid;
                     // THE CUT: "is this a real trigger?" is now keyed on pack payload
                     // presence (the Record-era ev.images emptiness check is gone). Use the
@@ -561,6 +563,58 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
             route_continuous_(tick, *rs, rs->wf_mode ? kTimer : kNone, /*count_unrouted=*/false);
         }
     });
+}
+
+bool WorkflowBarrier::hold(const std::vector<std::string>& targets, const std::string& also, std::string& err) {
+    std::vector<std::shared_ptr<GroupLane>> all;
+    { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); all = g_eng.lanes; }
+    active_ = true;
+    // One-shots left over from before `start` hold an inspect too. None can start
+    // while continuous, so waiting them out costs no workflow a frame.
+    g_eng.inflight.pause();
+    const int64_t deadline = xi::mono_ms() + 50000;   // like InflightRuns::drain
+    bool ok = g_eng.inflight.drain();
+    // Traces can grow while we drain (a run still in flight, or another lane's):
+    // recompute until nothing new is touched.
+    while (ok) {
+        auto touched = wf_touching_(targets);
+        touched.insert(also);
+        std::set<std::string> names = names_;
+        std::vector<std::shared_ptr<GroupLane>> add;
+        for (auto& l : all)
+            if (touched.count(l->wf->name) && std::find(lanes_.begin(), lanes_.end(), l) == lanes_.end()) {
+                add.push_back(l);
+                names.insert(l->wf->name);
+            }
+        if (add.empty()) break;
+        names_ = std::move(names);
+        wf_set_switching_(names_);
+        for (auto& l : add) {
+            { std::lock_guard<std::mutex> lk(l->mu); l->held = true; }
+            lanes_.push_back(l);
+        }
+        for (auto& l : lanes_)
+            while (ok && l->running.load() != 0) {
+                if (xi::mono_ms() > deadline) ok = false;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+    }
+    if (ok) return true;
+    err = "the affected workflows did not finish their runs in time; nothing was committed";
+    release();
+    return false;
+}
+
+void WorkflowBarrier::release() {
+    if (!active_) return;
+    active_ = false;
+    for (auto& l : lanes_) {
+        { std::lock_guard<std::mutex> lk(l->mu); l->held = false; }
+        l->cv.notify_all();
+    }
+    lanes_.clear();
+    g_eng.inflight.unpause();
+    wf_set_switching_({});
 }
 
 void stop_group_pool_() {
@@ -746,6 +800,7 @@ void controlled_shutdown_teardown_() {
         std::_Exit(WATCHDOG_EXIT_CODE);
     }
     { std::lock_guard<std::mutex> rl(g_eng.run_mu); }     // belt-and-suspenders
+    wf_call_pool_().stop_threads();                       // P2b-3: no run is live, so no call is
     xi::TriggerBus::instance().reset();               // prune the per-source emit-time map (source names go out of scope here)
     { std::lock_guard<std::mutex> lk(g_eng.script_mu); xi::script::unload_script(g_eng.script()); }
     // Close the open project (if any) NOW — while the ImagePool singleton is still
@@ -761,6 +816,12 @@ void controlled_shutdown_teardown_() {
     // op_, with no resume by design). Assert that explicitly instead of
     // constructing a resume-shaped guard inside teardown.
     g_eng.plugin_mgr().close_project(xi::QuiesceToken::assert_no_dispatch());
+    // Ownership check for tests and field logs: everything queued, in flight or
+    // held by script/plugins is gone now, so both counts should read 0.
+    if (!g_eng.teardown_done.load())
+        std::fprintf(stderr, "[xinsp2] teardown: packs_live=%lld image_handles=%lld\n",
+                     (long long)xi::PackRegistry::instance().live_frames(),
+                     (long long)xi::ImagePool::instance().cumulative().live_now);
     g_eng.srv_for_bp = nullptr;                            // last: every emitter is quiesced now
     g_eng.teardown_done.store(true);                       // T2: unblock a waiting console handler
 }
@@ -1012,6 +1073,9 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name,
     // above so none can start meanwhile); the g_eng.run_mu acquire is belt-and-suspenders.
     g_eng.inflight.drain();
     { std::lock_guard<std::mutex> lk(g_eng.run_mu); }
+    // P2b-3: no run is live, so no call is. Join the (lazily restarted) call pool:
+    // a thread that outlived the script DLL would strand its thread_locals.
+    wf_call_pool_().stop_threads();
     return g;
 }
 

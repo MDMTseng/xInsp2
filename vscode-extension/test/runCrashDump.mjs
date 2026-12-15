@@ -6,6 +6,7 @@
 //      the saved JSON for the extension to display.
 //   4. cmd:clear_crash_reports cleans up.
 //
+import { withMachineDir } from './helpers/client.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, mkdirSync, statSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -66,7 +67,7 @@ if (newJson.length > 0) {
 // --- 3. Bring backend back up + cmd:crash_reports -----------------------
 console.log(`\n-- starting fresh backend, querying crash_reports --`);
 const port = 40000 + Math.floor(Math.random() * 20000);
-const be = spawn(exe, [`--port=${port}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+const be = spawn(exe, withMachineDir([`--port=${port}`]), { stdio: ['ignore', 'pipe', 'pipe'] });
 be.stderr.on('data', d => process.stderr.write(`[be] ${d}`));
 await new Promise(r => setTimeout(r, 2200));
 

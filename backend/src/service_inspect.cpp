@@ -20,6 +20,7 @@
 #include <xi/xi_ws_server.hpp>
 #include <xi/xi_use.hpp>
 #include <xi/xi_workflow_table.hpp>   // P2b-1 workflows: decl + I/O check + WorkflowRt
+#include <xi/xi_wf_call.hpp>          // P2b-3 CallDrain
 #include <xi/xi_pack_abi.hpp>         // pack_v1_iface (I/O check, reply release)
 #include <xi/xi_seh.hpp>              // this TU owns its own SEH boundary (hand-rolled, not the guarded_* templates); formerly transitive via service_cmds.hpp
 
@@ -166,7 +167,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     // CurrentTriggerScope), driving the off-thread read/push detection. The scope
     // spans the inspect call below and unwinds when this function returns.
     RunContextScope run_ctx((long long)run_id, frame_path, g_current_trigger != nullptr);
-    run_ctx.ctx.wf = out.wf;   // P2b-1 use-trace target (propagates with the context)
+    run_ctx.ctx.wf_node.wf = out.wf;   // P2b-1 use-trace target (propagates with the context)
 
     emit_run_event_(srv, run_id, "run_started");
 
@@ -217,6 +218,10 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     // EVENT is deferred so it's ordered with run_finished and the turn always
     // advances (an error must not stall the ordered stream).
     try {
+        // P2b-3: async workflow calls this run started end before it does — also
+        // when it crashes: unwinding runs this before the catch below, still under
+        // the watchdog. One relaxed load when the run started none.
+        xi::wf::CallDrain calls(wf_call_pool_(), &run_ctx.ctx.wf_node);
         // Tag any image_create calls inside the script's inspect (and
         // any plugin process_fn it transitively calls that didn't set
         // its own guard) with the script's owner_id. Per-script
@@ -280,7 +285,8 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                         out.bad_io = xi::wf::check_outputs(nullptr, *s.wf_decl);   // "" when none declared
                     } else {
                         out.bad_io = xi::wf::check_outputs(packs.pack(reply), *s.wf_decl);
-                        // No consumer of a triggered run's reply yet (call() is P2b-3).
+                        // A triggered run's reply has no consumer (a call's goes to its
+                        // caller, service_wf_call.cpp).
                         packs.release(reply);
                     }
                 }
@@ -290,6 +296,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         } else {
             s.inspect(frame_hint);
         }
+        calls.finish();
         crash_set_phase("done");
         wd.disarm();
         // The watchdog's soft cooperative-cancel was retired: a wedged inspect

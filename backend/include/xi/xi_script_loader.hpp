@@ -117,6 +117,7 @@ struct LoadedScript {
     // P2b-1: optional workflow table export (xi_workflow_abi.h). A table that
     // declares `main` is an entry on its own (no xi_inspect_entry needed).
     xi_script_workflows_fn workflows = nullptr;
+    xi_script_set_workflow_calls_fn set_workflow_calls = nullptr;   // P2b-3, optional
     bool has_main_workflow = false;   // the table declares `main` (set by load_script)
     // The table as validated at load (null = no table export). Activation uses
     // THIS snapshot, never a second call of the export.
@@ -173,6 +174,8 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
     out.kv_schema_version    = reinterpret_cast<LoadedScript::KvSchemaVersionFn>(GetProcAddress(h, "xi_script_kv_schema_version"));
     out.kv_change            = reinterpret_cast<LoadedScript::KvChangeFn>(GetProcAddress(h, "xi_script_kv_change"));
     out.workflows = reinterpret_cast<xi_script_workflows_fn>(GetProcAddress(h, "xi_script_workflows"));
+    out.set_workflow_calls = reinterpret_cast<xi_script_set_workflow_calls_fn>(
+        GetProcAddress(h, "xi_script_set_workflow_calls"));
     if (out.workflows) {
         // Parse ONCE; the validated declarations are kept and are exactly what
         // the host activates (the export is never called again).

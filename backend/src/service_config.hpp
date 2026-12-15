@@ -27,7 +27,9 @@
 //   index.jsonl          {def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}
 //   scripts.jsonl        {script_generation, project, source, source_hash, dll_hash, archived, ...}
 //   scripts/<hash>/...   the script source tree, archived once per source hash
-//   workflows.jsonl      {workflow:"main", project, wf_gen, script_generation, used:[]} (P2 fills `used`)
+//   workflows.jsonl      {workflow, project, wf_gen, script_generation, used:[{instance, def_gen, hash}][, cause]}
+//                        (one per workflow per script swap: used [] (traces reset); one per
+//                        def change of a used instance: cause = that change)
 // All .jsonl files are append-only; open() truncates an unterminated (torn) last
 // line before anything is appended. A `persisted` flip is a new index line.
 
@@ -511,6 +513,49 @@ public:
             out += l;
         }
         return out + "]}";
+    }
+
+    // An instance used by `workflows` got a new def generation: give each of them
+    // a new wf_gen and append one workflows.jsonl line per workflow, whose `used`
+    // maps the generation to the defs it ran with. `workflows`: name -> the
+    // instances in its use-trace. Generations are reserved before the appends, so
+    // a failed write (reported in `error`) leaves a gap, never a reused number.
+    std::map<std::string, uint64_t> bump_workflows(const std::string& project, int64_t script_generation,
+                                                   const std::map<std::string, std::vector<std::string>>& workflows,
+                                                   const std::string& cause, uint64_t cause_gen, std::string& error) {
+        std::lock_guard lock(mu_);
+        std::map<std::string, uint64_t> gens;
+        for (auto& [w, used] : workflows) gens[w] = ++wf_gen_;
+        try {
+            for (auto& [w, used] : workflows) {
+                auto doc = yyjson_mut_doc_new(nullptr);
+                auto obj = yyjson_mut_obj(doc);
+                yyjson_mut_doc_set_root(doc, obj);
+                yyjson_mut_obj_add_strcpy(doc, obj, "workflow", w.c_str());
+                yyjson_mut_obj_add_uint(doc, obj, "wf_gen", gens[w]);
+                yyjson_mut_obj_add_sint(doc, obj, "script_generation", script_generation);
+                auto arr = yyjson_mut_arr(doc);
+                for (auto& n : used) {
+                    auto it = head_.find(key_(project, n));
+                    auto u = yyjson_mut_arr_add_obj(doc, arr);
+                    yyjson_mut_obj_add_strcpy(doc, u, "instance", n.c_str());
+                    yyjson_mut_obj_add_uint(doc, u, "def_gen", it == head_.end() ? 0 : it->second.def_gen);
+                    add_hash_(doc, u, "hash", it == head_.end() ? std::string() : it->second.hash);
+                }
+                yyjson_mut_obj_add_val(doc, obj, "used", arr);
+                auto why = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, why, "instance", cause.c_str());
+                yyjson_mut_obj_add_uint(doc, why, "def_gen", cause_gen);
+                yyjson_mut_obj_add_val(doc, obj, "cause", why);
+                yyjson_mut_obj_add_strcpy(doc, obj, "project", project.c_str());
+                yyjson_mut_obj_add_sint(doc, obj, "ts", wall_ms());
+                yyjson_mut_obj_add_strcpy(doc, obj, "boot_id", boot_id_.c_str());
+                std::string line = detail::write(doc);
+                yyjson_mut_doc_free(doc);
+                detail::append_line(dir_ / "workflows.jsonl", line);
+            }
+        } catch (const std::exception& ex) { error = ex.what(); }
+        return gens;
     }
 
     // Script swap: archive the snapshot taken before the compile (once per hash),

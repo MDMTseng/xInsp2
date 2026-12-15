@@ -418,6 +418,11 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             if (g_eng.script().set_use_push_pack_callback) {
                 g_eng.script().set_use_push_pack_callback((void*)use_push_pack_cb);
             }
+            // P2b-3: xi::workflow(..).call / call_async (scripts that include
+            // xi_workflow.hpp).
+            if (g_eng.script().set_workflow_calls) {
+                g_eng.script().set_workflow_calls(wf_calls_iface_());
+            }
             // Phase 3: trigger access callbacks. Older scripts that don't
             // import xi_script_set_trigger_callbacks just stay null and
             // xi::current_trigger().is_active() returns false.
@@ -595,7 +600,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         workflows_after_swap_(wf_gens, script_gen);
 }
 
-// P2b-2 review #2: a project switch (open/create_project) unloads the active
+// P2b-2 review #2: a project switch (open/create/close_project) unloads the active
 // script. Without this, opening B and starting before compiling B executed A's
 // inspection logic (and A's workflow decls) against B's instances. The caller
 // holds the lifecycle quiesce guard (dispatch stopped, launches paused +
@@ -613,6 +618,14 @@ bool unload_script_for_project_switch_() {
         }
     }
     if (had) std::fprintf(stderr, "[xinsp2] project switch: unloaded the previous project's script\n");
+    // P2b-3: nothing may still show that script's status — including a failed
+    // compile that never loaded (had == false).
+    xi::health().clear_script();
+    {
+        std::lock_guard<std::mutex> lk(g_eng.status_mu);
+        g_eng.status.erase("@compile");
+        g_eng.status.erase("@script");
+    }
     // The caller runs workflows_after_swap_({}, ...) AFTER its reply (the
     // `workflow` removed events follow the reply, like compile_and_load).
     return had;

@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { join, normalize, extname, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
+import { machineDirArg } from "../test/backend-exe.mjs";
 
 export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const BACKEND = join(REPO, "backend", "build", "Release", "xinsp-backend.exe");
@@ -39,7 +40,7 @@ export async function serveStatic(root) {
 // pollute the repo. Returns { port, proc, stop }.
 export async function startBackend(opts = {}) {
   const port = 41000 + Math.floor(Math.random() * 20000);
-  const args = [`--port=${port}`];
+  const args = [`--port=${port}`, machineDirArg()];
   let cwd;
   if (opts.project) {
     args.push(`--project=${opts.project}`);

@@ -91,7 +91,7 @@ the natural time for plugins to adopt them:
   `$tag`, new `xi.event/1`.
 - Script side (not the plugin ABI): an optional workflow-table export from
   `XI_WORKFLOW` (**shipped on v12, P2b-1**: `xi_script_workflows`,
-  [`../reference/c-abi.md`](../reference/c-abi.md#63-optional-script-dll-exports-polaris2) §6.3) plus host thunks for `xi::workflow(...).call` / `call_async` (P2b-3).
+  [`../reference/c-abi.md`](../reference/c-abi.md#63-optional-script-dll-exports-polaris2) §6.3) plus host thunks for `xi::workflow(...).call` / `call_async` (**shipped on v12, P2b-3**: `xi_script_set_workflow_calls`).
   The workflow entry takes the same `int32_t frame` as `xi_inspect_entry`, so it
   widens with it at v13. Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
 

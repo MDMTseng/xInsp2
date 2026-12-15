@@ -463,3 +463,132 @@ test('source rename: subscriptions follow, live and persisted', { timeout: 40000
         assert.equal(saved.workflows.all_a.queue_depth, 1000, 'the rest of the block survives');
     });
 });
+
+// P2b-2-fix follow-ups ------------------------------------------------------
+
+test('$timer is a source: only its subscribers tick; without one ticks are discarded', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wftimer-');
+    const cam = { width: 64, height: 48, fps: 30 };
+    writeProject(dir, { workflows: { all_a: { subscribe: [{ source: '$timer' }] }, all_b: { subscribe: [{ source: 'cam' }] } } }, cam);
+    const dir2 = tmpProject('xi-wftimer2-');
+    writeProject(dir2, { workflows: { all_b: { subscribe: [{ source: 'cam' }] } } }, cam);
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        const ticks = async (d) => {
+            assert.equal((await s.cmd('open_project', { folder: slash(d) })).ok, true);
+            assert.equal((await s.cmd('compile_and_load', { path: slash(join(d, 'inspect.cpp')) })).ok, true);
+            const u0 = parse((await s.cmd('dispatch_stats')).data).unrouted_lifetime;
+            const mark = s.results.length;
+            assert.equal((await s.cmd('start', { fps: 50 })).ok, true);   // the camera stays idle
+            await s.pump(800);
+            assert.equal((await s.cmd('stop')).ok, true);
+            assert.equal(parse((await s.cmd('dispatch_stats')).data).unrouted_lifetime, u0, 'ticks never count as unrouted frames');
+            return byWorkflow(s.results.slice(mark));
+        };
+        const w = await ticks(dir);
+        assert.deepEqual(Object.keys(w), ['all_a'], 'only the $timer subscriber runs');
+        assert.ok(w.all_a.length >= 8, `ticked (${w.all_a.length})`);
+        for (const r of w.all_a) assert.equal(r.source, undefined, 'a tick has no source instance');
+        assertGapless(w.all_a, 'all_a');
+        assert.deepEqual(await ticks(dir2), {}, 'no $timer subscriber: nothing runs (main included)');
+    });
+});
+
+// Not started, each frame is ONE admission for all its subscribers: over
+// max_inflight the whole frame drops (a marker per subscriber) — never one
+// subscriber's share of it.
+test('one-shot cap drops a frame for every subscriber or for none', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wfcap-');
+    writeProject(dir, {
+        parallelism: { max_inflight: 1 },
+        workflows: { all_a: { subscribe: [{ source: 'cam' }] }, slow: { subscribe: [{ source: 'cam' }] } },
+    }, { width: 64, height: 48, fps: 40 });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
+        await s.pump(1200);
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'stop' } })).ok, true);
+        await s.pump(600);
+        const frames = {};
+        for (const r of s.results) (frames[r.trigger_id] ||= []).push(`${r.workflow}:${r.class}`);
+        const kinds = Object.values(frames).map((f) => f.sort().join());
+        const ran = kinds.filter((k) => k === 'all_a:ok,slow:ok').length;
+        const dropped = kinds.filter((k) => k === 'all_a:dropped,slow:dropped').length;
+        assert.equal(ran + dropped, kinds.length, 'every frame is all-or-nothing: ' + [...new Set(kinds)].join(' | '));
+        assert.ok(ran >= 3 && dropped >= 3, `both happened (${ran} ran, ${dropped} dropped)`);
+    });
+});
+
+// `shutdown` while the camera captures, a block producer is parked and lanes hold
+// frames: every queued / in-flight ref is released before the process ends.
+test('shutdown with frames queued, parked and in flight releases every ref', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wfdown-');
+    writeProject(dir, {
+        workflows: {
+            own_fast: { subscribe: [{ source: 'cam' }], queue_depth: 1000 },
+            own_new: { subscribe: [{ source: 'cam' }], queue_depth: 50 },
+            own_blk: { subscribe: [{ source: 'cam' }], queue_depth: 1, overflow: 'block' },
+        },
+    }, { width: 64, height: 48, fps: 60 });
+    writeFileSync(join(dir, 'inspect.cpp'), SCRIPT_OWN);
+    await withBackend(async (c, child) => {
+        let err = '';
+        child.stderr.on('data', (d) => { err += d; });
+        const exited = new Promise((r) => child.once('exit', (code) => r(code)));
+        await c.nextText(); // hello
+        const s = session(c);
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
+        await s.pump(900);
+        const lanes = parse((await s.cmd('dispatch_stats')).data).workflows;
+        assert.ok(lanes.some((l) => l.queue_now > 0 || l.running > 0), 'frames are queued or running at shutdown');
+        c.send({ type: 'cmd', id: 99999, name: 'shutdown', args: {} });
+        assert.equal(await Promise.race([exited, sleep(60000).then(() => 'timeout')]), 0, 'clean exit');
+        assert.match(err, /teardown: packs_live=0 image_handles=0/);
+        assert.match(err, /shutdown complete/);
+    });
+});
+
+// close_project unloads the script like open/create, and no status of a previous
+// project's script survives a switch (a failed compile's included).
+test('close / switch leaves no script and no script status behind', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wfclose-');
+    writeProject(dir, {}, { width: 64, height: 48, fps: 30 });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        const script = join(dir, 'inspect.cpp');
+        const compile = () => s.cmd('compile_and_load', { path: slash(script) });
+        const scriptRow = async () => parse((await s.cmd('get_health')).data).components.find((x) => x.kind === 'script');
+        const status = async () => parse((await s.cmd('status')).data);
+        const open = async () => assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+
+        await open();
+        assert.equal((await compile()).ok, true);
+        assert.equal((await scriptRow()).health, 'ok');
+        assert.equal((await status())['@compile'].text, 'ok');
+        assert.equal((await s.cmd('subscribe_events', { kinds: ['workflow'] })).ok, true);
+        assert.equal((await s.cmd('close_project')).ok, true);
+        const run = await s.cmd('run');
+        assert.equal(run.ok, false, 'the closed project\'s script does not run');
+        assert.match(run.error, /no script loaded/);
+        assert.equal(await scriptRow(), undefined);
+        assert.equal((await status())['@compile'], undefined);
+        await s.pump(300);
+        assert.ok(s.journal.some((e) => e.data.workflow === 'all_a' && e.data.change === 'removed'), 'its workflows are journaled as removed');
+
+        await open();
+        writeFileSync(script, 'this does not compile');
+        assert.equal((await compile()).ok, false);
+        assert.equal((await scriptRow()).reason_code, 'compile_error');
+        assert.equal((await s.cmd('create_project', { folder: slash(join(dir, 'fresh')), name: 'fresh' })).ok, true);
+        assert.equal(await scriptRow(), undefined, 'the failed compile belongs to the previous project');
+        assert.equal((await status())['@compile'], undefined);
+    });
+});

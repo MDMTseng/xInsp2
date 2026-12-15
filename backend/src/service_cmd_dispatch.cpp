@@ -780,6 +780,44 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
         }
 }
 
+// P2b-3: commit_group {workflow}. Holds only the workflows a target touches while
+// the others keep running. Falls back to the global barrier ("barrier":"global")
+// when the scope cannot be known or there is no lane to hold: dispatch is not
+// continuous (one-shots carry no separately drainable workflow), or a target is
+// not a live backend instance (script instances are in no use-trace).
+static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, const std::vector<std::string>& targets,
+                                 const std::vector<std::optional<std::string>>& before,
+                                 const std::string& principal, const std::string& workflow) {
+        bool scoped = g_eng.continuous.load();
+        for (auto& t : targets)
+            if (!dynamic_cast<xi::CAbiInstanceAdapter*>(xi::InstanceRegistry::instance().find(t).get())) scoped = false;
+        auto fields = [](const char* barrier, const std::set<std::string>* held) {
+            std::string s = std::string(",\"barrier\":\"") + barrier + "\",\"held_workflows\":";
+            if (!held) return s + "\"*\"";
+            s += "[";
+            for (auto& n : *held) { if (s.back() != '[') s += ","; xp::json_escape_into(s, n); }
+            return s + "]";
+        };
+        if (!scoped) {
+            auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
+            auto outs = commit_targets_(targets, before, principal, "commit_group");
+            return finish_commit_(srv, id, guard, targets, outs, fields("global", nullptr));
+        }
+        WorkflowBarrier barrier;
+        std::string err;
+        if (!barrier.hold(targets, workflow, err)) return send_rsp_err(srv, id, "commit_group: " + err);
+        auto outs = commit_targets_(targets, before, principal, "commit_group");
+        bool failed = false;
+        for (auto& o : outs) failed = failed || !o.ok;
+        // A partial commit leaves ALL dispatch stopped, like the global barrier. Stop
+        // it while the lanes are still held, so no frame runs on the half-applied set.
+        DispatchPoolGuard guard;   // inert unless a partial commit stops dispatch
+        if (failed) guard = quiesce_dispatch_for_lifecycle_op_("partial commit_group", &srv);
+        const auto held = barrier.held();
+        barrier.release();
+        finish_commit_(srv, id, guard, targets, outs, fields("workflow", &held));
+}
+
 void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // Orchestrator DRAIN-BARRIER (RFC #65 / config-swap design, tasks #66/#69).
         // Commit a GROUP of instances atomically w.r.t. inspection runs: quiesce
@@ -799,7 +837,11 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // The union is deduped. (If config-switch cohorts ever need to cut ACROSS
         // dispatch groups, add a dedicated per-instance tag then; reusing `group`
         // + `plugin` is the zero-schema choice that covers the common cases.)
-        // args: { instances?, group?, plugin? }
+        //   "workflow": "top_insp"   P2b-3: scope the BARRIER to the workflows the
+        //                            targets touch (WorkflowBarrier). On its own it
+        //                            also selects the targets: every instance in
+        //                            that workflow's use-trace.
+        // args: { instances?, group?, plugin?, workflow? }
         // See docs/roadmap/config-bundles-and-orchestration.md.
         std::vector<std::string> targets;
         std::unordered_set<std::string> seen;
@@ -827,8 +869,18 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                 add_target(iname);
             }
         }
+        auto wf_sel = xp::get_string_field(parsed->args_json, "workflow");
+        if (wf_sel) {
+            std::string err;
+            if (!wf_declared_(*wf_sel)) err = "unknown workflow '" + *wf_sel + "'";
+            else if (targets.empty() && !group_sel && !plugin_sel) {
+                std::vector<std::string> used;
+                if (wf_trace_instances_(*wf_sel, used, err)) for (auto& u : used) add_target(u);
+            }
+            if (!err.empty()) { send_rsp_err(srv, id, "commit_group: " + err); return; }
+        }
         if (targets.empty()) {
-            send_rsp_err(srv, id, "no targets — pass instances[], group, or plugin");
+            send_rsp_err(srv, id, "no targets — pass instances[], group, plugin or workflow");
             return;
         }
         // Pre-barrier snapshots for the choke-point records (no extra barrier time).
@@ -837,6 +889,7 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         for (auto& t : targets) before.push_back(snapshot_def_(t));
         // DRAIN-BARRIER: after this returns there is provably no process() running
         // (pool stopped + workers joined + in-flight cmd:run drained via g_eng.run_mu).
+        if (wf_sel) return commit_group_scoped_(srv, id, targets, before, principal, *wf_sel);
         auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
         auto outs = commit_targets_(targets, before, principal, "commit_group");
         finish_commit_(srv, id, guard, targets, outs);

@@ -209,7 +209,8 @@ XI_WORKFLOW(top_insp,
   `missing_output:<key>` — never a silent default.
 - **`main`.** Without a project [`workflows` block](#workflows-block--subscriptions-and-tag)
   every triggered frame runs the workflow `main`; with one, frames go to the
-  workflows that subscribe to their source (`xi::workflow(...).call` is P2b-3).
+  workflows that subscribe to their source. A workflow can also be
+  [called from another one](#calling-a-workflow--call--call_async).
   A script without `XI_WORKFLOW(main)` keeps its `XI_INSPECT_ENTRY` /
   `xi_inspect_entry` as `main`, so existing scripts are unchanged. `XI_WORKFLOW(main, …)` replaces
   the entry (its input pack is the trigger's; `cmd:run` has none). Declaring both
@@ -228,6 +229,60 @@ XI_WORKFLOW(top_insp,
 - **Runner.** `xinsp-runner` drives the legacy `xi_inspect_entry(int)` only; a
   valid `XI_WORKFLOW(main)` / `XI_INSPECT_ENTRY` script is refused there with
   `unsupported_in_runner` (run it on the backend), not `compile_error`.
+
+### Calling a workflow — `call` / `call_async`
+
+```cpp
+XI_WORKFLOW(measure, XI_IN(image, img), XI_OUT(f64, width)) { /* ... */ }
+
+XI_WORKFLOW(main, XI_IN(image, img)) {
+    auto r = xi::workflow("measure").call(wf.in);        // sync, on this thread
+    if (!r) { xi::ng(1, r.reason); return; }              // e.g. "missing_input:img"
+    double w = *r.pack.get_f64("width");
+
+    auto f = xi::workflow("measure").call_async(wf.in);  // on the host's call pool
+    const xi::CallResult& r2 = f.get();                  // waits; may be repeated
+    (void)w; (void)r2;
+}
+```
+
+- **The result** (`xi::CallResult`) is the callee's outputs (`pack`) or an error:
+  `code` is 0 or one of the codes below, `reason` names the cause, and `pack` is
+  then a fault pack (`$fault` `workflow_call`, `$fault_detail` = `reason`). A
+  failing callee never throws into the caller. Check it: an ignored error is
+  silent apart from the log line of a crash.
+
+  | `code` | Meaning |
+  |---|---|
+  | `XI_WF_CALL_BAD_IO` (−999006) | the same I/O check as a triggered run: `missing_input:` / `bad_type:` / `missing_output:<key>` |
+  | `XI_WF_CALL_CRASHED` (−999002) | the callee crashed or threw; also logged with the caller's `run_id` |
+  | `XI_WF_CALL_NOT_DECLARED` (−999101) | no such `XI_WORKFLOW` (a legacy `XI_INSPECT_ENTRY` `main` has no pack I/O and is not callable) |
+  | `XI_WF_CALL_CYCLE` (−999102) | recursion, see below |
+  | `XI_WF_CALL_CANCELLED` (−999103) | cancelled before it produced its outputs |
+  | `XI_WF_CALL_NO_RUN` (−999104) | called outside a live run (a `spawn_worker` body, a static) or on a host without calls |
+
+- **The verdict stays the caller's.** Only the triggered run emits a `run_result`.
+  What the callee passes to `xi::result()` comes back as `has_verdict` / `verdict` /
+  `verdict_msg`; the caller decides what to do with it. A call takes no `wf_seq`
+  and does not move the callee's `state` (`list_workflows` counts `calls`).
+- **The callee sees the caller's run:** the same `xi::run_id()`, frame path and
+  trigger identity; `wf.in` is the pack you passed, not the trigger's. Instances
+  it uses count as used by the caller too (health, switch scope, `wf_gen`).
+- **No recursion.** A call to a workflow that is already on the call chain
+  (directly or through others, sync or async) is refused at once with
+  `call_cycle:a>b>a`. The body does not run.
+- **`call_async`** runs on a bounded host pool (half the cores, 2 to 8 threads;
+  256 waiting calls, past that the caller runs its call itself). `get()` on a call
+  no thread has started runs it on the waiting thread, so nested async calls do not
+  deadlock. The callee may run in parallel with the caller and with itself: guard
+  its statics. `use(sink).push()` is rejected in an async call, as in `xi::async`;
+  return the pack and push it from the caller.
+- **`f.cancel()`** affects only that call and what it called in turn. A call not yet
+  started never runs; a running one must poll `xi::cancellation_requested()`. If it
+  finishes with complete outputs anyway, you get them.
+- **An async call ends with the run (or call) that started it.** Dropping the
+  handle cancels it; whatever is still open when the starter ends, also by crashing,
+  is cancelled and waited for. A callee that does not poll delays the end of the run.
 
 ### Workflows block — subscriptions and `$tag`
 

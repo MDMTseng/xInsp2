@@ -7,6 +7,7 @@
 // script (never polls cancel), sets watchdog 500 ms, fires a run, and verifies the
 // backend exits with the right code and logs the hard trip.
 //
+import { withMachineDir } from './helpers/client.mjs';
 import { spawn } from 'node:child_process';
 import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +21,7 @@ const port = 40000 + Math.floor(Math.random() * 20000);
 const WATCHDOG_EXIT_CODE = 0x5744;   // 'WD' — must match service_main.cpp
 
 // Boot backend with --watchdog=500. Capture stderr so we can assert the trip log.
-const backend = spawn(exe, [`--port=${port}`, '--watchdog=500'],
+const backend = spawn(exe, withMachineDir([`--port=${port}`, '--watchdog=500']),
                       { stdio: ['ignore', 'pipe', 'pipe'] });
 let beErr = '';
 backend.stderr.on('data', d => { beErr += d.toString(); process.stderr.write(`[be] ${d}`); });

@@ -588,9 +588,10 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         g_eng.plugin_mgr().close_project(close_guard.token());
         close_guard.skip_resume();   // skip the continuous-resume at scope end (no project to stream); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         clear_inst_state();   // instances are gone — drop host-tracked state
+        // P2b-3: the script belongs to the closed project, like on open/create.
+        const bool unloaded = unload_script_for_project_switch_();
         // Health contract: no project → `boot`. The instances (and their runtime-
-        // fault overlay) are gone; the script survives a close (its DLL is not
-        // unloaded here), so its health component is left intact.
+        // fault overlay) and the script are gone.
         xi::health().remove_all_rows();   // P2a: one removed:true record per instance
         xi::health().set_state(xi::SysState::Boot);
         // (script replay shadows + kv already cleared by
@@ -602,5 +603,6 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         journal_lifecycle_("project_close", xi::Json::object().set("folder", closed_folder).dump());
         wf_project_closed_();   // P2b-1: the instances are gone; reset the use-traces
         send_rsp_ok(srv, id, "{\"closed\":true}");
+        if (unloaded) workflows_after_swap_({}, g_eng.script_generation.load(std::memory_order_relaxed));
 }
 

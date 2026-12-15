@@ -170,6 +170,16 @@ int main() {
         CHECK(h2.commit(P, "cam", "probe", "set_instance_def", "alice", d2, false).gen == 12);
         CHECK(h2.record_script(P, 5, SourceSnapshot{}, {}, "host").wf_gen == 5);
         CHECK(h2.def_at(P, "cam", 2, err) == d2);
+        // P2b-3: a used instance's def change gives each workflow its own new gen +
+        // one line whose `used` names the defs; the counter is the shared one.
+        std::string berr;
+        auto g = h2.bump_workflows(P, 5, {{"main", {"cam", "gone"}}, {"side", {"cam"}}}, "cam", 12, berr);
+        CHECK(berr.empty() && g.size() == 2 && g["main"] == 6 && g["side"] == 7);
+        auto wl = lines(dir / "workflows.jsonl");
+        CHECK(wl.back().find("\"workflow\":\"side\",\"wf_gen\":7,\"script_generation\":5,\"used\":[{\"instance\":\"cam\",\"def_gen\":12,\"hash\":\"" +
+                             h2.hash(P, "cam")) != std::string::npos);
+        CHECK(wl.back().find("\"cause\":{\"instance\":\"cam\",\"def_gen\":12}") != std::string::npos);
+        CHECK(wl[wl.size() - 2].find("{\"instance\":\"gone\",\"def_gen\":0,\"hash\":null}") != std::string::npos);
         h2.close();
         }
         // Torn trailing lines (crash mid-append) in index.jsonl and workflows.jsonl:
@@ -182,7 +192,7 @@ int main() {
         h3.open(dir, "boot-3");
         CHECK(h3.gen(P, "cam") == 12);
         CHECK(h3.commit(P, "cam", "probe", "set_instance_def", "alice", d1, false).gen == 13);
-        CHECK(h3.record_script(P, 6, SourceSnapshot{}, {}, "host").wf_gen == 6);
+        CHECK(h3.record_script(P, 6, SourceSnapshot{}, {}, "host").wf_gen == 8);
         h3.close();
         }
         {
@@ -191,7 +201,7 @@ int main() {
         CHECK(h4.gen(P, "cam") == 13);
         CHECK(h4.def_at(P, "cam", 13, err) == d1);
         CHECK(h4.commit(P, "cam", "probe", "set_instance_def", "alice", d2, false).gen == 14);
-        CHECK(h4.record_script(P, 7, SourceSnapshot{}, {}, "host").wf_gen == 7);
+        CHECK(h4.record_script(P, 7, SourceSnapshot{}, {}, "host").wf_gen == 9);
         size_t n13 = 0;
         for (auto& l : lines(dir / "index.jsonl")) n13 += l.find("\"def_gen\":13,") != std::string::npos;
         CHECK(n13 == 1);

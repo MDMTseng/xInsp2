@@ -5,6 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
+import { tmpProject } from './tmp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const backendExe = resolve(__dirname, '../../../backend/build/Release/xinsp-backend.exe');
@@ -24,8 +25,12 @@ export function randomPort() {
 // { child, port } from its "listening on ws://host:PORT" stderr line (same
 // approach as ui-components/test/ws-client.health.mjs). stderr is forwarded to
 // ours; `stdout` is 'inherit' (default), 'ignore' or 'pipe'.
+// Each backend gets its own temp --machine-dir (removed at process exit) unless
+// `args` names one: the default <bin>/../machine holds an exclusive history lock
+// that parallel test files would fight over. Pass the same dir to both spawns
+// when a test needs machine state to survive a restart.
 export function spawnBackend(args = [], { stdout = 'inherit', cwd, exe = backendExe, ms = 30000 } = {}) {
-    const child = spawn(exe, ['--port=0', ...args], {
+    const child = spawn(exe, ['--port=0', ...withMachineDir(args)], {
         stdio: ['ignore', stdout, 'pipe'],
         ...(cwd ? { cwd } : {}),
     });
@@ -43,6 +48,11 @@ export function spawnBackend(args = [], { stdout = 'inherit', cwd, exe = backend
         });
         child.once('exit', (code) => fail(new Error(`backend exited (${code}) before listening`)));
     });
+}
+
+/** `args` plus a fresh temp --machine-dir, unless it already names one. */
+export function withMachineDir(args = []) {
+    return args.some((a) => a.startsWith('--machine-dir')) ? args : [...args, `--machine-dir=${tmpProject('xi-machine-')}`];
 }
 
 export class Client {
@@ -129,15 +139,15 @@ export class Client {
 // Spawn backend, connect, run fn, clean up. Handles all lifecycle.
 // Supply cwd when a test needs to inspect the backend's working directory.
 // (--port=0 via spawnBackend; an explicit `port` is still honoured.)
-export async function withBackend(fn, { port, cwd } = {}) {
+export async function withBackend(fn, { port, cwd, args = [] } = {}) {
     let child;
     if (port) {
-        child = spawn(backendExe, [`--port=${port}`], {
+        child = spawn(backendExe, withMachineDir([`--port=${port}`, ...args]), {
             stdio: ['ignore', 'inherit', 'inherit'],
             ...(cwd ? { cwd } : {}),
         });
     } else {
-        ({ child, port } = await spawnBackend([], { cwd }));
+        ({ child, port } = await spawnBackend(args, { cwd }));
     }
     let client;
     for (let i = 0; i < 30; ++i) {

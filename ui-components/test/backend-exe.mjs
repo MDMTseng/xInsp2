@@ -15,8 +15,9 @@
 //
 // Either missing → skip with a reason, rather than fail: `npm test` must stay
 // runnable in a checkout with no C++ build, and on the node the repo pins.
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -49,9 +50,11 @@ export const skipLiveBackendTest =
 // flake ("failed to bind" / "connection failed before open") whenever it hit a
 // Windows excluded port range (Hyper-V/WinNAT reservations, e.g. 50000-50059,
 // 51658-52521) or a port in use. Every test that spawns the backend uses this.
-// stderr is forwarded to the test's stderr.
+// stderr is forwarded to the test's stderr. Each backend gets its own temp
+// --machine-dir (machineDirArg): parallel tests must not share the default one's
+// exclusive history lock, nor write into <bin>/../machine.
 export async function spawnBackend(spawn, ms = 20000) {
-  const child = spawn(backendExe, ["--port=0"], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(backendExe, ["--port=0", machineDirArg()], { stdio: ["ignore", "ignore", "pipe"] });
   try {
     const port = await boundPort(child, ms);
     return { child, port };
@@ -59,6 +62,13 @@ export async function spawnBackend(spawn, ms = 20000) {
     if (child.exitCode === null) child.kill();
     throw e;
   }
+}
+
+// "--machine-dir=<fresh temp dir>", removed when this process exits.
+export function machineDirArg() {
+  const dir = mkdtempSync(join(tmpdir(), "xi-machine-"));
+  process.on("exit", () => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch {} });
+  return `--machine-dir=${dir}`;
 }
 
 // Read the backend's "listening on ws://host:PORT" line.

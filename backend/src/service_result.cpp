@@ -81,6 +81,7 @@ RunContextScope::RunContextScope(long long run_id, std::string frame_path, bool 
     ctx.result_slot = &g_run_result;                 // this dispatch thread's verdict slot
     ctx.owner_tid   = std::this_thread::get_id();     // the thread that owns/flushes g_staged
     ctx.had_trigger = had_trigger;
+    ctx.trig        = g_current_trigger;
     g_run_ctx = &ctx;
 }
 RunContextScope::~RunContextScope() { g_run_ctx = prev; }
@@ -153,7 +154,8 @@ void* run_ctx_snapshot_cb() {
     if (!g_run_ctx) return nullptr;
     auto* s = new RunContext(*g_run_ctx);
     s->result_slot = nullptr;   // detached: no live run slot to route into
-    s->wf = nullptr;            // P2b-1: a detached worker may outlive the run; not traced
+    s->wf_node = {};            // P2b-1: a detached worker may outlive the run; not traced
+    s->trig = nullptr;          // ... nor may it read the run's event
     return s;                   // owner_tid stays the PARENT's (A4 symmetry, above)
 }
 void run_ctx_install_worker_cb(void* s) {

@@ -37,13 +37,21 @@
 // (-999006, class "bad_io") with reason_code naming the key; nothing is
 // defaulted or truncated silently.
 //
-// P2b-1 scope: the table, signatures, discovery (list_workflows,
-// xi::workflows()) and state exist; every triggered frame still runs `main`.
-// A script whose table has a workflow named `main` runs it (with the I/O check)
-// instead of an XI_INSPECT_ENTRY; a script with no `main` in the table keeps
+// Calling a workflow from another one (P2b-3):
+//
+//   auto r = xi::workflow("measure").call(in);         // sync, this thread
+//   if (!r) { xi::ng(1, r.reason.c_str()); return; }   // e.g. "missing_input:img"
+//   auto w = r.pack.get_f64("width");
+//   auto f = xi::workflow("measure").call_async(in);   // bounded host pool
+//   auto r2 = f.get();                                 // f.cancel(): this call only
+//
+// A call returns the callee's outputs to the caller and emits no run_result.
+//
+// Routing: without a project `workflows` block every triggered frame runs
+// `main`; with one, frames go to the subscribing workflows. A script whose
+// table has a workflow named `main` runs it (with the I/O check) instead of an XI_INSPECT_ENTRY; a script with no `main` in the table keeps
 // its XI_INSPECT_ENTRY / xi_inspect_entry as `main`. Declaring both is a load
-// error. Routing other workflows (subscriptions) is P2b-2; call/call_async is
-// P2b-3.
+// error.
 //
 // The table export (xi_script_workflows) is defined at the end of this header,
 // so only a script that includes it exports a table. A script is one
@@ -58,6 +66,7 @@
 #include <vector>
 
 #include "xi_workflow_abi.h"
+#include "xi_async.hpp"        // CancelToken (call_async cancellation)
 #include "xi_script_pack.hpp"   // ScriptPack / ScriptPackBuilder / Trigger
 #include "xi_result.hpp"        // xi::result() in workflow bodies
 #include "xi_script.hpp"        // XI_SCRIPT_EXPORT
@@ -182,6 +191,144 @@ inline std::vector<WorkflowInfo> workflows() {
     return v;
 }
 
+// ---- calling another workflow (P2b-3) --------------------------------------
+
+// The result of one call. `pack` holds the callee's outputs; on failure it is a
+// FAULT pack ("$fault" = "workflow_call", "$fault_key" = the workflow,
+// "$fault_detail" = `reason`), so passing it on keeps failing loud.
+// The callee's own xi::result() does NOT set the caller's verdict: it is handed
+// back here and the caller decides.
+struct CallResult {
+    int         code = XI_WF_CALL_NO_RUN;   // XI_WF_CALL_* (0 = ok)
+    std::string reason;                     // "" when ok
+    ScriptPack  pack;
+    bool        has_verdict = false;
+    int         verdict = 0;
+    std::string verdict_msg;
+
+    bool ok() const { return code == XI_WF_CALL_OK; }
+    explicit operator bool() const { return ok(); }
+    operator const ScriptPack&() const { return pack; }
+};
+
+namespace wf_detail {
+// The host's call table (null on an older host / the headless runner).
+inline const xi_wf_calls*& calls() { static const xi_wf_calls* c = nullptr; return c; }
+
+inline ScriptPack fault_pack(const std::string& wf, const std::string& reason) {
+    ScriptPackBuilder b;
+    b.fault("workflow_call", wf.c_str(), reason);
+    return b.seal();
+}
+inline CallResult failed(const std::string& wf, int code, std::string reason) {
+    CallResult r;
+    r.code = code;
+    r.pack = fault_pack(wf, reason);
+    r.reason = std::move(reason);
+    return r;
+}
+inline ScriptPack adopt(xi_pack_handle h) {
+    auto* host = reinterpret_cast<const xi_host_api*>(g_use_host_api_);
+    const xi_pack_v1* fi = h != XI_PACK_NULL && host && host->get_interface
+        ? static_cast<const xi_pack_v1*>(host->get_interface("xi.pack", 1)) : nullptr;
+    if (!fi) return {};
+    return ScriptPack(h, fi, std::shared_ptr<const void>(
+        static_cast<const void*>(fi), [fi, h](const void*) { fi->release(h); }));
+}
+struct SinkArg { const std::string* wf; CallResult* out; };
+inline void sink(void* user, const xi_wf_call_result* r) {
+    auto& a = *static_cast<SinkArg*>(user);
+    CallResult& c = *a.out;
+    c.code = r->code;
+    c.pack = adopt(r->out);   // owns the ref before anything below can throw
+    c.reason = r->reason ? r->reason : "";
+    c.has_verdict = r->has_verdict != 0;
+    c.verdict = r->verdict;
+    c.verdict_msg = r->verdict_msg ? r->verdict_msg : "";
+    if (c.code != XI_WF_CALL_OK) c.pack = fault_pack(*a.wf, c.reason);
+}
+// Runs on a host pool thread (or the waiting thread): make the call's token the
+// one xi::cancellation_requested() polls.
+inline void enter(void* token, void (*body)(void*), void* arg) {
+    struct Scope {
+        CancelToken* prev = current_cancel_token_ref();
+        explicit Scope(CancelToken* t) { current_cancel_token_ref() = t; }
+        ~Scope() { current_cancel_token_ref() = prev; }
+    } scope(static_cast<CancelToken*>(token));
+    body(arg);
+}
+} // namespace wf_detail
+
+// Handle of one call_async(). Move-only. get() waits (a call no worker has
+// started yet runs on the waiting thread, so nested calls cannot deadlock) and
+// may be repeated. cancel() affects only THIS call: one that has not started
+// never runs; a running one sees xi::cancellation_requested(). Dropping the
+// handle cancels the call without waiting. Every call is finished or cancelled
+// before the run (or call) that started it ends: do not keep one across runs.
+class [[nodiscard]] CallFuture {
+public:
+    CallFuture() = default;
+    CallFuture(std::string wf, void* task) : wf_(std::move(wf)), task_(task) {}
+    CallFuture(CallFuture&& o) noexcept { *this = std::move(o); }
+    CallFuture& operator=(CallFuture&& o) noexcept {
+        if (this != &o) {
+            drop_();
+            wf_ = std::move(o.wf_); task_ = o.task_; res_ = std::move(o.res_);
+            o.task_ = nullptr; o.res_.reset();
+        }
+        return *this;
+    }
+    CallFuture(const CallFuture&) = delete;
+    CallFuture& operator=(const CallFuture&) = delete;
+    ~CallFuture() { drop_(); }
+
+    const CallResult& get() {
+        if (!res_) {
+            CallResult r;
+            if (task_) {
+                wf_detail::SinkArg a{&wf_, &r};
+                wf_detail::calls()->get(task_, &wf_detail::sink, &a);
+            } else {
+                r = wf_detail::failed(wf_, XI_WF_CALL_NO_RUN, "no_workflow_calls");
+            }
+            res_.emplace(std::move(r));
+        }
+        return *res_;
+    }
+    bool ready() const { return res_ || !task_ || wf_detail::calls()->ready(task_) != 0; }
+    void cancel() { if (task_) wf_detail::calls()->cancel(task_); }
+
+private:
+    void drop_() { if (task_) { wf_detail::calls()->release(task_); task_ = nullptr; } }
+    std::string               wf_;
+    void*                     task_ = nullptr;
+    std::optional<CallResult> res_;
+};
+
+class WorkflowRef {
+public:
+    explicit WorkflowRef(std::string name) : name_(std::move(name)) {}
+    // Run the workflow on THIS thread and return its outputs. Never throws for a
+    // callee failure: bad I/O, an unknown name, a call cycle and a callee crash
+    // all come back as `code` + `reason`.
+    CallResult call(const ScriptPack& in = {}) const {
+        const auto* c = wf_detail::calls();
+        if (!c) return wf_detail::failed(name_, XI_WF_CALL_NO_RUN, "no_workflow_calls");
+        CallResult r;
+        wf_detail::SinkArg a{&name_, &r};
+        c->call(name_.c_str(), in.handle(), &wf_detail::sink, &a);
+        return r;
+    }
+    // Run it on the host's bounded call pool.
+    CallFuture call_async(const ScriptPack& in = {}) const {
+        const auto* c = wf_detail::calls();
+        return CallFuture(name_, c ? c->start(name_.c_str(), in.handle(), &wf_detail::enter) : nullptr);
+    }
+private:
+    std::string name_;
+};
+inline WorkflowRef workflow(std::string name) { return WorkflowRef(std::move(name)); }
+
 } // namespace xi
 
 #define XI_WORKFLOW(wname, ...)                                                       \
@@ -210,4 +357,9 @@ XI_SCRIPT_EXPORT const xi_wf_table* xi_script_workflows(void) {
     table.count = (int32_t)d.size();
     table.items = d.empty() ? nullptr : d.data();
     return &table;
+}
+
+// P2b-3: the host hands over its call table once per load (xi_wf_calls).
+XI_SCRIPT_EXPORT void xi_script_set_workflow_calls(const xi_wf_calls* calls) {
+    ::xi::wf_detail::calls() = calls && calls->version >= 1 ? calls : nullptr;
 }

@@ -18,6 +18,7 @@
 #include "service_guard.hpp"          // guarded_plugin_call (the plugin-entry fault boundary)
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_use.hpp>
+#include <xi/xi_wf_call.hpp>           // note_use_chain (P2b-3)
 
 // Records a per-instance process() crash (via g_eng.plugin_mgr()) so a crash loop
 // is visible via get_state. note_instance_crash_ declared in service_cmds.hpp,
@@ -130,7 +131,7 @@ thread_local std::vector<StagedEmit> g_staged;
 // branch; the fetch_or happens only the first time a workflow uses an instance.
 static inline void wf_note_use_(const xi::CAbiInstanceAdapter* a) {
     const RunContext* c = g_run_ctx;
-    if (c && c->wf && a) c->wf->note_use(a->trace_idx());
+    if (c && a) xi::wf::note_use_chain(c->wf_node, a->trace_idx());   // callers included (P2b-3)
 }
 
 // ---- polaris2 gate P2: expose-from-script (use(sink).push(pack)) ----------------
