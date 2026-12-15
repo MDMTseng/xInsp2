@@ -89,6 +89,15 @@ static std::string param_def_(const std::optional<std::string>& raw) {
 }
 
 // ---- project-CRUD ----------------------------------------------------------
+// The registry listing: in the reply, so any caller (a plugin has no socket to hear a
+// broadcast on) gets it with its own request, and as the `instances` message every
+// client follows.
+static void send_instances_(xi::ws::Server& srv, int64_t id, const std::string& instances, const std::string& params) {
+    const std::string body = "\"instances\":" + instances + ",\"params\":" + params + "}";
+    send_rsp_ok(srv, id, "{" + body);
+    srv.send_text("{\"type\":\"instances\"," + body);
+}
+
 void cmd_list_params_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // If a script is loaded, delegate to its own registry thunk so we
         // see the DLL's params. Otherwise report the backend's own.
@@ -104,11 +113,7 @@ void cmd_list_params_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pars
             }
         }
         if (params_json.empty()) params_json = "[]";   // params live in the script DLL
-        std::string out = "{\"type\":\"instances\",\"instances\":[],\"params\":";
-        out += params_json;
-        out += "}";
-        send_rsp_ok(srv, id, "{}");
-        srv.send_text(out);
+        send_instances_(srv, id, "[]", params_json);
 }
 
 void cmd_set_param_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -210,13 +215,7 @@ void cmd_list_instances_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
             merged_inst = inst_json.empty() ? "[]" : inst_json;
         }
 
-        std::string out = "{\"type\":\"instances\",\"instances\":";
-        out += merged_inst;
-        out += ",\"params\":";
-        out += params_json.empty() ? "[]" : params_json;
-        out += "}";
-        send_rsp_ok(srv, id, "{}");
-        srv.send_text(out);
+        send_instances_(srv, id, merged_inst, params_json.empty() ? "[]" : params_json);
 }
 
 void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {

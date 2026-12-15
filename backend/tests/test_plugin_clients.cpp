@@ -1,5 +1,7 @@
 // test_plugin_clients.cpp — P3: attached pack refs in the journal window (§4.2c) and
 // the host side of xi.control@1 / xi.events@1 (xi_plugin_clients.hpp).
+#include <xi/xi_cap_abi.hpp>
+#include <xi/xi_control.hpp>
 #include <xi/xi_pack_abi.hpp>
 #include <xi/xi_plugin_clients.hpp>
 
@@ -80,8 +82,7 @@ static int test_refs(const fs::path& root) {
             seq1 = j.append(kRunResult, "{\"run_id\":7}", id, 10);
             CHECK(j.flush());
             for (int i = 0; i < 40; ++i) { j.append(kRunResult, "{}"); if (i % 8 == 7) CHECK(j.flush()); }
-            CHECK(eventually([&] { return j.stats().pack_refs == 0; }));
-            CHECK(packs().live_frames() == base);
+            CHECK(eventually([&] { return j.stats().pack_refs == 0 && packs().live_frames() == base; }));
             Cursor cur(j, "d1", seq1, {});
             std::string line; uint64_t seq = 0; PackHold hold;
             CHECK(cur.next_event(line, seq, hold) && seq == seq1 && !hold.get());   // from disk
@@ -101,6 +102,41 @@ static int test_refs(const fs::path& root) {
     return 0;
 }
 
+// Dropped refs are released by the writer thread, not by the producer, unless the
+// backlog passes a quarter of the budget (here: the writer is stuck in a flush).
+static int test_reclaim(const fs::path& root) {
+    static std::atomic<int> on_producer, elsewhere;
+    static std::thread::id producer;
+    producer = std::this_thread::get_id();
+    Config c; c.dir = root / "reclaim"; c.boot_id = "q"; c.ring_size = 16; c.pack_ref_bytes = 1000;
+    c.packs.retain = [](uint64_t) { return true; };
+    c.packs.release = [](uint64_t) { ++(std::this_thread::get_id() == producer ? on_producer : elsewhere); };
+    Journal j(c);
+    CHECK(j.flush());
+    for (uint64_t i = 1; i <= 30; ++i) {
+        j.append(kRunResult, "{}", i, 100);
+        CHECK(j.stats().pack_ref_bytes <= 1000);
+        CHECK(eventually([&] { return elsewhere == std::max(0, (int)i - 10); }));
+    }
+    CHECK(on_producer == 0 && j.stats().pack_refs == 10);
+    std::atomic<bool> stuck{false}, go{false};
+    j.pause_writer(true);
+    std::this_thread::sleep_for(Ms(30));   // past its current round
+    j.test_before_commit = [&] { stuck = true; while (!go) std::this_thread::sleep_for(Ms(1)); };
+    j.pause_writer(false);
+    CHECK(eventually([&] { return stuck.load(); }));
+    const int before = elsewhere;
+    for (uint64_t i = 31; i <= 60; ++i) {
+        j.append(kRunResult, "{}", i, 100);
+        CHECK((int)i - 10 - on_producer - elsewhere <= 3);   // at most budget/4 (+ this one) unreleased
+    }
+    CHECK(elsewhere == before && on_producer >= 27);
+    go = true;
+    j.pack_refs().clear();
+    CHECK(on_producer + elsewhere == 60);   // each exactly once
+    return 0;
+}
+
 // ---- xi.control@1 ------------------------------------------------------------
 struct Replies {
     std::mutex mu;
@@ -114,6 +150,33 @@ struct Replies {
 };
 static const xi_control_v1* ctl() { return static_cast<const xi_control_v1*>(xi::ImagePool::control_iface_slot().load()); }
 static const xi_events_v1* evs() { return static_cast<const xi_events_v1*>(xi::ImagePool::events_iface_slot().load()); }
+static const xi_host_api& host() { static xi_host_api h = xi::ImagePool::make_host_api(); return h; }
+// One turn of the control thread; the number of commands it ran.
+static int pump_control(const std::function<void(const std::string& cmd)>& on = {}) {
+    int n = 0;
+    Registry::instance().run_pending(64, [&](const std::string&, uint64_t, const std::string& cmd, std::string& rsp) {
+        ++n;
+        if (on) on(cmd);
+        rsp = "{\"r\":1}";
+        return true;
+    });
+    return n;
+}
+// A callback announces itself (arrive) and stays until the test opens the latch.
+struct Latch {
+    std::atomic<bool> in{false}, open{false};
+    void arrive() { in = true; while (!open) std::this_thread::sleep_for(Ms(1)); }
+    bool wait_in() { return eventually([&] { return in.load(); }); }
+};
+// Run `f` on its own thread and see whether it is blocked.
+struct Blocked {
+    std::atomic<bool> done{false};
+    std::thread th;
+    template <class F> explicit Blocked(F f) : th([this, f] { f(); done = true; }) {}
+    bool still() { std::this_thread::sleep_for(Ms(60)); return !done; }
+    void join() { if (th.joinable()) th.join(); }
+    ~Blocked() { join(); }
+};
 static uint64_t token_of(uint32_t owner) { xi::ImagePool::OwnerGuard g(owner); return ctl()->self(); }
 
 // The control thread of the test.
@@ -190,7 +253,8 @@ static int test_control() {
     int accepted = 0;
     while (ctl()->submit(t, "{\"name\":\"x\"}", &Replies::done, &many) == 0) ++accepted;
     CHECK(accepted == Registry::kMaxOutstanding);
-    reg.cancel_queued();
+    reg.project_switch_begin();
+    reg.project_switch_end();
     CHECK(eventually([&] { return many.size() == (size_t)accepted; }));
     CHECK(many.got[0].first == XI_CTRL_ECANCELLED && many.got[0].second.find("cancelled") != std::string::npos);
     CHECK(eventually([&] { return ctl()->submit(t, "{\"name\":\"x\"}", nullptr, nullptr) == 0; }));
@@ -263,6 +327,283 @@ struct Consumer {
     }
     size_t count() { std::lock_guard g(mu); return seqs.size(); }
 };
+
+// Every interleaving here is forced with a latch, not hit by chance.
+static std::string lib_dll_copy;   // cap_test_plugin under a private name
+static std::shared_ptr<xi::CAbiInstanceAdapter> make_lib(HMODULE dll, const char* name) {
+    auto create = reinterpret_cast<xi::PluginInfo::CFactoryFn>(GetProcAddress(dll, "xi_plugin_create"));
+    xi::ImagePoolOwnerScope scope;
+    void* raw = scope.run_factory([&] { return create(&host(), name); });
+    auto ad = std::make_shared<xi::CAbiInstanceAdapter>(name, "cap_test_plugin", dll, raw, /*reentrant=*/true);
+    ad->adopt_owner_id(scope.release());
+    ad->arm_reinit(create, &host());
+    xi::InstanceRegistry::instance().add(ad);
+    return ad;
+}
+static bool mapped(const std::string& dll) {
+    HMODULE h = nullptr;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, dll.c_str(), &h) && h;
+}
+static int32_t cap_call(const char* name, int64_t x, void* gate = nullptr) {
+    auto b = packs().new_builder();
+    packs().builder(b)->add_i64("x", x);
+    packs().builder(b)->add_i64("gate", (int64_t)(intptr_t)gate);
+    const auto in = packs().seal(b);
+    xi_pack_handle out = XI_PACK_NULL;
+    const int32_t rc = static_cast<const xi_cap_v1*>(host().get_interface("xi.cap", 1))->call(name, in, &out);
+    if (out != XI_PACK_NULL) packs().release_as(out, 0);
+    packs().release(in);
+    return rc;
+}
+
+static int test_interleavings(Journal& j) {
+    auto& reg = Registry::instance();
+    uint64_t sub = 0;
+
+    // A provider is reloaded while another plugin's event callback is inside its
+    // capability: its code stays mapped until the handler returned, then goes.
+    {
+        HMODULE dll = LoadLibraryA(lib_dll_copy.c_str());
+        CHECK(dll);
+        auto lib = make_lib(dll, "lib");
+        xi::ImagePool::bind_client(401, "consumer");
+        struct Ctx { std::atomic<int> gate{0}, rc{99}; } ctx;
+        CHECK(evs()->subscribe(token_of(401), nullptr, 0, "run_result", [](void* c, const char*, int32_t, xi_pack_handle) {
+            auto* x = static_cast<Ctx*>(c);
+            x->rc = cap_call("test.block", 1, &x->gate);
+        }, &ctx, &sub) == 0);
+        j.append(kRunResult, "{}");
+        CHECK(eventually([&] { return ctx.gate == 1; }));
+        xi::InstanceRegistry::instance().remove("lib");
+        lib.reset();
+        FreeLibrary(dll);
+        CHECK(mapped(lib_dll_copy));
+        ctx.gate = 2;
+        CHECK(eventually([&] { return ctx.rc != 99; }));
+        CHECK(ctx.rc == XI_CAP_OK);
+        CHECK(eventually([&] { return !mapped(lib_dll_copy); }));
+        CHECK(xi::ImagePool::close_client(401));
+    }
+    // A callback that reaches its own instance's rebuild: refused, not executed, and the
+    // object is not given up while that callback runs, however often it is closed.
+    {
+        HMODULE dll = LoadLibraryA(lib_dll_copy.c_str());
+        auto lib = make_lib(dll, "lib");
+        struct Ctx { xi::CAbiInstanceAdapter* ad; Latch l; std::atomic<int> cap_rc{99}, reinit{99}; std::atomic<bool> pending{false}; } ctx;
+        ctx.ad = lib.get();
+        CHECK(evs()->subscribe(token_of(lib->owner_id()), nullptr, 0, "run_result", [](void* c, const char*, int32_t, xi_pack_handle) {
+            auto* x = static_cast<Ctx*>(c);
+            x->ad->request_reinit();
+            x->cap_rc = cap_call("test.echo", 1);
+            x->pending = x->ad->reinit_pending();
+            x->reinit = x->ad->reinit();
+            x->l.arrive();
+        }, &ctx, &sub) == 0);
+        void* object = lib->raw_instance();
+        j.append(kRunResult, "{}");
+        CHECK(ctx.l.wait_in());
+        CHECK(ctx.cap_rc == XI_CAP_EREENTRY && ctx.pending && ctx.reinit == 0);
+        CHECK(lib->raw_instance() == object && reg.stats().wedged == 1);
+        reg.set_close_timeout(Ms(50));
+        CHECK(!xi::ImagePool::close_client(lib->owner_id()));
+        reg.set_close_timeout(Ms(5000));
+        Blocked remove([&] { xi::InstanceRegistry::instance().remove("lib"); lib.reset(); });
+        CHECK(remove.still());
+        ctx.l.open = true;
+        remove.join();
+        CHECK(eventually([&] { return reg.stats().wedged == 0 && reg.stats().live_threads == 0; }));
+        FreeLibrary(dll);
+        CHECK(!mapped(lib_dll_copy));   // destroyed, not leaked
+    }
+
+    xi::ImagePool::bind_client(402, "sdk");
+    const auto t = token_of(402);
+    auto subscribe = [&](xi::EventSubscription& s, xi::EventSubscription::Fn fn, uint64_t from = 0, const char* boot = "") {
+        xi::ImagePool::OwnerGuard g(402);
+        return s.subscribe(&host(), "run_result", std::move(fn), from, boot);
+    };
+    // Behind from the very first event (no read ever finds the stream idle), with all 32
+    // slots in use: events_lost comes, the helper gets its slot back, nothing is missed.
+    // Then an unsubscribe during the events_lost callback waits for that callback.
+    for (bool unsubscribe : {false, true}) {
+        std::vector<uint64_t> others(Registry::kMaxSubs - 1);
+        for (auto& id : others)   // a start far ahead: they wait, and are never behind
+            CHECK(evs()->subscribe(t, nullptr, j.next_seq() + 1000000, "config", [](void*, const char*, int32_t, xi_pack_handle) {}, nullptr, &id) == 0);
+        Latch first, lost;
+        std::atomic<bool> over{false}, late{false};
+        std::atomic<int> n_lost{0};
+        std::mutex mu;
+        std::vector<uint64_t> seqs;
+        auto s = std::make_unique<xi::EventSubscription>();
+        const uint64_t from = j.next_seq();
+        CHECK(subscribe(*s, [&](const xi::HostEvent& e) {
+            if (over) late = true;
+            Record r;
+            if (parse_record(e.json, r)) {
+                { std::lock_guard g(mu); seqs.push_back(r.seq); }
+                if (r.seq == from) first.arrive();
+            } else if (++n_lost == 1) lost.arrive();
+            if (over) late = true;
+        }) == 0);
+        CHECK(evs()->subscribe(t, nullptr, 0, "", &Consumer::on, nullptr, &sub) == XI_EVENTS_EBUSY);   // full
+        j.append(kRunResult, "{}");
+        CHECK(first.wait_in());
+        for (int i = 1; i < 200; ++i) { j.append(kRunResult, "{}"); if (i % 16 == 15) j.flush(); }
+        first.open = true;
+        CHECK(lost.wait_in());
+        CHECK(s->active());   // between the two: not the caller's business
+        if (unsubscribe) {
+            std::atomic<int> rc{99};
+            Blocked un([&] { rc = s->unsubscribe(); over = true; });
+            CHECK(un.still());
+            lost.open = true;
+            un.join();
+            CHECK(rc == 0 && !s->active());
+            j.append(kRunResult, "{}");
+            std::this_thread::sleep_for(Ms(30));
+            CHECK(!late && seqs.size() == 1);
+        } else {
+            lost.open = true;
+            CHECK(eventually([&] { std::lock_guard g(mu); return seqs.size() == 200; }));
+            for (size_t i = 0; i < seqs.size(); ++i) CHECK(seqs[i] == from + i);
+            CHECK(s->active() && s->unsubscribe() == 0);
+        }
+        for (auto id : others) CHECK(evs()->unsubscribe(t, id) == 0);
+        s.reset();
+    }
+    // A fault ends the subscription for a notice as for a record, and the helper says so.
+    {
+        std::atomic<int> calls{0};
+        xi::EventSubscription s;
+        CHECK(subscribe(s, [&](const xi::HostEvent&) { ++calls; throw std::runtime_error("boom"); }, 1, "no-such-boot") == 0);
+        CHECK(eventually([&] { return calls == 1 && !s.active(); }));   // events_gap
+        CHECK(subscribe(s, [&](const xi::HostEvent&) { ++calls; throw std::runtime_error("boom"); }) == 0);
+        CHECK(s.active());
+        j.append(kRunResult, "{}"); j.append(kRunResult, "{}");
+        CHECK(eventually([&] { return calls == 2 && !s.active(); }));
+        std::this_thread::sleep_for(Ms(20));
+        CHECK(calls == 2);
+    }
+    // A fault is reported on the control thread only, and not for an object that is gone.
+    {
+        static std::atomic<int> faults{0};
+        static std::atomic<std::thread::id> where{};
+        xi::clients::Hooks h;
+        h.on_fault = [](const char*, const char*) { ++faults; where = std::this_thread::get_id(); };
+        reg.set_hooks(h);
+        pump_control();   // the two above
+        CHECK(faults >= 1 && where.load() == std::this_thread::get_id());
+        faults = 0;
+        xi::ImagePool::bind_client(403, "gone");
+        const auto tg = token_of(403);
+        CHECK(evs()->subscribe(tg, nullptr, 0, "", [](void*, const char*, int32_t, xi_pack_handle) { throw 1; }, nullptr, &sub) == 0);
+        j.append(kRunResult, "{}");
+        CHECK(eventually([&] { return evs()->active(tg, sub) == 0; }));
+        CHECK(xi::ImagePool::close_client(403));
+        pump_control();
+        CHECK(faults == 0);
+        reg.set_hooks({});
+    }
+    // An on_reply that runs on the plugin's own thread is covered by close() too.
+    {
+        xi::ImagePool::bind_client(404, "caller");
+        const auto tc = token_of(404);
+        Latch l;
+        std::atomic<int> rc{99}, closed{99};
+        std::thread own([&] {
+            rc = ctl()->call(tc, "{\"name\":\"x\"}", [](void* c, int32_t, const char*, int32_t) { static_cast<Latch*>(c)->arrive(); }, &l, 60000);
+        });
+        CHECK(eventually([&] { return reg.stats().queued == 1; }));
+        CHECK(pump_control() == 1);
+        CHECK(l.wait_in());
+        Blocked close([&] { closed = xi::ImagePool::close_client(404); });
+        CHECK(close.still());
+        l.open = true;
+        close.join();
+        own.join();
+        CHECK(closed == 1 && rc == 1 && reg.stats().wedged == 0);
+    }
+    // A blocking call() that removes its own instance: cancelled, on_reply never runs.
+    {
+        xi::ImagePool::bind_client(405, "suicide");
+        const auto tc = token_of(405);
+        std::atomic<int> rc{99}, replies{0};
+        std::thread own([&] {
+            rc = ctl()->call(tc, "{\"name\":\"remove_me\"}", [](void* c, int32_t, const char*, int32_t) { ++*static_cast<std::atomic<int>*>(c); }, &replies, 60000);
+        });
+        CHECK(eventually([&] { return reg.stats().queued == 1; }));
+        bool closed = false;
+        CHECK(pump_control([&](const std::string&) { closed = xi::ImagePool::close_client(405); }) == 1);
+        own.join();
+        CHECK(closed && rc == XI_CTRL_ECANCELLED && replies == 0);
+    }
+    // A project switch: what a surviving instance submitted before or during it never
+    // runs; what an instance of the new project submits while it is being made does.
+    {
+        xi::ImagePool::bind_client(406, "machine");
+        const auto tm = token_of(406);
+        Replies old, fresh;
+        CHECK(ctl()->submit(tm, "{\"name\":\"before\"}", &Replies::done, &old) == 0);
+        reg.project_switch_begin();
+        CHECK(ctl()->submit(tm, "{\"name\":\"during\"}", &Replies::done, &old) == 0);
+        xi::ImagePool::bind_client(407, "new");
+        const auto tn = token_of(407);
+        CHECK(ctl()->submit(tn, "{\"name\":\"new\"}", &Replies::done, &fresh) == 0);
+        reg.project_switch_end();
+        CHECK(ctl()->submit(tm, "{\"name\":\"after\"}", &Replies::done, &fresh) == 0);
+        std::string ran;
+        CHECK(pump_control([&](const std::string& c) { ran += c.substr(8, 3); }) == 2 && ran == "newaft");
+        CHECK(eventually([&] { return old.size() == 2 && fresh.size() == 2; }));
+        CHECK(old.got[0].first == XI_CTRL_ECANCELLED && old.got[1].first == XI_CTRL_ECANCELLED);
+        CHECK(fresh.got[0].first == 1 && fresh.got[1].first == 1);
+        // Not yet run when the next switch begins: gone as well.
+        CHECK(ctl()->submit(tn, "{\"name\":\"x\"}", nullptr, nullptr) == 0);
+        reg.project_switch_begin();
+        reg.project_switch_end();
+        CHECK(pump_control() == 0);
+        CHECK(xi::ImagePool::close_client(406) && xi::ImagePool::close_client(407));
+    }
+    // Replies that never stop do not starve events.
+    {
+        xi::ImagePool::bind_client(408, "gateway");
+        struct Storm { uint64_t t; std::atomic<bool> on{true}; std::atomic<long> n{0}; } storm{token_of(408)};
+        static xi_control_done_fn again;
+        again = [](void* c, int32_t, const char*, int32_t) {
+            auto* s = static_cast<Storm*>(c);
+            ++s->n;
+            if (s->on) ctl()->submit(s->t, "{\"name\":\"x\"}", again, s);
+            std::this_thread::sleep_for(Ms(1));   // slower than the control thread: never empty
+        };
+        Consumer a; a.token = storm.t;
+        CHECK(evs()->subscribe(a.token, nullptr, 0, "run_result", &Consumer::on, &a, &a.sub) == 0);
+        Control control;
+        for (int i = 0; i < 100; ++i) CHECK(ctl()->submit(storm.t, "{\"name\":\"x\"}", again, &storm) == 0);
+        CHECK(eventually([&] { return storm.n > 20; }));
+        for (int i = 0; i < 20; ++i) j.append(kRunResult, "{}");
+        CHECK(eventually([&] { return a.count() == 20; }));
+        storm.on = false;
+        CHECK(xi::ImagePool::close_client(408));
+    }
+    // The byte bound over all instances; a removed instance gives its share back at once.
+    {
+        xi::ImagePool::bind_client(409, "hog");
+        xi::ImagePool::bind_client(410, "other");
+        const std::string big = "{\"name\":\"x\",\"args\":{\"v\":\"" + std::string(15u << 20, 'a') + "\"}}";
+        int n = 0;
+        while (n < 10 && ctl()->submit(token_of(409), big.c_str(), nullptr, nullptr) == 0) ++n;
+        CHECK(n == 4 && reg.stats().bytes <= Registry::kMaxBytes);
+        CHECK(ctl()->submit(token_of(410), big.c_str(), nullptr, nullptr) == XI_CTRL_EBUSY);
+        CHECK(ctl()->submit(token_of(410), "{\"name\":\"x\"}", nullptr, nullptr) == 0);
+        CHECK(xi::ImagePool::close_client(409));
+        CHECK(reg.stats().queued == 1 && reg.stats().bytes < 100);
+        CHECK(ctl()->submit(token_of(410), std::string((16u << 20) + 1, ' ').c_str(), nullptr, nullptr) == XI_CTRL_EINVAL);
+        CHECK(pump_control() == 1 && reg.stats().bytes == 0);
+        CHECK(xi::ImagePool::close_client(410));
+    }
+    CHECK(xi::ImagePool::close_client(402));
+    CHECK(reg.stats().wedged == 0 && reg.stats().live_threads == 0);
+    return 0;
+}
 
 static int test_events(const fs::path& root) {
     auto& reg = Registry::instance();
@@ -352,8 +693,11 @@ static int test_events(const fs::path& root) {
         CHECK(evs()->subscribe(t, nullptr, 0, "", [](void*, const char*, int32_t, xi_pack_handle) { ++calls; throw std::runtime_error("boom"); },
                                nullptr, &dummy) == 0);
         j.append(kRunResult, "{}"); j.append(kRunResult, "{}");
-        CHECK(eventually([&] { return faults == 1; }));
+        CHECK(eventually([&] { return calls == 1 && evs()->active(t, dummy) == 0; }));
         std::this_thread::sleep_for(Ms(20));
+        CHECK(faults == 0);   // reported by the control thread only
+        pump_control();
+        CHECK(faults == 1);
         CHECK(calls == 1 && evs()->unsubscribe(t, dummy) == XI_EVENTS_ENOENT);
     }
     CHECK(xi::ImagePool::close_client(201));
@@ -398,6 +742,29 @@ static int test_events(const fs::path& root) {
         CHECK(bad == 0);
         CHECK(reg.stats().live_threads == 0 && reg.stats().subs.empty());
     }
+    if (int rc = test_interleavings(j)) return rc;
+    // Teardown begins in the middle of a batch: the rest of it never runs, it is
+    // cancelled; later submissions are refused.
+    {
+        reg.set_hooks({});
+        xi::ImagePool::bind_client(300, "m");
+        const auto tm = token_of(300);
+        Replies r;
+        for (const char* c : {"{\"name\":\"shutdown\"}", "{\"name\":\"open_project\"}", "{\"name\":\"start\"}"})
+            CHECK(ctl()->submit(tm, c, &Replies::done, &r) == 0);
+        std::atomic<int> call_rc{99};
+        std::thread waiter([&] { call_rc = ctl()->call(tm, "{\"name\":\"x\"}", nullptr, nullptr, 60000); });
+        CHECK(eventually([&] { return reg.stats().queued == 4; }));
+        CHECK(pump_control([&](const std::string&) { reg.halt(); }) == 1);
+        waiter.join();
+        CHECK(call_rc == XI_CTRL_ECANCELLED);
+        CHECK(eventually([&] { return r.size() == 3; }));
+        // The running one is answered after the two it cancelled.
+        CHECK(r.got[0].first == XI_CTRL_ECANCELLED && r.got[1].first == XI_CTRL_ECANCELLED && r.got[2].first == 1);
+        CHECK(ctl()->submit(tm, "{\"name\":\"x\"}", nullptr, nullptr) == XI_CTRL_ESTALE);
+        CHECK(pump_control() == 0 && reg.stats().bytes == 0);
+        CHECK(xi::ImagePool::close_client(300));
+    }
     // Shutdown: ends everything, later use is refused.
     xi::ImagePool::bind_client(301, "m");
     Consumer a; a.token = token_of(301);
@@ -419,9 +786,14 @@ static int test_events(const fs::path& root) {
 int main() {
     auto root = fs::current_path() / ("plugin-clients-test-" + std::to_string(std::random_device{}()));
     fs::create_directories(root);
+    lib_dll_copy = (root / ("client_lib" + fs::path(CAP_TEST_PLUGIN_DLL).extension().string())).string();
+    fs::copy_file(CAP_TEST_PLUGIN_DLL, lib_dll_copy);
+    xi::install_seh_translator();
     xi::install_pack_abi();
+    xi::install_cap_plane();
     xi::clients::install();
     int rc = test_refs(root);
+    if (!rc) rc = test_reclaim(root);
     if (!rc) rc = test_control();
     if (!rc) rc = test_events(root);
     std::error_code ec;

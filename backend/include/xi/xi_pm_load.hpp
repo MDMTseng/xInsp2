@@ -188,6 +188,15 @@ inline int PluginManager::autoload_machine_providers() {
     return autoload_machine_providers_locked_();
 }
 
+inline void PluginManager::evict_machine_providers() {
+    std::lock_guard<std::mutex> lk(mu_);
+    autoload_enabled_ = false;
+    while (!machine_instances_.empty()) {
+        const std::string plugin = machine_instances_.begin()->first;
+        evict_machine_provider_locked_(plugin);
+    }
+}
+
 inline bool PluginManager::reload_machine_provider(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                                    const std::string& plugin_name) {
     std::lock_guard<std::mutex> lk(mu_);

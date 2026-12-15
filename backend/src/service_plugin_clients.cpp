@@ -18,7 +18,7 @@ namespace {
 // everything that needs the PluginManager or the adapter: this thread must never take
 // the manager's lock or hold an adapter (a destroy holds that lock while it waits for
 // this very callback). The on_fault policy is therefore not applied; the fault is
-// charged to the instance's health afterwards (on_fault below).
+// charged to the instance's health afterwards, on the control thread (on_fault below).
 bool guard_(const char* instance, const std::function<void()>& fn, std::string& why) {
     xi::crash::set_culprit(instance, "", "", "");
     try {
@@ -73,7 +73,9 @@ bool plugin_clients_poll_(xi::ws::Server& srv, CommandShellFn shell) {
         });
 }
 
-void plugin_clients_project_switch_() { xi::clients::Registry::instance().cancel_queued(); }
+PluginClientsSwitch::PluginClientsSwitch() { xi::clients::Registry::instance().project_switch_begin(); }
+PluginClientsSwitch::~PluginClientsSwitch() { xi::clients::Registry::instance().project_switch_end(); }
+void plugin_clients_halt_() { xi::clients::Registry::instance().halt(); }
 
 bool plugin_clients_stop_() {
     auto& reg = xi::clients::Registry::instance();

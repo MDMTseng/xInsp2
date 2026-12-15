@@ -153,7 +153,8 @@ Per-item fields:
 ### `instances` — backend to client
 
 Current state of the `InstanceRegistry` and `ParamRegistry`, sent in reply to
-`list_instances` / `list_params` (the `rsp` itself is an empty `ok`). Script-side
+`list_instances` / `list_params`. The same `instances` and `params` are also the `data`
+of the `rsp`, for callers that do not follow broadcasts. Script-side
 `xi::Instance` entries carry `{name, plugin, def}`; project (backend) instances
 are appended as `{name, plugin}` only — fetch their def with `get_instance_def`.
 `list_params` sends the same message with an empty `instances` array.
@@ -920,7 +921,8 @@ not folded into the top-level system state (that is derived from instance and
 core rows only — [health contract](../new_gen/04-health-contract.md)).
 
 ### `list_instances`
-`args: {}` → triggers an `instances` message.
+`args: {}` → `data`: `{instances, params}`, plus the same content as an
+[`instances`](#instances--backend-to-client) message to every client.
 
 ### `list_plugins`
 The reply also carries a top-level `packages` array alongside `data`. Each
@@ -2026,9 +2028,10 @@ a malformed file logs a warning and the defaults apply):
 `history` bounds the [config history](#config-history-and-rollback), not the journal.
 
 `subscriber.max_events` also bounds how far an in-process `xi.events@1` subscriber may
-lag; `max_bytes` / `stall_ms` apply to WS only. `pack_ref_bytes` is the budget for
+fall behind; `max_bytes` / `stall_ms` apply to WS only. `pack_ref_bytes` is the budget for
 packs attached to events and still held in memory (0 = hold none): over it the oldest
-packs are released, the events stay.
+packs are released, the events stay. The release itself runs on the journal's writer
+thread; at most a quarter of the budget more waits for it.
 `ring_size` is the in-memory window (rounded up to a power of two) that live
 subscribers and the writer read from.
 

@@ -283,7 +283,8 @@ public:
     CAbiInstanceAdapter(std::string name, std::string plugin_name,
                         HMODULE dll, void* inst, bool reentrant = false,
                         int max_concurrency = 0, bool is_sink = false)
-        : name_(std::move(name)), plugin_name_(std::move(plugin_name)),
+        : module_(dll, dll ? reinterpret_cast<const void*>(GetProcAddress(dll, "xi_plugin_destroy")) : nullptr),
+          name_(std::move(name)), plugin_name_(std::move(plugin_name)),
           dll_(dll), inst_(inst), reentrant_(reentrant), is_sink_(is_sink),
           owner_id_(ImagePool::alloc_owner_id()),
           trace_idx_(xi::wf::TraceIndex::instance().index_of(name_)) {
@@ -346,7 +347,7 @@ public:
                 "[xinsp2] ERROR: '%s' destroyed while one of its host callbacks is wedged; "
                 "leaking the instance and keeping the '%s' DLL loaded\n",
                 name_.c_str(), plugin_name_.c_str());
-            pin_module(dll_, reinterpret_cast<const void*>(destroy_fn_));
+            module_.leak();
             ImagePool::forget_health_token(owner_id_);
             ImagePool::sweep_caps_for(owner_id_);
             return;
@@ -803,6 +804,10 @@ private:
     };
 #endif // NDEBUG
 
+    // First member = destroyed last. A capability call pins this adapter (shared_ptr),
+    // so it can outlive the loader's own FreeLibrary: the plugin's code stays mapped
+    // until the last such call has returned and xi_plugin_destroy has run.
+    ModuleRef                       module_;
     mutable std::mutex              cc_mu_;
     mutable std::condition_variable cc_cv_;
     mutable int                     cur_calls_ = 0;

@@ -980,13 +980,30 @@ cancels queued commands of surviving (machine) instances and drops the window's 
 loopback socket; replies and events are delivered by one thread per instance that uses
 them, so nothing of a plugin runs on the control or a dispatch thread. **Bounded queue:**
 the subscriber is a cursor over the journal (no copy); the bound is its lag in events
-once live. **Pack refs** are a side table next to the ring: no attach = one branch per
+over its best so far. **Pack refs** are a side table next to the ring: no attach = one branch per
 run; attach = one retain/release, two short locks. A `run_result` with `"pack"` is
 published also for crashed and bad-I/O runs that attached before failing.
 **Deviations / deferred:** `instance.json` `control_role` is not read yet (permissions
-open, CT); `list_instances` / `list_params` give a plugin only their empty reply (their
-payload is a WS broadcast); the `on_fault` policy is not applied to a crashing callback
+open, CT); the `on_fault` policy is not applied to a crashing callback
 (health + `recent_errors` only).
+
+**P3 review fixes** (`test_plugin_clients`, `test_event_journal`,
+`ws_plugin_control.test.mjs`; contract in
+[`../reference/c-abi.md`](../reference/c-abi.md#65-xicontrol1--a-plugin-as-a-control-client) §6.5/§6.6).
+*Lifetime:* every adapter holds its own reference to the plugin DLL, so a capability
+call that outlives a reload runs in mapped code; a self-targeted capability call is
+refused before the provider is pinned or rebuilt; a close from inside the object's own
+callback is remembered and the next close waits; `on_reply` of a blocking `call` counts
+as a callback. *Events:* catch-up waits for a record the writer holds but has not
+flushed; the lag bound applies from the first event; replies and events alternate;
+`events_lost` frees its slot first; a fault ends the subscription for notices too and
+`xi.events@1` gained `active()` (the one ABI change). *Lifecycle:* commands carry the
+project generation; teardown halts the command plane before anything else, and no client
+command runs after it; machine providers start after the journal and the sinks and are
+destroyed before static destruction (with `--autoload-lib` every exit crashed there); faults are reported by the
+control thread. *Cost:* 64 MiB over all queued commands and replies, checked before the
+parse; a pack knows its pinned size; the ref table does not allocate per event and is
+released by the writer thread.
 
 **Deferred P0a review items** (from the post-merge review; fixed items: machine-dir
 and credential-source startup log + fail on missing explicit dir, FE `--be-arg`

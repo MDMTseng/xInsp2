@@ -620,7 +620,7 @@ typedef xi_pack_handle (*xi_cap_handler_fn)(void* self, xi_pack_handle input);
   | −2 | `XI_CAP_ECRASHED` | handler faulted mid-call — charged to the **lib** instance (its `on_fault` policy has run) |
   | −3 | `XI_CAP_EQUARANTINED` | providing instance quarantined — handler not entered |
   | −4 | `XI_CAP_ESHAPE` | provider entry unusable (no adapter / null handler) |
-  | −5 | `XI_CAP_EREENTRY` | refused: the target instance is already being called **on this thread** (per-thread acyclicity — both directions: a plugin calling a capability its own instance provides, and a handler calling back up its own chain). Refused before any lock or plugin code, so the CallScope deadlock dies at the door. |
+  | −5 | `XI_CAP_EREENTRY` | refused: the target instance is already being called **on this thread** (per-thread acyclicity — both directions: a plugin calling a capability its own instance provides, and a handler calling back up its own chain). Refused before any lock, plugin code or pending `reinit`, so the CallScope deadlock dies at the door. |
   | −6 | `XI_CAP_EINTERNAL` | the handler returned `XI_PACK_NULL` — its declared **hard internal failure** sentinel (a *contract* failure is instead a normal sealed `$fault` pack). Surfaced as an error so `OK` never means a null `*out`. |
 
   Registration codes: `0` OK, `−1` `XI_CAP_REG_EINVAL` (null/empty name or
@@ -726,17 +726,35 @@ command table, role check and audit** as a client's, as principal
 
 - **No control seat is needed**, and a plugin cannot take it: `claim_control` is
   refused. So are `subscribe_events` / `unsubscribe_events` (use `xi.events@1`).
-  Commands whose result is a separate broadcast (`list_instances`, `list_params`)
-  give the plugin only their empty `rsp`.
 - **`submit`** queues and returns; legal on every thread, also inside `process()`.
-  `done` (may be NULL) runs once, on the instance's own host thread, with `ok` =
-  `1` (reply ok), `0` (reply error) or `XI_CTRL_ECANCELLED`.
+  `done` (may be NULL) runs once, with `ok` = `1` (reply ok), `0` (reply error) or
+  `XI_CTRL_ECANCELLED`; only when `submit` returned 0.
 - **`call`** blocks, and is only for threads the plugin started itself. Inside any
   plugin entry point (`process`, `exchange`, `set_def`, constructor, destructor),
   any host callback and any script run it returns `XI_CTRL_EDEADLK` at once: the
   command may have to wait for exactly that call (`commit_group` drains dispatch,
   `set_instance_def` waits for the instance's gate, and the control thread may be
-  the caller). `on_reply` runs on the calling thread before `call` returns.
+  the caller). `on_reply` (may be NULL) is called only when `call` returns 1 or 0.
+- **Threads.** Two kinds of callback, with different rules:
+
+  | | `done`, `on_event` | `on_reply` |
+  |---|---|---|
+  | runs on | the instance's **delivery thread**, a host thread of its own | the thread that called `call`, inside `call` |
+  | overlaps | never another `done` / `on_event` of the instance; runs concurrently with `process()` and the plugin's own threads | anything, also another thread's `on_reply` |
+  | relative to the request | never inside `submit`, but possibly before `submit` has returned; submitted from a delivery callback, on that same thread after the callback returned | before `call` returns |
+  | crash / exception | caught, charged to the instance | not caught: goes to the caller of `call` |
+
+  `done` replies and events take turns: a plugin that never stops submitting still
+  gets its events.
+- **Project switch.** A command belongs to the project it was submitted under. What an
+  instance that survives the switch (a machine provider) submitted before or during it
+  is cancelled, never run against the new project; instances of the new project may
+  submit from their first `set_def` on. Once shutdown teardown begins nothing runs any
+  more: queued commands are cancelled, new ones get `ESTALE`.
+- **Machine providers** (`autoload`) are made after the journal and this interface are
+  connected and before the port opens, so `--lib-config`'s `set_def` may already
+  submit and subscribe. A command runs when the main loop starts; a `--project`
+  autostart is a project switch and cancels it.
 - **What the host cannot detect.** Waiting in `process()` for a `done()`, joining a
   thread that is in `call()`, or calling while holding a lock `process()` needs
   blocks the same way. `call` then ends with its timeout (default 10 s).
@@ -745,10 +763,10 @@ command table, role check and audit** as a client's, as principal
   | Code | Meaning |
   |---|---|
   | `-1` `XI_CTRL_EINVAL` | not `{"name": string, "args"?: object}` |
-  | `-2` `XI_CTRL_ESTALE` | unknown token, or its instance is gone |
+  | `-2` `XI_CTRL_ESTALE` | unknown token, its instance is gone, or the backend is shutting down |
   | `-3` `XI_CTRL_EDEADLK` | `call` on a thread that must not wait |
-  | `-4` `XI_CTRL_EBUSY` | more than 256 outstanding commands of this instance |
-  | `-5` `XI_CTRL_ECANCELLED` | dropped by a project switch before it ran, or (`call`) the instance is being destroyed |
+  | `-4` `XI_CTRL_EBUSY` | more than 256 outstanding commands of this instance, or more than 64 MiB of commands and undelivered replies of all instances together (one command: 16 MiB) |
+  | `-5` `XI_CTRL_ECANCELLED` | dropped before it ran (project switch, shutdown), or (`call`) the instance is being destroyed: whether the command ran is then unknown |
   | `-6` `XI_CTRL_ETIMEDOUT` | `call` timed out; the command was withdrawn and never ran |
   | `-7` `XI_CTRL_EINPROGRESS` | `call` timed out while the command was running; it completes, its reply is dropped |
 
@@ -757,12 +775,13 @@ command table, role check and audit** as a client's, as principal
   the instance is destroyed (remove, rename, reload, rebuild, project switch,
   shutdown) **and on an `on_fault=reinit` rebuild**, since the object is a new one.
   Before the plugin object is destroyed the host drops its outstanding commands,
-  wakes a blocked `call` and waits for a running callback; after that **no callback
-  reaches the object**, so free your `ctx`s in the destructor. A command already
-  running completes; its reply is dropped.
+  wakes a blocked `call` and waits for a running callback, `on_reply` included; after
+  that **no callback reaches the object**, so free your `ctx`s in the destructor and
+  join your threads there. A command already running completes; its reply is dropped.
 - **A callback that never returns** delays the destroy by at most ~2 s. The host
   then leaks the instance, keeps the DLL loaded and logs an error, because code in
-  it is still running. (A reinit is refused instead.)
+  it is still running. (A reinit is refused instead; a later destroy waits for that
+  callback again.)
 
 C++ helper: `xi::ControlClient` in `xi_control.hpp`
 ([guide](../guides/write-a-plugin.md#issuing-commands-and-following-events--xicontrol1-xievents1-optional)).
@@ -780,6 +799,7 @@ typedef struct xi_events_v1 {
     int32_t  (*subscribe)(uint64_t self, const char* from_boot, uint64_t from_seq,
                           const char* kinds_csv, xi_event_fn on_event, void* ctx, uint64_t* sub_id);
     int32_t  (*unsubscribe)(uint64_t self, uint64_t sub_id);
+    int32_t  (*active)(uint64_t self, uint64_t sub_id);
 } xi_events_v1;
 ```
 
@@ -788,17 +808,17 @@ typedef struct xi_events_v1 {
   then every later one, then live; store `(boot_id, last seq + 1)` to resume
   across a restart without a gap. `kinds_csv` filters (`"run_result,config"`; empty
   = all, the audit kinds included).
-- **Delivery.** One envelope per call, in `seq` order, on a host thread that belongs
-  to the instance: its callbacks (events and `done()`) never overlap each other,
-  but they do run concurrently with `process()`. No dispatch or control thread ever
+- **Delivery.** One envelope per call, in `seq` order, on the instance's delivery
+  thread (§6.5 "Threads"). No dispatch or control thread ever
   runs or waits for one. Attribution only: no per-instance gate is held.
 - **Falling behind.** The subscriber has no queue of its own; it reads the
-  journal. Once it has caught up, it may lag the head by at most
-  `subscriber.max_events` (`events.json`, default 4096; counted over all kinds). Past
-  that it gets one `{"boot_id":..,"kind":"events_lost","data":{"resume_from":N,"lag":M}}`
-  notice and the subscription **ends**. Subscribing again from `resume_from` (allowed
-  inside the callback; `xi::EventSubscription` does it) misses nothing that is on
-  disk. Catching up is not bounded.
+  journal. From its start on it may fall at most `subscriber.max_events`
+  (`events.json`, default 4096; counted over all kinds) further behind the head than
+  it was at its best: 0 for a live-only start, the remaining distance for one that is
+  catching up, however long that is. Past that it gets one `{"boot_id":..,"kind":"events_lost","data":{"resume_from":N,"lag":M}}`
+  notice and the subscription **ends**, its slot free. Subscribing again from
+  `resume_from` (allowed inside the callback; `xi::EventSubscription` does it) misses
+  nothing that is on disk.
 - **`events_gap {from_boot_id}`** is the other notice: the requested boot is no
   longer on disk, delivery starts at the oldest record kept. Notices have no `seq`.
 - **Attached packs.** `pack` is the pack the script attached with
@@ -808,16 +828,19 @@ typedef struct xi_events_v1 {
   envelope says `"pack":{"id":N,"expired":true}`. Like every consumer ref, a retained
   pack is not swept on destroy: release it in your destructor.
 - **`unsubscribe`**: no callback starts after it returns. It waits for a running one at
-  most ~2 s (`XI_EVENTS_EBUSY` = still running); inside the subscription's own callback
-  it returns at once. Destroy, reload and shutdown end subscriptions by themselves
-  (lifetime rules of §6.5).
+  most ~2 s (`XI_EVENTS_EBUSY` = still running); on the delivery thread it returns at
+  once. Destroy, reload and shutdown end subscriptions by themselves (lifetime rules
+  of §6.5).
+- **`active`**: `1` = it delivers, or one of its callbacks is running right now; `0` =
+  it has ended (`events_lost`, a fault, `unsubscribe`) or never existed;
+  `XI_EVENTS_ESTALE`.
 - **Codes:** `-1` `XI_EVENTS_EINVAL` (null callback, unknown kind), `-2`
   `XI_EVENTS_ESTALE`, `-3` `XI_EVENTS_ENOENT`, `-4` `XI_EVENTS_EBUSY` (also: more than
   32 subscriptions), `-5` `XI_EVENTS_EHOST`.
 
 A crash or exception in a `done()` / `on_event` callback is caught: the instance gets
-`plugin_fault` in its health row and a `recent_errors` entry, and the subscription
-ends. The `on_fault` policy is not applied (it belongs to calls the host makes into the
+`plugin_fault` in its health row and a `recent_errors` entry, and the subscription the
+callback was for ends, whether it was a record or a notice. The `on_fault` policy is not applied (it belongs to calls the host makes into the
 data plane).
 
 `toolbox/control_probe` is the verification plugin for both.

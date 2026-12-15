@@ -268,15 +268,17 @@ inline void apply_pending_reinit_(CAbiInstanceAdapter* a) {
 // instance is in service the scan finds it. Linear over live instances —
 // bounded small, and the plane is sized for HEAVY calls (doc 14 sizing
 // doctrine), so the scan is noise. The returned shared_ptr pins the instance
-// for the duration of the call.
+// for the duration of the call, and with it the plugin's DLL (the adapter holds a
+// module reference): a reload that runs meanwhile cannot unmap the handler.
 inline std::shared_ptr<InstanceBase> resolve_provider_(ImagePoolOwnerId owner,
                                                        CAbiInstanceAdapter** out) {
     *out = nullptr;
-    for (auto& p : InstanceRegistry::instance().list()) {
-        auto* a = dynamic_cast<CAbiInstanceAdapter*>(p.get());
-        if (a && a->owner_id() == owner) { *out = a; return p; }
-    }
-    return nullptr;
+    return InstanceRegistry::instance().find_if([&](InstanceBase& p) {
+        auto* a = dynamic_cast<CAbiInstanceAdapter*>(&p);
+        if (!a || a->owner_id() != owner) return false;
+        *out = a;
+        return true;
+    });
 }
 
 // ---- the forwarding funnel --------------------------------------------------
@@ -330,6 +332,15 @@ inline int32_t f_cap_call_impl(const char* name, xi_pack_handle in, xi_pack_hand
     CapRegistry::Entry e;
     if (!CapRegistry::instance().lookup(name, &e)) return XI_CAP_EUNKNOWN;
 
+    // Doc 14's reentrancy ruling, BOTH directions: the consumer calling a
+    // capability its own instance provides (target == this thread's current
+    // owner), and a handler calling back up its chain (target already on this
+    // thread's funnel stack). Refused before anything else: the calling instance
+    // is neither pinned nor rebuilt (a pending reinit) from inside its own code,
+    // and the deadlock (a CallScope slot this thread may hold) dies at the door.
+    const ImagePoolOwnerId cur = ImagePool::current_owner();
+    if (e.owner == cur || cap_stack_contains(e.owner)) return XI_CAP_EREENTRY;
+
     CAbiInstanceAdapter* adapter = nullptr;
     auto pin = resolve_provider_(e.owner, &adapter);
     if (!adapter || !e.handler) return XI_CAP_ESHAPE;
@@ -345,14 +356,6 @@ inline int32_t f_cap_call_impl(const char* name, xi_pack_handle in, xi_pack_hand
         if (!CapRegistry::instance().lookup(name, &e)) return XI_CAP_EUNKNOWN;
         if (e.owner != adapter->owner_id() || !e.handler) return XI_CAP_ESHAPE;
     }
-
-    // Doc 14's reentrancy ruling, BOTH directions: the consumer calling a
-    // capability its own instance provides (target == this thread's current
-    // owner), and a handler calling back up its chain (target already on this
-    // thread's funnel stack). Refused before any lock/plugin code — the
-    // deadlock (a CallScope slot this thread may hold) dies at the door.
-    ImagePoolOwnerId cur = ImagePool::current_owner();
-    if (e.owner == cur || cap_stack_contains(e.owner)) return XI_CAP_EREENTRY;
 
     if (auto pre = precall_slot().load(std::memory_order_acquire))
         pre(adapter->name().c_str(), adapter->plugin_name().c_str());

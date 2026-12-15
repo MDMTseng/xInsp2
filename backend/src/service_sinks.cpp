@@ -720,15 +720,17 @@ const xi_host_api* script_host_api_() {
 // cmd_open_project_ and cmd_close_project_, and MISSING from
 // cmd_create_project_ (which also replaces the project) — one primitive, three
 // callers, no third copy to drift.
-void reset_project_boundary_state_() {   // decl in header (cross-TU)
+PluginClientsSwitch reset_project_boundary_state_() {   // decl in header (cross-TU)
     xi::TriggerBus::instance().clear_sink();
     xi::TriggerBus::instance().reset();
-    plugin_clients_project_switch_();   // plugin commands queued for the old project never run
-    journal_drop_packs_();              // nor does the event window keep its packs alive
+    journal_drop_packs_();   // the event window must not keep the old project's packs alive
+    {
     std::lock_guard<std::mutex> lk(g_eng.script_mu);
     g_eng.param_cache.clear();
     g_eng.instance_def_cache.clear();
     g_eng.persistent_kv_bytes.clear();
     g_eng.persistent_kv_schema = 0;
+    }
+    return {};   // plugin commands queued for the old project never run
 }
 

@@ -5,19 +5,22 @@
 //
 // One Client per live plugin object, keyed by a token that is never reused. The
 // adapter binds it when it adopts its owner id and closes it BEFORE it destroys (or
-// rebuilds) the object. After close() returned true no host callback runs, or will
-// ever run, in that object. close() is bounded: a callback still stuck in plugin
-// code after the bound makes it return false and the caller leaks object + DLL.
+// rebuilds) the object. After close() returned true no host callback (done, on_event,
+// on_reply) runs, or will ever run, in that object. close() is bounded: a callback
+// still stuck in plugin code after the bound, or the one close() was called from, makes
+// it return false and the caller leaks object + DLL.
 //
 //   submit/call  one FIFO of commands for all plugins, run by the control thread
 //                (run_pending). Replies of submit() and all events of one client are
 //                delivered by that client's OWN thread (started on first use), so a
 //                slow plugin delays only itself and never the control thread or a
-//                dispatch worker.
+//                dispatch worker. Replies and events take turns (kReplyBurst).
+//                A command carries the project generation it was submitted in and is
+//                refused in any other one. Bounds: commands per client, bytes over all.
 //   subscribe    a pull cursor over the event journal (no queue of its own). "Bounded
-//                queue" = the cursor may lag the head by at most sub_max_events once
-//                it has reached live; further behind it gets `events_lost
-//                {resume_from}` and the subscription ends. Catch-up is unbounded.
+//                queue" = the cursor may fall at most sub_max_events further behind than
+//                it already was at its best (0 for a live-only start); past that it gets
+//                `events_lost {resume_from}` and the subscription ends.
 //
 // Lock order: Registry::mu_ -> Client::mu. Neither is held while plugin code, the
 // command shell or the journal runs.
@@ -29,11 +32,13 @@
 
 #include <yyjson.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -44,6 +49,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace xi::clients {
@@ -56,6 +62,9 @@ struct Hooks {
     // Run `fn` (plugin code) inside a fault boundary; false = it crashed / threw
     // (`why` says how). Default: a C++ try/catch.
     bool (*guard)(const char* instance, const std::function<void()>& fn, std::string& why) = nullptr;
+    // A callback faulted. Runs on the control thread (run_pending) and only while that
+    // plugin object is still the live one: the delivery thread must take no lock a
+    // destroy may hold while it waits for it.
     void (*on_fault)(const char* instance, const char* why) = nullptr;
     bool (*must_not_wait)() = nullptr;      // extra threads call() is refused on
     void (*thread_init)() = nullptr;
@@ -67,6 +76,13 @@ struct Request {
     xi_control_done_fn done = nullptr;
     void* ctx = nullptr;
     bool sync = false;
+    uint64_t gen = 0;                       // project generation at submission
+    // Its share of the registry's byte bound, returned when the request is freed.
+    std::atomic<size_t>* meter = nullptr;
+    size_t charged = 0;
+    Request() = default;
+    Request(const Request&) = delete;
+    ~Request() { if (meter) meter->fetch_sub(charged); }
     // under Client::mu
     State state = State::Queued;
     bool dead = false;                      // withdrawn: never run, never answered
@@ -85,25 +101,30 @@ struct Sub {
     std::atomic<uint64_t> lag{0}, delivered{0};   // diagnostics
     // delivery thread only
     std::unique_ptr<journal::Cursor> cursor;
-    bool live = false, gap_told = false;
+    uint64_t best = UINT64_MAX;                   // the smallest lag so far
+    bool gap_told = false;
 };
 
 struct Client {
     uint64_t token = 0;
     ImagePoolOwnerId owner = 0;
     std::string name;
+    uint64_t gen = 0;                       // project generation the object was made in
 
     std::mutex mu;
     std::condition_variable cv;
     bool closing = false;
     bool in_cb = false;
     uint64_t cb_sub = 0;                    // the subscription whose callback runs
+    int sync_cb = 0;                        // on_reply callbacks running in call()
     int outstanding = 0;
     std::deque<std::shared_ptr<Request>> replies;
     std::map<uint64_t, std::shared_ptr<Sub>> subs;
     std::thread th;
     std::thread::id tid;
     bool exited = false;
+
+    bool busy() const { return in_cb || sync_cb; }   // under mu
 };
 
 class Registry {
@@ -111,6 +132,9 @@ public:
     static constexpr int    kMaxOutstanding = 256;
     static constexpr size_t kMaxSubs = 32;
     static constexpr size_t kMaxCmd = 16u << 20;   // the WS message cap
+    static constexpr size_t kMaxBytes = 64u << 20;   // commands + undelivered replies of all clients
+    static constexpr int    kReplyBurst = 4;         // replies in a row before events get a turn
+    static constexpr size_t kMaxFaults = 256;        // faults waiting for the control thread
     static constexpr uint64_t kConnBase = 1ull << 52;   // pseudo-connection ids (exact in JSON numbers)
 
     // Leaked: adapters can still be destroyed during static destruction.
@@ -132,6 +156,7 @@ public:
         std::lock_guard lk(mu_);
         if (stopped_) return;
         c->token = ++next_token_;
+        c->gen = project_gen_.load();
         by_owner_[owner] = c;
         by_token_[c->token] = std::move(c);
     }
@@ -145,6 +170,8 @@ public:
                 c = std::move(it->second);
                 by_owner_.erase(it);
                 by_token_.erase(c->token);
+                std::erase_if(queue_, [&](auto& q) { return q.first == c; });
+                queued_.store(queue_.size(), std::memory_order_release);
             }
             for (auto& z : wedged_) if (z->owner == owner) wedged.push_back(z);
         }
@@ -154,7 +181,8 @@ public:
         // callback may still be inside it.
         for (auto& z : wedged) {
             std::unique_lock lk(z->mu);
-            if (!z->cv.wait_until(lk, until, [&] { return !z->in_cb; })) ok = false;
+            if (std::this_thread::get_id() == z->tid || tl_sync_() == z.get() ||
+                !z->cv.wait_until(lk, until, [&] { return !z->busy(); })) ok = false;
         }
         return ok;
     }
@@ -170,21 +198,10 @@ public:
 
     // ---- xi.control@1 ------------------------------------------------------
     int32_t submit(uint64_t token, const char* cmd, xi_control_done_fn done, void* ctx) {
-        auto r = std::make_shared<Request>();
-        if (!parse_(cmd, r->cmd)) return XI_CTRL_EINVAL;
-        r->done = done;
-        r->ctx = ctx;
-        auto c = find_(token);
-        if (!c) return XI_CTRL_ESTALE;
-        {
-            std::lock_guard lk(c->mu);
-            if (c->closing) return XI_CTRL_ESTALE;
-            if (c->outstanding >= kMaxOutstanding) return XI_CTRL_EBUSY;
-            if (done && !start_thread_(c)) return XI_CTRL_EBUSY;
-            ++c->outstanding;
-        }
-        enqueue_(c, r);
-        return 0;
+        std::shared_ptr<Client> c;
+        std::shared_ptr<Request> r;
+        const int32_t rc = admit_(token, cmd, c, r, done, ctx, /*sync=*/false);
+        return rc ? rc : enqueue_(c, r);
     }
 
     int32_t call(uint64_t token, const char* cmd, xi_control_done_fn on_reply, void* ctx, int32_t timeout_ms) {
@@ -192,30 +209,38 @@ public:
             return XI_CTRL_EDEADLK;
         auto h = hooks();
         if (h->must_not_wait && h->must_not_wait()) return XI_CTRL_EDEADLK;
-        auto r = std::make_shared<Request>();
-        if (!parse_(cmd, r->cmd)) return XI_CTRL_EINVAL;
-        r->sync = true;
-        auto c = find_(token);
-        if (!c) return XI_CTRL_ESTALE;
-        {
-            std::lock_guard lk(c->mu);
-            if (c->closing) return XI_CTRL_ESTALE;
-            if (c->outstanding >= kMaxOutstanding) return XI_CTRL_EBUSY;
-            ++c->outstanding;
-        }
-        enqueue_(c, r);
+        std::shared_ptr<Client> c;
+        std::shared_ptr<Request> r;
+        if (int32_t rc = admit_(token, cmd, c, r, nullptr, nullptr, /*sync=*/true)) return rc;
+        if (int32_t rc = enqueue_(c, r)) return rc;
         {
             std::unique_lock lk(c->mu);
             c->cv.wait_for(lk, Ms(timeout_ms > 0 ? timeout_ms : 10000),
                            [&] { return c->closing || r->state == Request::State::Done; });
-            if (r->state != Request::State::Done) {
-                const bool running = r->state == Request::State::Running;
+            const auto state = r->state;
+            if (c->closing || state != Request::State::Done) {
                 r->dead = true;   // counted down by whoever takes it off the queue / ends it
                 if (c->closing) return XI_CTRL_ECANCELLED;
-                return running ? XI_CTRL_EINPROGRESS : XI_CTRL_ETIMEDOUT;
+                return state == Request::State::Running ? XI_CTRL_EINPROGRESS : XI_CTRL_ETIMEDOUT;
             }
+            if (r->ok == XI_CTRL_ECANCELLED || !on_reply) return r->ok;
+            ++c->sync_cb;         // from here on a close() waits for this callback
         }
-        if (r->ok != XI_CTRL_ECANCELLED && on_reply) on_reply(ctx, r->ok, r->rsp.c_str(), (int32_t)r->rsp.size());
+        struct Scope {            // also when on_reply throws into its caller
+            Registry& reg; Client& c; Client* prev;
+            ~Scope() {
+                tl_sync_() = prev;
+                bool closing;
+                {
+                    std::lock_guard lk(c.mu);
+                    --c.sync_cb;
+                    closing = c.closing;
+                }
+                c.cv.notify_all();
+                if (closing) reg.unwedge_(c);
+            }
+        } scope{*this, *c, std::exchange(tl_sync_(), c.get())};
+        on_reply(ctx, r->ok, r->rsp.c_str(), (int32_t)r->rsp.size());
         return r->ok;
     }
 
@@ -224,17 +249,19 @@ public:
     template <class Exec>
     bool run_pending(size_t max, Exec&& exec) {
         control_tid_.store(std::this_thread::get_id());
+        report_faults_();
         for (size_t i = 0; i < max && queued_.load(std::memory_order_acquire); ++i) {
             std::shared_ptr<Client> c;
             std::shared_ptr<Request> r;
             {
                 std::lock_guard lk(mu_);
-                if (queue_.empty()) break;
+                if (halted_ || queue_.empty()) break;
                 c = std::move(queue_.front().first);
                 r = std::move(queue_.front().second);
                 queue_.pop_front();
                 queued_.store(queue_.size(), std::memory_order_release);
             }
+            if (!current_(*c, *r)) { answer_(*c, r, XI_CTRL_ECANCELLED, kCancelled); continue; }
             {
                 std::lock_guard lk(c->mu);
                 if (c->closing) continue;
@@ -248,18 +275,37 @@ public:
         return queued_.load(std::memory_order_acquire) != 0;
     }
 
-    // Project switch: nothing queued for the old project may run against the new
-    // one. Each gets done(XI_CTRL_ECANCELLED) / call() returns it.
-    void cancel_queued() {
+    // A project switch, control thread. begin() before the old project goes: a command
+    // submitted before it never runs. end() when the new project is in place (or the
+    // switch failed). A command submitted in between runs only if it comes from an
+    // instance made in between, i.e. one of the new project; a survivor (a machine
+    // provider) still meant the old one. The others get done(XI_CTRL_ECANCELLED) /
+    // call() returns it. Odd generation = a switch is running.
+    void project_switch_begin() {
         std::deque<std::pair<std::shared_ptr<Client>, std::shared_ptr<Request>>> q;
         {
             std::lock_guard lk(mu_);
-            q.swap(queue_);
-            queued_.store(0, std::memory_order_release);
+            if (!(project_gen_.load() & 1)) project_gen_.fetch_add(1);
+            take_queue_(q);
         }
-        for (auto& [c, r] : q)
-            answer_(*c, r, XI_CTRL_ECANCELLED,
-                    "{\"type\":\"rsp\",\"ok\":false,\"error\":\"cancelled: the project was switched before the command ran\"}");
+        for (auto& [c, r] : q) answer_(*c, r, XI_CTRL_ECANCELLED, kCancelled);
+    }
+    void project_switch_end() {
+        std::lock_guard lk(mu_);
+        if (project_gen_.load() & 1) project_gen_.fetch_add(1);
+    }
+
+    // Shutdown teardown begins: no plugin command runs from here on (the rest of a
+    // running batch included), what is queued is cancelled, later ones get ESTALE.
+    // Events and replies still flow until stop_all().
+    void halt() {
+        std::deque<std::pair<std::shared_ptr<Client>, std::shared_ptr<Request>>> q;
+        {
+            std::lock_guard lk(mu_);
+            halted_ = true;
+            take_queue_(q);
+        }
+        for (auto& [c, r] : q) answer_(*c, r, XI_CTRL_ECANCELLED, kCancelled);
     }
 
     // ---- xi.events@1 -------------------------------------------------------
@@ -287,7 +333,12 @@ public:
         // The start is fixed here; the cursor (it may list the disk) is built on the
         // delivery thread. Live = from the current head on.
         s->from_boot = from_boot && *from_boot ? from_boot : j->boot_id();
-        s->from_seq = (from_boot && *from_boot) || from_seq ? from_seq : j->next_seq();
+        const uint64_t head = j->next_seq();
+        s->from_seq = (from_boot && *from_boot) || from_seq ? from_seq : head;
+        if (s->from_boot == j->boot_id()) {   // an older boot: known once the cursor reaches this one
+            const uint64_t first = std::max<uint64_t>(s->from_seq, 1);
+            s->best = head > first ? head - first : 0;
+        }
         std::lock_guard lk(c->mu);
         if (c->closing) return XI_EVENTS_ESTALE;
         if (c->subs.size() >= kMaxSubs) return XI_EVENTS_EBUSY;
@@ -314,6 +365,15 @@ public:
         return c->cv.wait_for(lk, close_timeout_, [&] { return !(c->in_cb && c->cb_sub == id); }) ? 0 : XI_EVENTS_EBUSY;
     }
 
+    // 1 = events still come (or its callback is running right now), 0 = it ended:
+    // events_lost, a fault in its callback, unsubscribed, or never existed.
+    int32_t active(uint64_t token, uint64_t id) {
+        auto c = find_(token);
+        if (!c) return XI_EVENTS_ESTALE;
+        std::lock_guard lk(c->mu);
+        return c->subs.count(id) || (c->in_cb && c->cb_sub == id) ? 1 : 0;
+    }
+
     // ---- shutdown ----------------------------------------------------------
     // End every client: no callback starts after it returns, new requests get
     // ESTALE. Bounded by one shared timeout. False = a delivery thread is still
@@ -322,7 +382,7 @@ public:
         std::vector<std::shared_ptr<Client>> all;
         {
             std::lock_guard lk(mu_);
-            stopped_ = true;
+            stopped_ = halted_ = true;
             for (auto& [t, c] : by_token_) all.push_back(c);
             queue_.clear();
             queued_.store(0);
@@ -337,16 +397,18 @@ public:
     struct SubInfo { std::string instance; uint64_t id, lag, delivered; };
     struct Stats {
         std::vector<SubInfo> subs;
-        uint64_t events_lost = 0, queued = 0, live_threads = 0;
+        uint64_t events_lost = 0, queued = 0, live_threads = 0, wedged = 0, bytes = 0;
     };
     Stats stats() {
         Stats s;
         s.events_lost = lost_.load();
         s.queued = queued_.load();
         s.live_threads = live_threads_.load();
+        s.bytes = bytes_.load();
         std::vector<std::shared_ptr<Client>> all;
         {
             std::lock_guard lk(mu_);
+            s.wedged = wedged_.size();
             for (auto& [t, c] : by_token_) all.push_back(c);
         }
         for (auto& c : all) {
@@ -365,6 +427,9 @@ private:
         std::lock_guard lk(mu_);
         return hooks_;
     }
+    static constexpr const char* kCancelled =
+        "{\"type\":\"rsp\",\"ok\":false,\"error\":\"cancelled: the project was switched (or the backend is shutting down) before the command ran\"}";
+    static Client*& tl_sync_() { static thread_local Client* v = nullptr; return v; }   // in its on_reply
     static bool& tl_host_() { static thread_local bool v = false; return v; }   // a delivery thread
 
     std::shared_ptr<Client> find_(uint64_t token) {
@@ -373,11 +438,55 @@ private:
         return it == by_token_.end() ? nullptr : it->second;
     }
 
+    // Everything that can refuse a command, the cheap checks before the parse: the
+    // caller may be a dispatch worker and the text megabytes.
+    int32_t admit_(uint64_t token, const char* cmd, std::shared_ptr<Client>& c, std::shared_ptr<Request>& r,
+                   xi_control_done_fn done, void* ctx, bool sync) {
+        const uint64_t gen = project_gen_.load();   // first: what the caller saw
+        if (!cmd) return XI_CTRL_EINVAL;
+        c = find_(token);
+        if (!c) return XI_CTRL_ESTALE;
+        {
+            std::lock_guard lk(c->mu);
+            if (c->closing) return XI_CTRL_ESTALE;
+            if (c->outstanding >= kMaxOutstanding) return XI_CTRL_EBUSY;
+            if (done && !start_thread_(c)) return XI_CTRL_EBUSY;
+            ++c->outstanding;
+        }
+        int32_t rc = 0;
+        try {
+            const size_t n = strnlen(cmd, kMaxCmd + 1);
+            if (n > kMaxCmd) rc = XI_CTRL_EINVAL;
+            else if (bytes_.fetch_add(n) + n > kMaxBytes) { bytes_.fetch_sub(n); rc = XI_CTRL_EBUSY; }
+            else {
+                try { r = std::make_shared<Request>(); } catch (...) { bytes_.fetch_sub(n); throw; }
+                r->meter = &bytes_;
+                r->charged = n;
+                r->gen = gen;
+                r->done = done;
+                r->ctx = ctx;
+                r->sync = sync;
+                if (!parse_({cmd, n}, r->cmd)) rc = XI_CTRL_EINVAL;
+            }
+        } catch (...) { rc = XI_CTRL_EBUSY; }   // no memory
+        if (rc) unadmit_(*c);
+        return rc;
+    }
+    static void unadmit_(Client& c) {
+        std::lock_guard lk(c.mu);
+        --c.outstanding;
+    }
+    bool current_(const Client& c, const Request& r) const {
+        const uint64_t cur = project_gen_.load();
+        return r.gen == cur || ((r.gen & 1) && r.gen + 1 == cur && c.gen == r.gen);
+    }
+    void take_queue_(std::deque<std::pair<std::shared_ptr<Client>, std::shared_ptr<Request>>>& q) {   // under mu_
+        q.swap(queue_);
+        queued_.store(0, std::memory_order_release);
+    }
+
     // {"name":string,"args":object?} -> normalized command text.
-    static bool parse_(const char* cmd, std::string& out) {
-        if (!cmd) return false;
-        const std::string_view in(cmd);
-        if (in.size() > kMaxCmd) return false;
+    static bool parse_(std::string_view in, std::string& out) {
         yyjson_doc* doc = yyjson_read(in.data(), in.size(), 0);
         if (!doc) return false;
         yyjson_val* root = yyjson_doc_get_root(doc);
@@ -398,17 +507,20 @@ private:
         return ok;
     }
 
-    void enqueue_(const std::shared_ptr<Client>& c, const std::shared_ptr<Request>& r) {
-        std::shared_ptr<const Hooks> h;
+    int32_t enqueue_(const std::shared_ptr<Client>& c, const std::shared_ptr<Request>& r) {
+        int32_t rc = 0;
         {
             std::lock_guard lk(mu_);
-            if (stopped_) return;   // the client is closing: nothing is answered any more
-            queue_.emplace_back(c, r);
-            queued_.store(queue_.size(), std::memory_order_release);
-            h = hooks_;
-            // Under mu_ so stop_all()'s set_hooks({}) cannot return while a wake runs.
-            if (h->wake) h->wake();
+            if (halted_ || !by_token_.count(c->token)) rc = XI_CTRL_ESTALE;
+            else try { queue_.emplace_back(c, r); } catch (...) { rc = XI_CTRL_EBUSY; }
+            if (!rc) {
+                queued_.store(queue_.size(), std::memory_order_release);
+                // Under mu_ so stop_all()'s set_hooks({}) cannot return while a wake runs.
+                if (hooks_->wake) hooks_->wake();
+            }
         }
+        if (rc) unadmit_(*c);
+        return rc;
     }
 
     void answer_(Client& c, const std::shared_ptr<Request>& r, int32_t ok, std::string rsp) {
@@ -417,6 +529,11 @@ private:
         if (r->dead) { --c.outstanding; return; }
         r->ok = ok;
         r->rsp = std::move(rsp);
+        // From now on it holds the reply instead of the command. Never refused (the
+        // command has run): a large reply only makes later submissions wait.
+        r->cmd = {};
+        const size_t was = std::exchange(r->charged, r->rsp.size());
+        if (r->charged > was) bytes_.fetch_add(r->charged - was); else bytes_.fetch_sub(was - r->charged);
         r->state = Request::State::Done;
         if (r->sync || !r->done) --c.outstanding;
         else c.replies.push_back(r);
@@ -433,7 +550,9 @@ private:
 
     // True = no callback runs or will run. The thread is joined when it ended in
     // time, else detached (it holds the client alive and touches no plugin code
-    // unless the result is false).
+    // unless the result is false). Called from one of the client's own callbacks it
+    // cannot wait: false at once. False = the client stays in wedged_ until that
+    // callback has returned, so a later close() of the same object waits for it.
     bool close_(const std::shared_ptr<Client>& c, std::chrono::steady_clock::time_point until) {
         signal_(*c);
         std::thread th;
@@ -441,18 +560,45 @@ private:
         {
             std::unique_lock lk(c->mu);
             th.swap(c->th);
-            if (std::this_thread::get_id() == c->tid) { if (th.joinable()) th.detach(); return false; }
-            ended = c->cv.wait_until(lk, until, [&] { return c->exited || c->tid == std::thread::id{}; });
-            clean = !c->in_cb;
+            if (std::this_thread::get_id() != c->tid && tl_sync_() != c.get())
+                c->cv.wait_until(lk, until, [&] { return (c->exited || c->tid == std::thread::id{}) && !c->sync_cb; });
+            ended = c->exited;
+            clean = !c->busy();
         }
         if (th.joinable()) { if (ended) th.join(); else th.detach(); }
         if (!clean) {
+            std::lock_guard lk(mu_);
+            std::lock_guard lc(c->mu);
+            clean = !c->busy();   // returned just now: unwedge_() may have looked already
+            if (!clean) wedged_.push_back(c);
+        }
+        if (!clean)
             std::fprintf(stderr, "[xinsp2] ERROR: a host callback of instance '%s' did not return in time\n",
                          c->name.c_str());
-            std::lock_guard lk(mu_);
-            wedged_.push_back(c);
-        }
         return clean;
+    }
+    // A closed client's callback returned: forget it (and free what it holds).
+    void unwedge_(Client& c) {
+        std::shared_ptr<Client> gone;   // freed after the locks
+        std::lock_guard lk(mu_);
+        std::lock_guard lc(c.mu);
+        if (c.busy()) return;
+        for (auto it = wedged_.begin(); it != wedged_.end(); ++it)
+            if (it->get() == &c) { gone = std::move(*it); wedged_.erase(it); break; }
+    }
+
+    void report_faults_() {
+        if (!n_faults_.load(std::memory_order_acquire)) return;
+        std::vector<Fault> f;
+        std::shared_ptr<const Hooks> h;
+        {
+            std::lock_guard lk(mu_);
+            f.swap(faults_);
+            n_faults_.store(0);
+            h = hooks_;
+            std::erase_if(f, [&](auto& x) { return !by_token_.count(x.token); });   // that object is gone
+        }
+        if (h->on_fault) for (auto& x : f) h->on_fault(x.name.c_str(), x.why.c_str());
     }
 
     bool start_thread_(const std::shared_ptr<Client>& c) {   // under c->mu
@@ -476,12 +622,14 @@ private:
         }
     }
 
-    // Run one callback. False = it faulted.
-    bool enter_(Client& c, uint64_t sub, const std::function<void()>& fn) {
+    // Run one callback. A fault ends the subscription it belongs to, whatever the kind
+    // of event; `last` ends it beforehand (its slot is free while the callback runs).
+    void enter_(Client& c, uint64_t sub, bool last, const std::function<void()>& fn) {
         {
             std::lock_guard lk(c.mu);
-            if (c.closing) return true;
-            if (sub && !c.subs.count(sub)) return true;   // unsubscribed meanwhile
+            if (c.closing) return;
+            if (sub && !c.subs.count(sub)) return;   // unsubscribed meanwhile
+            if (last) end_(c, sub);
             c.in_cb = true;
             c.cb_sub = sub;
         }
@@ -497,13 +645,19 @@ private:
         bool closing;
         {
             std::lock_guard lk(c.mu);
+            if (!ok && sub) end_(c, sub);
             c.in_cb = false;   // out of plugin code: a waiting close() may proceed
             c.cb_sub = 0;
             closing = c.closing;
         }
         c.cv.notify_all();
-        if (!ok && !closing && h->on_fault) h->on_fault(c.name.c_str(), why.c_str());
-        return ok;
+        if (closing) unwedge_(c);
+        else if (!ok) {
+            std::lock_guard lk(mu_);
+            if (faults_.size() < kMaxFaults) faults_.push_back({c.token, c.name, std::move(why)});
+            n_faults_.store(faults_.size(), std::memory_order_release);
+            if (hooks_->wake) hooks_->wake();
+        }
     }
 
     void run_(Client& c) {
@@ -511,6 +665,7 @@ private:
         if (auto h = hooks(); h->thread_init) h->thread_init();
         std::vector<std::shared_ptr<Sub>> subs;
         bool idle = false;
+        int burst = 0;
         for (;;) {
             std::shared_ptr<Request> r;
             subs.clear();
@@ -520,14 +675,18 @@ private:
                 if (c.subs.empty()) c.cv.wait(lk, [&] { return work() || !c.subs.empty(); });
                 else if (idle) c.cv.wait_for(lk, Ms(5), work);   // polls the ring, like the WS delivery
                 if (c.closing) return;
-                if (!c.replies.empty()) {
+                if (!c.replies.empty() && (burst < kReplyBurst || c.subs.empty())) {
+                    ++burst;
                     r = std::move(c.replies.front());
                     c.replies.pop_front();
                     --c.outstanding;
-                } else for (auto& [id, s] : c.subs) subs.push_back(s);
+                } else {
+                    burst = 0;
+                    for (auto& [id, s] : c.subs) subs.push_back(s);
+                }
             }
             if (r) {
-                enter_(c, 0, [&] { r->done(r->ctx, r->ok, r->rsp.c_str(), (int32_t)r->rsp.size()); });
+                enter_(c, 0, false, [&] { r->done(r->ctx, r->ok, r->rsp.c_str(), (int32_t)r->rsp.size()); });
                 idle = false;
                 continue;
             }
@@ -536,10 +695,11 @@ private:
         }
     }
 
-    void end_(Client& c, Sub& s) {
-        std::lock_guard lk(c.mu);
-        s.stop.store(true);
-        c.subs.erase(s.id);
+    static void end_(Client& c, uint64_t sub) {   // under c.mu
+        if (auto it = c.subs.find(sub); it != c.subs.end()) {
+            it->second->stop.store(true);
+            c.subs.erase(it);
+        }
     }
     // Deliver at most one event of `s`. False = nothing to do now.
     bool pump_(Client& c, Sub& s) {
@@ -548,36 +708,32 @@ private:
         if (!s.cursor) s.cursor = std::make_unique<journal::Cursor>(*j, s.from_boot, s.from_seq, s.kinds);
         if (s.cursor->resumed_gap() && !s.gap_told) {
             s.gap_told = true;
-            notice_(c, s, "events_gap", "{\"from_boot_id\":" + xi::json_escape(s.from_boot) + "}", *j);
+            notice_(c, s, false, "events_gap", "{\"from_boot_id\":" + xi::json_escape(s.from_boot) + "}", *j);
             return true;
         }
         const uint64_t lag = s.cursor->lag();
         s.lag.store(lag, std::memory_order_relaxed);
-        if (s.live && lag > j->config().sub_max_events) {
+        if (lag != UINT64_MAX) s.best = std::min(s.best, lag);
+        if (lag != UINT64_MAX && lag - s.best > j->config().sub_max_events) {
             lost_.fetch_add(1);
             const uint64_t from = s.cursor->next();
             std::fprintf(stderr, "[xinsp2] event subscription %llu of '%s' is %llu events behind: ended, resume from %llu\n",
                          (unsigned long long)s.id, c.name.c_str(), (unsigned long long)lag, (unsigned long long)from);
-            notice_(c, s, "events_lost", "{\"resume_from\":" + std::to_string(from) +
+            notice_(c, s, true, "events_lost", "{\"resume_from\":" + std::to_string(from) +
                                          ",\"lag\":" + std::to_string(lag) + "}", *j);
-            end_(c, s);
             return true;
         }
         std::string line;
         uint64_t seq = 0;
         journal::PackHold pack;
-        if (!s.cursor->next_event(line, seq, pack, &s.stop)) {
-            if (s.cursor->more()) return true;
-            s.live = true;
-            return false;
-        }
+        if (!s.cursor->next_event(line, seq, pack, &s.stop)) return s.cursor->more();
         s.delivered.fetch_add(1, std::memory_order_relaxed);
-        if (!enter_(c, s.id, [&] { s.fn(s.ctx, line.c_str(), (int32_t)line.size(), pack.get()); })) end_(c, s);
+        enter_(c, s.id, false, [&] { s.fn(s.ctx, line.c_str(), (int32_t)line.size(), pack.get()); });
         return true;
     }
-    void notice_(Client& c, Sub& s, const char* kind, const std::string& data, journal::Journal& j) {
+    void notice_(Client& c, Sub& s, bool last, const char* kind, const std::string& data, journal::Journal& j) {
         const std::string e = "{\"boot_id\":\"" + j.boot_id() + "\",\"kind\":\"" + kind + "\",\"data\":" + data + "}";
-        (void)enter_(c, s.id, [&] { s.fn(s.ctx, e.c_str(), (int32_t)e.size(), XI_PACK_NULL); });
+        enter_(c, s.id, last, [&] { s.fn(s.ctx, e.c_str(), (int32_t)e.size(), XI_PACK_NULL); });
     }
 
     std::mutex mu_;
@@ -588,7 +744,12 @@ private:
     std::deque<std::pair<std::shared_ptr<Client>, std::shared_ptr<Request>>> queue_;
     std::atomic<size_t> queued_{0};
     uint64_t next_token_ = 0;
-    bool stopped_ = false;
+    bool stopped_ = false, halted_ = false;
+    std::atomic<uint64_t> project_gen_{0};
+    std::atomic<size_t> bytes_{0};
+    struct Fault { uint64_t token; std::string name, why; };
+    std::vector<Fault> faults_;
+    std::atomic<size_t> n_faults_{0};
     std::atomic<uint64_t> next_sub_{0}, lost_{0};
     std::atomic<int> live_threads_{0};
     std::atomic<std::thread::id> control_tid_{};
@@ -602,17 +763,18 @@ inline void install() {
     static const xi_control_v1 control = {
         self,
         [](uint64_t t, const char* c, xi_control_done_fn d, void* x) -> int32_t {
-            try { return Registry::instance().submit(t, c, d, x); } catch (...) { return XI_CTRL_EBUSY; }
+            return Registry::instance().submit(t, c, d, x);
         },
         [](uint64_t t, const char* c, xi_control_done_fn d, void* x, int32_t ms) -> int32_t {
-            try { return Registry::instance().call(t, c, d, x, ms); } catch (const std::bad_alloc&) { return XI_CTRL_EBUSY; }
+            return Registry::instance().call(t, c, d, x, ms);   // only on_reply can throw: to its caller
         }};
     static const xi_events_v1 events = {
         self,
         [](uint64_t t, const char* b, uint64_t s, const char* k, xi_event_fn f, void* x, uint64_t* id) -> int32_t {
             try { return Registry::instance().subscribe(t, b, s, k, f, x, id); } catch (...) { return XI_EVENTS_EHOST; }
         },
-        [](uint64_t t, uint64_t id) -> int32_t { return Registry::instance().unsubscribe(t, id); }};
+        [](uint64_t t, uint64_t id) -> int32_t { return Registry::instance().unsubscribe(t, id); },
+        [](uint64_t t, uint64_t id) -> int32_t { return Registry::instance().active(t, id); }};
     ImagePool::publish_client_plane(
         &control, &events,
         [](ImagePoolOwnerId o, const char* n) { Registry::instance().bind(o, n); },

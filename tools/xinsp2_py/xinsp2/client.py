@@ -780,13 +780,10 @@ class Client:
     def list_instances(self) -> dict:
         """Trigger an `instances` message and return its payload.
 
-        Unlike most cmds, the backend replies via the
-        `instances` text-message channel (not in the rsp data). We
-        block briefly to grab it; if you need fully async access,
-        use raw `call("list_instances")` and consume the inbox.
+        The backend sends the listing twice: in the rsp data and as an
+        `instances` message to every client. We wait for the message
+        (older backends only send that).
         """
-        # The cmd's rsp itself just acks; the real payload comes as
-        # an `instances` message dispatched as an event by our reader.
         self._drain(self._inbox_events)
         self.call("list_instances")
         # The reader pushes `instances` messages into _inbox_events

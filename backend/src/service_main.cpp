@@ -657,6 +657,12 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
             if (it == g_cmd_table.end()) return false;
             const bool force = name == "claim_control" && xp::get_bool_field(parsed->args_json, "force");
             std::string why;
+            // A client may have sent more behind `shutdown` in the same batch: nothing
+            // may open a project or start a run on the engine that was just torn down.
+            if (g_eng.teardown_done.load()) {
+                send_rsp_err(srv, id, "the backend is shutting down");
+                return true;
+            }
             if (!seat_allows_(srv, record.conn, *parsed, readonly, why)) {
                 send_rsp_err(srv, id, std::move(why));
                 return true;
@@ -919,7 +925,8 @@ int main(int argc, char** argv) {
                  g_eng.ipp_root.empty()       ? "no" : g_eng.ipp_root.c_str());
 
     // xi.control@1 / xi.events@1: published before any plugin loads, so every
-    // instance (machine providers too) is bound. Usable once plugin_clients_open_.
+    // instance (machine providers too) is bound. Connected by plugin_clients_open_, which
+    // comes before the first instance is made.
     plugin_clients_install_();
 
     // Find and scan plugins directory (sibling of backend/)
@@ -982,73 +989,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[xinsp2] include_dir=%s\n", g_eng.include_dir.c_str());
     std::fprintf(stderr, "[xinsp2] work_dir=%s\n",    g_eng.work_dir.c_str());
     std::fprintf(stderr, "[xinsp2] plugins_dir=%s\n",  g_eng.plugins_dir.c_str());
-
-    // V3 machine-level lib-plugin autoload (docs/new_gen/14, doc 19 V3): bring up
-    // every discovered plugin marked `"autoload": true` (a `lib` capability
-    // provider, e.g. imgcodec) ONCE now, under a stable machine owner, so its
-    // capabilities (xi.image.decode / xi.jpeg.encode) are available WITHOUT any
-    // project declaring a per-instance — clearing E1's second cause (doc 06 §6).
-    // Machine-scoped: these persist across project open/close; an explicit
-    // project instance of the same plugin still takes precedence (it displaces
-    // the machine provider for the life of the project). DEPLOYMENT OPT-IN:
-    // gated on `--autoload-lib` (or env XINSP2_AUTOLOAD_LIB) so a stock
-    // deployment is byte-unchanged — nothing that keys off capability
-    // availability (e.g. expose's E2 JPEG preview, which activates when
-    // xi.jpeg.encode is present) flips implicitly. The app team enables this once
-    // per deployment (E1). Runs after the plugin scan; the first factory call
-    // publishes the cap plane via default_host_api().
-    {
-        const char* env = std::getenv("XINSP2_AUTOLOAD_LIB");
-        bool autoload_lib = xi::cli::has_flag(argc, argv, "--autoload-lib") ||
-                            (env && *env && std::strcmp(env, "0") != 0);
-        g_eng.plugin_mgr().set_autoload_enabled(autoload_lib);
-        // Deployment lib-plugin config (per machine): --lib-config <path> / env
-        // XINSP2_LIB_CONFIG. A JSON OBJECT mapping plugin name -> its def object,
-        // applied to each autoloaded machine provider via set_def BEFORE it serves.
-        // Lets a deployment tune a lib plugin (e.g. imgcodec's encode_max_concurrent
-        // to the box's core count) WITHOUT a project instance, surviving plugin
-        // rebuilds. No file / bad JSON -> compiled defaults (logged, non-fatal). Must
-        // run BEFORE autoload_machine_providers() below.
-        if (autoload_lib) {
-            std::string cfg_path;
-            if (const char* e = std::getenv("XINSP2_LIB_CONFIG"); e && *e) cfg_path = e;
-            for (int i = 1; i + 1 < argc; ++i)
-                if (std::strcmp(argv[i], "--lib-config") == 0) { cfg_path = argv[i + 1]; break; }
-            if (!cfg_path.empty()) {
-                std::ifstream lf(cfg_path, std::ios::binary);
-                if (!lf) {
-                    std::fprintf(stderr, "[xinsp2] --lib-config: cannot open %s\n", cfg_path.c_str());
-                } else {
-                    std::string body((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
-                    yyjson_doc* ldoc = yyjson_read(body.data(), body.size(), 0);
-                    yyjson_val* lroot = ldoc ? yyjson_doc_get_root(ldoc) : nullptr;
-                    std::unordered_map<std::string, std::string> lm;
-                    if (lroot && yyjson_is_obj(lroot)) {
-                        yyjson_val* lk; yyjson_obj_iter lit; yyjson_obj_iter_init(lroot, &lit);
-                        while ((lk = yyjson_obj_iter_next(&lit))) {
-                            yyjson_val* lv = yyjson_obj_iter_get_val(lk);
-                            size_t llen = 0;
-                            char* ls = yyjson_val_write(lv, 0, &llen);
-                            if (ls) { lm.emplace(yyjson_get_str(lk), std::string(ls, llen)); free(ls); }
-                        }
-                    } else {
-                        std::fprintf(stderr, "[xinsp2] --lib-config: %s is not a JSON object\n", cfg_path.c_str());
-                    }
-                    if (ldoc) yyjson_doc_free(ldoc);
-                    if (!lm.empty()) {
-                        std::fprintf(stderr, "[xinsp2] --lib-config: %zu entry(s) from %s\n",
-                                     lm.size(), cfg_path.c_str());
-                        g_eng.plugin_mgr().set_lib_config(std::move(lm));
-                    }
-                }
-            }
-        }
-        if (autoload_lib) {
-            int nlib = g_eng.plugin_mgr().autoload_machine_providers();
-            std::fprintf(stderr, "[xinsp2] lib autoload ENABLED — %d machine "
-                                 "provider(s) up\n", nlib);
-        }
-    }
 
     // Process isolation + SHM removed 2026-05: all plugins run
     // in-process and share the host ImagePool directly (zero-copy via
@@ -1121,6 +1061,19 @@ int main(int argc, char** argv) {
     }
     journal_open_(machine_dir, g_eng.boot_id);
     plugin_clients_open_(srv);   // xi.control@1 / xi.events@1
+    // Any return below (a bind failure, the debug --hang-* ones): machine providers may
+    // have threads that submit, subscribe or log. Cut them off from `srv` and the journal
+    // before those go. The normal epilogue has done it already; then this is a no-op.
+    struct ClientPlaneCloser {
+        ~ClientPlaneCloser() {
+            plugin_clients_halt_();
+            g_eng.srv_for_bp = nullptr;
+            journal_close_();
+            // Not left to static destruction: ~PluginManager runs after singletons the
+            // adapters use are gone.
+            g_eng.plugin_mgr().evict_machine_providers();
+        }
+    } client_plane_closer_;
     // The pack plane (xi.pack@1/@4/@5 + the bus pack releaser) is core: install
     // it unconditionally, so a plugin-free script (XI_WORKFLOW outputs, script-
     // built packs) works without a plugin factory or an injected cmd:run having
@@ -1266,6 +1219,77 @@ int main(int argc, char** argv) {
             s->send_text(lm.to_json());
         }
     };
+
+    // V3 machine-level lib-plugin autoload (docs/new_gen/14, doc 19 V3): bring up
+    // every discovered plugin marked `"autoload": true` (a `lib` capability
+    // provider, e.g. imgcodec) ONCE now, under a stable machine owner, so its
+    // capabilities (xi.image.decode / xi.jpeg.encode) are available WITHOUT any
+    // project declaring a per-instance — clearing E1's second cause (doc 06 §6).
+    // Machine-scoped: these persist across project open/close; an explicit
+    // project instance of the same plugin still takes precedence (it displaces
+    // the machine provider for the life of the project). DEPLOYMENT OPT-IN:
+    // gated on `--autoload-lib` (or env XINSP2_AUTOLOAD_LIB) so a stock
+    // deployment is byte-unchanged — nothing that keys off capability
+    // availability (e.g. expose's E2 JPEG preview, which activates when
+    // xi.jpeg.encode is present) flips implicitly. The app team enables this once
+    // per deployment (E1). Runs after the plugin scan; the first factory call
+    // publishes the cap plane via default_host_api().
+    // Here, after the journal, the client plane and every host sink are connected and
+    // before the port opens: a provider may log, subscribe (xi.events@1) and submit
+    // (xi.control@1) from its first set_def on. Its commands run once the main loop
+    // does; the --project autostart is a project switch and cancels earlier ones.
+    {
+        const char* env = std::getenv("XINSP2_AUTOLOAD_LIB");
+        bool autoload_lib = xi::cli::has_flag(argc, argv, "--autoload-lib") ||
+                            (env && *env && std::strcmp(env, "0") != 0);
+        g_eng.plugin_mgr().set_autoload_enabled(autoload_lib);
+        // Deployment lib-plugin config (per machine): --lib-config <path> / env
+        // XINSP2_LIB_CONFIG. A JSON OBJECT mapping plugin name -> its def object,
+        // applied to each autoloaded machine provider via set_def BEFORE it serves.
+        // Lets a deployment tune a lib plugin (e.g. imgcodec's encode_max_concurrent
+        // to the box's core count) WITHOUT a project instance, surviving plugin
+        // rebuilds. No file / bad JSON -> compiled defaults (logged, non-fatal). Must
+        // run BEFORE autoload_machine_providers() below.
+        if (autoload_lib) {
+            std::string cfg_path;
+            if (const char* e = std::getenv("XINSP2_LIB_CONFIG"); e && *e) cfg_path = e;
+            for (int i = 1; i + 1 < argc; ++i)
+                if (std::strcmp(argv[i], "--lib-config") == 0) { cfg_path = argv[i + 1]; break; }
+            if (!cfg_path.empty()) {
+                std::ifstream lf(cfg_path, std::ios::binary);
+                if (!lf) {
+                    std::fprintf(stderr, "[xinsp2] --lib-config: cannot open %s\n", cfg_path.c_str());
+                } else {
+                    std::string body((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+                    yyjson_doc* ldoc = yyjson_read(body.data(), body.size(), 0);
+                    yyjson_val* lroot = ldoc ? yyjson_doc_get_root(ldoc) : nullptr;
+                    std::unordered_map<std::string, std::string> lm;
+                    if (lroot && yyjson_is_obj(lroot)) {
+                        yyjson_val* lk; yyjson_obj_iter lit; yyjson_obj_iter_init(lroot, &lit);
+                        while ((lk = yyjson_obj_iter_next(&lit))) {
+                            yyjson_val* lv = yyjson_obj_iter_get_val(lk);
+                            size_t llen = 0;
+                            char* ls = yyjson_val_write(lv, 0, &llen);
+                            if (ls) { lm.emplace(yyjson_get_str(lk), std::string(ls, llen)); free(ls); }
+                        }
+                    } else {
+                        std::fprintf(stderr, "[xinsp2] --lib-config: %s is not a JSON object\n", cfg_path.c_str());
+                    }
+                    if (ldoc) yyjson_doc_free(ldoc);
+                    if (!lm.empty()) {
+                        std::fprintf(stderr, "[xinsp2] --lib-config: %zu entry(s) from %s\n",
+                                     lm.size(), cfg_path.c_str());
+                        g_eng.plugin_mgr().set_lib_config(std::move(lm));
+                    }
+                }
+            }
+        }
+        if (autoload_lib) {
+            int nlib = g_eng.plugin_mgr().autoload_machine_providers();
+            std::fprintf(stderr, "[xinsp2] lib autoload ENABLED — %d machine "
+                                 "provider(s) up\n", nlib);
+        }
+    }
 
     // P2.4 watchdog. Always-on monitor thread; acts when any in-flight inspect
     // (wd_arm slot) overruns its deadline. Overrun → grace → HARD trip:

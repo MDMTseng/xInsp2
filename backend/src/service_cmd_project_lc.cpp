@@ -418,7 +418,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         // compile_and_load replayed the REPLACED project's tuned values /
         // carried state (the documented cross-project leak class). Same reset,
         // same point in the sequence as open_project (before the PM swap).
-        reset_project_boundary_state_();
+        auto clients_switch = reset_project_boundary_state_();
         health_instances_stopping_();
         const bool created = g_eng.plugin_mgr().create_project(create_guard.token(), *folder, *pname);
         health_project_replaced_(created);   // P2a: drop the replaced project's rows (only if replaced)
@@ -466,7 +466,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // shadows / kv channel (see reset_project_boundary_state_ for the full
         // cross-project-leak rationale) — before tearing it down + opening the
         // new one. A fresh project starts from its own file-scope defaults.
-        reset_project_boundary_state_();
+        auto clients_switch = reset_project_boundary_state_();
         config_wc_discard_();
         health_instances_stopping_();   // P2a: the old project's instances pass through stopping
         const bool opened = g_eng.plugin_mgr().open_project(open_guard.token(), *folder, working_copy);
@@ -584,7 +584,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // a torn-down project — and clear the script replay shadows + kv, which
         // belong to the project being closed (see reset_project_boundary_state_
         // for the cross-project-leak rationale).
-        reset_project_boundary_state_();
+        auto clients_switch = reset_project_boundary_state_();
         health_instances_stopping_();
         g_eng.plugin_mgr().close_project(close_guard.token());
         close_guard.skip_resume();   // skip the continuous-resume at scope end (no project to stream); the launch pause is released by the guard's DESTRUCTOR, never early (O2)

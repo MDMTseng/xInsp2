@@ -809,6 +809,7 @@ void controlled_shutdown_teardown_() {
     // launches another one-shot. (g_eng.inflight.launch() checks this — a launch
     // racing teardown either bails or is waited out by drain() below.)
     g_eng.inflight.begin_shutdown();
+    plugin_clients_halt_();   // nor does any plugin command run from here on
     xi::TriggerBus::instance().clear_sink();
     if (g_eng.continuous.load()) stop_dispatch_pool_();   // joins workers + timer + drains lanes
     // Drain in-flight detached cmd:run / one-shot threads. A bare g_eng.run_mu acquire

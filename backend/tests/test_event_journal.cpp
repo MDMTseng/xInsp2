@@ -18,6 +18,7 @@ static std::vector<Record> all_records(const fs::path& dir, const std::string& b
     return out;
 }
 
+using Ms = std::chrono::milliseconds;
 static std::vector<Record> drain_cursor(Cursor& c) {
     std::vector<Record> out;
     std::vector<std::string> batch;
@@ -81,6 +82,33 @@ int main() {
             CHECK(gap);
             // Persisted seqs are increasing; the cursor skips the lost range.
             for (size_t i = 1; i < recs.size(); ++i) CHECK(recs[i].seq > recs[i - 1].seq);
+        }
+
+        // ---- catch-up vs. the writer: a record it took but has not flushed yet is
+        //      waited for, although the ring has dropped it and the disk lacks it -----
+        {
+            Config c; c.dir = root / "held"; c.boot_id = "h1"; c.ring_size = 16;
+            Journal j(c);
+            CHECK(j.flush());
+            j.pause_writer(true);
+            std::this_thread::sleep_for(Ms(30));   // past its current round
+            std::atomic<int> gate{0};
+            j.test_before_commit = [&] { if (gate == 0) { gate = 1; while (gate != 2) std::this_thread::sleep_for(Ms(1)); } };
+            for (int i = 0; i < 10; ++i) j.append(i % 3 ? kRunResult : kControl, "{}");   // seq 2..11
+            j.pause_writer(false);
+            while (gate != 1) std::this_thread::sleep_for(Ms(1));
+            for (int i = 0; i < 60; ++i) j.append(kRunResult, "{}");   // the ring wraps: 12..71
+            Cursor cur(j, "h1", 2, {});
+            std::vector<std::string> lines;
+            for (int i = 0; i < 50; ++i) CHECK(cur.next_batch(lines, 100, 1 << 20) == 0);
+            CHECK(cur.next() == 2 && !cur.more());
+            gate = 2;
+            CHECK(j.flush());
+            std::vector<uint64_t> got;
+            for (auto& r : drain_cursor(cur)) got.push_back(r.seq);
+            CHECK(got.size() >= 10 + 16);
+            for (uint64_t i = 0; i < 10; ++i) CHECK(got[i] == i + 2);   // all it held
+            CHECK(got[10] == 71 - 16 + 1);   // 12..55 were lost before the writer got there
         }
 
         // ---- concurrent producers: unique gapless seqs --------------------------

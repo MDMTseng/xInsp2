@@ -1033,6 +1033,12 @@ set_tests_properties(event_journal PROPERTIES TIMEOUT 60)
 # xi.events@1 (tokens, deadlock rule, cancellation, bounded close, delivery).
 add_executable(test_plugin_clients tests/test_plugin_clients.cpp)
 target_link_libraries(test_plugin_clients PRIVATE xi_core)
+add_dependencies(test_plugin_clients cap_test_plugin)
+target_compile_definitions(test_plugin_clients PRIVATE
+    CAP_TEST_PLUGIN_DLL="$<TARGET_FILE:cap_test_plugin>")
+if(WIN32)
+    target_link_libraries(test_plugin_clients PRIVATE Ws2_32)
+endif()
 add_test(NAME plugin_clients COMMAND test_plugin_clients)
 set_tests_properties(plugin_clients PROPERTIES TIMEOUT 90)
 
