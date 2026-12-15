@@ -98,7 +98,12 @@ test('VerdictTally rolls counts and tracks the last verdict', () => {
     assert.equal(t.ng, 1);
     assert.equal(t.total, 4);
     assert.equal(t.lastClass, CLASS_NG);
+    // P2b-1: bad_io has its own bucket (not `other`), so the error indicator sees it.
+    assert.equal(t.record(parseRunOutcome({ data: { code: XI_SYS_BAD_IO, msg: 'bad workflow I/O' } })), CLASS_BAD_IO);
+    assert.equal(t.bad_io, 1);
+    assert.equal(t.other, 0);
     t.reset();
     assert.equal(t.total, 0);
+    assert.equal(t.bad_io, 0);
     assert.equal(t.last, undefined);
 });
