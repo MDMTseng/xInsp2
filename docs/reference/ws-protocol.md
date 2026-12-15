@@ -1607,7 +1607,8 @@ later crash-resume from adopting it. The reply data then carries `"working_copy"
   short (a crash, a file in use), finished by the next commit, discard or open, exactly as it was
   committed. The reply is an error in three cases: the project would not have an
   [asset version](assets.md) that its defs name, the working copy cannot be copied (both: nothing
-  was committed), or a file of the project cannot be written (the commit is pending). It is never
+  was committed), or a file of the project cannot be written (the commit is pending). While one is pending, a new commit
+  finishes it first; when that fails, nothing of the new one is taken. It is never
   `no working copy active`.
 - `discard_working_copy` `args: {}` → delete the scratch, re-seed from canonical,
   reopen. Reply is the project JSON (same shape as `open_project`). When a file in the scratch

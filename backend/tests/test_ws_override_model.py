@@ -433,7 +433,10 @@ def run(seed, base):
                 e = be.cmd("exchange_instance", name=n, cmd={})
                 if e["ok"] or "does not run" not in e["error"]: return f"{n} must not run: {e}"
                 st = dict(enabled=i["on"], asset=text(m.eff(i, "t")[1]) if m.eff(i, "t") else "")
-            else: st = be.ok("exchange_instance", name=n, cmd={})
+            else:
+                e = be.cmd("exchange_instance", name=n, cmd={})
+                if not e["ok"]: return f"{n} must run: {e}"
+                st = json.loads(e["data"]) if isinstance(e["data"], str) else e["data"]
             o = m.ov.get(i["key"])
             want = None
             if o and o["plugin"] == i["plugin"]:
@@ -596,7 +599,8 @@ def run(seed, base):
                         M.close(); M.load()
                     elif op == "commit":
                         for n in M.live: M.save(n)
-                        if not f.nothing: M.roll(M.proj); M.pending[M.proj] = copy.deepcopy(M.work[M.proj])
+                        # (with one pending, that one has to be finished first, and cannot)
+                        if not f.nothing and M.proj not in M.pending: M.roll(M.proj); M.pending[M.proj] = copy.deepcopy(M.work[M.proj])
                 elif op == "crash":
                     trace.append((op, *a)); count["crashes"] += 1
                     rsp = be.cmd(name, **args)

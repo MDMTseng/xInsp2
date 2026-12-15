@@ -76,7 +76,7 @@ content is read under either `mu_`. Nothing here runs per frame.
 | Step | Time |
 |---|---|
 | first import with hash | 1.8 to 3.3 s |
-| `prepare_instance` (the line runs on: about 240 results during 8 of them) | 520 to 640 ms |
+| `prepare_instance` (the line runs on: about 240 results during 8 of them) | 540 to 580 ms (it hashes the blob that the other template replaced); the first one after the import 3.5 s |
 | `commit_group`, with the drain of the frame in flight | 4 to 11 ms |
 | longest gap between two results (median 18 ms) | 25 ms |
 
