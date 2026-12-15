@@ -34,6 +34,12 @@ test('setting rows: one per leaf, overrides marked, dotted keys not clearable al
     assert.deepEqual(C.settingRows({ project: {}, machine: null, effective: {} }), []);
 });
 
+test('machine_only keys are marked', () => {
+    const { layers } = C.parseLayers({ project: { ms: 5 }, machine: {}, effective: { ms: 5, auto_enable: false }, machine_only: ['auto_enable', 'switched_off'] });
+    const rows = Object.fromEntries(C.settingRows(layers).map((r) => [r.label, r]));
+    assert.deepEqual([rows.ms.machineOnly, rows.auto_enable.machineOnly, rows.auto_enable.overridden], [undefined, true, false]);
+});
+
 test('buildDef: project sends the whole def, machine only the edited keys', () => {
     const ch = [{ path: ['roi', 'y'], value: 7 }];
     assert.deepEqual(C.buildDef('project', LAYERS.project, ch).roi, { x: 1, y: 7 });
