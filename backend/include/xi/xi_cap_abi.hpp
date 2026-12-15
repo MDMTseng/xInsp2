@@ -143,6 +143,15 @@ public:
         return true;
     }
 
+    // Does this instance provide a capability (shadowed ones included)? Then any plugin
+    // may be calling into it, which no workflow's use-trace shows.
+    bool provides(ImagePoolOwnerId owner) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [n, e] : entries_) if (e.owner == owner) return true;
+        for (auto& [n, st] : shadows_) for (auto& e : st) if (e.owner == owner) return true;
+        return false;
+    }
+
     // The owner sweep — the registration analogue of PackRegistry::
     // release_all_for. Drops every capability the dying (or about-to-be-
     // rebuilt) instance still provides — as the ACTIVE holder (promoting a

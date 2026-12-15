@@ -284,6 +284,13 @@ private:
     std::vector<uint32_t> free_;
 };
 
+// Uses of one instance by threads that no run stands behind (CommitGate::Untraced).
+// Owned by the instance's adapter.
+struct UntracedUse {
+    std::atomic<int>  in{0};        // threads inside the instance now
+    std::atomic<bool> ever{false};  // sticky: its users are not all in the traces
+};
+
 // Per-workflow set of instance indices it used. Fixed capacity; an index past it
 // marks the trace incomplete (treated like "unknown", conservatively).
 class TraceSet {

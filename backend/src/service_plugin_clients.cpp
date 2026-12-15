@@ -50,6 +50,7 @@ void plugin_clients_open_(xi::ws::Server& srv) {
     h.wake = [&srv] { srv.wake(); };
     h.guard = &guard_;
     h.on_fault = [](const char* instance, const char* why) { note_instance_crash_(instance, why); };
+    h.live = &xi::is_live_instance;
     h.must_not_wait = [] { return g_run_ctx != nullptr; };   // inside a run, whatever thread
     h.thread_init = [] { reserve_fault_stack(); xi::install_seh_translator(); };
     reg.set_hooks(std::move(h));

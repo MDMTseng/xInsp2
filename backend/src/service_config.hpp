@@ -57,6 +57,7 @@
 #include <yyjson.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -570,12 +571,17 @@ public:
         return n;
     }
 
-    // The stored entry of `target` at generation `gen` (index lookup).
-    std::optional<Entry> entry_at(const std::string& project, const std::string& target, uint64_t gen,
-                                  std::string& err) const {
+private:
+    struct Pin;
+    // The stored entry of `target` at generation `gen` (index lookup). `pin` gets its def
+    // pinned in the same step: retention cannot delete it between the lookup and the read.
+    std::optional<Entry> entry_at_(const std::string& project, const std::string& target, uint64_t gen,
+                                   std::string& err, std::optional<Pin>& pin) {
         uint64_t at = 0;
         bool found = false;
         std::vector<std::string> lines;
+        Entry e;
+        bool parsed = false;
         {
             std::lock_guard lock(mu_);
             const auto k = key_(project, target);
@@ -583,8 +589,11 @@ public:
             if (it != lines_.end())
                 for (auto& [g, off] : it->second)
                     if (g == gen) { at = off; found = true; break; }
-            if (found) lines = read_lines_({at});
-            else if (auto p = pruned_.find(k); p != pruned_.end() && gen <= p->second) {
+            if (found) {
+                lines = read_lines_({at});
+                parsed = !lines.empty() && parse_(lines[0], e);
+                if (parsed) pin.emplace(*this, e.hash, lock);
+            } else if (auto p = pruned_.find(k); p != pruned_.end() && gen <= p->second) {
                 err = "generation " + std::to_string(gen) + " of '" + target + "' is no longer in the history: "
                       "entries up to generation " + std::to_string(p->second) + " were removed by the history retention";
                 return std::nullopt;
@@ -594,9 +603,14 @@ public:
             err = "no generation " + std::to_string(gen) + " for '" + target + "' in this project";
             return std::nullopt;
         }
-        Entry e;
-        if (lines.empty() || !parse_(lines[0], e)) { err = "index line for generation " + std::to_string(gen) + " unreadable"; return std::nullopt; }
+        if (!parsed) { err = "index line for generation " + std::to_string(gen) + " unreadable"; return std::nullopt; }
         return e;
+    }
+
+public:
+    std::optional<Entry> entry_at(const std::string& project, const std::string& target, uint64_t gen, std::string& err) {
+        std::optional<Pin> pin;
+        return entry_at_(project, target, gen, err, pin);
     }
 
     // The stored def of an entry, verified against its content hash.
@@ -611,12 +625,18 @@ public:
         return bytes;
     }
 
+    // The stored def of `target` at `gen`; `plugin` gets the one it was recorded for.
     std::optional<std::string> def_at(const std::string& project, const std::string& target, uint64_t gen,
-                                      std::string& err) const {
-        auto e = entry_at(project, target, gen, err);
+                                      std::string& err, std::string* plugin = nullptr) {
+        std::optional<Pin> pin;
+        auto e = entry_at_(project, target, gen, err, pin);
         if (!e) return std::nullopt;
+        if (plugin) *plugin = e->plugin;
+        if (on_def_lookup) on_def_lookup();
         return def_of(*e, err);
     }
+    // Test seam: between the lookup and the read.
+    std::function<void()> on_def_lookup;
 
     // {"project":..,"instance":..,"def_gen":<current>,"entries":[newest `limit`
     // index lines, oldest first]}. Reads only those lines (per-target offsets).
@@ -829,12 +849,16 @@ public:
         stop_ = false;
     }
 
-    // Test seam: called after each step a crash could follow.
+    // Test seams: called after each step a crash could follow; may fail the reading of a
+    // file's metadata.
     std::function<void(const char* step)> on_prune_step;
+    std::function<void(const fs::path&, std::error_code&)> on_stat;
 
     // One retention pass. Reading and rewriting run without the history mutex; it is
     // held only to take the file sizes, to swap a rewritten file in (plus what was
     // appended meanwhile) and for each single deletion.
+    // Anything that cannot be read (but exists) ends the pass with an exception before
+    // the first change: what it names is unknown.
     Pruned prune(const Retention& r, int64_t now = wall_ms()) {
         struct Line {
             int64_t ts = 0;
@@ -853,9 +877,7 @@ public:
             std::lock_guard lock(mu_);
             added_.clear();
             for (int i = 0; i < 3; ++i) {
-                std::error_code ec;
-                const auto n = fs::file_size(files[i], ec);
-                size[i] = ec ? 0 : (uint64_t)n;
+                size[i] = size_of_(files[i]);
             }
             for (auto& [k, e] : head_) heads.insert(e.hash);
         }
@@ -979,6 +1001,9 @@ private:
             std::lock_guard lock(h.mu_);
             h.unpin_(s);
         }
+        Pin(History& owner, std::string hash, std::lock_guard<std::mutex>&) : h(owner), s(std::move(hash)) {
+            ++h.pins_[s];   // the caller holds mu_
+        }
         Pin(const Pin&) = delete;
         Pin& operator=(const Pin&) = delete;
         History& h;
@@ -988,14 +1013,29 @@ private:
         if (auto it = pins_.find(s); it != pins_.end() && --it->second == 0) pins_.erase(it);
     }
 
+    // Bytes of a history file, 0 when there is none. Throws when that cannot be told.
+    uint64_t size_of_(const fs::path& f) const {
+        std::error_code ec;
+        const auto n = fs::file_size(f, ec);
+        if (on_stat) on_stat(f, ec);
+        if (!ec) return (uint64_t)n;
+        if (ec == std::errc::no_such_file_or_directory) return 0;
+        throw std::runtime_error("cannot read the size of " + detail::u8(f) + ": " + ec.message());
+    }
+
     // One line of a history file as retention sees it. A line it does not understand
-    // is kept.
+    // is kept, with every hash it seems to name.
     template <class Line>
     static Line parse_line_(std::string_view line, bool index, bool workflow) {
         Line l;
         l.bytes = line.size() + 1;
         yyjson_doc* d = yyjson_read(line.data(), line.size(), 0);
         auto root = yyjson_doc_get_root(d);
+        if (!d)
+            for (size_t i = 0, n = 0; i < line.size(); ++i) {
+                n = std::isxdigit((unsigned char)line[i]) ? n + 1 : 0;
+                if (n >= 64) l.hashes.emplace_back(line.substr(i - 63, 64));
+            }
         auto str = [](yyjson_val* o, const char* k) {
             auto v = yyjson_obj_get(o, k);
             return yyjson_is_str(v) ? std::string(yyjson_get_str(v)) : std::string();
@@ -1007,12 +1047,12 @@ private:
             l.gen = yyjson_get_uint(yyjson_obj_get(root, "def_gen"));
             l.keep = l.keep || !l.gen;
             l.key = key_(project, str(root, "instance"));
-            l.hashes = {str(root, "hash")};
+            l.hashes.push_back(str(root, "hash"));
         } else {
             l.script = project + '\x1f' + str(root, "boot_id") + '\x1f' +
                        std::to_string(yyjson_get_sint(yyjson_obj_get(root, "script_generation")));
             l.key = workflow ? key_(project, str(root, "workflow")) : project;
-            if (!workflow) l.hashes = {str(root, "source_hash")};
+            if (!workflow) l.hashes.push_back(str(root, "source_hash"));
             size_t i, n;
             yyjson_val* u;
             yyjson_arr_foreach(yyjson_obj_get(root, "used"), i, n, u) l.hashes.push_back(str(u, "hash"));
@@ -1046,12 +1086,12 @@ private:
                     (name.ends_with(".tmp") && name.find("." + boot_id_ + "-") == std::string::npos))
                     litter.push_back(it->path());
             }
+            if (ec && ec != std::errc::no_such_file_or_directory)
+                throw std::runtime_error("cannot list " + detail::u8(dir) + ": " + ec.message());
         };
         scan(dir_ / "defs", [&](const fs::directory_entry& e, const std::string& name) {
             if (!name.ends_with(".json") || !is_hash(std::string_view(name).substr(0, name.size() - 5))) return false;
-            std::error_code ec;
-            const auto n = e.file_size(ec);
-            defs[name.substr(0, 64)] = ec ? 0 : (uint64_t)n;
+            defs[name.substr(0, 64)] = size_of_(e.path());
             return true;
         });
         scan(dir_ / "scripts", [&](const fs::directory_entry& e, const std::string& name) {
@@ -1059,7 +1099,8 @@ private:
             uint64_t n = 0;
             std::error_code ec, ec2;
             for (fs::recursive_directory_iterator f(e.path(), ec), end; !ec && f != end; f.increment(ec))
-                if (f->is_regular_file(ec2)) n += (uint64_t)f->file_size(ec2);
+                if (f->is_regular_file(ec2)) n += size_of_(f->path());
+            if (ec || ec2) throw std::runtime_error("cannot read " + detail::u8(e.path()) + ": " + (ec ? ec : ec2).message());
             archives[name] = n;
             return true;
         });

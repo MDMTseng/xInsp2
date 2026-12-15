@@ -63,12 +63,13 @@ static bool write_override_(const std::string& name, const ov::Override& o, std:
     return store.put(name, o, err);
 }
 
-static void restore_override_(const std::string& name, const std::optional<ov::Override>& old) {
+static bool restore_override_(const std::string& name, const std::optional<ov::Override>& old) {
     std::string err;
     bool ok = old ? machine_overrides_().put(name, *old, err) : machine_overrides_().remove(name, err);
     if (!ok)
         std::fprintf(stderr, "[xinsp2] ERROR: machine override '%s' could not be restored after a failed "
                              "set_def: %s\n", name.c_str(), err.c_str());
+    return ok;
 }
 
 bool override_plan_set_def_(const std::string& name, const std::string& plugin, const std::string& layer,
@@ -120,11 +121,13 @@ bool override_plan_rollback_(const std::string& name, const std::string& plugin,
     auto& store = machine_overrides_();
     plan = OverridePlan{};
     plan.apply = target;
-    plan.old = store.get(name);
+    err.clear();
+    plan.old = store.get(name, &err);
+    if (!err.empty()) return false;   // unreadable is not absent: it applies again once it can be read
     if (!plan.old || plan.old->plugin != plugin) return true;   // no override applies
     auto eff_now = snapshot_def_(name);
     if (!eff_now) { err = "cannot read the current def of '" + name + "'"; return false; }
-    auto l = ov::split_layers(target, plan.old->patch, store.project_layer(name, plugin, *eff_now));
+    auto l = ov::split_layers(target, plan.old->patch, store.project_layer(name, plugin, *eff_now, *plan.old));
     if (!l) { err = "the stored def cannot be split over the project and the machine override; clear_override it first"; return false; }
     plan.write = true;
     plan.next = ov::Override{plugin, l->patch, l->project};
@@ -136,10 +139,11 @@ bool override_commit_plan_(const std::string& name, const OverridePlan& plan, st
     if (!plan.write) return true;
     return write_override_(name, plan.next, err);
 }
-void override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok) {
-    if (!plan.write) return;
-    if (set_def_ok) machine_overrides_().set_project(name, plan.project);
-    else restore_override_(name, plan.old);
+bool override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok) {
+    if (!plan.write) return true;
+    if (!set_def_ok) return restore_override_(name, plan.old);
+    machine_overrides_().set_project(name, plan.project);
+    return true;
 }
 
 std::string override_layers_json_(const std::string& name, const std::string& plugin, const std::string& effective) {

@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -421,12 +422,21 @@ public:
     const std::string& name() const override { return name_; }
     const std::string& plugin_name() const override { return plugin_name_; }
 
+    // get_def() for a caller that must tell "no def" from "the def could not be read":
+    // a get_def() that throws makes the export return 0 bytes, never a JSON text.
+    std::optional<std::string> read_def() const {
+        if (!get_def_fn_ || !inst_) return "{}";
+        auto d = get_def_raw_();
+        if (d.empty()) return std::nullopt;
+        return d;
+    }
+
     // OwnerGuard wraps every plugin entry-point call so any image
     // handles the plugin allocates via host_api->image_create get
     // tagged with this instance's owner_id. The destructor's
     // release_all_for then knows what to sweep.
-    std::string get_def() const override {
-        if (!get_def_fn_ || !inst_) return "{}";
+    std::string get_def() const override { return read_def().value_or("{}"); }
+    std::string get_def_raw_() const {
 #ifndef NDEBUG
         LcGate lc(this, "get_def"); if (!lc.ok()) return "{}";
 #endif
@@ -436,7 +446,7 @@ public:
         int n = get_def_fn_(inst_, buf.data(), (int)buf.size());
         // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
         if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = get_def_fn_(inst_, buf.data(), (int)buf.size()); }
-        return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
+        return (n > 0) ? std::string(buf.data(), (size_t)n) : std::string();
     }
 
     bool set_def(const std::string& j) override {
@@ -597,6 +607,7 @@ public:
     int  fault_streak_n() const { return fault_streak_.n; }
     // P2b-1 use-trace: this instance's dense index (xi_workflow_table.hpp).
     uint32_t trace_idx() const { return trace_idx_; }
+    xi::wf::UntracedUse& untraced() const { return untraced_; }   // uses outside any run (xi_wf_gate.hpp)
     int  note_reply_fault(bool fault) { return fault_streak_.note(fault); }
     const FaultStreak& fault_streak() const { return fault_streak_; }
 
@@ -829,6 +840,8 @@ private:
     ImagePoolOwnerId      owner_id_ = 0;
     uint32_t              trace_idx_ = 0xFFFFFFFFu;   // P2b-1 use-trace index (after owner_id_: init order)
 
+    mutable xi::wf::UntracedUse untraced_;
+
     // ---- item 14: post-fault policy state -----------------------------------
     OnFault                on_fault_ = OnFault::Reuse;   // effective policy (from PM)
     std::atomic<bool>      quarantined_{false};          // refuse gate (hot path)
@@ -843,5 +856,13 @@ private:
     // EXCLUSIVE (see cap_reinit_gate()).
     mutable std::shared_mutex cap_gate_;
 };
+
+// Is `owner` the plugin instance registered under `name` now? False for one that was
+// removed or whose project was closed, also while a capability call still pins it.
+inline bool is_live_instance(const char* name, ImagePoolOwnerId owner) {
+    auto inst = InstanceRegistry::instance().find(name);
+    auto* a = dynamic_cast<CAbiInstanceAdapter*>(inst.get());
+    return a && a->owner_id() == owner;
+}
 
 } // namespace xi

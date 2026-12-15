@@ -982,7 +982,10 @@ does the same (SEH + owner propagation) for independent-branch fan-out.
 > the run** (it is no longer silently dropped). A `xi::spawn_worker` worker gets
 > its own by-value snapshot: `run_id()` / `current_frame_path()` stay valid even
 > if the worker outlives the inspect, while its `xi::result()` is a deliberate
-> no-op (a detached worker can't verdict a finished run). The explicit trigger
+> no-op (a detached worker can't verdict a finished run). Such a worker is no run for a
+> `commit_group` either: each `use()` sees the group before or after the commit (it may
+> wait for it), but two `use()`s can fall on the two sides. Read what belongs together
+> in the run and hand it to the worker. The explicit trigger
 > also carries the identity self-contained: `t.run_id()` / `t.frame_path()`.
 > Off a run entirely, the free functions fail loud — Debug aborts; Release
 > warns once and returns the `0` / `""` sentinel. Needs `/openmp`

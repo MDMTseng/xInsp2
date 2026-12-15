@@ -162,6 +162,46 @@ static int retention(const fs::path& root, const std::string& self) {
         for (int i = 0; i < n; ++i) CHECK(h.def_at(P, "cam", 6 + 2 * i, err) == def_n(100 + i));
         h.close();
     }
+    {   // Metadata that cannot be read ends the pass before the first change.
+        const auto dir = root / "stat";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        std::string what;
+        auto fails_on = [&](const std::string& name) {
+            h.on_stat = [=](const fs::path& f, std::error_code& ec) {
+                if (f.filename().string().find(name) == 0) ec = std::make_error_code(std::errc::io_error);
+            };
+            try { h.prune({}); return false; } catch (const std::exception& e) { what = e.what(); return true; }
+        };
+        const auto count = [&] { return count_files(dir / "defs") + count_files(dir / "scripts") * 100 + lines(dir / "index.jsonl").size() * 1000; };
+        const auto before = count();
+        for (auto name : {"workflows.jsonl", "scripts.jsonl", "index.jsonl", "inspect.cpp"}) {
+            CHECK(fails_on(name) && what.find(name) != std::string::npos);
+            CHECK(count() == before && store_ok(dir, false) && blob(dir, def_n(1)) && blob(dir, def_n(2)));
+        }
+        h.on_stat = nullptr;
+        // An unreadable line still protects what it names.
+        const std::string hash = xi::sha256::sha256_bytes(def_n(2).data(), def_n(2).size());
+        std::ofstream(dir / "workflows.jsonl", std::ios::binary | std::ios::app) << "{\"hash\":\"" << hash << "\",,\n";
+        CHECK(h.prune({}).entries == 4 && blob(dir, def_n(2)) && !blob(dir, def_n(3)));
+        h.close();
+    }
+    {   // A def read while a pass removes its generation: looked up = readable.
+        const auto dir = root / "reader";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        size_t entries = 0;
+        h.on_def_lookup = [&] { entries = h.prune({}).entries; };
+        std::string plugin;
+        CHECK(h.def_at(P, "cam", 2, err, &plugin) == def_n(2) && entries == 4 && plugin == "probe");
+        h.on_def_lookup = nullptr;
+        CHECK(!h.def_at(P, "cam", 2, err) && blob(dir, def_n(2)));
+        h.prune({});                                                   // no reader any more
+        CHECK(!blob(dir, def_n(2)) && store_ok(dir, true));
+        h.close();
+    }
     {   // Size cap: oldest first, the last minutes and the newest of each target stay.
         const auto dir = root / "cap";
         {

@@ -18,6 +18,18 @@
 // Steady state costs one relaxed load + branch per chain frame; the mutex is taken
 // once per (workflow, instance) and (workflow, callee).
 //
+// Untraced uses. A use() with no live run behind it is in no trace: a detached
+// spawn_worker, a raw std::thread, an OpenMP body. No barrier can drain such a thread
+// (it may outlive every run), so it gets its own rule, the same under the workflow
+// and the global barrier: while a group commits, an untraced use of a target waits,
+// and the commit starts only when none is inside a target. One use() therefore sees
+// the group before the commit or after it, and once a thread saw a new definition it
+// sees no old one. Two uses by one thread may still lie on the two sides of a commit:
+// only a run is a unit. An instance that has ever been used untraced is committed
+// under the global barrier, because the thread may be working for a run whose trace
+// does not show it.
+// Cost: the thread pays two atomic adds per use; a run pays nothing.
+//
 // No deadlock: a waiting run holds no plugin CallScope and no host lock (use() and
 // call() are entered from script code only), and the barrier only drains HELD runs,
 // which never wait here. What the host cannot see is a lock the SCRIPT holds across
@@ -25,9 +37,12 @@
 // progress, and it then falls back to the global barrier.
 //
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -38,6 +53,7 @@ namespace xi::wf {
 
 class CommitGate {
 public:
+    using Ms = std::chrono::milliseconds;
     static CommitGate& instance() { static CommitGate* g = new CommitGate(); return *g; }
 
     // The run of `n` is about to enter instance `idx`. Records it in the trace of
@@ -89,6 +105,61 @@ public:
         }
         cv_.notify_all();
     }
+
+    // ---- untraced uses ----
+    // RAII around one untraced use of an instance. May wait for a commit; false = do
+    // not enter the instance: that commit failed half way, or it did not end within
+    // `patience` (then it probably waits for a lock this thread holds).
+    class Untraced {
+    public:
+        Untraced(CommitGate& g, UntracedUse* u, Ms patience = Ms(50000))
+            : u_(u && std::this_thread::get_id() == g.control ? nullptr : u), ok_(!u_ || g.enter_(*u_, patience)) {
+            if (!ok_) u_ = nullptr;
+        }
+        ~Untraced() { if (u_) u_->in.fetch_sub(1); }
+        explicit operator bool() const { return ok_; }
+        Untraced(const Untraced&) = delete;
+        Untraced& operator=(const Untraced&) = delete;
+    private:
+        UntracedUse* u_;
+        bool         ok_;
+    };
+    // Commit thread, after the runs are drained: no untraced use of `targets` starts
+    // from here on. False = one that had started did not end
+    // in `timeout`. Either way open_untraced() ends it.
+    bool close_untraced(std::vector<const UntracedUse*> targets, Ms timeout) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            utargets_ = std::move(targets);
+            uclosed_.store(true);
+        }
+        const auto until = std::chrono::steady_clock::now() + timeout;
+        for (auto* u : utargets_)   // written by this thread only
+            while (u->in.load() != 0) {
+                if (std::chrono::steady_clock::now() > until) return false;
+                std::this_thread::sleep_for(Ms(1));
+            }
+        return true;
+    }
+    // The commit failed half way: the waiting ones, and those that come before
+    // open_untraced(), are turned away.
+    void refuse_untraced() {
+        { std::lock_guard<std::mutex> lk(mu_); urefused_ = uepoch_; }
+        cv_.notify_all();
+    }
+    void open_untraced() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++uepoch_;
+            utargets_.clear();
+            uclosed_.store(false);
+        }
+        cv_.notify_all();
+    }
+    // The thread that commits. What it uses itself (a script instance's hooks) is never
+    // concurrent with a commit. Set once at startup.
+    std::thread::id control;
+
     int parked() const { std::lock_guard<std::mutex> lk(mu_); return parked_; }
 
     // Called under the gate mutex around a wait (the service suspends the run's
@@ -96,6 +167,30 @@ public:
     void (*on_park)(const CallNode& root, bool begin) = nullptr;
 
 private:
+    bool enter_(UntracedUse& u, Ms patience) {
+        if (!u.ever.load(std::memory_order_relaxed)) u.ever.store(true);
+        // Counted first, then the flag: either close_untraced() sees the count or this
+        // thread sees the flag.
+        u.in.fetch_add(1);
+        if (!uclosed_.load()) return true;
+        std::unique_lock<std::mutex> lk(mu_);
+        auto hit = [&] {
+            return uclosed_.load() &&
+                   std::find(utargets_.begin(), utargets_.end(), &u) != utargets_.end();
+        };
+        if (!hit()) return true;
+        u.in.fetch_sub(1);
+        const uint64_t epoch = uepoch_;
+        ++parked_;
+        const bool over = cv_.wait_for(lk, patience, [&] { return uepoch_ != epoch || urefused_ == epoch; });
+        --parked_;
+        if (!over || urefused_ == epoch) return false;
+        // Another commit may have closed it again meanwhile.
+        if (hit()) { lk.unlock(); return enter_(u, patience); }
+        u.in.fetch_add(1);
+        return true;
+    }
+
     struct Deferred { WorkflowRt* wf; uint32_t idx; bool call; };
 
     bool held_(const WorkflowRt* w) const {
@@ -139,6 +234,10 @@ private:
     std::vector<uint32_t>          targets_;
     std::vector<const WorkflowRt*> held_set_;
     std::vector<Deferred>          deferred_;
+    // Untraced uses.
+    std::atomic<bool>               uclosed_{false};
+    std::vector<const UntracedUse*> utargets_;
+    uint64_t                        uepoch_ = 1, urefused_ = 0;
 };
 
 } // namespace xi::wf

@@ -11,8 +11,9 @@
 //     owner calls drain(&node) before the node dies; what has not finished is
 //     cancelled and waited for. So a task may borrow its owner chain.
 //   * No deadlock on nesting: get() on a task nobody started runs it on the
-//     waiting thread, so a waiter only ever waits for a RUNNING task. A pool
-//     thread that polls ready() while every other one is busy adds a thread.
+//     waiting thread, so a waiter only ever waits for a RUNNING task. A poll of
+//     ready() from inside an async call (on its pool thread or on a helper the call
+//     started and waits for) adds a thread when every other one is busy.
 //   * cancel() reaches one task and what it started itself, nothing else — also
 //     what it starts afterwards: a child of a cancelled task never runs.
 //   * start() never runs the task on the caller: past max_per_run unfinished calls
@@ -120,13 +121,15 @@ public:
         if (t->state_ == CallTask::State::Queued) { run_here_(lk, t); return; }
         t->root_->tasks.done.wait(lk, [&] { return t->state_ == CallTask::State::Done; });
     }
-    // Never waits for a running call. Polled from a pool thread, it makes sure the
-    // task can start: with no thread free for it, one is added (they stay until
-    // stop_threads); past the thread cap the poll runs the task itself.
+    // Never waits for a running call. For a call started inside an async call it makes
+    // sure the task can start: the pool threads may all be waiting for this very poll,
+    // on whatever thread it runs. With no thread free, one is added (they stay until
+    // stop_threads); past the thread cap the poll runs the task itself. A call the run
+    // itself started needs none of that: no pool thread waits for the run.
     bool ready(const CallTaskPtr& t) {
         std::unique_lock<std::mutex> lk(mu_);
         if (t->state_ == CallTask::State::Done) return true;
-        if (t->state_ == CallTask::State::Queued && on_pool_() == this && idle_ == 0 && starting_ == 0) {
+        if (t->state_ == CallTask::State::Queued && inside_async_(*t) && idle_ == 0 && starting_ == 0) {
             if (threads_.size() >= want_ + kExtraThreads || !add_thread_locked_()) {
                 run_here_(lk, t);
                 return true;
@@ -174,7 +177,11 @@ private:
     static constexpr size_t kExtraThreads = 64;
     using Dropped = std::vector<CallTaskPtr>;
 
-    static const CallPool*& on_pool_() { static thread_local const CallPool* p = nullptr; return p; }
+    // Was `t` started by an async call, directly or not? (Its frames carry a flag.)
+    static bool inside_async_(const CallTask& t) {
+        for (const CallNode* c = t.owner; c; c = c->parent) if (c->cancelled) return true;
+        return false;
+    }
 
     bool add_thread_locked_() {
         try { threads_.emplace_back([this] { loop_(); }); }
@@ -187,7 +194,6 @@ private:
         return !threads_.empty();
     }
     void loop_() {
-        on_pool_() = this;
         if (on_thread_) on_thread_();
         bool first = true;
         for (;;) {

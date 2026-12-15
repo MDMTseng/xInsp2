@@ -416,12 +416,100 @@ static int test_interleavings(Journal& j) {
         CHECK(!mapped(lib_dll_copy));   // destroyed, not leaked
     }
 
+    // A capability call keeps an object of the closed project alive, in the next project
+    // an instance has its name: the old object's commands never run there, whenever they
+    // were submitted. A machine provider, live in both, goes on.
+    {
+        HMODULE dll = LoadLibraryA(lib_dll_copy.c_str());
+        xi::clients::Hooks h;
+        h.live = &xi::is_live_instance;
+        reg.set_hooks(h);
+        auto old = make_lib(dll, "cam");
+        auto machine = make_lib(dll, "@auto:lib");
+        std::atomic<int> gate{0}, rc{99};
+        Blocked pinned([&] { rc = cap_call("test.block", 1, &gate); });   // pins `old`
+        CHECK(eventually([&] { return gate == 1; }));
+        const auto t_old = token_of(old->owner_id()), t_machine = token_of(machine->owner_id());
+        reg.project_switch_begin();
+        xi::InstanceRegistry::instance().remove("cam");
+        std::weak_ptr<xi::CAbiInstanceAdapter> gone = old;
+        old.reset();
+        CHECK(!gone.expired());
+        auto now = make_lib(dll, "cam");
+        reg.project_switch_end();
+        Replies r_old, r_now, r_machine;
+        CHECK(ctl()->submit(t_old, "{\"name\":\"commit_group\"}", &Replies::done, &r_old) == 0);
+        CHECK(ctl()->submit(token_of(now->owner_id()), "{\"name\":\"x\"}", &Replies::done, &r_now) == 0);
+        CHECK(ctl()->submit(t_machine, "{\"name\":\"y\"}", &Replies::done, &r_machine) == 0);
+        std::string ran;
+        CHECK(pump_control([&](const std::string& c) { ran += c; }) == 2 && ran.find("commit_group") == std::string::npos);
+        CHECK(eventually([&] { return r_old.size() == 1 && r_now.size() == 1 && r_machine.size() == 1; }));
+        CHECK(r_old.got[0].first == XI_CTRL_ECANCELLED && r_now.got[0].first == 1 && r_machine.got[0].first == 1);
+        gate = 2;
+        pinned.join();
+        CHECK(rc == XI_CAP_OK && gone.expired());
+        for (const char* n : {"cam", "@auto:lib"}) xi::InstanceRegistry::instance().remove(n);
+        now.reset(); machine.reset();
+        reg.set_hooks({});
+        FreeLibrary(dll);
+    }
+
     xi::ImagePool::bind_client(402, "sdk");
     const auto t = token_of(402);
     auto subscribe = [&](xi::EventSubscription& s, xi::EventSubscription::Fn fn, uint64_t from = 0, const char* boot = "") {
         xi::ImagePool::OwnerGuard g(402);
         return s.subscribe(&host(), "run_result", std::move(fn), from, boot);
     };
+    // Unsubscribe times out while the delivery is on its way into the callback, and
+    // another thread has already subscribed again: the host's pointer stays valid.
+    {
+        // The real interface, but the delivery stops between the host and the helper.
+        static Latch entering;
+        static xi_event_fn real_fn;
+        static xi_events_v1 slow;
+        slow = *evs();
+        slow.subscribe = [](uint64_t tk, const char* b, uint64_t s, const char* k, xi_event_fn f, void* x, uint64_t* id) -> int32_t {
+            real_fn = f;
+            return evs()->subscribe(tk, b, s, k, [](void* c, const char* e, int32_t n, xi_pack_handle p) {
+                if (!entering.in) entering.arrive();
+                real_fn(c, e, n, p);
+            }, x, id);
+        };
+        static xi_host_api slow_host;
+        slow_host = host();
+        slow_host.get_interface = [](const char* id, uint32_t v) -> const void* {
+            return std::strcmp(id, "xi.events") == 0 ? &slow : host().get_interface(id, v);
+        };
+        reg.set_close_timeout(Ms(200));
+        auto payload = std::make_shared<std::atomic<int>>(0);   // freed with the first callback
+        std::weak_ptr<std::atomic<int>> alive = payload;
+        xi::EventSubscription s;
+        auto sub_slow = [&](xi::EventSubscription::Fn fn) {
+            xi::ImagePool::OwnerGuard g(402);
+            return s.subscribe(&slow_host, "run_result", std::move(fn));
+        };
+        CHECK(sub_slow([payload](const xi::HostEvent&) { ++*payload; }) == 0);
+        payload.reset();
+        j.append(kRunResult, "{}");
+        CHECK(entering.wait_in());
+        std::atomic<int> un_rc{99};
+        Blocked un([&] { un_rc = s.unsubscribe(); });
+        CHECK(eventually([&] { return !s.active(); }));   // it has begun ...
+        std::atomic<int> second{0};
+        CHECK(sub_slow([&](const xi::HostEvent&) { ++second; }) == 0);   // ... and is replaced meanwhile
+        un.join();
+        CHECK(un_rc == XI_EVENTS_EBUSY);
+        CHECK(!alive.expired());                          // was freed here
+        entering.open = true;
+        CHECK(eventually([&] { auto p = alive.lock(); return p && *p == 1; }));
+        j.append(kRunResult, "{}");
+        CHECK(eventually([&] { return second == 1; }));
+        CHECK(s.unsubscribe() == 0);
+        CHECK(sub_slow([](const xi::HostEvent&) {}) == 0);   // the next subscribe frees what is over
+        CHECK(alive.expired());
+        CHECK(s.unsubscribe() == 0);
+        reg.set_close_timeout(Ms(5000));
+    }
     // Behind from the very first event (no read ever finds the stream idle), with all 32
     // slots in use: events_lost comes, the helper gets its slot back, nothing is missed.
     // Then an unsubscribe during the events_lost callback waits for that callback.
