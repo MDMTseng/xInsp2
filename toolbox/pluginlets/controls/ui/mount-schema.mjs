@@ -3,10 +3,9 @@
 // (toolbox/pluginlets/controls/controls.hpp) emits from get_def, and wires every
 // value control back through set_instance_def.
 //
-// SOURCE FORM, like the native half: the plet ships .mjs/.svelte sources and the
-// CONSUMER'S build compiles them (native → the plugin's CMake via
-// xi_use_pluginlet; ui → the webui's Svelte/vite build). A plet never ships a
-// prebuilt artifact.
+// Two forms: clients bundle this source (the fallback that is always there), and
+// `npm run build:plets` (ui-components) makes the prebuilt ui.artifact a package can
+// ship (docs/reference/plet-host.md).
 //
 // DEPENDENCY DIRECTION (doc 37): a pluginlet is a LEAF — it must not import from
 // the app layer (@xinsp2/components). This module is therefore self-contained: it

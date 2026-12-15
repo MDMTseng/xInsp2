@@ -1,7 +1,10 @@
 # Plets in packages — runtime UI loading and version negotiation
 
-> **Status:** design, not scheduled (production-readiness item 8,
-> [`README.md`](README.md#production-readiness-supplement-2026-12-14)).
+> **Status:** steps 1-3 of [Migration](#migration) are done on the client side
+> (production-readiness item 8,
+> [`README.md`](README.md#production-readiness-supplement-2026-12-14)): what is built is
+> in [`../reference/plet-host.md`](../reference/plet-host.md). Open: serving plets through
+> the backend (HMI, remote VS Code) and step 4.
 > Permissions: open now, tighten later.
 
 ## Today
@@ -77,9 +80,12 @@ cached by artifact hash.
 5. Update `37-pluginlet-model.md` (build-time decision superseded) and
    `create-a-package.md`.
 
-## Open questions
+## Decided
 
-- Should `controls` stay bundled as a guaranteed fallback so a client with no
-  packages still renders parameter panels?
-- Does the VS Code webview CSP allow blob-URL `import()`, or must the extension
-  serve plets from a local resource root?
+- `controls` stays bundled as the guaranteed fallback.
+- VS Code loads plets from a local resource root. The webview's policy refuses a
+  `blob:` import unless `script-src` lists `blob:`, so a client that gets the bytes
+  from the backend has to add that.
+- `xi.plet-host/1` starts with what the mount function was already given: the instance,
+  its settings and `exchange`, plus the theme variables. Frames and the keypad can come
+  in a minor version when a package plet needs them.

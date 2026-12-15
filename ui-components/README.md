@@ -23,6 +23,7 @@ src/
     cards.mjs        xi-card-* dashboard cards (verdict/yield/throughput/groups — run_result/compute_ms/dispatch_stats;
                      steps — hosts <xi-step-map>, handed the dashboard's client)
     layout.mjs       N-ary split/tabs layout engine (pure)
+    settings-card.mjs one instance's settings: its plugin's plets, else the automatic panel
     channel-cards.mjs value/image/table renderers for subscribed expose frames
     dashboard.mjs    mountDashboard(host,{client,dashboard}) — render cards from a config + feed from WS
   demo/              TeachPanel reference app-custom widget (registerTeachPanelDemo)
@@ -33,10 +34,13 @@ src/
   vscode-shim.mjs    acquireVsCodeApi shim (run a plugin's webview UI in a browser)
   exchange-envelope.mjs  the ONE {type:'exchange'} / {type:'status'} bridge envelope (shared with the extension)
   canonical-mp.mjs   dependency-free canonical-msgpack codec (the pack profile)
-  pluginlet-mount.mjs mountPluginlets — runtime mount of a plugin's declared pluginlet UIs
+  pluginlet-mount.mjs mountPluginlets — runtime mount of a plugin's declared pluginlet UIs (package artifact, else bundled)
+  plet-host.mjs      xi.plet-host/1: version, ranges, the mount ctx (docs/reference/plet-host.md)
+  plet-source.mjs    where package plets come from; plet-files.mjs = from disk (Node only)
   index.js           registers all xi-* elements; re-exports the above
 demo/                index.html (drop-in <xi-slider>), poc.html (viewer + slider vs a live backend),
                      dashboard.html, schema.html (controls plet mountSchema)
+scripts/build-plet.mjs     one plet's prebuilt ui.artifact (`npm run build:plets` for the in-repo ones)
 export/create-webapp.mjs   external-webapp scaffold (see "UI export" below)
 test/                node tests (jsdom widget smokes, renderers, codec, live-backend WS smokes)
 e2e/                 Playwright specs (dashboard / hmi / webapp) — `npm run e2e`

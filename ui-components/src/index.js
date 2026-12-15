@@ -34,7 +34,7 @@ export { t as xiT, langOf } from "./step-i18n.mjs";
 export { createVsCodeApi, installVsCodeShim } from "./vscode-shim.mjs";
 // Auto-webui renderer: descriptor → sections of wired widgets (task #76), plus
 // the manifest param-panel (set_param single-parameter set, doc 31).
-export { mountPanel, inferDescriptor, CONTROL_TAGS,
+export { mountPanel, mountInstancePanel, inferDescriptor, CONTROL_TAGS,
          mountParamPanel, paramsToControls } from "./auto-panel.mjs";
 // Declarative renderer library v1 (doc 31 no-code path): descriptor-driven
 // image / heatmap / profile / overlay / table / hex renderers.
@@ -44,8 +44,11 @@ export { renderDescriptor, pickRenderer, RENDERERS, COLORMAPS,
 
 // Pluginlet runtime mount (doc 37, the third consumer of plugin.json "pluginlets"):
 // given a plugin's declared plet list (list_plugins surfaces it), mount each plet's
-// UI. The registry is generated from the plet manifests by the build.
+// UI: a package's prebuilt artifact when there is one (xi.plet-host/1,
+// docs/reference/plet-host.md), else the copy in this bundle.
 export { mountPluginlets } from "./pluginlet-mount.mjs";
+export { PLET_HOST_VERSION } from "./plet-host.mjs";
+export { listPletSource, backendPletSource } from "./plet-source.mjs";
 
 // Teach tools (task #77): pluggable draw tools for xi-image-editor.
 export { TOOLS, registerTool, makeTool } from "../../toolbox/pluginlets/live-view/ui/lib/tools.mjs";

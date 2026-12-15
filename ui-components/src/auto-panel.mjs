@@ -39,6 +39,7 @@ function makeControlEl(doc, ctl, onChange) {
 export function inferDescriptor(def, { section = "Config", tag = "control" } = {}) {
   const controls = [];
   for (const [key, v] of Object.entries(def || {})) {
+    if (key.startsWith("$")) continue;   // $schema / $v / $rev describe the def
     let type = "number";
     if (typeof v === "boolean") type = "toggle";
     else if (typeof v === "string") type = "text";
@@ -56,7 +57,7 @@ export async function mountPanel(host, opts) {
   const { client, instance, sectionFilter } = opts;
   const doc = host.ownerDocument || globalThis.document;
   const def = (await client.getInstanceDef(instance)) || {};
-  const state = { ...def };
+  const state = Object.fromEntries(Object.entries(def).filter(([k]) => !k.startsWith("$")));
   const descriptor = opts.descriptor && opts.descriptor.length ? opts.descriptor : inferDescriptor(def);
   const controls = []; // {el, key} for refresh
 
@@ -170,13 +171,71 @@ export { TAG as CONTROL_TAGS };
 // wants a schema panel — never the reverse. So mountSchema is imported from
 // toolbox/pluginlets/controls/ui/ and only re-exported here for convenience.
 export { mountSchema } from "../../toolbox/pluginlets/controls/ui/mount-schema.mjs";
+import { mountPluginlets, pletNotice } from "./pluginlet-mount.mjs";
+import { createPletContext, sentence } from "./plet-host.mjs";
 import { mountSchema as _mountSchema } from "../../toolbox/pluginlets/controls/ui/mount-schema.mjs";
+
+// The layout of the elements mountSchema / mountPanel make, for a host without its own.
+const LAYOUT_CSS = `
+  .xi-panel { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; overflow-wrap:anywhere; container-type:inline-size; }
+  .xi-panel > :empty { display:none; }
+  .xi-panel .xi-plet + .xi-plet { margin-top:20px; }
+  .xi-panel .xi-tabbar { display:flex; flex-wrap:wrap; gap:2px; margin-bottom:14px; border-bottom:1px solid var(--xi-border,#ccc); }
+  .xi-panel .xi-tab { padding:6px 12px; font:inherit; color:var(--xi-muted,inherit); background:none; border:0;
+    border-bottom:2px solid transparent; cursor:pointer; }
+  .xi-panel .xi-tab.active { color:inherit; border-bottom-color:var(--xi-accent,#3b82f6); }
+  .xi-panel .xi-grid { gap:14px 16px; margin-bottom:14px; }
+  .xi-panel .xi-grid > *, .xi-panel .xi-control { min-width:0; }
+  .xi-panel .xi-section { margin-bottom:18px; }
+  .xi-panel .xi-section-title, .xi-panel .xi-title { margin:0 0 10px; font-size:1.05em; font-weight:600; }
+  .xi-panel .xi-section > .xi-control, .xi-panel .xi-section-body > .xi-control { margin-bottom:10px; }
+  .xi-panel .xi-label, .xi-panel .xi-readout-k { margin:0; color:var(--xi-muted,inherit); }
+  .xi-panel .xi-divider { width:100%; border:0; border-top:1px solid var(--xi-border,#ccc); }
+  .xi-panel .xi-button { padding:5px 14px; font:inherit; color:var(--xi-btn-fg,#fff); background:var(--xi-btn-bg,#2563eb);
+    border:1px solid var(--xi-border,transparent); border-radius:3px; cursor:pointer; }
+  .xi-panel :is(.xi-tab, .xi-button):focus-visible { outline:2px solid var(--xi-accent,#3b82f6); outline-offset:1px; }
+  @container (max-width: 480px) { .xi-panel .xi-grid { grid-template-columns:1fr !important; }
+    .xi-panel .xi-grid > * { grid-column:auto !important; } }
+`;
 
 // mountInstancePanel(host, {client, instance, descriptor?}) — the APP-LEVEL
 // chooser: an instance that declares a $schema gets the controls plet's tree
 // renderer; anything else falls back to the flat descriptor/inferred panel. The
 // plet itself never falls back (that choice is not a plet's business).
+//
+// With the plugin's `pluginlets` (and the `source` of package plets, see
+// mountPluginlets) it mounts those first, and makes the panel above only when none
+// of them did. A setting that could not be saved is said on the page, and the panel
+// shows the stored values again.
 export async function mountInstancePanel(host, opts) {
-  const panel = await _mountSchema(host, opts);
-  return panel || mountPanel(host, opts);
+  if (!opts.pluginlets?.length) return await _mountSchema(host, opts) || mountPanel(host, opts);
+  const doc = host.ownerDocument || globalThis.document;
+  const style = host.appendChild(doc.createElement("style"));
+  style.textContent = LAYOUT_CSS;
+  host.classList.add("xi-panel");
+  const [status, plets, auto] = [0, 0, 0].map(() => host.appendChild(doc.createElement("div")));
+  let panel = null;
+  const say = (text) => status.replaceChildren(...(text ? [pletNotice(doc, text)] : []));
+  const ctx = createPletContext(opts);
+  const client = {
+    ...ctx.client,
+    async setInstanceDef(name, def) {
+      try { const r = await ctx.client.setInstanceDef(name, def); say(""); return r; }
+      catch (e) { say(sentence(`Not saved: ${e?.message ?? e}`)); void panel?.refresh?.(); throw e; }
+    },
+  };
+  const own = { ...opts, client };
+  const mounted = await mountPluginlets(plets, own);
+  panel = mounted;
+  if (!mounted.mounted.length) {
+    try {
+      panel = await _mountSchema(auto, own) || await mountPanel(auto, own);
+      if (!auto.firstChild) auto.textContent = "This instance has no settings to show.";
+    } catch (e) { say(sentence(`The settings could not be read: ${e?.message ?? e}`)); }
+  }
+  return {
+    mounted: mounted.mounted, failed: mounted.failed,
+    refresh: () => panel?.refresh?.(),
+    destroy() { mounted.destroy(); if (panel !== mounted) panel?.destroy?.(); host.innerHTML = ""; },
+  };
 }

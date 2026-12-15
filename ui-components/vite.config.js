@@ -102,6 +102,9 @@ export default defineConfig({
       formats: ["es", "umd"],
       fileName: (fmt) => (fmt === "es" ? "xi-components.esm.js" : "xi-components.js"),
     },
+    // One file per format: consumers copy xi-components.esm.js alone, and a separate
+    // registry chunk would leave them without the bundled plets.
+    rollupOptions: { output: { inlineDynamicImports: true } },
     outDir: "dist",
     emptyOutDir: true,
   },

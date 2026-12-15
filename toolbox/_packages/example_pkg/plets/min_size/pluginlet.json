@@ -1,0 +1,8 @@
+{
+  "name": "min_size",
+  "version": "1.0.0",
+  "summary": "Smallest allowed frame: two numbers and a drawing of the shape.",
+  "pletApi": "^1.0",
+  "ui": { "artifact": "dist/min_size.mjs" },
+  "build": { "ui": { "entry": "ui/min_size.mjs" } }
+}

@@ -1,9 +1,10 @@
 {
   "name": "package_probe",
-  "description": "Report a missing frame.",
+  "description": "Report a frame that is missing or too small.",
   "dll": "package_probe.dll",
   "factory": "xi_plugin_create",
   "external": false,
   "has_ui": false,
+  "pluginlets": ["min_size"],
   "manifest": {"inputs": [], "outputs": []}
 }
