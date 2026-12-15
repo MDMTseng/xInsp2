@@ -87,18 +87,29 @@ XI_PLUGIN_IMPL(Part)
 XI_PLUGIN_STAGED(Part)
 XI_PLUGIN_PACK_DOOR(Part)
 `;
-const PLUGINS = { cam: CAM, part: PART };
+// A sink that emits one frame per push, while the push is delivered.
+const ECHO = `
+#include <xi/xi_abi.hpp>
+class Echo : public xi::Plugin {
+public:
+    using xi::Plugin::Plugin;
+    void process(xi::PackIn&, xi::PackOut&) override { auto p = new_pack(); p.i64("n", 1); emit(std::move(p)); }
+};
+XI_PLUGIN_IMPL(Echo)
+XI_PLUGIN_PACK_DOOR(Echo)
+`;
+const PLUGINS = { cam: CAM, part: PART, echo: ECHO };
 
 function project(tag, script, extra) {
     const dir = tmpProject(`xi-hold-${tag}-`);
-    writeProject(dir, { cam: { plugin: 'cam' }, cam2: { plugin: 'cam' }, a: { plugin: 'part' }, b: { plugin: 'part' }, idle: { plugin: 'part' } }, {
+    writeProject(dir, { cam: { plugin: 'cam' }, cam2: { plugin: 'cam' }, a: { plugin: 'part' }, b: { plugin: 'part' }, idle: { plugin: 'part' }, echo: { plugin: 'echo' } }, {
         plugins: Object.fromEntries(Object.keys(PLUGINS).map((p) => [p, { path: p, compile: true }])), ...extra,
     }, script);
     for (const [p, src] of Object.entries(PLUGINS)) {
         const pdir = join(dir, 'plugins', p);
         mkdirSync(pdir, { recursive: true });
         writeFileSync(join(pdir, p + '.cpp'), src);
-        writeFileSync(join(pdir, 'plugin.json'), JSON.stringify({ name: p, dll: p + '.dll', factory: 'xi_plugin_create', optional: [{ iface: 'xi.pack', min: 1 }] }));
+        writeFileSync(join(pdir, 'plugin.json'), JSON.stringify({ name: p, dll: p + '.dll', factory: 'xi_plugin_create', optional: [{ iface: 'xi.pack', min: 1 }], ...(p === 'echo' && { sink: true }) }));
     }
     return dir;
 }
@@ -320,6 +331,7 @@ static void tick() { xi::ScriptPackBuilder q; xi::use("cam").process(q.seal()); 
 XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     for (int i = 0; i < (int)num(t, "tick"); ++i) tick();
+    for (int i = 0; i < (int)num(t, "push"); ++i) { xi::ScriptPackBuilder q; xi::use("echo").push(q.seal()); }
     if (num(t, "async")) { auto f = xi::async([] { tick(); }); f.get(); }
     xi::result(1, num(t, "n") ? "frame" : "manual");
 }
@@ -341,6 +353,8 @@ XI_INSPECT_ENTRY(t, frame) {
             await one({ tick: 3 }, 3, 1);
             await one({ async: 1 }, 1, 1);
             await one({ tick: 1, async: 1 }, 2, 1);
+            await one({ push: 1 }, 1, 1);   // by a staged sink: after the script, still this run
+            await one({ push: 3 }, 3, 1);
         });
     });
 }

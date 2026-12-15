@@ -181,7 +181,8 @@ emitter takes). The reply goes out after that, so whoever takes the event first 
 **A run that feeds its own lane.** A script may call the pack door of a source, which emits
 at once, on the run's thread. In a full `"block"` lane (or at `queue_depth: 0`) that run would
 wait for the slot that only its own end frees. `enqueue_into_lane_` knows it
-(`CallNode::lane`, also from `xi::async` and workflow calls of the run) and does not wait: the
+(`CallNode::lane`, also from `xi::async` and workflow calls of the run, and from a staged sink
+that emits while its push is delivered: the `RunContext` stays until those are flushed) and does not wait: the
 frame is queued if there is room, else dropped with a `queue_full` marker. Two lanes whose
 runs feed each other are not recognized.
 
