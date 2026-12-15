@@ -14,6 +14,7 @@ if(CCACHE_PROGRAM)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
     set(CMAKE_C_COMPILER_LAUNCHER   "${CCACHE_PROGRAM}")
 endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/../sdk/cmake/xi_header_deps.cmake)   # after the launcher, before any target
 if(MSVC)
     find_program(LLD_LINK_EXE lld-link
         HINTS "$ENV{ProgramW6432}/LLVM/bin" "$ENV{ProgramFiles}/LLVM/bin" "C:/Program Files/LLVM/bin")

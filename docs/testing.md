@@ -7,7 +7,7 @@ compatibility tests retain those slots until v13.
 
 The `ctest` stage of `tools/gate.py` runs `python tools/test_xi_plugin_lint.py`,
 `python tools/test_xi_batch.py` (the batch tool's stats / confusion / compare /
-testset-loader units), `python tools/test_xi_repro.py` (save bundle reading, hash and torn
+testset-loader units), `python tools/test_header_deps.py` (a touched header rebuilds, in every console codepage), `python tools/test_xi_repro.py` (save bundle reading, hash and torn
 checks, status and exit code rules), `python tools/test_check_sdk_headers.py`,
 `python tools/test_native_dll_lint.py` and the advisory `python tools/xi_plugin_lint.py toolbox`
 scan. The lint test also validates every toolbox, SDK example and SDK template
