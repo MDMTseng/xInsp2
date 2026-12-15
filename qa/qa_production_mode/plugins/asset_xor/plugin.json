@@ -1,0 +1,12 @@
+{
+  "name": "asset_xor",
+  "description": "TEST ONLY reference provider of xi.asset.decode: undoes xor_encode.py. It protects nothing",
+  "dll": "asset_xor.dll",
+  "factory": "xi_plugin_create",
+  "external": false,
+  "has_ui": false,
+  "lib": true,
+  "reentrant": true,
+  "provides": ["xi.asset.decode@1"],
+  "manifest": { "inputs": [], "outputs": [] }
+}

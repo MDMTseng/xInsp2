@@ -43,7 +43,7 @@ def main() -> int:
             print(r.stdout[-1500:]); fails.append(f"export failed rc={r.returncode}")
             print("VERDICT: FAIL: " + "; ".join(fails)); return 1
         for need in ["bin/xinsp-backend.exe", "project/script.dll",
-                     "project/plugins/burst_source/build", "fe.json", "run.bat"]:
+                     "project/plugins/burst_source/burst_source.dll", "fe.json", "run.bat"]:
             if not (bundle / need).exists(): fails.append(f"bundle missing {need}")
 
         # 2. Run the bundle backend with a STRIPPED PATH (no MSVC / no cl.exe) + --aot.

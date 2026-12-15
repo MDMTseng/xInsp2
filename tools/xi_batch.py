@@ -847,6 +847,7 @@ class Runner:
         out = xinsp2.RunOutcome.from_event(res)
         rec["code"], rec["msg"] = out.code, out.msg
         rec["verdict"] = verdict_of(out.cls)
+        rec["class"], rec["reason_code"], rec["prov"] = res.get("class"), res.get("reason_code"), res.get("prov")
         if out.cls not in ("ok", "ng", "na"):
             rec["error"] = f"run outcome {out.cls}" + (f": {out.msg}" if out.msg else "")
         if "error" in ev and not rec["error"]:

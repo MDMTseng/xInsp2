@@ -1,0 +1,13 @@
+{
+  "name": "license_file",
+  "description": "TEST ONLY reference provider of xi.license.check: answers what instances/<name>/answer.json says. It licenses nothing",
+  "dll": "license_file.dll",
+  "factory": "xi_plugin_create",
+  "external": false,
+  "has_ui": false,
+  "lib": true,
+  "reentrant": true,
+  "readonly_commands": ["get_status"],
+  "provides": ["xi.license.check@1"],
+  "manifest": { "inputs": [], "outputs": [] }
+}

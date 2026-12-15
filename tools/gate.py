@@ -299,6 +299,7 @@ def stage_ctest(_args) -> None:
     _run([sys.executable, REPO / "tools" / "test_xi_plugin_lint.py"])
     _run([sys.executable, REPO / "tools" / "test_xi_batch.py"])
     _run([sys.executable, REPO / "tools" / "test_xi_repro.py"])
+    _run([sys.executable, REPO / "tools" / "test_production_mode.py"])
     _run([sys.executable, REPO / "tools" / "test_header_deps.py"])
     _run([sys.executable, REPO / "tools" / "test_check_sdk_headers.py"])
     _run([sys.executable, REPO / "tools" / "test_native_dll_lint.py"])
