@@ -8,8 +8,8 @@
 A plugin lists plets by name in `plugin.json`: `"pluginlets": ["min_size"]`. A client
 that shows the instance mounts their UI. The UI is a file that a
 [package](packages.md) brings; a client needs no rebuild for it. This is a contract of
-the clients only: the backend passes `pluginlets` through and knows nothing else
-about it.
+the clients only: the backend passes `pluginlets` and the packages' `plets` through, serves
+the files, and knows nothing else about it.
 
 ## The module
 
@@ -107,16 +107,28 @@ panel below the reason. A plet of a package with an error is not used.
 A client gives `mountPluginlets` a **plet source**
 ([`plet-source.mjs`](../../ui-components/src/plet-source.mjs)): `list()` and `url(entry)`.
 
-| Client | Source |
-|---|---|
-| VS Code (an instance whose plugin has pluginlets and no page of its own) | Files on the local disk: the extension reads the folders of `list_plugins`' `packages`. With a backend on another machine those folders do not exist here, so only bundled plets mount. |
-| HMI (the [`settings` card](hmi-cards.md#instance-settings)) | None yet, so bundled plets only. `backendPletSource()` is the stub to connect to the [asset commands](../roadmap/project-assets.md). |
+`backendPletSource(client, packages)` is the one that every client uses. It reads the folders in the
+`plets` of `list_plugins`' `packages`, each `pluginlet.json` and the artifact through the backend
+with [`get_asset {package, name}`](ws-protocol.md#list_assets--get_asset--put_asset), so it makes no
+difference on which machine the backend is. It first asks for the hash of an artifact and fetches
+the content only when the client does not have it.
 
-`list_plugins` leaves out `pluginlets` for a project plugin that the backend compiled from
-source. VS Code reads that plugin's `plugin.json` instead; the HMI shows the automatic
-panel for it.
+| Client | Where the artifact is kept |
+|---|---|
+| HMI (the [`settings` card](hmi-cards.md#instance-settings)) | An object URL per hash, as long as the page is open |
+| VS Code (an instance whose plugin has pluginlets and no page of its own) | `<sha256>.mjs` in the extension's storage, checked when it is written, deleted after 30 days without use |
+
+**Updates.** An open page looks again whenever the backend sends an `instances` message (a client
+connected, or the project was opened again) and, in VS Code, when the page is opened again from the
+list. When the plugin, its `pluginlets`, a plet's manifest or the hash of its artifact is another
+one, the page is drawn again; otherwise it stays untouched. A new file in a folder that
+`package.json` lists already is found this way. A change of `package.json` itself needs the project
+opened again or a `rescan_plugins`.
+
+**Not available.** A file that is gone, a package with an error or a broken connection is a plet that
+could not be used: its reason is shown and the next in the list above is tried.
 
 In VS Code the webview imports the file by its webview URI. The page's Content Security
 Policy allows that with `script-src ${webview.cspSource}`, and `localResourceRoots` names
-the artifact's folder. Importing a `blob:` URL was tested too: this policy refuses it, and
+the folder where the extension keeps the artifacts. Importing a `blob:` URL was tested too: this policy refuses it, and
 it would need `blob:` in `script-src`.

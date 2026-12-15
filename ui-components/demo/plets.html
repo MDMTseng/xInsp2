@@ -9,7 +9,7 @@
     (docs/reference/plet-host.md), without a backend. Serve the REPO ROOT
     (e2e/plets.spec.mjs does) and open /ui-components/demo/plets.html.
     Query: theme=light|dark|hc, observer=1, refuse=1 (settings are not saved) and
-    state=package | duplicate | api | throws | controls | nosource | empty
+    state=package | duplicate | api | throws | controls | missing | empty
   -->
   <style>
     :root { color-scheme:light; --page:#edf2f7; --xi-bg:#fff; --xi-fg:#172536; --xi-muted:#506176; --xi-border:#cad4e0; --xi-accent:#155aa2; --xi-warn:#955000; }
@@ -21,7 +21,7 @@
 </head>
 <body>
   <script type="module">
-    import { listPletSource, backendPletSource } from "/ui-components/dist/xi-components.esm.js";
+    import { listPletSource } from "/ui-components/dist/xi-components.esm.js";
     const q = new URLSearchParams(location.search), state = q.get("state") || "package";
     document.documentElement.dataset.theme = q.get("theme") || "light";
 
@@ -31,6 +31,7 @@
       package: [plet()], controls: [plet()],
       duplicate: [plet(), plet({ version: "1.1.0", package: "line_tools" })],
       api: [plet({ version: "2.0.0", pletApi: "^2.0" })],
+      missing: [plet({ url: undefined, error: "file 'plets/min_size/dist/min_size.mjs' of package 'example_pkg' does not exist" })],
       throws: [plet({ url: "data:text/javascript," + encodeURIComponent('export function mount() { throw new Error("no canvas"); }') })],
     };
     const ctl = (widget, key, label, more) => ({ type: "control", widget, key, label, ...more });
@@ -46,7 +47,7 @@
     const client = {
       onInstances(cb) { this.cb = cb; return () => {}; },
       async listInstances() { this.cb({ instances: [{ name: "probe0", plugin: "package_probe" }] }); },
-      async cmd() { return [{ name: "package_probe", pluginlets: state === "controls" ? ["controls", "min_size"] : ["min_size"] }]; },
+      async reply() { return { data: [{ name: "package_probe", pluginlets: state === "controls" ? ["controls", "min_size"] : ["min_size"] }] }; },
       async getInstanceDef() { return { ...def }; },
       async setInstanceDef(_n, d) { if (q.get("refuse")) throw new Error("another client is in control"); def = d; },
       async exchange() { return {}; },
@@ -55,7 +56,7 @@
     card.lang = "en";
     card.binding = { instance: "probe0" };
     card.config = { title: "probe0" };
-    card.pletSource = sources[state] ? listPletSource(sources[state]) : backendPletSource();
+    card.pletSource = listPletSource(sources[state] ?? []);
     card.readOnly = !!q.get("observer");
     document.body.append(card);
     card.client = client;

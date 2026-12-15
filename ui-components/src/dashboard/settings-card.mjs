@@ -1,7 +1,9 @@
 // settings: the settings of one instance, drawn by its plugin's plets (a package's
 // own UI or the bundled ones), else by the automatic panel. bind: { instance }.
-// The dashboard host may set `pletSource` (plet-source.mjs) and `readOnly` (this page
-// does not control the backend, so the controls are shown but inert).
+// The dashboard host may set `readOnly` (this page does not control the backend, so the
+// controls are shown but inert) and `pletSource` (plet-source.mjs; default: the packages of
+// the backend). It is drawn again when an `instances` message finds another plugin, plet or
+// package content than what is shown.
 import { mountInstancePanel } from "../auto-panel.mjs";
 import { backendPletSource } from "../plet-source.mjs";
 import { t, langOf } from "../step-i18n.mjs";
@@ -18,8 +20,9 @@ const CSS = `
 `;
 
 export class SettingsCard extends HTMLElement {
-  pletSource = backendPletSource();
-  #client = null; #readOnly = false; #revision = 0; #panel = null; #stop = null;
+  pletSource = null;
+  #client = null; #readOnly = false; #instances = []; #revision = 0; #timer = 0;
+  #panel = null; #shown = ""; #stop = null;
 
   connectedCallback() {
     if (!this.shadowRoot) {
@@ -29,12 +32,12 @@ export class SettingsCard extends HTMLElement {
       this.status = root.querySelector("p");
       this.body = root.querySelector("div");
     }
-    void this.#start();
+    this.#start();
   }
   disconnectedCallback() { this.#clear(); }
   feed() {}   // not fed by run events
   get client() { return this.#client; }
-  set client(c) { if (c !== this.#client) { this.#client = c; if (this.isConnected) void this.#start(); } }
+  set client(c) { if (c !== this.#client) { this.#client = c; if (this.isConnected) this.#start(); } }
   get readOnly() { return this.#readOnly; }
   set readOnly(v) {
     if (this.#readOnly === !!v) return;
@@ -44,32 +47,54 @@ export class SettingsCard extends HTMLElement {
 
   #t(key, args) { return t(langOf(this.config?.lang || this.getAttribute("lang") || navigator.language), key, args); }
   #showSeat() { this.body.inert = this.#readOnly; this.status.textContent = this.#readOnly ? this.#t("card.readOnly") : ""; }
-  #clear() {
-    this.#revision++;
-    this.#stop?.(); this.#stop = null;
+  #unmount() {
+    this.#shown = "";
     this.#panel?.destroy(); this.#panel = null;
     this.body?.replaceChildren();
   }
-  async #start() {
+  #clear() {
+    this.#revision++;
+    clearTimeout(this.#timer);
+    this.#stop?.(); this.#stop = null;
+    this.#unmount();
+  }
+  #start() {
     this.#clear();
-    const rev = this.#revision, client = this.#client, name = this.binding?.instance;
     this.status.textContent = this.#t("hmi.pill.connecting");
+    const client = this.#client, rev = this.#revision;
     if (!client) return;
+    this.#stop = client.onInstances((m) => {
+      this.#instances = m.instances ?? [];
+      clearTimeout(this.#timer);   // several clients may ask for the list at once
+      this.#timer = setTimeout(() => void this.#show(client), this.#shown ? 300 : 0);
+    });
+    client.listInstances().catch((e) => { if (rev === this.#revision) this.status.textContent = String(e?.message ?? e); });
+  }
+  async #show(client) {
+    const rev = ++this.#revision, name = this.binding?.instance;
     try {
-      const instances = new Promise((res) => { this.#stop = client.onInstances((m) => res(m.instances ?? [])); });
-      const [plugins] = await Promise.all([client.cmd("list_plugins"), client.listInstances()]);
-      const found = (await instances).find((i) => i.name === name);
-      if (rev !== this.#revision) return;
-      if (!found) { this.status.textContent = this.#t("card.noInstance", { name: name ?? "" }); return; }
-      const pluginlets = plugins.find((p) => p.name === found.plugin)?.pluginlets ?? [];
-      const el = document.createElement("div");
-      this.body.replaceChildren(el);
-      const panel = await mountInstancePanel(el, { client, instance: name, pluginlets, source: this.pletSource });
-      if (rev !== this.#revision) { panel.destroy(); return; }
-      this.#panel = panel;
-      this.#showSeat();
+      const { data: plugins, packages } = await client.reply("list_plugins");
+      const found = this.#instances.find((i) => i.name === name);
+      const pluginlets = plugins.find((p) => p.name === found?.plugin)?.pluginlets ?? [];
+      const source = this.pletSource ?? backendPletSource(client, packages);
+      const plets = pluginlets.length ? (await source.list()).filter((p) => pluginlets.includes(p.name)) : [];
+      const shown = JSON.stringify([found?.plugin, pluginlets, plets]);
+      if (rev !== this.#revision || shown === this.#shown) return;
+      this.#unmount();
+      if (found) {
+        const el = document.createElement("div");
+        this.body.replaceChildren(el);
+        const panel = await mountInstancePanel(el, { client, instance: name, pluginlets,
+          source: { note: source.note, list: async () => plets, url: (p) => source.url(p) } });
+        if (rev !== this.#revision) { panel.destroy(); return; }
+        this.#panel = panel;
+        this.#showSeat();
+      } else this.status.textContent = this.#t("card.noInstance", { name: name ?? "" });
+      this.#shown = shown;
     } catch (e) {
-      if (rev === this.#revision) this.status.textContent = String(e?.message ?? e);
+      if (rev !== this.#revision) return;
+      this.#unmount();
+      this.status.textContent = String(e?.message ?? e);
     }
   }
 }

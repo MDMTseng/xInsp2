@@ -28,7 +28,10 @@ const STATES = {
     await expect(card.locator("xi-slider")).toBeVisible();
     await expect(card.getByLabel("Minimum width (px)")).toBeVisible();
   },
-  nosource: async (card) => { await expect(card.locator(".xi-plet-notice")).toContainText("cannot load plets from packages yet"); },
+  missing: async (card) => {
+    await expect(card.locator(".xi-plet-notice")).toContainText("does not exist");
+    await expect(card.locator("xi-number")).toHaveCount(2);
+  },
   empty: async (card) => { await expect(card).toContainText("no settings to show"); },
   "package&observer=1": async (card) => {
     await expect(card).toContainText("View only");

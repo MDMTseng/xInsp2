@@ -8,7 +8,7 @@ setupDom();
 const doc = document;
 const { mountPluginlets } = await import("../src/pluginlet-mount.mjs");
 const { mountInstancePanel, inferDescriptor } = await import("../src/auto-panel.mjs");
-const { listPletSource, backendPletSource } = await import("../src/plet-source.mjs");
+const { listPletSource } = await import("../src/plet-source.mjs");
 console.warn = () => {};
 
 const client = { async getInstanceDef() { return {}; }, async setInstanceDef() {} };
@@ -126,8 +126,8 @@ test("a broken artifact falls back to the next version, then to the bundled plet
 test("a source that fails or has nothing says so", async () => {
   let m = await mount([], ["gauge"], { source: { list: async () => { throw new Error("offline"); } } });
   assert.match(m.notices[0], /No UI for the plet "gauge".*could not be read: offline/);
-  m = await mount([], ["gauge"], { source: backendPletSource() });
-  assert.match(m.notices[0], /cannot load plets from packages yet/);
+  m = await mount([], ["gauge"], { source: listPletSource([], "No package is loaded.") });
+  assert.match(m.notices[0], /No UI for the plet "gauge".*No package is loaded/);
 });
 
 test("an error in refresh() or destroy() stays with its plet", async () => {
