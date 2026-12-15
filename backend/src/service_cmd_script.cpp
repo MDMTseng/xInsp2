@@ -134,6 +134,10 @@ static void restore_kv_into_new_script_(xi::ws::Server& srv) {
 }
 
 void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        // P2b-2 #8: no workflow_state event (e.g. the temporary stopped state
+        // while the reload quiesces) may precede this reply. Declared BEFORE the
+        // reload guard so the guard's resume (respawn -> running) is also held.
+        WfEventHold wf_hold;
         auto src = xp::get_string_field(parsed->args_json, "path");
         if (!src) {
             send_rsp_err(srv, id, "compile_and_load: missing path");
@@ -569,6 +573,19 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             }
             data += "}";
         }
+        // P2b-2: subscribed workflows the new script does not declare — not
+        // routed (their frames count as unrouted); reported here once.
+        if (auto rs = g_eng.routing.load(); rs && rs->wf_mode && !rs->undeclared.empty()) {
+            data += ",\"unrouted_workflows\":[";
+            std::string msg = "workflows subscribed in project.json but not declared by the script (not routed):";
+            for (size_t i = 0; i < rs->undeclared.size(); ++i) {
+                if (i) data += ",";
+                xp::json_escape_into(data, rs->undeclared[i]);
+                msg += " " + rs->undeclared[i];
+            }
+            data += "]";
+            xp::LogMsg lm; lm.level = "warn"; lm.msg = msg; srv.send_text(lm.to_json());
+        }
         data += "}";
         send_rsp_ok(srv, id, data);
         // P2b-1: workflow generations + `workflow` added/removed/state journal
@@ -576,6 +593,29 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // generations from the reply never sees the events first. Dispatch is
         // still paused here (the reload guard resumes at scope end).
         workflows_after_swap_(wf_gens, script_gen);
+}
+
+// P2b-2 review #2: a project switch (open/create_project) unloads the active
+// script. Without this, opening B and starting before compiling B executed A's
+// inspection logic (and A's workflow decls) against B's instances. The caller
+// holds the lifecycle quiesce guard (dispatch stopped, launches paused +
+// drained). After the switch nothing runs until B's script is compiled (a run
+// reports "no script loaded"; subscription frames count as unrouted).
+bool unload_script_for_project_switch_() {
+    bool had = false;
+    {
+        std::lock_guard<std::mutex> rl(g_eng.run_mu);
+        std::lock_guard<std::mutex> lk(g_eng.script_mu);
+        had = (bool)g_eng.script().module_lifetime;
+        if (had) {
+            xi::script::unload_script(g_eng.script());
+            workflows_swap_locked_(g_eng.script());   // -> legacy `main` only, no table decls
+        }
+    }
+    if (had) std::fprintf(stderr, "[xinsp2] project switch: unloaded the previous project's script\n");
+    // The caller runs workflows_after_swap_({}, ...) AFTER its reply (the
+    // `workflow` removed events follow the reply, like compile_and_load).
+    return had;
 }
 
 /* [cmd_unload_script_ RETIRED at THE CUT (v12) — app-team confirmed, doc 11.

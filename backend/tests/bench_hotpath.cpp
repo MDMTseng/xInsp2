@@ -220,11 +220,19 @@ static Result run_scenario(const Config& cfg) {
         }
     });
 
-    // Per-frame latency slots, indexed by arrival_id-1 (unique, FIFO order), per
-    // subscriber lane; `remaining` counts the subscribers still to finish a frame.
+    // Per-frame latency slots, indexed by the FRAME index (carried in the trigger
+    // id's lo word — per-lane arrival ids diverge once one lane drops), per
+    // subscriber lane; `remaining` counts the subscribers still to SETTLE a frame
+    // (complete OR drop — review #17: drops used to never settle, so a frame
+    // dropped by lane 1 only hung the drain, and each drop freed its own permit).
     std::vector<std::vector<int64_t>> lats((size_t)nsub, std::vector<int64_t>((size_t)cfg.frames, -1));
     std::unique_ptr<std::atomic<int>[]> remaining(new std::atomic<int>[(size_t)cfg.frames]);
-    for (int i = 0; i < cfg.frames; ++i) remaining[(size_t)i].store(nsub, std::memory_order_relaxed);
+    std::unique_ptr<std::atomic<bool>[]> any_drop(new std::atomic<bool>[(size_t)cfg.frames]);
+    for (int i = 0; i < cfg.frames; ++i) {
+        remaining[(size_t)i].store(nsub, std::memory_order_relaxed);
+        any_drop[(size_t)i].store(false, std::memory_order_relaxed);
+    }
+    std::atomic<uint64_t> settled{0};
 
     // Closed-loop permit: at most `inflight` frames outstanding. mutex+cv counting
     // semaphore (portable). Unused (huge budget) in open-loop.
@@ -236,6 +244,18 @@ static Result run_scenario(const Config& cfg) {
         { std::lock_guard<std::mutex> lk(permit_mu); ++permits; }
         permit_cv.notify_one();
     };
+    // One subscriber is done with frame `fi` (a result or a drop). The LAST one
+    // settles the frame: exactly one permit per frame, and the drain counts it.
+    auto settle = [&](uint64_t fi, bool dropped) {
+        if (dropped) any_drop[(size_t)fi].store(true, std::memory_order_relaxed);
+        if (remaining[(size_t)fi].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (!any_drop[(size_t)fi].load(std::memory_order_relaxed))
+                completed.fetch_add(1, std::memory_order_relaxed);
+            settled.fetch_add(1, std::memory_order_acq_rel);
+            if (cfg.inflight > 0) release_permit();
+        }
+    };
+    auto frame_of = [](const xi::TriggerEvent& e) { return (uint64_t)e.id.lo - 1; };
 
     // P2b-1: the workflow record every run of `main` touches (immortal, per name).
     std::vector<xi::wf::WorkflowRt*> wfs;
@@ -333,14 +353,13 @@ static Result run_scenario(const Config& cfg) {
                 }
                 // "emit the result": stamp end-to-end latency for this frame.
                 int64_t now = xi::mono_us();
-                lat[(size_t)rid - 1] = now - ev.timestamp_us;   // timestamp_us == steady t_emit
+                const uint64_t fi = frame_of(ev);
+                lat[(size_t)fi] = now - ev.timestamp_us;   // timestamp_us == steady t_emit
                 turn.complete();
+                (void)rid;
 
                 release_event_(ev);
-                if (remaining[(size_t)rid - 1].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    completed.fetch_add(1, std::memory_order_relaxed);
-                    if (cfg.inflight > 0) release_permit();
-                }
+                settle(fi, false);
             }
         });
     }
@@ -362,17 +381,19 @@ static Result run_scenario(const Config& cfg) {
         lane.dropped.fetch_add(1, std::memory_order_relaxed);
         if (lane.overflow == "drop_newest") {
             lk.unlock();
+            const uint64_t fi = frame_of(ev);
             release_event_(ev);
-            if (cfg.inflight > 0) release_permit();   // its permit is freed by the drop
+            settle(fi, true);   // this subscriber is done with the frame
         } else {
             xi::TriggerEvent old = std::move(lane.q.front()); lane.q.pop_front();
             ev.arrival_id = lane.run_id.fetch_add(1) + 1;
             lane.q.push_back(std::move(ev));
             lane.cv.notify_one();
             lk.unlock();
-            // The evicted frame will never complete: reclaim its slot + permit.
+            // The evicted frame will never complete on THIS lane: settle it here.
+            const uint64_t fi = frame_of(old);
             release_event_(old);
-            if (cfg.inflight > 0) release_permit();
+            settle(fi, true);
         }
     };
     if (nsub == 1) {
@@ -409,17 +430,16 @@ static Result run_scenario(const Config& cfg) {
         xi_pack_handle f = pk->builder_seal(b);   // seal ref (rc 1)
         pool.release(h);                          // pack copied the pixels; drop create ref
         int64_t t_emit = xi::mono_us();
-        pk->emit_pack("bench_cam", xi::make_trigger_id(), f, t_emit);  // event takes a 2nd ref
+        xi_trigger_id tid = xi::make_trigger_id();
+        tid.lo = (uint64_t)i + 1;   // frame index (see frame_of)
+        pk->emit_pack("bench_cam", tid, f, t_emit);  // event takes a 2nd ref
         pk->release(f);   // drop our seal ref; the event holds the dispatch ref
     }
 
     // ---- drain: wait until every non-dropped frame has completed --------------
-    uint64_t expect = (uint64_t)cfg.frames;   // drops decrement the target
-    for (;;) {
-        uint64_t done = completed.load(), dr = lane.dropped.load();
-        if (done + dr >= expect) break;
+    // Every frame settles exactly once (all its subscribers completed or dropped it).
+    while (settled.load(std::memory_order_acquire) < (uint64_t)cfg.frames)
         std::this_thread::sleep_for(std::chrono::microseconds(200));
-    }
     double elapsed = std::chrono::duration<double>(clk::now() - t_start).count();
 
     // ---- teardown -------------------------------------------------------------
@@ -435,7 +455,8 @@ static Result run_scenario(const Config& cfg) {
     bus.clear_sink();
 
     Result r;
-    r.drops     = lane.dropped.load();
+    r.drops = 0;
+    for (auto& l : lanes) r.drops += l->dropped.load();   // every subscriber's drops
     r.completed = completed.load();
     r.elapsed_s = elapsed;
     for (auto& lat : lats) for (int64_t v : lat) if (v >= 0) r.lat_us.push_back(v);
@@ -551,6 +572,39 @@ static int gate_main() {
     return 0;
 }
 
+// ---- fan-out matrix (review #17) ----------------------------------------------
+// Separates the fan-out's own cost from core sharing: 1 vs 3 subscribers with the
+// process pinned to ONE core (all lanes share it: the 3-subscriber line pays the
+// full extra CPU of 2 more inspects + the fan-out) and to THREE cores (each lane
+// can run on its own core: the delta is the fan-out + contention cost). Closed
+// loop inflight=1, best-of-5 p50 per result + frames/s. Informational.
+static int fanout_main() {
+    Config cfg;
+    cfg.parallel = 1; cfg.inflight = 1; cfg.ordered = false;
+    cfg.frames = 5000; cfg.width = 320; cfg.height = 240; cfg.channels = 3;
+    for (int cores : {1, 3}) {
+        xi_perf::pin_to_performance_cores(cores);
+        for (int subs : {1, 3}) {
+            Config sc = cfg;
+            sc.subscribers = subs;
+            run_scenario(sc);   // warm
+            int64_t best = (int64_t)1e18;
+            double thru = 0;
+            uint64_t drops = 0;
+            for (int rep = 0; rep < 5; ++rep) {
+                Result r = run_scenario(sc);
+                std::sort(r.lat_us.begin(), r.lat_us.end());
+                int64_t p = pct(r.lat_us, 50);
+                if (p < best) { best = p; thru = r.elapsed_s > 0 ? (double)r.completed / r.elapsed_s : 0; drops = r.drops; }
+            }
+            std::printf("# fanout cores=%d subscribers=%d  best-of-5 p50=%lld us  %.0f frames/s  drops=%llu\n",
+                        cores, subs, (long long)best, thru, (unsigned long long)drops);
+            std::fflush(stdout);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     xi::install_pack_abi();   // wire xi.pack@1 builder/accessors + the bus pack releaser
 
@@ -570,6 +624,7 @@ int main(int argc, char** argv) {
         else if (a == "--queue-depth") cfg.queue_depth = next(cfg.queue_depth);
         else if (a == "--ordered")   cfg.ordered  = true;
         else if (a == "--subscribers") cfg.subscribers = next(cfg.subscribers);
+        else if (a == "--fanout")    return fanout_main();
     }
 
     std::printf("Per-frame hot path — SPAN: emit -> trigger bus -> dispatch lane -> tiny inspect "

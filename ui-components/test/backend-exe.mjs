@@ -43,3 +43,37 @@ export const skipLiveBackendTest =
   (typeof WebSocket === "undefined" &&
     `no global WebSocket (node ${process.versions.node}; the browser shim needs node >= 22)`) ||
   false;
+
+// Spawn the backend on --port=0 (the OS picks a free port; the backend logs the
+// real one) and resolve to { child, port }. A random 38000-58000 guess used to
+// flake ("failed to bind" / "connection failed before open") whenever it hit a
+// Windows excluded port range (Hyper-V/WinNAT reservations, e.g. 50000-50059,
+// 51658-52521) or a port in use. Every test that spawns the backend uses this.
+// stderr is forwarded to the test's stderr.
+export async function spawnBackend(spawn, ms = 20000) {
+  const child = spawn(backendExe, ["--port=0"], { stdio: ["ignore", "ignore", "pipe"] });
+  try {
+    const port = await boundPort(child, ms);
+    return { child, port };
+  } catch (e) {
+    if (child.exitCode === null) child.kill();
+    throw e;
+  }
+}
+
+// Read the backend's "listening on ws://host:PORT" line.
+export function boundPort(child, ms = 20000) {
+  return new Promise((res, rej) => {
+    let buf = "", done = false;
+    const t = setTimeout(() => rej(new Error("backend did not report a listening port")), ms);
+    child.stderr.on("data", (d) => {
+      process.stderr.write(d);
+      if (done) return;
+      buf += d.toString();
+      const m = /listening on ws:\/\/[^:\s]+:(\d+)/.exec(buf);
+      if (m) { done = true; clearTimeout(t); res(Number(m[1])); }
+      else if (/failed to bind/.test(buf)) { done = true; clearTimeout(t); rej(new Error(buf.trim())); }
+    });
+    child.once("exit", (code) => { if (!done) { done = true; clearTimeout(t); rej(new Error(`backend exited (${code})`)); } });
+  });
+}

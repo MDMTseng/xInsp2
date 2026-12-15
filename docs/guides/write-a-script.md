@@ -255,7 +255,9 @@ XI_WORKFLOW(top_insp,
   `result_order`, `thread_priority`, `min_interval_ms`, `cpu_affinity`). A lane
   starts from the project `parallelism` defaults; `"group": "<name>"` copies that
   `parallelism.groups` entry (a group **is** a lane config); then the workflow's
-  own fields override. A slow workflow drops (or, with `block`, back-pressures
+  own fields override (a workflow's `cpu_affinity` replaces the template's;
+  `[]` clears it). A workflow key may appear once (a repeated key is rejected
+  with an open warning). A slow workflow drops (or, with `block`, back-pressures
   the shared source — and so every other subscriber of it) on its own lane only;
   a fast one keeps every frame. Drops are `XI_SYS_DROPPED` results tagged with
   that workflow and its `wf_seq`.
@@ -264,23 +266,34 @@ XI_WORKFLOW(top_insp,
   `tags` config cycles one). A subscription with `tag` / `tags` receives only
   frames whose `$tag` equals one of them (exact, case-sensitive; untagged frames
   never match); no `tag` = every frame. The host reads `$tag` only when a
-  subscription of that source filters.
+  subscription of that source filters. A malformed filter (`tag` not a
+  non-empty string, `tags` not a non-empty array of them) rejects that
+  subscription with an open warning — it never degrades to "every frame".
 - **Every subscriber reports.** Each workflow run emits its own `run_result`
   (`workflow` + `prov.wf_seq`, gapless per workflow); `state: running` means that
   workflow's lane is active (the engine is started). A frame no subscription
   accepts is released at once and counted in `dispatch_stats.unrouted_lifetime`.
 - **What changes with the block.** Routing is by subscription only: the source
   `group` field and `default_group` are not used for routing (groups still serve
-  as lane templates). Timer ticks (`start {fps}` > 0) feed `main`'s lane if `main`
-  is listed, else nothing. Not started, each accepted emit runs once per
-  subscribing workflow (one-shot), with the same matching. A listed workflow the
-  active script does not declare gets its lane, but its frames report
-  `XI_SYS_BAD_IO` `workflow_not_declared`. `map` (input key renaming) is not
-  supported yet (warned at open). The block is read at project open; edit it and
-  reopen.
+  as lane templates). Timer ticks (`start {fps}` > 0) are the generic source
+  `$timer`: subscribe a workflow to `{"source": "$timer"}` to receive them (none
+  subscribed = ticks are discarded). Not started, each accepted emit runs every
+  subscribing workflow once, in turn, as one admission (one-shot; over
+  `max_inflight` the whole frame drops, one marker per subscriber). A
+  subscription to a workflow the active script does not declare is **not
+  routed** (no lane, frames count in `unrouted_lifetime`); the names are listed
+  in the `compile_and_load` reply (`unrouted_workflows`, plus a `warn` log) and
+  in `dispatch_stats.unrouted_workflows`. `map` (input key renaming, a
+  per-subscription field) is not supported yet (warned at open). Renaming a
+  source instance renames it in every subscription (in memory and in the saved
+  block). The block is read at project open; edit it and reopen.
+- **A project switch unloads the script.** `open_project` / `create_project`
+  unload the active script, so the new project never runs the previous
+  project's inspection logic; nothing runs until its own script is compiled.
 - **No block = legacy, unchanged.** `main` is subscribed to every source;
   `parallelism.groups` + the source `group` field keep routing exactly as before
-  (each group lane runs `main`).
+  (each group lane runs `main`; a group entry's `dispatch_threads` stays ignored
+  — only `max_parallel` sets its workers).
 
 ---
 

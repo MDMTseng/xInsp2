@@ -1,5 +1,5 @@
 //
-// service_dispatch.cpp — per-group dispatch lanes, pool lifecycle, trigger sink,
+// service_dispatch.cpp — per-group / per-workflow dispatch lanes, the immutable routing snapshot (publish_routing_), pool lifecycle, trigger sink,
 // controlled teardown + host-tracked instance state. Split from service_main.cpp
 // (behavior-preserving; see service_state.hpp / service_cmds.hpp).
 //
@@ -137,28 +137,26 @@ static void warn_oversubscribe_(int total_workers) {
             total_workers, hw);
 }
 
-// Resolve a group name to its lane (holding g_eng.lanes_mu). Unknown/typo'd group →
-// the default_group lane; if that too is absent, the first lane as a last resort.
-// That front() floor is unreachable in today's load-only group model — a synthesized
-// default lane always matches default_group_snapshot (F4 in docs/roadmap/known-issues.md)
-// — so it exists only as a defensive floor for a future runtime "reconfigure groups"
-// path. It is NOT silent: the first time it fires we log loudly (reaching it means
-// routing hit a group the live lane set never knew about).
-// Returns a shared_ptr so the caller keeps the lane alive past a concurrent stop.
-static std::shared_ptr<GroupLane> lane_for_(const std::string& group) {
-    std::lock_guard<std::mutex> lk(g_eng.lanes_mu);
-    if (g_eng.lanes.empty()) return nullptr;
-    for (auto& l : g_eng.lanes) if (l->cfg.name == group) return l;
-    const std::string& dg = g_eng.default_group_snapshot;   // F4: spawn-time snapshot, not a live read
-    if (!dg.empty()) for (auto& l : g_eng.lanes) if (l->cfg.name == dg) return l;
+// Resolve a group name to its lane within `lanes` (a copy taken under
+// g_eng.lanes_mu by publish_routing_). Unknown/typo'd group -> the default_group
+// lane (`dg` = the spawn-time snapshot, F4); if that too is absent, the first lane
+// as a last resort. That front() floor is unreachable in today's load-only group
+// model (a synthesized default lane always matches) and is NOT silent: the first
+// time it fires we log loudly. Runs at routing-bind time only (P2b-2 review: the
+// legacy emit path resolves through the immutable RoutingSnap, no lock).
+static std::shared_ptr<GroupLane> resolve_lane_(const std::vector<std::shared_ptr<GroupLane>>& lanes,
+                                                const std::string& group, const std::string& dg) {
+    if (lanes.empty()) return nullptr;
+    for (auto& l : lanes) if (l->cfg.name == group) return l;
+    if (!dg.empty()) for (auto& l : lanes) if (l->cfg.name == dg) return l;
     static std::atomic<bool> warned_front{false};
     if (!warned_front.exchange(true))
         std::fprintf(stderr,
-            "[xinsp2] WARN lane_for_ fell back to the first lane for group='%s' "
+            "[xinsp2] WARN routing fell back to the first lane for group='%s' "
             "(no group match and no default_group lane) — routing to '%s'\n",
             group.empty() ? "(default)" : group.c_str(),
-            g_eng.lanes.front()->cfg.name.c_str());
-    return g_eng.lanes.front();
+            lanes.front()->cfg.name.c_str());
+    return lanes.front();
 }
 
 // Frame drops are reported to a connected client via emit_run_result, but an
@@ -204,36 +202,19 @@ static void account_dropped_frame_(xi::TriggerEvent& ev, uint64_t warn_count,
 
 static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::TriggerEvent ev);
 
-// Per-lane enqueue with that lane's queue_depth/overflow policy (legacy routing:
-// the lane of the event's group).
-static bool enqueue_to_lane_(xi::TriggerEvent ev) {
-    // F7: releases ev on EVERY exit unless dismiss()'d (i.e. handed to a lane queue).
-    TriggerEventReleaser guard(ev);
-    if (!g_eng.continuous.load()) return false;
-    std::shared_ptr<GroupLane> lane = lane_for_(ev.group);
-    if (!lane) {
-        // F2 START/RESUME WINDOW: cmd_start_ and DispatchPoolGuard::resume flip
-        // g_eng.continuous=true BEFORE spawn_group_pool_ populates g_eng.lanes. A
-        // concurrent source emit landing in that window routes here with the lane
-        // set still empty (lane_for_ → nullptr). Historically this was a BARE
-        // `return false`: the guard (TriggerEventReleaser, above) freed the refs so
-        // nothing LEAKED, but the drop was otherwise INVISIBLE — no XI_SYS_DROPPED
-        // marker and no counter bump, unlike EVERY other drop path. Route it through
-        // the shared drop-accounting helper so a start/resume-window drop is
-        // observable + counted. (This branch is unreachable once lanes are populated,
-        // so the steady-state path stays byte-identical.)
-        ++g_eng.dropped_lifetime;   // P1-8: lifetime total (no per-lane lane to bump here)
-        // aid = -1: no arrival slot is claimed on this path (there is no lane to push
-        // into, so no ++g_eng.run_id). account_dropped_frame_ releases ev internally;
-        // release_trigger_event_ is idempotent (nulls ev.pack), so the guard's
-        // destructor release that follows is a harmless no-op — no double-free.
-        account_dropped_frame_(ev, g_eng.dropped_lifetime.load(), -1, "no_lane",
-                               "dropped: no lane (start/resume window)", wf_main_rt_(),
-                               wf_main_rt_()->gen.load(std::memory_order_relaxed));   // decided here
-        return false;
-    }
-    guard.dismiss();
-    return enqueue_into_lane_(lane, std::move(ev));
+// F2 START/RESUME WINDOW: cmd_start_ and DispatchPoolGuard::resume flip
+// g_eng.continuous=true BEFORE spawn_group_pool_ binds the lane set into the
+// routing snapshot. An emit landing in that window sees a snapshot without lanes
+// and is dropped HERE — counted + an XI_SYS_DROPPED marker, like every other drop
+// path (never invisible). P2b-2: the marker names the subscriber workflow the
+// frame was routed to (legacy: `main`). aid = -1: no arrival slot is claimed.
+// account_dropped_frame_ releases ev (idempotent — a fan-out to several
+// subscribers emits one marker each, the first releases the ref).
+static void drop_no_lane_(xi::TriggerEvent& ev, xi::wf::WorkflowRt* wf) {
+    ++g_eng.dropped_lifetime;   // P1-8: lifetime total (no lane to bump here)
+    account_dropped_frame_(ev, g_eng.dropped_lifetime.load(), -1, "no_lane",
+                           "dropped: no lane (start/resume window)", wf,
+                           wf->gen.load(std::memory_order_relaxed));   // decided here
 }
 
 // Enqueue into ONE lane (legacy group lane or a P2b-2 workflow lane). Owns `ev`:
@@ -370,7 +351,16 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
     return true;
 }
 
+static void route_continuous_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
+                              bool count_unrouted);
+
 void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
+    // P2b-2: resolve the active script's declarations ONCE for this lane set
+    // (script_mu, taken outside lanes_mu). Dispatch is quiesced across every
+    // script swap, so a lane's decl is exactly the generation its runs see.
+    bool main_declared = false;
+    const auto decls = wf_bind_decls_(&main_declared);
+    bool wf_mode = false;
     {
         std::lock_guard<std::mutex> lk(g_eng.lanes_mu);
         // F8: callers must stop_dispatch_pool_ before (re)spawning — a non-empty
@@ -385,27 +375,25 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
                          "missing stop_dispatch_pool_; clearing (workers may double-run)\n",
                          g_eng.lanes.size());
         g_eng.lanes.clear();
-        // F4: capture default_group with this lane set so lane_for_ routes against
+        // F4: capture default_group with this lane set so routing resolves against
         // a name that exists in g_eng.lanes (the synthesized default lane below is "").
         g_eng.default_group_snapshot = g_eng.plugin_mgr().project().default_group;
         const auto& pj = g_eng.plugin_mgr().project();
-        g_eng.wf_mode = pj.has_workflows;
-        g_eng.wf_routes.clear();
-        g_eng.wf_timer_lane.reset();
+        wf_mode = pj.has_workflows;
         if (pj.has_workflows) {
-            // P2b-2: ONE lane per listed workflow (its own queue / overflow /
-            // workers), and the per-source route table the sink fans out by.
-            // Source groups are not used for routing in this mode.
+            // P2b-2: ONE lane per listed workflow the active script DECLARES (its
+            // own queue / overflow / workers). An undeclared workflow gets no
+            // lane and its subscriptions are not routed (publish_routing_ lists
+            // it; reported in the compile reply + dispatch_stats). Source groups
+            // are not used for routing in this mode.
             for (auto& wc : pj.workflows) {
+                auto di = decls.find(wc.name);
+                const bool declared = di != decls.end() || (wc.name == "main" && main_declared);
+                if (!declared) continue;
                 auto lane = std::make_shared<GroupLane>();
-                lane->cfg = wc.lane;
-                lane->wf  = xi::wf::Registry::instance().get(wc.name);
-                for (auto& sub : wc.subscribe) {
-                    auto& sr = g_eng.wf_routes[sub.source];
-                    sr.routes.push_back(WfRoute{lane, sub.tags});
-                    if (!sub.tags.empty()) sr.any_filter = true;
-                }
-                if (wc.name == "main") g_eng.wf_timer_lane = lane;
+                lane->cfg  = wc.lane;
+                lane->wf   = xi::wf::Registry::instance().get(wc.name);
+                lane->decl = di != decls.end() ? di->second : nullptr;
                 g_eng.lanes.push_back(std::move(lane));
             }
         } else {
@@ -418,8 +406,8 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
             // No explicit groups: synthesize ONE default lane from the project's
             // parallelism settings, so every project runs on the unified lane
             // path (the legacy single pool is gone). name "" matches an untagged
-            // event's empty group via lane_for_(); the timer tick also targets
-            // default_group (== "" here) -> this lane.
+            // event's empty group; the timer tick also targets default_group
+            // (== "" here) -> this lane.
             const auto& p = g_eng.plugin_mgr().project();
             xi::ProjectInfo::DispatchGroup def;
             def.name         = "";
@@ -430,6 +418,7 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
             auto lane = std::make_shared<GroupLane>(); lane->cfg = def; lane->wf = wf_main_rt_();
             g_eng.lanes.push_back(std::move(lane));
         }
+        g_eng.lanes_spawned = true;
     }
     {
         // P2b-2: `state: running` = this workflow's own lane is active.
@@ -437,20 +426,10 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
         std::vector<std::shared_ptr<GroupLane>> ls;
         { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); ls = g_eng.lanes; }
         for (auto& lp : ls) names.push_back(lp->wf->name);
-        // A listed workflow the active script does not declare still gets its
-        // lane (config is per project, the script may be swapped later); its
-        // runs report XI_SYS_BAD_IO workflow_not_declared. Say so once here.
-        if (g_eng.wf_mode) {
-            const auto declared = workflows_names_();
-            for (auto& n : names)
-                if (std::find(declared.begin(), declared.end(), n) == declared.end())
-                    std::fprintf(stderr, "[xinsp2] WARN workflows: '%s' is subscribed but the active script "
-                                 "does not declare it — its frames report bad_io workflow_not_declared\n", n.c_str());
-        }
         wf_set_lanes_(names);
     }
     std::fprintf(stderr, "[xinsp2] continuous mode (%s): %zu lane(s), %dms timer\n",
-                 g_eng.wf_mode ? "workflows" : "grouped", g_eng.lanes.size(), interval_ms);
+                 wf_mode ? "workflows" : "grouped", g_eng.lanes.size(), interval_ms);
     { int total = 0; for (auto& lp : g_eng.lanes) total += (lp->cfg.max_parallel < 1 ? 1 : lp->cfg.max_parallel);
       warn_oversubscribe_(total); }
     for (auto& lp : g_eng.lanes) {
@@ -538,21 +517,35 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
                     // trigger_bus owner's helper TriggerEvent::is_real() (== pack != XI_PACK_NULL).
                     if (ev.is_real() || ev.id.hi || ev.id.lo) {
                         CurrentTriggerScope trig(ev);   // clears g_current_trigger + releases ev on scope exit
-                        run_one_inspection(*srv_ptr, frame_seq, rid, "", eseq, &lane->gate, lane->wf);
+                        run_one_inspection(*srv_ptr, frame_seq, rid, "", eseq, &lane->gate, lane->wf, &lane->decl);
                     } else {
-                        run_one_inspection(*srv_ptr, frame_seq, rid, "", eseq, &lane->gate, lane->wf);
+                        run_one_inspection(*srv_ptr, frame_seq, rid, "", eseq, &lane->gate, lane->wf, &lane->decl);
                     }
                     lane->running.fetch_sub(1);
                 }
             });
         }
     }
-    // Timer ticks feed the default group's lane. Always spawned; reads the LIVE
-    // g_eng.timer_interval_ms each loop so the rate is retunable mid-run and 0 =
-    // trigger-only (the default group isn't loaded with synthetic ticks).
+    // Bind the spawned lane set into the routing snapshot (one atomic swap):
+    // from here emitters route to these lanes; until now (start/resume window)
+    // they saw a lane-less snapshot and took the counted no-lane drop.
+    publish_routing_();
+    {
+        auto rs = g_eng.routing.load();
+        if (rs && rs->wf_mode)
+            for (auto& n : rs->undeclared)
+                std::fprintf(stderr, "[xinsp2] WARN workflows: '%s' is subscribed but the active script "
+                             "does not declare it — its subscriptions are not routed (unrouted)\n", n.c_str());
+    }
+    // Timer ticks: the generic source `$timer` (P2b-2). Legacy (no workflows
+    // block): the default group's lane, exactly as before. With a workflows
+    // block: every workflow subscribing `$timer` (none = ticks are discarded).
+    // Always spawned; reads the LIVE g_eng.timer_interval_ms each loop so the
+    // rate is retunable mid-run and 0 = trigger-only.
     (void)interval_ms;
     g_eng.timer_thread = std::thread([] {
-        const std::string dg = g_eng.plugin_mgr().project().default_group;
+        static const std::string kTimer = kTimerSource;
+        static const std::string kNone;
         while (g_eng.continuous.load()) {
             int iv = g_eng.timer_interval_ms.load();
             if (iv <= 0) {
@@ -562,13 +555,10 @@ void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms) {
             std::this_thread::sleep_for(std::chrono::milliseconds(iv));
             if (!g_eng.continuous.load()) break;
             if (g_eng.timer_interval_ms.load() <= 0) continue;
-            xi::TriggerEvent ev; ev.group = dg;
-            std::shared_ptr<GroupLane> tl;
-            bool wf_mode;
-            { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); wf_mode = g_eng.wf_mode; tl = g_eng.wf_timer_lane; }
-            if (!wf_mode) (void)enqueue_to_lane_(std::move(ev));
-            else if (tl) { ev.group = tl->cfg.name; (void)enqueue_into_lane_(tl, std::move(ev)); }
-            // P2b-2: with a workflows block, ticks feed `main`'s lane only (none if unlisted).
+            auto rs = g_eng.routing.load();
+            if (!rs) continue;
+            xi::TriggerEvent tick;
+            route_continuous_(tick, *rs, rs->wf_mode ? kTimer : kNone, /*count_unrouted=*/false);
         }
     });
 }
@@ -600,13 +590,12 @@ void stop_group_pool_() {
     {
         std::lock_guard<std::mutex> lk(g_eng.lanes_mu);
         g_eng.lanes.clear();
-        g_eng.wf_routes.clear();       // P2b-2: drop the route table's lane refs too
-        g_eng.wf_timer_lane.reset();
-        // Until the next spawn routes by subscription again, an emit in the
-        // start/resume window takes the legacy no-lane path (counted drop marker),
-        // not a silent "unrouted" against an empty route table.
-        g_eng.wf_mode = false;
+        g_eng.lanes_spawned = false;
     }
+    // Republish without lanes (drops the snapshot's lane refs). Until the next
+    // spawn binds lanes again, an emit in the start/resume window takes the
+    // counted no-lane drop, attributed to the workflow it was routed to.
+    publish_routing_();
     wf_set_lanes_({});                 // no lane is active: no workflow is `running`
 }
 
@@ -635,25 +624,47 @@ void stop_dispatch_pool_() {
 }
 
 // Trigger-driven dispatch WITHOUT continuous mode: a source emitting a trigger
-// (e.g. a webui "issue"/"replay" click) runs exactly ONE inspect on it. The emit
-// usually arrives on the WS thread (inside a plugin's exchange), so we run the
-// inspect on a detached thread, not inline. Serialized by g_eng.run_mu; the
-// thread_local g_current_trigger makes this thread's inspect see this event.
+// (e.g. a webui "issue"/"replay" click) runs exactly ONE inspect per subscriber
+// on it. The emit usually arrives on the WS thread (inside a plugin's exchange),
+// so we run the inspect on a detached thread, not inline. Serialized by
+// g_eng.run_mu; the thread_local g_current_trigger makes this thread's inspect
+// see this event.
+// P2b-2 (review #9/#10): a fan-out is admitted as a UNIT — ONE detached launch
+// (one in-flight slot, one lifecycle admission) runs every subscriber in turn
+// on the same event (no extra refs). The cap therefore can never starve one
+// subscriber of an isolated frame, and a reload/drain waits for the whole
+// fan-out, so one physical frame never gets verdicts from two script
+// generations. Over the cap the WHOLE frame drops: one marker per subscriber.
+// `targets` empty = legacy `main`.
+struct OneShotTarget {
+    xi::wf::WorkflowRt*                 wf = nullptr;
+    std::shared_ptr<const xi::wf::Decl> decl;
+};
 static void dispatch_one_shot_(xi::ws::Server* srv, xi::TriggerEvent ev,
-                               xi::wf::WorkflowRt* wf = nullptr) {
+                               std::vector<OneShotTarget> targets = {}) {
+    TriggerEventReleaser guard(ev);   // #16: a throw before the hand-off releases the ref
     auto evp = std::make_shared<xi::TriggerEvent>(std::move(ev));
+    guard.dismiss();                  // ownership -> evp
+    TriggerEventReleaser guard2(*evp);
+    auto tgp = std::make_shared<std::vector<OneShotTarget>>(std::move(targets));
     // The lambda runs on a source plugin's emit thread, which outlives the
     // main-local srv — g_eng.inflight owns the bump/bail/drain so teardown waits it
     // out. On a bail (tearing down or thread-spawn failure) OR a cap drop we
     // release the event's image/meta handles ourselves.
     bool dropped_over_cap = false;
-    bool launched = g_eng.inflight.launch([srv, evp, wf]() {
+    bool launched = g_eng.inflight.launch([srv, evp, tgp]() {
         reserve_fault_stack();
         xi::install_seh_translator();
         std::lock_guard<std::mutex> lk(g_eng.run_mu);
         CurrentTriggerScope trig(*evp);   // clears g_current_trigger + releases evp on scope exit
-        run_one_inspection(*srv, /*frame_hint=*/0, /*run_id=*/0, "", /*emit_seq=*/-1, nullptr, wf);
+        if (tgp->empty()) {
+            run_one_inspection(*srv, /*frame_hint=*/0, /*run_id=*/0, "", /*emit_seq=*/-1, nullptr, nullptr);
+        } else {
+            for (auto& t : *tgp)
+                run_one_inspection(*srv, /*frame_hint=*/0, /*run_id=*/0, "", /*emit_seq=*/-1, nullptr, t.wf, &t.decl);
+        }
     }, &dropped_over_cap);
+    guard2.dismiss();   // launched: the run's CurrentTriggerScope owns it; else released below
     if (!launched) {
         // B1: on ANY non-launch we must release the dropped event's image/meta refs
         // ourselves (the CurrentTriggerScope that normally does it never ran) — the
@@ -663,12 +674,16 @@ static void dispatch_one_shot_(xi::ws::Server* srv, xi::TriggerEvent ev,
             // At the in-flight cap this is an OVERFLOW drop-newest: mirror the
             // continuous GroupLane drop_newest path via the shared helper — bump the
             // lifetime dropped counter and emit an out-of-band XI_SYS_DROPPED marker
-            // (release happens inside the helper) so the drop is observable/counted.
-            int64_t aid = ++g_eng.run_id;              // arrival slot of the dropped (new) frame
-            ++g_eng.dropped_lifetime;                  // P1-8: lifetime total survives cmd:start
-            account_dropped_frame_(*evp, g_eng.dropped_lifetime.load(), aid, "max_inflight",
-                                   "dropped: max in-flight one-shots reached", wf ? wf : wf_main_rt_(),
-                                   (wf ? wf : wf_main_rt_())->gen.load(std::memory_order_relaxed));   // decided here
+            // (release happens inside the helper, once) so the drop is observable.
+            const size_t n = tgp->empty() ? 1 : tgp->size();
+            for (size_t i = 0; i < n; ++i) {
+                xi::wf::WorkflowRt* wf = tgp->empty() ? wf_main_rt_() : (*tgp)[i].wf;
+                int64_t aid = ++g_eng.run_id;              // arrival slot of the dropped (new) frame
+                ++g_eng.dropped_lifetime;                  // P1-8: lifetime total survives cmd:start
+                account_dropped_frame_(*evp, g_eng.dropped_lifetime.load(), aid, "max_inflight",
+                                       "dropped: max in-flight one-shots reached", wf,
+                                       wf->gen.load(std::memory_order_relaxed));   // decided here
+            }
         } else {
             // A bare shutdown/pause bail is not a drop (no marker) — just release.
             release_trigger_event_(*evp);
@@ -789,88 +804,147 @@ BOOL WINAPI console_ctrl_handler_(DWORD type) {   // decl in header (used by mai
 }
 #endif
 
-// Install the bus sink so triggers always dispatch: in continuous mode they feed
-// the worker-pool queue; otherwise each trigger runs a single-shot inspect. This
-// is installed on every compile_and_load so "issue"/"replay" works WITHOUT needing
-// cmd:start — the trigger-driven model (continuous is just an optional free-running
-// timer on top).
-// P2b-2 subscription routing. Returns false when the project has no `workflows`
-// block (legacy routing applies, ev untouched). Otherwise owns `ev`: the frame
-// goes to every lane whose subscription of ev.leader_source accepts its `$tag`
-// (one pack, one ref per subscriber — fan_out), or is released as unrouted.
-// Per emit: one lanes_mu acquisition + one hash lookup; the `$tag` probe only
-// when a subscription of this source filters; one retain_n + one enqueue per
-// extra subscriber.
-static bool route_by_subscription_(xi::TriggerEvent& ev) {
-    // Small inline target list (no allocation for the common <= 8 subscribers).
-    std::shared_ptr<GroupLane> inl[8];
-    std::vector<std::shared_ptr<GroupLane>> more;
-    size_t n = 0;
+// P2b-2 routing snapshot (review fix for #1/#4/#6/#18/#19/#20). Built at the
+// quiescent points only — install_trigger_sink_ (compile, start, stop, resume),
+// spawn_group_pool_ and stop_group_pool_ — from the lane set, the project config
+// and the active script's decls, then published with ONE atomic swap. Emitters
+// load it once per emit and never take lanes_mu, script_mu or the
+// PluginManager mutex (which a project teardown holds while it joins a source's
+// capture thread — the #6 deadlock). Writers serialize on routing_pub_mu.
+// Lock order: routing_pub_mu -> lanes_mu | script_mu | PluginManager::mu_, each
+// taken alone; never call this while holding any of them.
+void publish_routing_() {
+    std::lock_guard<std::mutex> pk(g_eng.routing_pub_mu);
+    auto rs = std::make_shared<RoutingSnap>();
+    std::vector<std::shared_ptr<GroupLane>> lanes;
+    std::string dgs;
     {
         std::lock_guard<std::mutex> lk(g_eng.lanes_mu);
-        if (!g_eng.wf_mode) return false;
-        auto it = g_eng.wf_routes.find(ev.leader_source);
-        if (it != g_eng.wf_routes.end()) {
-            std::optional<std::string_view> tag;
-            if (it->second.any_filter) tag = xi::wf::frame_tag(ev.pack);   // borrowed: we hold ev's ref
-            for (auto& r : it->second.routes) {
-                if (!xi::wf::tag_matches(r.tags, tag)) continue;
-                if (n < 8) inl[n] = r.lane; else more.push_back(r.lane);
-                ++n;
+        lanes = g_eng.lanes;
+        dgs = g_eng.default_group_snapshot;
+        rs->has_lanes = g_eng.lanes_spawned;
+    }
+    const auto& pj = g_eng.plugin_mgr().project();
+    rs->wf_mode = pj.has_workflows;
+    if (rs->wf_mode) {
+        bool main_declared = false;
+        const auto decls = wf_bind_decls_(&main_declared);
+        for (auto& wc : pj.workflows) {
+            auto di = decls.find(wc.name);
+            const bool declared = di != decls.end() || (wc.name == "main" && main_declared);
+            if (!declared) {
+                // CT decision: not routed (frames count as unrouted), reported
+                // once at compile / start — no per-frame bad_io spam.
+                if (!wc.subscribe.empty()) rs->undeclared.push_back(wc.name);
+                continue;
             }
+            std::shared_ptr<GroupLane> lane;
+            for (auto& l : lanes) if (l->wf && l->wf->name == wc.name) { lane = l; break; }
+            xi::wf::WorkflowRt* rt = xi::wf::Registry::instance().get(wc.name);
+            for (auto& sub : wc.subscribe) {
+                auto& sr = rs->wf_by_source[sub.source];
+                sr.routes.push_back(WfRoute{lane, rt, di != decls.end() ? di->second : nullptr, sub.tags});
+                if (!sub.tags.empty()) sr.any_filter = true;
+            }
+        }
+    } else {
+        // Legacy group routing, resolved now: the source instance's group (or
+        // default_group when untagged/unknown/the timer tick) -> its lane.
+        const std::string dg = pj.default_group;
+        for (auto& [n, g] : g_eng.plugin_mgr().instance_groups()) {
+            if (g.empty()) continue;
+            rs->legacy_by_source[n] = LegacyRoute{rs->has_lanes ? resolve_lane_(lanes, g, dgs) : nullptr, g};
+        }
+        rs->legacy_default = LegacyRoute{rs->has_lanes ? resolve_lane_(lanes, dg, dgs) : nullptr, dg};
+    }
+    g_eng.routing.store(std::shared_ptr<const RoutingSnap>(std::move(rs)));
+}
+
+// Continuous routing of one event against a loaded snapshot. Owns `ev` on every
+// exit (queued, dropped with a marker, or released as unrouted).
+//   legacy:  one hash lookup -> the source's group lane (no lock).
+//   wf_mode: one hash lookup; the `$tag` probe only when a subscription of this
+//            source filters; one retain_n + one enqueue per extra subscriber.
+// `key` = the source instance (ev.leader_source) or "$timer" for a tick.
+// `key` may alias ev.leader_source: ev is only moved after the lookup.
+static void route_continuous_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
+                              bool count_unrouted) {
+    TriggerEventReleaser guard(ev);   // every exit below that does not hand it off
+    if (!rs.wf_mode) {
+        const LegacyRoute* r = &rs.legacy_default;
+        if (!key.empty()) {
+            auto it = rs.legacy_by_source.find(key);
+            if (it != rs.legacy_by_source.end()) r = &it->second;
+        }
+        ev.group = r->group;
+        if (!r->lane) { drop_no_lane_(ev, wf_main_rt_()); return; }
+        guard.dismiss();
+        (void)enqueue_into_lane_(r->lane, std::move(ev));
+        return;
+    }
+    // Small inline target list (no allocation for the common <= 8 subscribers).
+    const WfRoute* inl[8];
+    std::vector<const WfRoute*> more;
+    size_t n = 0;
+    auto it = rs.wf_by_source.find(key);
+    if (it != rs.wf_by_source.end()) {
+        std::optional<std::string_view> tag;
+        if (it->second.any_filter) tag = xi::wf::frame_tag(ev.pack);   // borrowed: we hold ev's ref
+        for (auto& r : it->second.routes) {
+            if (!xi::wf::tag_matches(r.tags, tag)) continue;
+            if (n < 8) inl[n] = &r; else more.push_back(&r);
+            ++n;
         }
     }
     if (n == 0) {
-        ++g_eng.unrouted_lifetime;
-        release_trigger_event_(ev);
-        return true;
+        if (count_unrouted) ++g_eng.unrouted_lifetime;
+        return;   // guard releases
     }
+    guard.dismiss();
     xi::wf::fan_out(std::move(ev), n, [&](size_t i, xi::TriggerEvent&& e) {
-        const auto& lane = i < 8 ? inl[i] : more[i - 8];
-        e.group = lane->cfg.name;
-        (void)enqueue_into_lane_(lane, std::move(e));
+        const WfRoute& r = *(i < 8 ? inl[i] : more[i - 8]);
+        TriggerEventReleaser g(e);
+        if (!r.lane) { drop_no_lane_(e, r.wf); return; }   // start/resume window
+        e.group = r.lane->cfg.name;
+        g.dismiss();
+        (void)enqueue_into_lane_(r.lane, std::move(e));
     });
-    return true;
 }
 
+// Install the bus sink so triggers always dispatch: in continuous mode they feed
+// the lane queues; otherwise each trigger runs a single-shot inspect (one per
+// subscriber). Installed on every compile_and_load so "issue"/"replay" works
+// WITHOUT needing cmd:start — the trigger-driven model (continuous is just an
+// optional free-running timer on top). Also (re)publishes the routing snapshot.
 void install_trigger_sink_(xi::ws::Server* srv) {
     // B1: apply the project's one-shot in-flight ceiling. Installed on every
     // compile_and_load, so a project's parallelism.max_inflight takes effect
     // WITHOUT needing cmd:start (one-shot dispatch works pre-start). <=0 → default.
     g_eng.inflight.set_cap(g_eng.plugin_mgr().project().max_inflight);
+    publish_routing_();
     xi::TriggerBus::instance().set_sink([srv](xi::TriggerEvent ev) {
+        // ONE atomic load per emit; everything below reads this immutable snapshot.
+        auto rs = g_eng.routing.load();
+        if (!rs) { release_trigger_event_(ev); return; }
         if (g_eng.continuous.load()) {
-            if (route_by_subscription_(ev)) return;   // P2b-2 workflows block (owns ev)
-            // Route by the emitting source instance's "group" (default_group if
-            // the source is untagged/unknown, or the synthetic timer tick). A
-            // project with no explicit groups resolves to the synthesized default
-            // lane (group "") — see spawn_group_pool_. instance_group() does the
-            // lookup UNDER PluginManager's lock — this sink runs on a source's emit
-            // thread, concurrent with create/remove/rename_instance.
-            ev.group = g_eng.plugin_mgr().instance_group(ev.leader_source);
-            (void)enqueue_to_lane_(std::move(ev));
-        } else if (g_eng.plugin_mgr().project().has_workflows) {
-            // P2b-2 one-shot (not started): one detached run per subscribing
-            // workflow, same matching + zero-copy fan-out as the lane path.
-            const auto& pj = g_eng.plugin_mgr().project();
-            std::vector<xi::wf::WorkflowRt*> hit;
-            std::optional<std::string_view> tag;
-            bool tag_read = false;
-            for (auto& wc : pj.workflows)
-                for (auto& sub : wc.subscribe) {
-                    if (sub.source != ev.leader_source) continue;
-                    if (!sub.tags.empty() && !tag_read) { tag = xi::wf::frame_tag(ev.pack); tag_read = true; }
-                    if (xi::wf::tag_matches(sub.tags, tag)) hit.push_back(xi::wf::Registry::instance().get(wc.name));
-                }
-            if (hit.empty()) { ++g_eng.unrouted_lifetime; release_trigger_event_(ev); return; }
-            xi::wf::fan_out(std::move(ev), hit.size(), [&](size_t i, xi::TriggerEvent&& e) {
-                dispatch_one_shot_(srv, std::move(e), hit[i]);
-            });
-        } else {
-            dispatch_one_shot_(srv, std::move(ev));
+            route_continuous_(ev, *rs, ev.leader_source, /*count_unrouted=*/true);
+            return;
         }
+        if (!rs->wf_mode) { dispatch_one_shot_(srv, std::move(ev)); return; }
+        // P2b-2 one-shot (not started): one admission for every subscriber.
+        TriggerEventReleaser guard(ev);
+        std::vector<OneShotTarget> hit;
+        auto it = rs->wf_by_source.find(ev.leader_source);
+        if (it != rs->wf_by_source.end()) {
+            std::optional<std::string_view> tag;
+            if (it->second.any_filter) tag = xi::wf::frame_tag(ev.pack);
+            for (auto& r : it->second.routes)
+                if (xi::wf::tag_matches(r.tags, tag)) hit.push_back(OneShotTarget{r.wf, r.decl});
+        }
+        if (hit.empty()) { ++g_eng.unrouted_lifetime; return; }   // guard releases
+        guard.dismiss();
+        dispatch_one_shot_(srv, std::move(ev), std::move(hit));
     });
-
 }
 
 // Quiesce the dispatcher + timer before any handler

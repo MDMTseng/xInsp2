@@ -71,7 +71,11 @@ struct ScriptSnap {
     bool                                  is_main = true;   // P2b-2: the run is `main`
     // Same truth as LoadedScript::ok(): module_lifetime is set iff load_script
     // succeeded (alongside handle), and one entry export must be present.
-    bool ok() const { return module_lifetime && (inspect || inspect_tv || (wf_decl && wf_decl->fn)); }
+    // P2b-2 (review #5): a non-main run with a loaded module always proceeds —
+    // an undeclared workflow reports XI_SYS_BAD_IO workflow_not_declared below,
+    // never the misleading "no script loaded" (a table-only script has neither
+    // inspect export).
+    bool ok() const { return module_lifetime && (inspect || inspect_tv || (wf_decl && wf_decl->fn) || !is_main); }
 };
 
 struct RunOutcome {
@@ -101,7 +105,8 @@ struct RunOutcome {
 // dtors run, unchanged).
 static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                                     int64_t run_id, const std::string& frame_path,
-                                    RunOutcome& out, xi::wf::WorkflowRt* wf) {
+                                    RunOutcome& out, xi::wf::WorkflowRt* wf,
+                                    const std::shared_ptr<const xi::wf::Decl>* decl) {
     // P2b-2: the lane's workflow (null / `main` = the unchanged legacy path).
     out.wf = wf ? wf : wf_main_rt_();
     out.s.is_main = out.wf == wf_main_rt_();
@@ -114,7 +119,11 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
         out.s.inspect         = g_eng.script().inspect;
         out.s.inspect_tv      = g_eng.script().inspect_tv;
         out.s.reset           = g_eng.script().reset;
-        out.s.wf_decl         = out.s.is_main ? wf_main_decl_locked_() : wf_decl_locked_(out.wf->name);
+        // P2b-2 (review #20): a non-main run uses the decl resolved when its
+        // lane / route was bound to this script generation (dispatch quiesces
+        // across every script swap) — no per-run string-keyed lookup.
+        out.s.wf_decl         = out.s.is_main ? wf_main_decl_locked_()
+                              : decl ? *decl : wf_decl_locked_(out.wf->name);
         // Snapshot the active-script generation under the SAME lock as the
         // script handle, so the reported generation is exactly the one that
         // owns the DLL this run will call. A swap to N+1 that happens mid-run
@@ -440,7 +449,8 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
 void run_one_inspection(xi::ws::Server& srv, int frame_hint,
                                int64_t run_id, const std::string& frame_path,
                                int64_t emit_seq, EmitGate* gate,
-                               xi::wf::WorkflowRt* wf) {
+                               xi::wf::WorkflowRt* wf,
+                               const std::shared_ptr<const xi::wf::Decl>* decl) {
     if (run_id == 0) run_id = ++g_eng.run_id;
 
     // INVARIANT 1: claim the ordered-emit turn NOW — BEFORE compute — so claim order ==
@@ -458,7 +468,7 @@ void run_one_inspection(xi::ws::Server& srv, int frame_hint,
     StagedEmitGuard staged_guard;
 
     RunOutcome out;
-    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf))
+    if (!run_inspection_compute_(srv, frame_hint, run_id, frame_path, out, wf, decl))
         return;   // no script loaded — turn + staged_guard dtors run (unchanged early-out)
 
     emit_run_outcome_(srv, run_id, turn, out);

@@ -11,13 +11,14 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { XiClient } from "../src/ws-client.mjs";
-import { backendExe, skipLiveBackendTest } from "./backend-exe.mjs";
+import { skipLiveBackendTest, spawnBackend } from "./backend-exe.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const port = 38000 + Math.floor(Math.random() * 20000);
 
 test("XiClient drives the orchestrator verbs end-to-end", { skip: skipLiveBackendTest, timeout: 30000 }, async () => {
-  const child = spawn(backendExe, [`--port=${port}`], { stdio: ["ignore", "ignore", "inherit"] });
+  // --port=0 + read the real port (random-port guesses flaked on Windows
+  // excluded port ranges: "connection failed before open").
+  const { child, port } = await spawnBackend(spawn);
   let c;
   try {
     // Wait for the port to accept, then connect with a version check. `retry`

@@ -110,15 +110,39 @@ struct RecentError {
 // holds shared_ptr<GroupLane>, so a forward declaration suffices.
 struct GroupLane;
 
-// P2b-2: one subscription of a source, resolved to its workflow's lane at spawn.
+// P2b-2 routing snapshot (review fix): an IMMUTABLE table built at quiescent
+// points (install_trigger_sink_ / spawn / stop — i.e. start, resume, project
+// switch, script swap) and published by one atomic shared_ptr swap. An emitter
+// loads it ONCE per emit, matches tags outside any global lock and never touches
+// project storage, the PluginManager mutex or lanes_mu.
 struct WfRoute {
-    std::shared_ptr<GroupLane> lane;
-    std::vector<std::string>   tags;   // empty = every frame
+    std::shared_ptr<GroupLane>          lane;   // null when no lane is spawned (one-shot / start window)
+    xi::wf::WorkflowRt*                 wf = nullptr;     // immortal
+    std::shared_ptr<const xi::wf::Decl> decl;   // resolved at bind (null = legacy `main` entry)
+    std::vector<std::string>            tags;   // empty = every frame
 };
 struct WfSourceRoutes {
     std::vector<WfRoute> routes;
     bool                 any_filter = false;   // read `$tag` only when true
 };
+struct LegacyRoute {
+    std::shared_ptr<GroupLane> lane;   // null when no lane is spawned
+    std::string                group;  // the event's group label (instance group / default_group)
+};
+struct RoutingSnap {
+    bool wf_mode   = false;   // the project has a `workflows` block
+    bool has_lanes = false;   // a lane set is spawned (continuous)
+    // wf_mode: per source (incl. the generic timer source "$timer") the
+    // DECLARED subscribers. A subscription to a workflow the active script does
+    // not declare is not routed (listed in `undeclared`).
+    std::unordered_map<std::string, WfSourceRoutes> wf_by_source;
+    std::vector<std::string> undeclared;
+    // legacy: source instance -> its group lane; unknown source / timer tick ->
+    // legacy_default (default_group).
+    std::unordered_map<std::string, LegacyRoute> legacy_by_source;
+    LegacyRoute legacy_default;
+};
+inline constexpr const char* kTimerSource = "$timer";
 
 struct Engine {
     // pimpl: opaque holder for the two heaviest by-value members — the
@@ -187,14 +211,11 @@ struct Engine {
     std::vector<std::shared_ptr<GroupLane>> lanes;
     std::mutex lanes_mu;
     std::string default_group_snapshot;
-    // P2b-2 subscription routing, captured with the lane set at spawn (guarded
-    // by lanes_mu, like default_group_snapshot). wf_mode = the project has a
-    // `workflows` block: the sink fans out by wf_routes[source] instead of
-    // routing by source group; timer ticks go to wf_timer_lane (`main`'s lane,
-    // null if `main` is not listed).
-    bool wf_mode = false;
-    std::unordered_map<std::string, WfSourceRoutes> wf_routes;
-    std::shared_ptr<GroupLane> wf_timer_lane;
+    bool lanes_spawned = false;   // a lane set is live (guarded by lanes_mu; spawn sets, stop clears)
+    // P2b-2 routing snapshot (see RoutingSnap). Writers serialize on
+    // routing_pub_mu (control plane); emitters do one atomic load.
+    std::atomic<std::shared_ptr<const RoutingSnap>> routing;
+    std::mutex routing_pub_mu;
     // Frames no subscription accepted (source not subscribed / no tag matched),
     // process-uptime cumulative. Released at once — not a drop (no lane had it).
     std::atomic<uint64_t> unrouted_lifetime{0};
@@ -235,6 +256,9 @@ struct GroupLane {
     // teardown deadlock). Fresh lanes start unstopped; the flag is never cleared.
     bool                           stopped = false;
     std::vector<std::thread>       workers;
+    // P2b-2: the workflow's declaration resolved when the lane set was bound to
+    // the active script (null = legacy `main` entry). No per-run lookup.
+    std::shared_ptr<const xi::wf::Decl> decl;
     std::atomic<uint64_t>          running{0};
     std::atomic<uint64_t>          dropped{0};
     std::atomic<uint64_t>          high_watermark{0};

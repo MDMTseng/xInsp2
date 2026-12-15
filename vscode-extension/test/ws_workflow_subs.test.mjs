@@ -13,7 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { withBackend } from './helpers/client.mjs';
 import { tmpProject } from './helpers/tmp.mjs';
 
@@ -201,43 +201,265 @@ test('no workflows block: legacy routing unchanged (main gets every frame, group
     });
 });
 
-test('project lifecycle replies precede workflow_state events', { timeout: 400000 }, async () => {
+// Ordering + destination (review #24): compare TRIGGER IDS and the source's
+// frame seq (not just wf_seq counts), with worker completion order INVERTED on
+// the arrival-ordered lane (every other run of rec_b sleeps, so with 2 workers
+// a later frame finishes first).
+const SCRIPT_REC = [
+    '#include <xi/xi.hpp>', '#include <xi/xi_result.hpp>', '#include <xi/xi_workflow.hpp>',
+    '#include <atomic>', '#include <chrono>', '#include <string>', '#include <thread>',
+    'static void rep(xi::WorkflowCtx& wf) {',
+    '    auto s = wf.in.get_i64("seq"); auto g = wf.in.get_str("$tag");',
+    '    xi::result(1, std::to_string(s ? *s : -1) + ":" + std::string(g ? *g : std::string_view()));',
+    '}',
+    'XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; xi::result(1, "main"); }',
+    'XI_WORKFLOW(rec_a) { rep(wf); }',
+    'XI_WORKFLOW(rec_b) { static std::atomic<int> n{0};',
+    '    if ((n.fetch_add(1) & 1) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(45)); rep(wf); }',
+    'XI_WORKFLOW(rec_top) { rep(wf); }',
+    'XI_WORKFLOW(rec_side) { rep(wf); }',
+    ''].join('\n');
+
+test('fan-out ordering + tag destinations by trigger id / source seq (inverted completion)', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wford-');
+    writeProject(dir, {
+        workflows: {
+            rec_a: { subscribe: [{ source: 'cam' }], queue_depth: 1000 },
+            rec_b: { subscribe: [{ source: 'cam' }], max_parallel: 2, result_order: 'arrival', queue_depth: 1000 },
+            rec_top: { subscribe: [{ source: 'cam', tag: 'top' }], queue_depth: 1000 },
+            rec_side: { subscribe: [{ source: 'cam', tags: ['side'] }], queue_depth: 1000 },
+        },
+    }, { width: 64, height: 48, fps: 30, tags: ['top', 'side'] });
+    writeFileSync(join(dir, 'inspect.cpp'), SCRIPT_REC);
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        const rs = await runCamera(s, dir, 1500);
+        const w = byWorkflow(rs);
+        const rec = (n) => (w[n] || []).filter((r) => r.class === 'ok').map((r) => {
+            const [seq, tag] = r.msg.split(':');
+            return { seq: Number(seq), tag, trig: r.trigger_id, wf_seq: r.prov.wf_seq };
+        });
+        const a = rec('rec_a'), b = rec('rec_b'), top = rec('rec_top'), side = rec('rec_side');
+        assert.ok(a.length >= 10, `frames produced (${a.length})`);
+        // rec_a (1 worker) publishes in arrival order: strictly increasing source seq.
+        for (let i = 1; i < a.length; ++i) assert.ok(a[i].seq > a[i - 1].seq, 'rec_a: arrival order');
+        // rec_b (2 workers, completion inverted) publishes in the SAME arrival order:
+        // identical trigger-id sequence in message order, wf_seq increasing.
+        assert.deepEqual(b.map((x) => x.trig), a.map((x) => x.trig), 'rec_b: same frames, arrival order');
+        assert.deepEqual(b.map((x) => x.seq), a.map((x) => x.seq));
+        for (let i = 1; i < b.length; ++i) assert.equal(b[i].wf_seq, b[i - 1].wf_seq + 1, 'rec_b: wf_seq in message order');
+        // Destinations: each tagged subscriber gets exactly the frames carrying its tag.
+        const tagOf = new Map(a.map((x) => [x.trig, x.tag]));
+        for (const x of top) assert.equal(x.tag, 'top', 'rec_top saw a top frame');
+        for (const x of side) assert.equal(x.tag, 'side', 'rec_side saw a side frame');
+        const wantTop = a.filter((x) => x.tag === 'top').map((x) => x.trig);
+        const wantSide = a.filter((x) => x.tag === 'side').map((x) => x.trig);
+        assert.deepEqual(top.map((x) => x.trig), wantTop, 'rec_top: exactly the top frames, in order');
+        assert.deepEqual(side.map((x) => x.trig), wantSide, 'rec_side: exactly the side frames, in order');
+        for (const x of [...top, ...side]) assert.ok(tagOf.has(x.trig), 'no frame outside the source stream');
+        assert.equal((await s.cmd('stop')).ok, true);
+    });
+});
+
+// Ownership (review #23): the PRODUCTION dispatch path keeps the pack registry
+// and the image pool at their idle baselines across drop_newest drops, a
+// blocked admission (overflow:block parked producer), a hot reload while
+// capturing, stop while capturing, and project replacement while capturing.
+const SCRIPT_OWN = [
+    '#include <xi/xi.hpp>', '#include <xi/xi_result.hpp>', '#include <xi/xi_workflow.hpp>',
+    '#include <chrono>', '#include <thread>',
+    'XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; xi::result(1, "main"); }',
+    'XI_WORKFLOW(own_fast) { xi::result(1, "f"); }',
+    'XI_WORKFLOW(own_new) { std::this_thread::sleep_for(std::chrono::milliseconds(60)); xi::result(1, "n"); }',
+    'XI_WORKFLOW(own_blk) { std::this_thread::sleep_for(std::chrono::milliseconds(60)); xi::result(1, "b"); }',
+    ''].join('\n');
+
+test('fan-out ownership: pack + image pool baselines across drops, block, reload, stop, project switch', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wfown-');
+    writeProject(dir, {
+        workflows: {
+            own_fast: { subscribe: [{ source: 'cam' }], queue_depth: 1000 },
+            own_new: { subscribe: [{ source: 'cam' }], queue_depth: 1, overflow: 'drop_newest' },
+            own_blk: { subscribe: [{ source: 'cam' }], queue_depth: 1, overflow: 'block' },
+        },
+    }, { width: 64, height: 48, fps: 60 });
+    writeFileSync(join(dir, 'inspect.cpp'), SCRIPT_OWN);
+    const compile = async (s) => {
+        const r = await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) });
+        assert.equal(r.ok, true, 'compile: ' + JSON.stringify(r.error || '').slice(0, 2000));
+    };
+    const cam = async (s, command) =>
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command } })).ok, true, 'cam ' + command);
+    const pool = async (s) => {
+        const d = parse((await s.cmd('image_pool_stats')).data);
+        return { handles: d.total.handles, packs: d.packs_live };
+    };
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        await compile(s);
+        const base = await pool(s);
+        assert.equal(typeof base.packs, 'number', 'image_pool_stats reports packs_live');
+
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        await cam(s, 'start');
+        await s.pump(900);                       // drop_newest drops + a parked block producer
+        await compile(s);                        // hot reload while capturing (quiesce + resume)
+        await s.pump(600);
+        assert.equal((await s.cmd('stop')).ok, true);   // stop while capturing (parked producer wakes -> drop)
+        await s.pump(300);
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        await s.pump(600);
+        // Project replacement while the camera captures and lanes hold frames.
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        await compile(s);
+        const ds = parse((await s.cmd('dispatch_stats')).data);
+        assert.ok(ds.dropped_lifetime > 0, 'the run exercised drops');
+
+        let now = await pool(s);
+        for (let i = 0; i < 30 && (now.packs !== base.packs || now.handles !== base.handles); ++i) {
+            await sleep(100);
+            now = await pool(s);
+        }
+        assert.equal(now.packs, base.packs, `packs_live back to baseline (${now.packs} vs ${base.packs})`);
+        assert.equal(now.handles, base.handles, `image pool handles back to baseline (${now.handles} vs ${base.handles})`);
+    });
+});
+
+test('workflow lifecycle: replies precede workflow events (active capture, failed ops, switch)', { timeout: 400000 }, async () => {
     const dir = tmpProject('xi-wforder-');
     writeProject(dir, { workflows: { all_a: { subscribe: [{ source: 'cam' }] } } },
-        { width: 64, height: 48, fps: 30 });
+        { width: 64, height: 48, fps: 60 });
     const dir2 = tmpProject('xi-wforder2-');
     writeProject(dir2, {}, { width: 64, height: 48, fps: 30 });
 
     await withBackend(async (c) => {
         await c.nextText(); // hello
         const s = session(c);
-        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
-        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
-        assert.equal((await s.cmd('subscribe_events', { kinds: ['workflow_state'] })).ok, true);
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
-        await s.pump(500);
-        // Each of these changes workflow state (lanes stop -> ready / traces reset):
-        // the reply must arrive before any workflow_state event the command caused.
-        for (const [name, args] of [
-            ['open_project', { folder: slash(dir2) }],
-            ['close_project', {}],
-            ['create_project', { folder: slash(join(dir2, 'sub')), name: 'p2' }],
-            ['open_project', { folder: slash(dir) }],
-        ]) {
+        const wfEv = (m) => m.type === 'event' && m.name === 'journal' && m.data &&
+            (m.data.kind === 'workflow_state' || m.data.kind === 'workflow');
+        const state = (m, wf, st) => wfEv(m) && m.data.kind === 'workflow_state' &&
+            m.data.data.workflow === wf && m.data.data.state === st;
+        // Run `name`; no workflow / workflow_state event may precede its reply.
+        // `expectAfter(m)` (optional) must match an event published after it.
+        async function check(name, args, wantOk, expectAfter) {
             const before = s.order.length;
             const r = await s.cmd(name, args);
-            assert.equal(r.ok, true, name + ': ' + JSON.stringify(r.error || ''));
+            assert.equal(r.ok, wantOk, name + ': ' + JSON.stringify(r.error || ''));
             const idx = s.order.indexOf(r);
-            const early = s.order.slice(before, idx).filter((m) =>
-                m.type === 'event' && m.name === 'journal' && m.data && m.data.kind === 'workflow_state');
-            assert.equal(early.length, 0, `${name}: no workflow_state event before its reply`);
-            await s.pump(400);
-            if (name === 'open_project' && args.folder === slash(dir2)) {
-                // The lane stop the first open caused IS published — after the reply.
-                const after = s.order.slice(idx + 1).filter((m) => m.type === 'event' && m.name === 'journal' &&
-                    m.data && m.data.kind === 'workflow_state' && m.data.data.workflow === 'all_a' && m.data.data.state === 'ready');
-                assert.ok(after.length >= 1, 'all_a running -> ready published after the reply');
+            const early = s.order.slice(before, idx).filter(wfEv);
+            assert.equal(early.length, 0, `${name}: no workflow event before its reply (${JSON.stringify(early.map((m) => m.data))})`);
+            if (expectAfter) {
+                let after = [];
+                for (let i = 0; i < 20 && !after.length; ++i) {
+                    await s.pump(100);
+                    after = s.order.slice(idx + 1).filter(expectAfter);
+                }
+                assert.ok(after.length >= 1, `${name}: the expected transition is published after the reply`);
+            } else {
+                await s.pump(200);
             }
         }
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        assert.equal((await s.cmd('subscribe_events', { kinds: ['workflow_state', 'workflow'] })).ok, true);
+        await check('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) }, true);
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
+        // Active capture from here on (the camera keeps emitting -> reconciles in flight).
+        await check('start', { fps: 0 }, true, (m) => state(m, 'all_a', 'running'));
+        await check('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) }, true);
+        await check('stop', {}, true, (m) => state(m, 'all_a', 'ready'));
+        await check('start', { fps: 0 }, true, (m) => state(m, 'all_a', 'running'));
+        await check('open_project', { folder: slash(join(dir, 'does-not-exist')) }, false);
+        await check('discard_working_copy', {}, false);
+        await check('load_project', { path: slash(join(dir, 'nope', 'project.json')) }, false);
+        // The switch stops all_a's lane AND unloads the script (review #2): all_a
+        // leaves the table — a `workflow` removed event, after the reply.
+        await check('open_project', { folder: slash(dir2) }, true, (m) => wfEv(m) &&
+            m.data.kind === 'workflow' && m.data.data.workflow === 'all_a' && m.data.data.change === 'removed');
+        await check('close_project', {}, true);
+        await check('create_project', { folder: slash(join(dir2, 'sub')), name: 'p2' }, true);
+        await check('open_project', { folder: slash(dir) }, true);
+    });
+});
+
+// Review #2/#5: a project switch never runs the previous project's script, and
+// a subscription to a workflow the script does not declare is reported at
+// compile and not routed (unrouted, no per-frame bad_io).
+test('project switch unloads the script; undeclared subscriptions are reported and unrouted', { timeout: 400000 }, async () => {
+    const dirA = tmpProject('xi-wfswA-');
+    writeProject(dirA, { workflows: { all_a: { subscribe: [{ source: 'cam' }] } } }, { width: 64, height: 48, fps: 30 });
+    const dirB = tmpProject('xi-wfswB-');
+    writeProject(dirB, { workflows: { all_a: { subscribe: [{ source: 'cam' }] }, ghost: { subscribe: [{ source: 'cam' }] } } },
+        { width: 64, height: 48, fps: 30 });
+    // B's script is table-only (XI_WORKFLOW(main), no XI_INSPECT_ENTRY) and does
+    // not declare `ghost`.
+    writeFileSync(join(dirB, 'inspect.cpp'), [
+        '#include <xi/xi.hpp>', '#include <xi/xi_result.hpp>', '#include <xi/xi_workflow.hpp>',
+        'XI_WORKFLOW(main) { xi::result(1, "Bmain"); }',
+        'XI_WORKFLOW(all_a) { xi::result(1, "B"); }', ''].join('\n'));
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        assert.equal((await s.cmd('open_project', { folder: slash(dirA) })).ok, true);
+        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dirA, 'inspect.cpp')) })).ok, true);
+        // Switch to B and start WITHOUT compiling B: A's all_a must not run.
+        assert.equal((await s.cmd('open_project', { folder: slash(dirB) })).ok, true);
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        let mark = s.results.length;
+        await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } });
+        await s.pump(700);
+        await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'stop' } });
+        await s.pump(400);
+        assert.equal(s.results.slice(mark).filter((r) => r.class === 'ok').length, 0, 'no inspection ran before B compiled');
+        assert.equal((await s.cmd('stop')).ok, true);
+        // Compile B: `ghost` is reported, not routed.
+        const comp = await s.cmd('compile_and_load', { path: slash(join(dirB, 'inspect.cpp')) });
+        assert.equal(comp.ok, true, JSON.stringify(comp.error || '').slice(0, 2000));
+        assert.deepEqual(parse(comp.data).unrouted_workflows, ['ghost']);
+        const u0 = parse((await s.cmd('dispatch_stats')).data).unrouted_lifetime;
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        mark = s.results.length;
+        await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } });
+        await s.pump(700);
+        await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'stop' } });
+        await s.pump(400);
+        const rs = s.results.slice(mark);
+        const a = rs.filter((r) => r.workflow === 'all_a' && r.class === 'ok');
+        assert.ok(a.length >= 5, `all_a runs B's logic (${a.length})`);
+        for (const r of a) assert.equal(r.msg, 'B');
+        assert.equal(rs.filter((r) => r.workflow === 'ghost').length, 0, 'ghost: no results, no bad_io spam');
+        const ds = parse((await s.cmd('dispatch_stats')).data);
+        assert.deepEqual(ds.unrouted_workflows, ['ghost']);
+        assert.equal(ds.unrouted_lifetime, u0, 'a frame routed to all_a is not counted unrouted');
+        assert.equal((await s.cmd('stop')).ok, true);
+    });
+});
+
+// Review #13: renaming a source renames it in every subscription — live (frames
+// keep arriving under the new name) and in the saved workflows block.
+test('source rename: subscriptions follow, live and persisted', { timeout: 400000 }, async () => {
+    const dir = tmpProject('xi-wfren-');
+    writeProject(dir, { workflows: { all_a: { subscribe: [{ source: 'cam', tags: ['top'] }], queue_depth: 1000 } } },
+        { width: 64, height: 48, fps: 30, tags: ['top', 'side'] });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
+        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
+        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        const rn = await s.cmd('rename_instance', { name: 'cam', new_name: 'cam1' });
+        assert.equal(rn.ok, true, JSON.stringify(rn.error || ''));
+        const mark = s.results.length;
+        assert.equal((await s.cmd('exchange_instance', { name: 'cam1', cmd: { command: 'start' } })).ok, true);
+        await s.pump(700);
+        assert.equal((await s.cmd('stop')).ok, true);
+        const rs = s.results.slice(mark).filter((r) => r.workflow === 'all_a' && r.class === 'ok');
+        assert.ok(rs.length >= 5, `frames routed after the rename (${rs.length})`);
+        for (const r of rs) assert.equal(r.source, 'cam1');
+        const saved = JSON.parse(readFileSync(join(dir, 'project.json'), 'utf8'));
+        assert.deepEqual(saved.workflows.all_a.subscribe, [{ source: 'cam1', tags: ['top'] }]);
+        assert.equal(saved.workflows.all_a.queue_depth, 1000, 'the rest of the block survives');
     });
 });

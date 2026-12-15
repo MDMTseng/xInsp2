@@ -316,8 +316,16 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     // inconsistent. Return NotPersisted (NOT Rejected) so the caller still
     // reports it as a save failure rather than a rename failure (the rename
     // itself happened).
+    // P2b-2 review #13: subscriptions follow the renamed source — in memory
+    // (the routing snapshot is rebuilt when the rename's quiesce guard resumes)
+    // and in the persisted workflows block (rewritten by the save below).
+    for (auto& wc : project_.workflows)
+        for (auto& sub : wc.subscribe)
+            if (sub.source == old_name) sub.source = new_name;
+    source_rename_ = {old_name, new_name};
     bool saved = save_instance_json(project_.instances[new_name]);
     saved = save_project_locked() && saved;
+    source_rename_ = {};
     return saved ? RenameResult::Ok : RenameResult::NotPersisted;
 }
 
@@ -334,6 +342,14 @@ inline std::string PluginManager::instance_group(const std::string& name) {
             return it->second.group;
     }
     return project_.default_group;
+}
+
+inline std::vector<std::pair<std::string, std::string>> PluginManager::instance_groups() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::pair<std::string, std::string>> v;
+    v.reserve(project_.instances.size());
+    for (auto& [n, ii] : project_.instances) v.emplace_back(n, ii.group);
+    return v;
 }
 
 // Locked snapshot for read-only observers — takes the SAME mu_ instance_group()
@@ -453,7 +469,8 @@ inline std::string PluginManager::open_error() {
 // writer owns. Merge-not-clobber: the freshly-built JSON wins for keys it
 // emits; every other top-level key from the existing file survives verbatim.
 inline std::string PluginManager::merge_unknown_top_keys_(const std::string& fresh_json,
-                                           const std::filesystem::path& existing) {
+                                           const std::filesystem::path& existing,
+                                           const std::pair<std::string, std::string>* src_rename) {
     std::error_code ec;
     if (!std::filesystem::exists(existing, ec)) return fresh_json;
     std::ifstream f(existing, std::ios::binary);
@@ -491,6 +508,22 @@ inline std::string PluginManager::merge_unknown_top_keys_(const std::string& fre
                     if (yyjson_obj_get(nroot, key)) continue; // also present in fresh → new wins
                     yyjson_mut_val* mk = yyjson_mut_strcpy(md, key);
                     yyjson_mut_val* mv = yyjson_val_mut_copy(md, v);
+                    if (src_rename && mv && std::strcmp(key, "workflows") == 0 && yyjson_mut_is_obj(mv)) {
+                        // P2b-2 #13: a renamed source keeps its subscribers.
+                        size_t wi, wn; yyjson_mut_val *wk, *wv;
+                        yyjson_mut_obj_foreach(mv, wi, wn, wk, wv) {
+                            (void)wk;
+                            yyjson_mut_val* subs = yyjson_mut_is_obj(wv) ? yyjson_mut_obj_get(wv, "subscribe") : nullptr;
+                            if (!subs || !yyjson_mut_is_arr(subs)) continue;
+                            size_t si, sn; yyjson_mut_val* sv;
+                            yyjson_mut_arr_foreach(subs, si, sn, sv) {
+                                yyjson_mut_val* src = yyjson_mut_is_obj(sv) ? yyjson_mut_obj_get(sv, "source") : nullptr;
+                                if (src && yyjson_mut_is_str(src) && src_rename->first == yyjson_mut_get_str(src))
+                                    yyjson_mut_obj_put(sv, yyjson_mut_strcpy(md, "source"),
+                                                       yyjson_mut_strcpy(md, src_rename->second.c_str()));
+                            }
+                        }
+                    }
                     if (mk && mv) yyjson_mut_obj_add(mroot, mk, mv);
                 }
                 if (char* w = yyjson_mut_write(md, YYJSON_WRITE_PRETTY, nullptr)) {
@@ -625,7 +658,7 @@ inline bool PluginManager::save_project_locked() {
     out += "\n}\n";
     // Preserve top-level keys owned by another writer (params / auto_respawn /
     // watchdog_ms / …) instead of clobbering them on every CRUD.
-    out = merge_unknown_top_keys_(out, pj);
+    out = merge_unknown_top_keys_(out, pj, source_rename_.first.empty() ? nullptr : &source_rename_);
     // D-P1-5: atomic_write may fail (disk full / read-only / etc.).
     // Bubble that up — silently losing project.json was the audit
     // finding. Caller can't really recover, but at least logs it.

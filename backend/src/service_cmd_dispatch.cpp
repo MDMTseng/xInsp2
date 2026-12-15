@@ -218,6 +218,7 @@ void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
 }
 
 void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2 #8: workflow_state events (running, a fast first run) follow this reply
         // Start continuous trigger mode. The backend runs a timer thread
         // that calls inspect() at a configurable interval. The script's
         // own ImageSource (if any) runs its acquisition thread inside
@@ -285,10 +286,11 @@ void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
                       R"({"started":true,"dispatch_threads":%d})", n_threads);
         journal_lifecycle_("start", "{\"dispatch_threads\":" + std::to_string(n_threads) + "}");
         send_rsp_ok(srv, id, buf);
-        wf_reconcile_();   // P2b-1: main's lane is dispatching -> workflow_state running (after the reply, #19)
+        wf_reconcile_();   // P2b-1: main's lane is dispatching -> workflow_state running (deferred by the hold; published when it releases, after the reply)
 }
 
 void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
+        WfEventHold wf_hold;   // P2b-2 #8: workflow_state events follow this reply
         // Health contract: draining the pool → `draining`, then `project_loaded`
         // once the lanes are joined and their queues drained.
         xi::health().set_state(xi::SysState::Draining);
@@ -307,7 +309,7 @@ void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         xi::health().set_state(xi::SysState::ProjectLoaded);
         journal_lifecycle_("stop");
         send_rsp_ok(srv, id, R"({"stopped":true})");
-        wf_reconcile_();   // P2b-1: workflow_state back to ready (after the reply, #19)
+        wf_reconcile_();   // P2b-1: workflow_state back to ready (deferred by the hold; published after the reply)
 }
 
 // ---- config choke point helpers (exchange / prepare / commit / rollback) ------

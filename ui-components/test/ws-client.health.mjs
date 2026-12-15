@@ -21,27 +21,10 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { XiClient } from "../src/ws-client.mjs";
-import { backendExe, skipLiveBackendTest } from "./backend-exe.mjs";
+import { skipLiveBackendTest, spawnBackend } from "./backend-exe.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const KNOWN_STATES = ["boot", "project_loaded", "running", "degraded", "draining", "fault"];
-
-// Read the backend's "listening on ws://host:PORT" line (stderr is forwarded).
-function boundPort(child, ms = 20000) {
-  return new Promise((res, rej) => {
-    let buf = "", done = false;
-    const t = setTimeout(() => rej(new Error("backend did not report a listening port")), ms);
-    child.stderr.on("data", (d) => {
-      process.stderr.write(d);
-      if (done) return;
-      buf += d.toString();
-      const m = /listening on ws:\/\/[^:\s]+:(\d+)/.exec(buf);
-      if (m) { done = true; clearTimeout(t); res(Number(m[1])); }
-      else if (/failed to bind/.test(buf)) { done = true; clearTimeout(t); rej(new Error(buf.trim())); }
-    });
-    child.once("exit", (code) => { if (!done) { done = true; clearTimeout(t); rej(new Error(`backend exited (${code})`)); } });
-  });
-}
 
 // Resolve to the parsed data on ok, or {unsupported:true} when the backend
 // rejects the command as unknown — mirroring the consumers' feature detection.
@@ -58,10 +41,9 @@ test("get_health honours the health contract (or degrades cleanly)", { skip: ski
   // random 38000-58000 guess used to flake ("failed to bind") whenever it hit a
   // Windows excluded port range (Hyper-V/WinNAT reservations, e.g. 50000-50059,
   // 51658-52521) or the ephemeral range 49152+ in use by another socket.
-  const child = spawn(backendExe, ["--port=0"], { stdio: ["ignore", "ignore", "pipe"] });
+  const { child, port } = await spawnBackend(spawn);
   let c;
   try {
-    const port = await boundPort(child);
     // `retry` rides out the backend boot window (refused-before-open) so this
     // test no longer hand-rolls a sleep/connect loop.
     c = await new XiClient(`ws://127.0.0.1:${port}/`)

@@ -205,6 +205,9 @@ public:
     ProjectInfo& project() { return project_; }
 
     std::string instance_group(const std::string& name);
+    // (name, group) of every instance (locked copy) — the routing snapshot's
+    // legacy source->group table (P2b-2 review #6: emitters never take mu_).
+    std::vector<std::pair<std::string, std::string>> instance_groups();
 
     // A locked, read-only snapshot of the live instance set for observers (the
     // health + image-pool-stats readers) that must NOT iterate project().instances
@@ -566,7 +569,10 @@ private:
     std::unordered_map<std::string, InstStateRec> inst_state_;
     std::vector<OpenWarning> last_open_warnings_;
     override_::Store* overrides_ = nullptr;   // P4a; not owned
-    std::string override_rename_error_;       // P4a: last rename's override-move failure ("" = ok)
+    std::string override_rename_error_;
+    // P2b-2 review #13: the instance rename the next save_project_locked applies
+    // to the persisted workflows block (set + cleared inside rename_instance).
+    std::pair<std::string, std::string> source_rename_;       // P4a: last rename's override-move failure ("" = ok)
     // P4a: merge the machine override (if any) into `cfg` for instance `name`;
     // records the project layer, pushes mismatch/collision warnings. Returns the
     // effective def to hand to set_def.
@@ -662,8 +668,11 @@ private:
 
     // Carry over any top-level project.json keys this writer doesn't manage.
     // (defined in xi_pm_instances.hpp)
+    // `src_rename` (old, new): rewrite matching `workflows.*.subscribe[].source`
+    // in the carried-over workflows block (P2b-2 review #13).
     static std::string merge_unknown_top_keys_(const std::string& fresh_json,
-                                               const std::filesystem::path& existing);
+                                               const std::filesystem::path& existing,
+                                               const std::pair<std::string, std::string>* src_rename = nullptr);
 
     bool save_project_locked();
     bool save_instance_json(const InstanceInfo& ii);

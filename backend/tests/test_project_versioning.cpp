@@ -317,7 +317,61 @@ static void test_phantom_instance_warns() {
     std::error_code ec; fs::remove_all(root, ec);
 }
 
+// ==========================================================================
+// 5. P2b-2 review fixes in the `workflows` block parser + create_project reset.
+// ==========================================================================
+static void test_workflows_block_parse() {
+    SECTION("workflows block: dup keys / malformed tags / affinity override / map level / legacy dispatch_threads");
+    fs::path root = scratch("wfparse");
+    write_project_json(root, R"({
+      "name":"wf",
+      "parallelism":{"groups":[{"name":"g","cpu_affinity":[0],"dispatch_threads":4}]},
+      "workflows":{
+        "a":{"group":"g","cpu_affinity":[4],"subscribe":[{"source":"cam0","tags":["top"]}]},
+        "a":{"subscribe":[{"source":"cam1"}]},
+        "b":{"group":"g","cpu_affinity":[],"subscribe":[
+            {"source":"cam0","tags":"top"},
+            {"source":"cam1","tags":[1]},
+            {"source":"cam2","tag":""},
+            {"source":"cam3","tags":[]},
+            {"source":"cam4","map":{"x":"y"}}]}
+      }
+    })");
+    xi::PluginManager pm;
+    CHECK(pm.open_project(xi::QuiesceToken::assert_no_dispatch(), root.string(), false));
+    const auto& pj = pm.project();
+    CHECK(pj.has_workflows);
+    // #22: a legacy group entry still ignores dispatch_threads.
+    CHECK(pj.groups.size() == 1 && pj.groups[0].max_parallel == 1);
+    // #14: one entry per workflow (first wins).
+    int na = 0;
+    const xi::ProjectInfo::WorkflowCfg* a = nullptr;
+    const xi::ProjectInfo::WorkflowCfg* b = nullptr;
+    for (auto& w : pj.workflows) { if (w.name == "a") { ++na; a = &w; } if (w.name == "b") b = &w; }
+    CHECK(na == 1 && a && a->subscribe.size() == 1 && a->subscribe[0].source == "cam0");
+    // #15: the override REPLACES the inherited mask; [] clears it.
+    CHECK(a && a->lane.cpu_affinity.size() == 1 && a->lane.cpu_affinity[0] == std::vector<int>{4});
+    CHECK(b && b->lane.cpu_affinity.empty());
+    // #12: malformed filters are rejected (fail closed) — only cam4 survives.
+    CHECK(b && b->subscribe.size() == 1 && b->subscribe[0].source == "cam4" && b->subscribe[0].tags.empty());
+    // #21: the `map` warning fires for the subscription-level field.
+    bool map_warned = false, dup_warned = false, tag_warned = false;
+    for (auto& w : pm.open_warnings()) {
+        if (w.reason.find("`map`") != std::string::npos && w.reason.find("cam4") != std::string::npos) map_warned = true;
+        if (w.reason.find("duplicate workflow key") != std::string::npos) dup_warned = true;
+        if (w.reason.find("malformed tag filter") != std::string::npos) tag_warned = true;
+    }
+    CHECK(map_warned && dup_warned && tag_warned);
+
+    SECTION("create_project resets the workflows config (#3)");
+    fs::path fresh = scratch("wffresh");
+    CHECK(pm.create_project(xi::QuiesceToken::assert_no_dispatch(), fresh.string(), "Fresh"));
+    CHECK(!pm.project().has_workflows && pm.project().workflows.empty() && pm.project().groups.empty());
+    std::error_code ec; fs::remove_all(root, ec); fs::remove_all(fresh, ec);
+}
+
 int main() {
+    test_workflows_block_parse();
     test_parse_schema();
     test_merge_preserves_unknown_stamps_schema();
     test_merge_absent_corrupt_and_schema_replace();

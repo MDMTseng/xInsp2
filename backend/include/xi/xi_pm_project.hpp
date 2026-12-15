@@ -45,6 +45,18 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
     // plugins map; declare each plugin (or add it from the Plugin Browser).
     project_.plugin_dirs = {"./plugins"};
     project_.plugins.clear();
+    // P2b-2 review #3: a fresh project starts with default dispatch config —
+    // the replaced project's workflows block (subscriptions) and parallelism
+    // settings must not keep routing this one (its project.json has neither).
+    project_.dispatch_threads  = 1;
+    project_.queue_depth       = 100;
+    project_.max_inflight      = 64;
+    project_.overflow          = "drop_oldest";
+    project_.result_order      = "completion";
+    project_.groups.clear();
+    project_.default_group.clear();
+    project_.has_workflows = false;
+    project_.workflows.clear();
 
     // Write initial project.json
     save_project_locked();
@@ -462,10 +474,13 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
         // P2b-2: a workflow's lane IS a dispatch group, parsed by the same code).
         // Only the keys present override `grp`; `who` names it in warnings.
         // `dispatch_threads` is accepted as an alias of max_parallel (the
-        // project-level spelling) for workflow lanes.
+        // project-level spelling) for WORKFLOW lanes only (`dt_alias`): a legacy
+        // parallelism.groups entry keeps ignoring it exactly as before P2b-2
+        // (review #22 — an old project must not gain workers on upgrade).
         auto parse_lane_fields = [&](yyjson_val* g, ProjectInfo::DispatchGroup& grp, const std::string& who,
-                                     const std::function<void(const std::string&, const std::string&)>& warn) {
-            if (yyjson_val* k = yyjson_obj_get(g, "dispatch_threads"); k && yyjson_is_num(k))
+                                     const std::function<void(const std::string&, const std::string&)>& warn,
+                                     bool dt_alias) {
+            if (yyjson_val* k = yyjson_obj_get(g, "dispatch_threads"); dt_alias && k && yyjson_is_num(k))
                 grp.max_parallel = std::min(32, std::max(1, (int)yyjson_get_num(k)));
             if (yyjson_val* k = yyjson_obj_get(g, "max_parallel"); k && yyjson_is_num(k))
                 grp.max_parallel = std::min(32, std::max(1, (int)yyjson_get_num(k)));   // #4 clamp [1,32]
@@ -500,7 +515,10 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 grp.min_interval_ms = std::min(3600000, std::max(0, (int)yyjson_get_num(k)));
             // cpu_affinity: flat [0,1,..] = one shared mask; nested
             // [[..],[..]] = per-worker masks. Empty/invalid → unbound.
+            // Present = REPLACES any inherited masks (a workflow overriding its
+            // group template); an empty array clears them (review #15).
             if (yyjson_val* k = yyjson_obj_get(g, "cpu_affinity"); k && yyjson_is_arr(k)) {
+                grp.cpu_affinity.clear();
                 auto parse_set = [&](yyjson_val* arr) {
                     std::vector<int> s;
                     size_t _ei, _en; yyjson_val* e;
@@ -632,7 +650,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     if (yyjson_val* k = yyjson_obj_get(g, "name"); k && yyjson_is_str(k) && yyjson_get_str(k)) grp.name = yyjson_get_str(k);
                     if (grp.name.empty()) { warn("(unnamed)", "group missing 'name' — skipped"); continue; }
                     if (project_.find_group(grp.name)) { warn(grp.name, "duplicate group name — skipped"); continue; }  // #7
-                    parse_lane_fields(g, grp, grp.name, warn);
+                    parse_lane_fields(g, grp, grp.name, warn, /*dt_alias=*/false);
                     project_.groups.push_back(std::move(grp));
                 }
                 if (yyjson_val* k = yyjson_obj_get(par, "default_group"); k && yyjson_is_str(k) && yyjson_get_str(k))
@@ -665,6 +683,11 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     ProjectInfo::WorkflowCfg wc;
                     wc.name = yyjson_get_str(wk) ? yyjson_get_str(wk) : "";
                     if (wc.name.empty() || !yyjson_is_obj(wv)) { warn(wc.name.empty() ? "(unnamed)" : wc.name, "workflow entry must be a named object — skipped"); continue; }
+                    // Review #14: a hand-edited object can repeat a key; one lane per
+                    // workflow — the first entry wins, later ones are rejected.
+                    bool dup_wf = false;
+                    for (auto& o : project_.workflows) if (o.name == wc.name) dup_wf = true;
+                    if (dup_wf) { warn(wc.name, "duplicate workflow key — skipped (one entry per workflow)"); continue; }
                     wc.lane.max_parallel = project_.dispatch_threads;
                     wc.lane.queue_depth  = project_.queue_depth;
                     wc.lane.overflow     = project_.overflow;
@@ -675,9 +698,9 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     } else {
                         wc.lane.name.clear();
                     }
-                    parse_lane_fields(wv, wc.lane, wc.name, warn);
+                    parse_lane_fields(wv, wc.lane, wc.name, warn, /*dt_alias=*/true);
                     if (yyjson_val* m = yyjson_obj_get(wv, "map"); m)
-                        warn(wc.name, "subscription `map` is not supported yet — ignored (inputs read the source pack's keys as-is)");
+                        warn(wc.name, "`map` belongs inside a subscription and is not supported yet — ignored");
                     if (yyjson_val* subs = yyjson_obj_get(wv, "subscribe"); subs && yyjson_is_arr(subs)) {
                         size_t _si, _sn; yyjson_val* sv;
                         yyjson_arr_foreach(subs, _si, _sn, sv) {
@@ -688,12 +711,30 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                 continue;
                             }
                             sub.source = yyjson_get_str(src);
-                            if (yyjson_val* t = yyjson_obj_get(sv, "tag"); t && yyjson_is_str(t))
-                                sub.tags.emplace_back(yyjson_get_str(t));
-                            if (yyjson_val* ts = yyjson_obj_get(sv, "tags"); ts && yyjson_is_arr(ts)) {
-                                size_t _ti, _tn; yyjson_val* tv;
-                                yyjson_arr_foreach(ts, _ti, _tn, tv)
-                                    if (yyjson_is_str(tv)) sub.tags.emplace_back(yyjson_get_str(tv));
+                            // Review #21: `map` is a per-subscription field (deferred).
+                            if (yyjson_obj_get(sv, "map"))
+                                warn(wc.name, "subscription `map` (source '" + sub.source + "') is not supported yet — ignored (inputs read the source pack's keys as-is)");
+                            // Review #12: a malformed tag filter FAILS CLOSED — the
+                            // subscription is rejected (never an empty = accept-all filter).
+                            bool bad_tags = false;
+                            if (yyjson_val* t = yyjson_obj_get(sv, "tag")) {
+                                if (yyjson_is_str(t) && *yyjson_get_str(t)) sub.tags.emplace_back(yyjson_get_str(t));
+                                else bad_tags = true;
+                            }
+                            if (yyjson_val* ts = yyjson_obj_get(sv, "tags")) {
+                                if (!yyjson_is_arr(ts) || yyjson_arr_size(ts) == 0) bad_tags = true;
+                                else {
+                                    size_t _ti, _tn; yyjson_val* tv;
+                                    yyjson_arr_foreach(ts, _ti, _tn, tv) {
+                                        if (yyjson_is_str(tv) && *yyjson_get_str(tv)) sub.tags.emplace_back(yyjson_get_str(tv));
+                                        else bad_tags = true;
+                                    }
+                                }
+                            }
+                            if (bad_tags) {
+                                warn(wc.name, "subscription to '" + sub.source + "' has a malformed tag filter "
+                                     "(`tag` must be a non-empty string, `tags` a non-empty array of them) — subscription rejected");
+                                continue;
                             }
                             bool dup = false;
                             for (auto& o : wc.subscribe) if (o.source == sub.source) dup = true;

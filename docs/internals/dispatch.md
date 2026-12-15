@@ -126,28 +126,56 @@ shared pool instead, but that's not the use case.
 ### 3a. Workflow lanes + subscription fan-out (P2b-2)
 
 With a `project.json` `workflows` block the lane set is **one `GroupLane` per
-listed workflow** (`GroupLane::wf` names it; legacy lanes carry `main`). The lane
-config is a `DispatchGroup`, parsed by the same `parse_lane_fields` as a group
-(project defaults → `"group"` template → per-workflow fields), so a group IS a
-lane config. `spawn_group_pool_` also builds `g_eng.wf_routes` — source name →
-`[{lane, tags}]` + `any_filter` — under `lanes_mu`, captured with the lane set
-(like `default_group_snapshot`), and cleared by `stop_group_pool_`.
+listed workflow the active script declares** (`GroupLane::wf` names it, and
+`GroupLane::decl` holds its declaration, resolved when the lane set is bound —
+no per-run lookup; legacy lanes carry `main`). The lane config is a
+`DispatchGroup`, parsed by the same `parse_lane_fields` as a group (project
+defaults → `"group"` template → per-workflow fields; a present `cpu_affinity`
+replaces the template's masks, `[]` clears them), so a group IS a lane config.
 
-The sink's `route_by_subscription_` (continuous) does: one `lanes_mu` + one hash
-lookup; the `$tag` probe (`xi::wf::frame_tag`, one pack resolve + key lookup)
-only when a subscription of that source filters; then
-`xi::wf::fan_out` (`xi_wf_subscribe.hpp`): **one `retain_n`** for the extra
-subscribers and one `enqueue_into_lane_` per subscriber, each an event aliasing
-the same pack handle. A single subscriber takes no extra ref. Each lane applies
-its own `queue_depth`/`overflow` (a drop is charged to that lane and its
-`XI_SYS_DROPPED` marker carries that lane's workflow); `block` on one lane parks
-the shared source thread, so it back-pressures every subscriber of that source.
-Workers call `run_one_inspection(..., lane->wf)`; the compute half snapshots that
-workflow's table decl (`wf_decl_locked_`) under `script_mu` (`main` keeps its
-dedicated snapshot). Not started, the same matching fans out to one detached
-one-shot per subscriber. Timer ticks feed `main`'s lane (`wf_timer_lane`) only.
-With no block, nothing of this runs: `route_by_subscription_` returns at its
-`wf_mode` check and routing is by source group exactly as below.
+**Routing snapshot.** Every emit routes against ONE immutable `RoutingSnap`
+(`service_state.hpp`), published with an atomic `shared_ptr` swap by
+`publish_routing_()` at the quiescent points only: `install_trigger_sink_`
+(compile, start, stop, a lifecycle guard's resume), `spawn_group_pool_` (binds the
+new lanes) and `stop_group_pool_` (drops them). It holds:
+
+- workflows mode: source name (and the generic timer source `$timer`) →
+  `[{lane, workflow, decl, tags}]` + `any_filter`, for DECLARED workflows only. A
+  subscription to a workflow the script does not declare is not routed (its
+  frames count in `unrouted_lifetime`; the names are in `undeclared`, reported in
+  the `compile_and_load` reply and `dispatch_stats.unrouted_workflows`).
+- legacy: source instance → `{lane, group}` (its `group`, else `default_group`),
+  plus the default route for unknown sources and timer ticks — the exact old
+  `instance_group()` + `lane_for_` result, resolved once.
+- `has_lanes`: whether a lane set is bound. `continuous` with no lanes is the
+  start/resume window: the frame is dropped with a counted `XI_SYS_DROPPED`
+  `no_lane` marker naming the workflow it was routed to (legacy: `main`).
+
+The sink does one atomic load, then (continuous) `route_continuous_`: one hash
+lookup; the `$tag` probe (`xi::wf::frame_tag`) only when a subscription of that
+source filters; then `xi::wf::fan_out` (`xi_wf_subscribe.hpp`): **one
+`retain_n`** for the extra subscribers and one `enqueue_into_lane_` each, every
+event aliasing the same pack handle (a single subscriber takes no extra ref;
+exception-safe — a throw part-way releases the refs not yet handed out). The
+emit path takes no global lock — not `lanes_mu`, not `script_mu`, not the
+PluginManager mutex (a project teardown holds that mutex while it joins a
+source's capture thread, which used to deadlock a straggling emit). Each lane
+applies its own `queue_depth`/`overflow` (a drop is charged to that lane and its
+marker carries that lane's workflow); `block` on one lane parks the shared source
+thread, so it back-pressures every subscriber of that source. Workers call
+`run_one_inspection(..., lane->wf, &lane->decl)`.
+
+**One-shot (not started).** The same matching collects the subscribers and runs
+them as ONE detached launch (one in-flight slot, one lifecycle admission) on the
+same event, in turn: `max_inflight` can never starve one subscriber of an
+isolated frame, and a reload's drain waits for the whole fan-out, so one frame
+never gets verdicts from two script generations. Over the cap the whole frame
+drops (one marker per subscriber).
+
+**Timer ticks** are the generic source `$timer`: with a block, every workflow
+subscribing `$timer` gets them (none = discarded, not counted unrouted); without
+one, the default group's lane (legacy). With no block, routing is by source group
+exactly as below.
 
 ## 4. Ordered output — `result_order` + staged sinks
 
