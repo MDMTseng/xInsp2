@@ -1,6 +1,8 @@
 """Dispatch is always on: stopping inspection is the SOURCE's job, protecting equipment
 the OUTPUT plugin's (docs/guides/plugin-conventions.md "Switches"). Checks both switches
 of xi_switch.hpp, the machine_only keys they need, and that no frame vanishes uncounted.
+And the invariant of an output: once an operator switched it off, nothing but `enable`, or
+opening the project on a machine configured for auto_enable, turns it on again.
 """
 import json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -145,6 +147,92 @@ try:
     c.call("clear_override", {"name": "plc"}); op(); comp()
     check(not plc()["enabled"], "without the override it is off again")
 
+    print("[invariant] auto_enable on this machine, the operator switches the output off")
+    pjpath = str(PROJ / "project.json")
+    auto = lambda v=True: plcdef({"auto_enable": v}, "machine")
+    opwc = lambda: (c.call("open_project", {"folder": str(PROJ), "working_copy": True}, timeout=300), comp())
+    hist = lambda: c.call("history", {"instance": "plc", "limit": 1000})["entries"]
+    recipe = TMP / "recipe.json"
+    recipe.write_text(json.dumps({"params": [], "instances": [{"name": "plc", "def": {"send_ms": 4}}]}))
+
+    def reinit():
+        plc("arm_crash"); c.call("run"); quiet(); c.call("run"); quiet()
+        s = plc()
+        assert s["sent"] + s["blocked"] == 1, f"it was not rebuilt: {s}"
+
+    def recreate():
+        c.call("remove_instance", {"name": "plc"})
+        c.call("create_instance", {"name": "plc", "plugin": "plc_probe"})
+
+    def commit(cmd):
+        c.call("prepare_instance", {"name": "plc", "def": {"send_ms": 2}})
+        c.call(cmd, {"instances": ["plc"]})
+
+    def discard():
+        c.call("discard_working_copy", timeout=300); comp()
+
+    ij = PROJ / "instances/plc/instance.json"
+    ij.write_text(json.dumps({"plugin": "plc_probe", "config": {"send_ms": 5}, "on_fault": "reinit"}))
+    writecfg("eager", "eager_source", {"fps": 0})
+    auto(); opwc()
+    check(plc()["enabled"], "opening the project enables it")
+    reinit(); check(plc()["enabled"], "a fault reinit does not switch it off")
+    plc("disable")
+    for what, fn in [
+            ("set_instance_def", lambda: plcdef({"send_ms": 3})),
+            ("a machine-layer def", lambda: plcdef({"send_ms": 7, "auto_enable": True}, "machine")),
+            ("clear_override of another key", lambda: c.call("clear_override", {"instance": "plc", "keys": ["send_ms"]})),
+            ("prepare + commit_group", lambda: commit("commit_group")),
+            ("rollback", lambda: c.call("rollback", {"instance": "plc", "to_gen": hist()[0]["def_gen"]})),
+            ("rollback to a generation with the output on", lambda: c.call("rollback", {"instance": "plc", "to_gen": hist()[1]["def_gen"]})),
+            ("load_project", lambda: c.call("load_project", {"path": str(recipe)})),
+            ("commit_working_copy", lambda: c.call("commit_working_copy")),
+            ("a script reload", comp),
+            ("a plugin rebuild", lambda: c.call("recompile_project_plugin", {"plugin": "plc_probe"}, timeout=300)),
+            ("a renamed instance and back", lambda: [c.call("rename_instance", {"name": a, "new_name": b}) for a, b in (("plc", "plc9"), ("plc9", "plc"))]),
+            ("clearing and setting auto_enable", lambda: (auto(False), auto())),
+            ("discard_working_copy", discard),
+            ("remove + create", recreate),
+            ("remove + discard", lambda: (c.call("remove_instance", {"name": "plc"}), discard())),
+    ]:
+        try:
+            fn()
+        except ProtocolError as e:
+            check(False, f"{what}: {e}")
+        a = plc()["enabled"]
+        # ... and the next fault does not bring back what the operation left behind.
+        reinit(); b = plc()["enabled"]
+        check(not a and not b, f"off after {what}" + (", and after a reinit" if not a else ""))
+    plc("enable"); reinit(); check(plc()["enabled"], "enable does switch it on, for good")
+    discard(); check(plc()["enabled"], "a discard restarts an output that was on")
+    plc("disable"); op(); comp(); check(plc()["enabled"], "and so does opening the project")
+
+    print("[another project] the same instance name does not inherit auto_enable")
+    P2 = TMP / "proj2"
+    shutil.copytree(PROJ, P2, ignore=shutil.ignore_patterns(".xinsp_work", "build"))
+    plcdef({"send_ms": 7, "auto_enable": True}, "machine")
+    c.open_project(str(P2), timeout=300)
+    w = [x["reason"] for x in c.call("open_project_warnings")["warnings"] if x["instance"] == "plc"]
+    check(not plc()["enabled"] and any("auto_enable" in x and "ignored in this project" in x for x in w), f"off, with a warning: {w}")
+    lay = c.call("get_instance_def", {"name": "plc", "layers": True})
+    check(lay["machine"] == {"send_ms": 7} and lay["machine_ignored"] == ["auto_enable"], f"other keys apply as ever: {lay['machine']}")
+    plcdef({"send_ms": 8}, "machine"); c.open_project(str(P2), timeout=300)
+    check(not plc()["enabled"], "setting another key confirms nothing")
+    auto(False); c.open_project(str(P2), timeout=300)
+    check(not any("ignored" in x["reason"] for x in c.call("open_project_warnings")["warnings"]), "decided here too: no warning any more")
+    op(); check(plc()["enabled"], "the first project keeps its own decision")
+    auto(); c.open_project(str(P2), timeout=300); auto(); c.open_project(str(P2), timeout=300)
+    check(plc()["enabled"], "confirmed there: it enables")
+    c.call("clear_override", {"instance": "plc"}); op(); comp()
+    check(not plc()["enabled"], "cleared: off in both")
+
+    print("[switch kind] a rebuilt plugin reports its new manifest")
+    kind = lambda: next(p for p in c.call("list_plugins") if p["name"] == "eager_source").get("manifest", {}).get("switch")
+    was = kind(); pd = PROJ / "plugins/eager_source/plugin.json"
+    m = json.loads(pd.read_text()); m["manifest"]["switch"] = "source"; pd.write_text(json.dumps(m))
+    c.call("recompile_project_plugin", {"plugin": "eager_source"}, timeout=300)
+    check((was, kind()) == (None, "source"), f"{was} -> {kind()}")
+
     print("[output off in flight] 4 ordered lanes, 5 ms per command")
     plc("enable"); eager(100); time.sleep(1); s = plc("disable"); time.sleep(0.5); s2 = plc()
     eager(0); quiet()
@@ -178,6 +266,12 @@ try:
         quiet()
     check(worst < 1.0, f"stop replies at once ({1000 * worst:.0f} ms at worst)")
     n = len(results); time.sleep(0.5); check(len(results) == n, "then silence")
+
+    print("[shutdown] frames that come while the sources are destroyed are counted")
+    c.call("set_instance_def", {"name": "eager", "def": {"fps": 0, "last_words": 50}}); quiet()
+    c.call("shutdown", timeout=30); be.wait(timeout=20)
+    line = [x for x in (TMP / "be.log").read_text("utf-8", "replace").splitlines() if "teardown:" in x]
+    check(bool(line) and "frames_dropped=50" in line[0], f"{line}")
     print("VERDICT:", "PASS" if not fails else "FAIL: " + "; ".join(fails))
 finally:
     try:

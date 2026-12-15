@@ -29,6 +29,8 @@ namespace xi {
 inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                           const std::string& folder, const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
+    live_keys_.clear();
+    if (overrides_) overrides_->set_project_folder(folder);
     std::filesystem::create_directories(folder);
     std::filesystem::create_directories(std::filesystem::path(folder) / "instances");
 
@@ -81,6 +83,7 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
 
 inline void PluginManager::close_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!reopening_) live_keys_.clear();
     for (auto& [k, v] : project_.instances) {
         InstanceRegistry::instance().remove(k);
         InstanceFolderRegistry::instance().clear(k);
@@ -193,7 +196,11 @@ inline bool PluginManager::reopen_fresh_working_copy(const QuiesceToken& quiesce
         std::lock_guard<std::mutex> lk(mu_);
         if (canonical_path_.empty()) return false;
         canon = canonical_path_;
+        // Discarding edits is not opening the project: what was switched off stays off.
+        for (auto& [n, ii] : project_.instances) keep_live_keys_locked_(ii);
+        reopening_ = true;
     }
+    struct Done { bool& f; ~Done() { f = false; } } done{reopening_};
     // close_project()/open_project() each take mu_ — don't hold it here.
     // (Both are destructive; the caller's quiesce proof threads through.)
     close_project(quiesced);
@@ -227,6 +234,7 @@ inline bool PluginManager::reopen_fresh_working_copy(const QuiesceToken& quiesce
 inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof the caller has quiesced dispatch*/,
                                         const std::string& folder_arg, bool working_copy) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!reopening_) live_keys_.clear();
 
     // Roll forward an interrupted working-copy commit before touching
     // anything: if the canonical carries the commit-pending marker, a prior
@@ -369,7 +377,10 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     // Reset surfaced warnings here (before the project.json parse) so group
     // parse warnings, compile failures, and bad instances all accumulate.
     last_open_warnings_.clear();
-    if (overrides_) overrides_->clear_project();   // P4a: project layers of the new project
+    if (overrides_) {
+        overrides_->clear_project();   // P4a: project layers of the new project
+        overrides_->set_project_folder(folder_arg);
+    }
     // Reset any prior hard-refusal reason (unrecognized schema) so it never
     // leaks into this open's result.
     last_open_error_.clear();
@@ -972,13 +983,18 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         adapter->adopt_owner_id(owner.release());
                         adapter->set_on_fault(ii.on_fault);             // item 14
                         adapter->set_fault_streak(ii.fault_streak);     // P2a
-                        adapter->arm_reinit(pi.c_factory, &host);        // enable in-place reinit
+                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);        // enable in-place reinit
                         ii.instance = std::move(adapter);
                         created = true;
                     }
                 }
                 if (created && ii.instance) {
                     std::string cfg_val;
+                    if (overrides_) overrides_->set_machine_only(*plugin, pi.machine_only);
+                    const bool live_state = !pi.machine_only.empty();   // always gets a first def, so a later edit is not its first
+                    auto effective = [&](const std::string& cfg) {
+                        return with_live_keys_locked_(inst_name, *plugin, apply_machine_override_on_load_(inst_name, *plugin, cfg));
+                    };
                     if (detail_find_key(ic, "config", cfg_val)) {
                         // FL r6 P2-3: validate instance.json.config against
                         // plugin.json.manifest.params before handing it to
@@ -998,12 +1014,12 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                                     "<machine-dir>/overrides/" + inst_name + ".json only)"});
                             cfg_val = override_::with_keys_of(cfg_val, def_to_carry(*ii.instance), pi.machine_only);
                         }
-                        set_def_quiet(*ii.instance, apply_machine_override_on_load_(inst_name, *plugin, cfg_val));
-                    } else if (overrides_ && overrides_->get(inst_name)) {
+                        set_def_quiet(*ii.instance, effective(cfg_val));
+                    } else if (live_state || (overrides_ && overrides_->get(inst_name))) {
                         // No project config: the project layer is the plugin's default def.
                         std::string dflt = def_to_carry(*ii.instance);
-                        auto eff = apply_machine_override_on_load_(inst_name, *plugin, dflt.empty() ? "{}" : dflt);
-                        if (eff != dflt) set_def_quiet(*ii.instance, eff);
+                        auto eff = effective(dflt.empty() ? "{}" : dflt);
+                        if (eff != dflt || live_state) set_def_quiet(*ii.instance, eff);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -1099,6 +1115,38 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     return true;
 }
 
+inline void PluginManager::keep_live_keys_locked_(const InstanceInfo& ii) {
+    auto pit = plugins_.find(ii.plugin_name);
+    if (pit == plugins_.end() || pit->second.machine_only.empty() || !ii.instance) return;
+    LiveKeys k{ii.plugin_name, std::nullopt};
+    std::string def;
+    auto* a = dynamic_cast<const CAbiInstanceAdapter*>(ii.instance.get());
+    if (quiet_plugin_call(*ii.instance, "get_def()", [&] {
+            auto d = a ? a->read_def() : std::optional<std::string>(ii.instance->get_def());
+            if (d) def = *d;
+            return d.has_value();
+        })) {
+        k.keys = override_::pick_keys(def, pit->second.machine_only);
+        // A key of the machine override is configuration, not state: the file says it again.
+        if (auto o = overrides_ ? overrides_->get(ii.name) : std::nullopt; o && o->plugin == ii.plugin_name)
+            k.keys = override_::without_keys(*k.keys, override_::key_names(o->patch));
+    }
+    live_keys_[ii.name] = std::move(k);
+}
+
+inline std::string PluginManager::with_live_keys_locked_(const std::string& name, const std::string& plugin,
+                                                         const std::string& def) {
+    auto it = live_keys_.find(name);
+    if (it == live_keys_.end()) return def;
+    const LiveKeys k = std::move(it->second);
+    live_keys_.erase(it);
+    if (k.plugin != plugin || !k.keys) {   // nothing is known about it: what is off by default stays off
+        auto pit = plugins_.find(plugin);
+        return pit == plugins_.end() ? def : override_::without_keys(def, pit->second.machine_only);
+    }
+    return override_::overlay(*k.keys, def);   // what is configured wins over what was live
+}
+
 inline std::string PluginManager::apply_machine_override_on_load_(const std::string& name,
                                                                   const std::string& plugin,
                                                                   const std::string& cfg) {
@@ -1118,6 +1166,15 @@ inline std::string PluginManager::apply_machine_override_on_load_(const std::str
         return cfg;
     }
     overrides_->set_project(name, cfg);
+    if (!o->ignored.empty()) {
+        std::string keys;
+        for (auto& k : o->ignored) keys += (keys.empty() ? "'" : ", '") + k + "'";
+        last_open_warnings_.push_back({name, plugin,
+            "machine override ignored in this project: " + keys + " (machine_only) was set for an instance '" + name +
+            "' of another project; set it here too (layer \"machine\") if it is meant for this one"});
+        std::fprintf(stderr, "[xinsp2] machine override for '%s': %s ignored, it was set in another project\n",
+                     name.c_str(), keys.c_str());
+    }
     for (const auto& k : override_::collisions(o->base, cfg, o->patch)) {
         last_open_warnings_.push_back({name, plugin,
             "machine override collision: the project changed overridden key '" + k +

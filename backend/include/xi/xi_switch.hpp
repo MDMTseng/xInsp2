@@ -108,9 +108,10 @@ private:
 //
 // plugin.json: "machine_only": ["auto_enable", "switched_off"].
 //
-// `switched_off` is how "an operator switched this off" survives a plugin rebuild: the
-// host carries the def over to the new instance. It names this process, so a copy of it
-// that got stored means nothing after a restart.
+// `switched_off` is how "an operator switched this off" survives whatever replaces the
+// instance in this session (rebuild, fault reinit, discarded working copy): the host gives
+// the new instance the machine_only keys the old one had. It names this process, so a copy
+// of it that got stored means nothing after a restart.
 template <class T>
 class OutputSwitch {
 public:
@@ -140,9 +141,10 @@ public:
     // The device is there / is gone: the same policy as switched off.
     void set_connected(bool on) { connected_ = on; }
     void set_enabled(bool on) {
-        if (on) first_ = false;
-        enabled_ = on;
+        if (!on) enabled_ = false;             // at once: a flush in progress stops after its current item
         std::lock_guard<std::mutex> lk(mu_);   // off: a send in progress ends before this returns
+        first_ = false;                        // said by an operator: no def turns it on after this
+        enabled_ = on;
     }
 
     // `send(const T&) -> bool`; false = the device did not take it: the output counts as
@@ -189,10 +191,11 @@ private:
         return true;
     }
     template <class Send> void drain_(Send& send) {
-        trim_();
-        while (open_() && !q_.empty() && send_(q_.front().item, send)) q_.pop_front();
+        // A send takes time: the age of each item is checked right before its own send.
+        while (open_() && (trim_(), !q_.empty()) && send_(q_.front().item, send)) q_.pop_front();
     }
     void trim_() {   // too many or too old: gone and counted
+        if (q_.empty()) return;   // the normal case reads no clock
         const auto oldest = Clock::now() - age_;
         while (!q_.empty() && (!hold_ || q_.size() > max_ || q_.front().at < oldest)) { q_.pop_front(); ++counts_.expired; }
     }

@@ -54,6 +54,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import socket
 import tempfile
 import subprocess
@@ -208,8 +209,9 @@ def spawn_backend():
     iso = iso_tempdir("xi_contract_live")
     env = dict(os.environ)
     env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(iso)
+    machine = tempfile.mkdtemp(prefix="machine-", dir=iso)   # not this machine's overrides
     proc = subprocess.Popen(
-        [str(BACKEND), f"--port={port}", "--host=127.0.0.1"],
+        [str(BACKEND), f"--port={port}", "--host=127.0.0.1", f"--machine-dir={machine}"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(ROOT), env=env,
     )
     try:
@@ -232,6 +234,7 @@ def spawn_backend():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+        shutil.rmtree(machine, ignore_errors=True)
 
 
 # --- the representative session --------------------------------------------- #

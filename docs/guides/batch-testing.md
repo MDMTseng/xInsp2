@@ -51,6 +51,10 @@ python tools/xi_batch.py line3-week12 --project path/to/project --html
 python tools/xi_batch.py path/to/testset --project path/to/project --spawn --html
 ```
 
+A spawned backend has an empty machine directory: an `auto_enable` of this machine must not
+switch an output on during a batch. So the machine overrides (a calibration, say) do not apply
+either. To test with them, start the backend yourself and leave out `--spawn`.
+
 Without `--project`, the tool runs whatever the backend has loaded. With it,
 the tool opens the project and compiles its script first. A bare name is looked
 up under `<project>/assets/testsets/`. Any folder path also works.

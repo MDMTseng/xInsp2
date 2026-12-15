@@ -147,7 +147,8 @@ replaces the template's masks, `[]` clears them), so a group IS a lane config.
   plus the default route for unknown sources and timer ticks — the exact old
   `instance_group()` + `lane_for_` result, resolved once.
 - `has_lanes`: whether dispatch is up. Without lanes a frame is counted (`not_ready_lifetime`:
-  no script yet), or marked `config_fault` when a partial commit holds dispatch.
+  no script yet), or marked `config_fault` when a partial commit holds dispatch. The snapshot
+  itself says so (`held`): the fault flag falls a moment before the new lanes are published.
 - `manual_lane`: the lane `cmd:run` goes to (`main`'s; legacy: the default route).
 
 The sink (installed once, at boot) does one atomic load, then `route_`: one hash
@@ -172,7 +173,17 @@ source's business, whether a command reaches a device is the output plugin's
 ([Switches](../guides/plugin-conventions.md#switches)).
 
 **`cmd:run`** queues a `ManualRun` event on `manual_lane`; the worker builds its pack. The
-handler never waits for a slot: a full queue refuses the command.
+handler never waits for a slot: a full queue refuses the command. Admission (capacity check,
+run id, place in the queue) is one step under the lane lock (`push_locked_`, the same one an
+emitter takes). The reply goes out after that, so whoever takes the event first waits for
+`ManualRun::set_replied()`: the reply still precedes everything about the run.
+
+**A run that feeds its own lane.** A script may call the pack door of a source, which emits
+at once, on the run's thread. In a full `"block"` lane (or at `queue_depth: 0`) that run would
+wait for the slot that only its own end frees. `enqueue_into_lane_` knows it
+(`CallNode::lane`, also from `xi::async` and workflow calls of the run) and does not wait: the
+frame is queued if there is room, else dropped with a `queue_full` marker. Two lanes whose
+runs feed each other are not recognized.
 
 **Hold (every lifecycle op).** `quiesce_dispatch_for_lifecycle_op_` drains the lanes
 (`drain_lanes_`): workers finish the frame they have, then they are joined (a thread that
@@ -183,11 +194,18 @@ its end, each `EmitTurn` in an ordered lane comes; nothing finished is thrown aw
 only lossy step is a full queue, which marks what it drops. Ops that replace the project
 (open / create / close / discard) stop the pool instead and drop its queue with
 `project_closed` markers. A dead lane (`GroupLane::stopped`) marks a straggler's frame.
+At shutdown the bus sink stays until the last source is destroyed: those frames are counted
+too (`teardown: ... frames_dropped=N` on stderr).
 
 **Partial commit.** `config_fault_*` keeps one `FaultGroup` per failed commit: for each
-target the def before it, and whether the target is now old, new or unknown.
-`config_fault_settle_` (called by `dispatch_up_`) compares the defs an operator touched and
-drops a group when all its targets are on one side. `accept_partial_commit` drops them all.
+target the def before it, the def the commit wanted and the one the target reported after it.
+`load_project` makes one too when a recipe applies only in part. The group is added while the
+barriers of the commit still stand (`hold_if_partial_`), and a worker looks at the flag after
+it took a frame: whatever lets the lanes go, no queued frame runs on the half-applied group.
+`config_fault_settle_` (called by `dispatch_up_`) reads the defs an operator touched: old,
+new (what was wanted, `def_took_`), or unknown (anything else, or not readable). It
+drops a group when all its targets are on one side; `config_fault_covered_` drops one whose
+targets a later operation configured all together. `accept_partial_commit` drops them all.
 
 **Timer ticks** exist only when configured (`runtime.timer_fps`, `set_timer_fps`,
 `--autostart-fps`, or a `$timer` subscription: 10 fps unless a rate is set); at 0 the

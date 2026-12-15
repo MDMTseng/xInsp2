@@ -87,6 +87,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
     // reinstated when the project instance is removed (remove_instance) or the
     // project closes (close_project).
     evict_machine_provider_locked_(plugin_name);
+    if (overrides_) overrides_->set_machine_only(plugin_name, pi.machine_only);
 
     ImagePoolOwnerId created_owner = 0;   // for a later sweep if a save fails
     {
@@ -123,7 +124,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
         ii.on_fault = pi.default_on_fault;
         adapter->set_on_fault(ii.on_fault);
         adapter->set_fault_streak(ii.fault_streak);
-        adapter->arm_reinit(pi.c_factory, &host);
+        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);
         ii.instance = std::move(adapter);
     }
     InstanceRegistry::instance().add(ii.instance);
@@ -166,6 +167,7 @@ inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof
     InstanceRegistry::instance().remove(instance_name);
     InstanceFolderRegistry::instance().clear(instance_name);
     inst_state_.erase(instance_name);   // lifecycle state dies with the instance
+    keep_live_keys_locked_(it->second);
     std::string folder = it->second.folder_path;
     project_.instances.erase(it);
     if (delete_folder && !folder.empty()) {
@@ -286,11 +288,12 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->adopt_owner_id(owner.release());   // ctor images now belong to the live adapter
     adapter->set_on_fault(ii.on_fault);
     adapter->set_fault_streak(ii.fault_streak);   // P2a
-    adapter->arm_reinit(pi.c_factory, &host);
+    adapter->arm_reinit(pi.c_factory, &host, pi.machine_only);
     ii.instance = std::move(adapter);
     if (!saved_def.empty()) set_def_quiet(*ii.instance, saved_def);
     InstanceRegistry::instance().add(ii.instance);
 
+    keep_live_keys_locked_(it->second);   // a discard brings the old name back
     project_.instances.erase(old_name);
     project_.instances[new_name] = std::move(ii);
     // Carry the host-tracked lifecycle state across the rename in the SAME
@@ -711,7 +714,7 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         if (ii.instance && !get_def_quiet(*ii.instance, def)) return false;   // keep the file: the def is unknown
         if (overrides_ && ii.instance) def = overrides_->project_layer(ii.name, ii.plugin_name, def);
         if (auto pit = plugins_.find(ii.plugin_name); pit != plugins_.end() && !pit->second.machine_only.empty())
-            def = override_::remove_keys(def, pit->second.machine_only).value_or(def);
+            def = override_::without_keys(def, pit->second.machine_only);
         out += def;
     }
     out += "\n}\n";

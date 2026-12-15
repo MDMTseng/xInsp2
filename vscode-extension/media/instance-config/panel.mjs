@@ -216,7 +216,7 @@ function banners() {
             canWrite() ? h('button.secondary', { disabled: busy, onClick: () => write({ type: 'clear' }) }, 'Delete Override') : null));
     }
     for (const w of S.warnings) {
-        if (w.kind === 'other' || (w.kind === 'mismatch' && !S.layers.mismatchPlugin))
+        if (w.kind === 'other' || w.kind === 'ignored' || (w.kind === 'mismatch' && !S.layers.mismatchPlugin))
             out.push(h('div.banner.warning', {}, w.reason));
     }
     return out;

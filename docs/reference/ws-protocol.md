@@ -157,7 +157,8 @@ Current state of the `InstanceRegistry` and `ParamRegistry`, sent in reply to
 of the `rsp`, for callers that do not follow broadcasts. Script-side
 `xi::Instance` entries carry `{name, plugin, def}`; project (backend) instances
 are appended as `{name, plugin}` only — fetch their def with `get_instance_def`.
-`list_params` sends the same message with an empty `instances` array.
+Both commands send the complete message: a client may take every `instances` message for the
+whole list.
 
 ```json
 {
@@ -240,7 +241,7 @@ It fires once per run (before `run_finished`) **and** once per
 |---|---|
 | `queue_full` | did not fit: the lane's `queue_depth` / `overflow`, which a lane keeps while a command holds dispatch, too |
 | `dispatch_stopped` | was still queued at shutdown |
-| `config_fault` | was queued at, or arrived after, a [partial commit](#commit_group) |
+| `config_fault` | was queued at, or arrived after, a [partial commit](#commit_group) or a half-applied recipe |
 | `project_closed` | was queued when the project was replaced or closed |
 | `workflow_not_declared` | was queued for a workflow that the newly loaded script no longer declares |
 
@@ -657,8 +658,10 @@ A plain `cmd:run` (neither arg) leaves `current_trigger()` inactive and
 omits `$origin` from `run_result`.
 
 `cmd:run` goes through the lane of `main` (legacy: the default group's lane) like any
-frame, also while sources stream. It never waits for room: a full queue refuses it. A `drop_oldest` lane may evict it
-later like any frame; its `run_id` then gets a drop marker.
+frame, also while sources stream. It never waits for room: a full queue refuses it. The check, the
+`run_id` and the place in the queue are one step, so a frame that arrives meanwhile neither
+overfills the queue nor gets a lower id with a later place. A `drop_oldest` lane may evict it
+later like any frame; its `run_id` then gets a drop marker, after the reply.
 Results come in `run_id` order when that lane has one worker or `result_order:
 "arrival"`.
 
@@ -687,14 +690,17 @@ ticks unless they are configured: `project.json` `runtime.timer_fps`, `set_timer
 
 **Commands that hold dispatch.** `set_instance_def`, `clear_override`,
 `prepare_instance` (tier-1), `commit_group`, `rollback`, `create_instance`,
-`remove_instance`, `rename_instance`, `compile_and_load`, `recompile_project_plugin`,
+`remove_instance`, `rename_instance`, `load_project`, `compile_and_load`, `recompile_project_plugin`,
 `rebuild_plugins`, `rescan_plugins`, `export_project_plugin` and `commit_working_copy`
 let the running inspections finish and hold the lanes until they are done; the engine stays
 `running`. Frames that arrive meanwhile queue under the lane's normal `queue_depth` /
 `overflow` and run afterwards (after a `compile_and_load`: with the **new** script); what
 does not fit gets a `queue_full` drop marker. Timer ticks are not made during the hold. A
 producer of a full `"block"` lane waits at most 250 ms per frame during a hold (the
-command may have to join that very thread), then its frame is dropped with a marker. When
+command may have to join that very thread), then its frame is dropped with a marker. (A frame
+that a run emits into its **own** lane, because the script called a source's pack door, never
+waits at all, also in a `"block"` lane: it is queued if there is room, else dropped with a
+`queue_full` marker.) When
 no running inspection finishes for 50 s the command is refused and nothing changed.
 
 `set_timer_fps args: { "fps": int }` → `data: { "fps", "interval_ms" }`. Retunes the
@@ -941,7 +947,8 @@ when present, preserving the [manifest values](./c-abi.md#71-contribution-points
 including mixed string and object requirements.
 
 `pluginlets` (doc 37) is present only when `plugin.json` declares a
-`"pluginlets"` list; `prebuilt` marks `build: cmake`/prebuilt plugins (the
+`"pluginlets"` list, and `readonly_commands` (the exchange commands that an observer may
+send, and any client may poll) only when it declares those; `prebuilt` marks `build: cmake`/prebuilt plugins (the
 extension offers a per-plugin Rebuild for them); `origin` is `project` or
 `global`.
 
@@ -1136,7 +1143,8 @@ the **effective** def (project layer merged with the machine patch):
   effective def. Keys absent from `def` keep their current override. Refused when
   an override for this name exists for a different plugin (`clear_override` it
   first). The override file is written (atomic, read back) before `set_def` and
-  restored if `set_def` fails.
+  restored if `set_def` fails. Setting a `machine_only` key here also confirms it
+  for the open project.
 
 ### `get_instance_def`
 Symmetric read of `set_instance_def` — returns an instance's full def JSON.
@@ -1152,15 +1160,18 @@ instances.
 "machine": {...} | null, "effective": {...} }`: the project layer (what
 `instance.json` gets on save), the machine merge patch (`null` when none
 applies) and the def the plugin runs. An override file for a different plugin
-adds `"machine_mismatch": {"plugin": "<name>"}`. Script instances return
-`machine: null`.
+adds `"machine_mismatch": {"plugin": "<name>"}`. `machine_only` keys the file has for another
+project only are not applied and listed in `"machine_ignored": ["auto_enable"]`. Script
+instances return `machine: null`.
 
 ### `clear_override`
 `args: { "instance": "cam0", "keys"?: ["thr", "cam.gain"] }` →
 `data: { "def_gen": N, "patch": {...}, "applied": true | false }`. Removes the
 named keys (dotted paths reach into nested objects; emptied objects are pruned)
 or, without `keys`, the whole patch from `<machine-dir>/overrides/<instance>.json`;
-an empty patch deletes the file. For a live instance of the override's plugin the
+an empty patch deletes the file. Keys the plugin declares `machine_only` are taken as names,
+not paths, and with `keys` only this project's value goes; without `keys` the whole file goes,
+what other projects set included. For a live instance of the override's plugin the
 new effective def is applied (inside the dispatch drain, like
 `set_instance_def`); for an orphaned or plugin-mismatched override only the file
 changes (`applied:false`). Error when there is no override. Recorded as a config
@@ -1177,7 +1188,8 @@ lists in `plugin.json` `readonly_commands`.
 
 A command NOT listed in `readonly_commands` may change the def, so the core reads
 `get_def()` before and after it and writes a [config change](#config-history-and-rollback)
-(`op:"exchange_instance"`) when the def changed. That costs two `get_def` calls per
+(`op:"exchange_instance"`) when the def changed. The three calls are one step for the
+instance: no `on_fault: "reinit"` comes between the command and the snapshot. That costs two `get_def` calls per
 such exchange (control plane, never per frame), so list polling/status commands
 in `readonly_commands`. Script-declared instances declare no readonly commands and
 are always bracketed. On script instances the commands `prepare` and `commit` are
@@ -1360,14 +1372,18 @@ script-loaded ones.
 def back) dispatch is **held**: `get_health` says `project_loaded`, the journal has
 `dispatch_held {reason:"partial_commit"}`, and a sticky `@commit` status is set. No frame
 runs on the half-applied group: queued and arriving ones get `config_fault` drop markers,
-and `run` is refused, naming the instances. The hold ends
+and `run` is refused, naming the instances. The flag is set before any lane is let go, so this
+also holds while another run is stuck. The hold ends
 
-- when **that group** is consistent: every target has a new def (the failed one was
-  configured after all, with `prepare_instance` + `commit_group` or `set_instance_def`), or
-  every target has the def it had before the commit (`rollback` / `set_instance_def` on
-  the ones that took the new one). A removed instance no longer counts. A `commit_group`
-  with nothing newly prepared proves nothing, and a good commit of other instances ends
-  nothing. Several held groups are tracked one by one;
+- when **that group** is consistent: every target has the def the commit wanted (the failed
+  one was configured after all, with `prepare_instance` + `commit_group` or
+  `set_instance_def`), or every target has the def it had before the commit (`rollback` /
+  `set_instance_def` on the ones that took the new one). Any other edit of a target repairs
+  nothing, and a def that cannot be read back proves nothing. A removed instance no longer
+  counts. Several held groups are tracked one by one;
+- when a later `commit_group` or `load_project` configures **all** targets of the group
+  successfully, with whatever defs. A `commit_group` with nothing newly prepared proves
+  nothing, and a good commit of other instances ends nothing;
 - by `accept_partial_commit` `args: {}` → `data: { "instances": "a, b", "principal": ... }`:
   the operator takes the group as it is. Audited, with a `lifecycle`
   `partial_commit_accepted` event that names the instances;
@@ -1482,10 +1498,19 @@ script. Cold opens of a project with
 N project-local plugins compile each plugin under `cl.exe` and can
 take 30–120 s; clients should pass a long timeout for this command.
 
-**Partial-restore reporting.** `load_project` is a *succeeded-with-warnings*
-operation: a clean restore replies `ok: true` with no data, but if any saved
+**All of it, or held.** `load_project` applies the params and then the instance defs while
+dispatch is [held](#start--stop): no inspection runs on a part of the recipe. It does not roll
+back. When something that exists here refuses its value (a `set_def` that fails, a Param of
+another type) and something else moved, the recipe is half applied: the reply carries
+`"dispatch": "held"` and dispatch stays held like after a [partial commit](#commit_group)
+(journal: `dispatch_held {reason:"partial_recipe"}`), until every target has the recipe's value
+or every one is back, another `load_project` or `commit_group` covers them all, or
+`accept_partial_commit`. A name that does not exist here is only a warning. When an inspection
+is stuck for 50 s the command is refused (`status: "rejected"`) and nothing changed.
+
+**Partial-restore reporting.** If any saved
 Param value or instance `def` failed to apply the reply carries
-`data: { "param_warnings": [...], "instance_warnings": [...] }` (arrays of
+`data: { "status": "partial", "param_warnings": [...], "instance_warnings": [...] }` (arrays of
 `"<name>: <reason>"` strings). A non-empty list means the recipe was only
 partially restored — the client MUST surface it rather than treat the load as a
 clean success. This exists to avoid a *fail-reads-as-pass*: instance defs
@@ -1502,8 +1527,7 @@ thresholds/models while the operator believes the saved recipe applied.
 > previously reported as `ok: true` with warnings; generic clients (`if (resp.ok)
 > show "loaded"`) read a half-applied recipe as success. Now partial/rejected set
 > `ok: false`. The `param_warnings`/`instance_warnings` arrays are unchanged
-> (additive). This is BEST-EFFORT / NON-ATOMIC import (no quiesce, no rollback);
-> true atomic-recipe application is deferred.
+> (additive).
 
 **Corrupt `project.json` is quarantined, not silently rebuilt.** If
 `project.json` exists but is **non-empty and unparseable** (e.g. a trailing comma
@@ -2185,12 +2209,23 @@ tuning). Layout:
 
 | Path | Content |
 |---|---|
-| `<machine-dir>/overrides/<instance>.json` | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}}` |
+| `<machine-dir>/overrides/<instance>.json` | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}}` |
 
 - **Keyed by instance name, machine-wide, on purpose**: one calibration spans
   recipes and projects. It applies only when `plugin` matches the instance's
   plugin; otherwise `open_project_warnings` reports `machine override not
   applied` and the def is untouched.
+- **`machine_only` keys are the exception: they apply only in the project in which they were
+  set.** They arm equipment, and another project's instance of the same name may drive other
+  equipment. They are stored under `by_project`, keyed by the normalized canonical project
+  folder. Elsewhere `open_project_warnings` reports `machine override ignored in this project:
+  'auto_enable' ...` until somebody sets the key there too (`set_instance_def
+  {layer:"machine"}`, to any value). A `machine_only` key in `patch` itself (written by hand or
+  by an older backend) belongs to no project and is ignored in the same way.
+- **What an operator switched off stays off.** When the host replaces an instance in the same
+  session (plugin rebuild, `on_fault: "reinit"`, `discard_working_copy`, remove + create), the
+  new object gets the live `machine_only` keys of the old one on top of the configuration. If
+  the old one cannot be asked, the new one gets none and starts with the plugin's defaults.
 - **Effective def = merge(project def, patch)**, computed on `open_project` /
   `discard_working_copy`, `set_instance_def`, `load_project` recipe defs,
   `create_instance` (a waiting override of the same plugin is adopted),

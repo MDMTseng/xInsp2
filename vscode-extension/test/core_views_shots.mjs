@@ -218,7 +218,8 @@ XI_PLUGIN_STAGED(Half)
 `;
 
 const SCENARIOS = {
-    // Stop All, the reset button, machine_only keys, and a half-applied commit.
+    // The switch states in the Instances rows, Stop All, the reset button, machine_only keys,
+    // and a half-applied commit.
     async stopall() {
         const QA = path.join(EXT, '..', 'qa', 'qa_source_output_switch');
         const switches = async (port) => {
@@ -250,16 +251,44 @@ const SCENARIOS = {
             await v.quiet();
             await v.sash(420);
             const d = await connect(port, '/?role=control');
+            const button = (row, name) => v.row(row).getByRole('button', { name });
+            await v.row('plc,', 'Output off').waitFor();
+            await v.row('cam,', 'Source off').waitFor();
+            await v.row('main,', 'Idle').waitFor();
             await d.cmd('claim_control', { force: true });
-            await d.cmd('exchange_instance', { name: 'plc', cmd: { command: 'enable' } });
+            await sleep(800);
+            await v.row('plc,').hover();
+            check(await button('plc,', /Enable Output/).count() === 0, 'a read-only window has no switch');
+            await v.themes('switch_readonly', ['light', 'dark']);
             await d.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } });
-            await sleep(1500);
-            let is = await switches(port);
-            check(is.plc === true && is.cam === true, 'output and source are on: ' + JSON.stringify(is));
+            await v.row('plc,', ' blocked').waitFor();
+            await v.row('cam,', 'Source on').waitFor();
+            await v.row('main,', 'Running').waitFor();
+            check(true, 'frames are blocked by the output that is off, and the row says so');
+            await v.themes('output_off_blocked', ['light', 'dark', 'hc']);
+            await v.sash(300);
+            await v.themes('output_off_blocked_narrow', ['light', 'dark']);
+            await v.sash(420);
+            await v.quiet();
             await v.row('plc,').hover();   // the view's buttons show on hover
             await v.win.locator('.part.sidebar').getByRole('button', { name: /Take Control/ }).first().click();
             await dialog(v, 'Take Control');
             await sleep(1000);
+            await v.row('plc,').hover();
+            await v.shot('output_off_hover_dark');
+            await button('plc,', /Enable Output/).click();
+            await v.win.locator('.monaco-dialog-box').waitFor();
+            await v.themes('output_enable', ['light', 'dark']);
+            await dialog(v, 'Enable Output');
+            await v.row('plc,', 'Output on').waitFor();
+            let is = await switches(port);
+            check(is.plc === true && is.cam === true, 'output and source are on: ' + JSON.stringify(is));
+            await v.row('cam,').hover();
+            await button('cam,', /Stop Source/).click();
+            await v.row('cam,', 'Source off').waitFor();
+            await v.row('cam,').hover();
+            await button('cam,', /Start Source/).click();
+            await v.row('cam,', 'Source on').waitFor();
             const stop = v.win.locator('.part.sidebar').getByRole('button', { name: /Stop All/ });
             await v.row('plc,').hover();
             await stop.waitFor();
@@ -292,11 +321,13 @@ const SCENARIOS = {
             await d.cmd('prepare_instance', { name: 's2', def: { v: 2, fail: true } });
             check((await d.cmd('commit_group', { instances: ['s1', 's2'] }, false)).ok === false, 'the commit failed');
             const accept = v.win.getByRole('button', { name: 'Accept As Is...' });
-            await accept.waitFor();
-            await v.themes('commit_held', ['light', 'dark']);
+            await v.win.getByText(/held until the client in control acts/).first().waitFor();
+            check(await accept.count() === 0, 'a read-only window cannot accept');
+            await v.themes('commit_held_readonly', ['light', 'dark']);
             await page.getByRole('button', { name: 'Take Control' }).click();
             await dialog(v, 'Take Control');
-            await sleep(800);
+            await accept.waitFor();
+            await v.themes('commit_held', ['light', 'dark']);
             await accept.click();
             await v.win.locator('.monaco-dialog-box').waitFor();
             await v.themes('commit_accept', ['light', 'dark']);

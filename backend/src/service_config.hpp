@@ -62,6 +62,7 @@
 // {pruned_to, project, instance} line per target that lost entries: the newest
 // generation removed (no def_gen, so older backends skip it).
 
+#include <xi/xi_machine_override.hpp>   // project_id
 #include <xi/xi_clock.hpp>
 #include <xi/xi_sha256.hpp>
 #include <yyjson.h>
@@ -345,19 +346,7 @@ inline SourceSnapshot snapshot_sources(const fs::path& script) {
 }
 
 // Normalized project identity for a folder ("" stays "").
-inline std::string project_id(const std::string& folder) {
-    if (folder.empty()) return {};
-    std::error_code ec;
-    const fs::path in(std::u8string(folder.begin(), folder.end()));
-    auto p = fs::weakly_canonical(in, ec);
-    if (ec) p = fs::absolute(in, ec);
-    auto s = detail::u8(p.lexically_normal().generic_u8string());
-    while (s.size() > 1 && s.back() == '/') s.pop_back();
-#ifdef _WIN32
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-#endif
-    return s;
-}
+using xi::override_::project_id;
 
 struct Entry {
     uint64_t def_gen = 0;

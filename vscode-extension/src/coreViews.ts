@@ -4,11 +4,12 @@
 // (subscribe_events) keeps them current. An older backend without a command loses
 // only the part that needs it.
 import * as vscode from 'vscode';
-import { applyInstanceEvent, applyWorkflowEvent, instanceBadge, instanceRows, isUnknownCommand, parseWarnings,
+import { applyInstanceEvent, applyWorkflowEvent, instanceBadge, instanceRows, isUnknownCommand, markIdle, parseWarnings,
          parseWorkflows, usedByMap, warningKey,
          type InstanceRow, type ProjectWarning, type Workflow } from './coreState';
 import type { InstanceTreeProvider } from './instanceTree';
 import { InstanceConfigPanels } from './instanceConfigPanel';
+import { parseSwitch, switchKind, SWITCH, type SwitchKind, type SwitchPlugin, type SwitchState } from './stopAll';
 import { WorkflowTreeProvider } from './workflowTree';
 
 type SendCmd = (name: string, args?: Record<string, unknown>) => Promise<any>;
@@ -20,12 +21,19 @@ export interface CoreViewDeps {
     /** Plugin of a registered instance; undefined = not in the project. */
     pluginOf(instance: string): string | undefined;
     isScriptInstance(instance: string): boolean;
+    /** Name and plugin of every instance in the last `instances` message. */
+    instances(): Iterable<[string, string]>;
+    /** Is the Instances view on screen? */
+    instancesVisible(): boolean;
     log(line: string): void;
 }
 
 // Lane counters (queue, drops) have no event; they are re-read at this interval,
 // only while the Workflows view is visible and a lane is active.
 const LANE_POLL_MS = 2000;
+// Nor has the switch of a plugin: `get_status`, while the Instances view is visible, of the
+// plugins that declare it read-only (it is then neither audited nor refused to an observer).
+const SWITCH_POLL_MS = 2000;
 
 export class CoreViews implements vscode.Disposable {
     private rows = new Map<string, InstanceRow>();
@@ -40,6 +48,13 @@ export class CoreViews implements vscode.Disposable {
     private readonly wfTree = new WorkflowTreeProvider();
     private readonly wfView: vscode.TreeView<unknown>;
     private readonly laneTimer: NodeJS.Timeout;
+    private readonly switchTimer: NodeJS.Timeout;
+    private readonly seqSeen = new Map<string, { seq: number; at: number }>();
+    // Instances whose plugin has a switch, and what it said last.
+    private switched: { name: string; kind: SwitchKind; asks: boolean }[] = [];
+    private switches = new Map<string, SwitchState>();
+    private asking = false;
+    private heldFor = '';                     // why inspection is held ('' = it is not)
     private readonly panels: InstanceConfigPanels;
 
     constructor(context: vscode.ExtensionContext, private readonly deps: CoreViewDeps) {
@@ -47,6 +62,9 @@ export class CoreViews implements vscode.Disposable {
         this.laneTimer = setInterval(() => {
             if (this.wfView.visible && this.workflows.some((w) => w.lanes.length)) void this.pullWorkflows();
         }, LANE_POLL_MS);
+        this.switchTimer = setInterval(() => {
+            if (this.deps.instancesVisible()) void this.pullSwitches();
+        }, SWITCH_POLL_MS);
         this.panels = new InstanceConfigPanels(context, {
             sendCmd: deps.sendCmd, isConnected: deps.isConnected, isReadOnly: () => this.readOnly,
             pluginOf: deps.pluginOf, isScriptInstance: deps.isScriptInstance,
@@ -64,11 +82,16 @@ export class CoreViews implements vscode.Disposable {
             }),
             vscode.commands.registerCommand('xinsp2.clearUnusedOverride', (arg?: unknown) => this.clearUnused(arg)),
             vscode.commands.registerCommand('xinsp2.takeControl', () => this.takeControl()),
+            vscode.commands.registerCommand('xinsp2.enableOutput', (arg?: unknown) => this.switchTo(arg, 'output', true)),
+            vscode.commands.registerCommand('xinsp2.disableOutput', (arg?: unknown) => this.switchTo(arg, 'output', false)),
+            vscode.commands.registerCommand('xinsp2.startSource', (arg?: unknown) => this.switchTo(arg, 'source', true)),
+            vscode.commands.registerCommand('xinsp2.stopSource', (arg?: unknown) => this.switchTo(arg, 'source', false)),
         );
     }
 
     dispose(): void {
         clearInterval(this.laneTimer);
+        clearInterval(this.switchTimer);
         for (const t of this.timers.values()) clearTimeout(t);
     }
 
@@ -88,6 +111,11 @@ export class CoreViews implements vscode.Disposable {
         }
         this.rows = new Map();
         this.workflows = [];
+        this.seqSeen.clear();
+        this.heldFor = '';
+        this.switched = [];
+        this.switches = new Map();
+        this.deps.tree.setSwitches(this.switches);
         this.warnings = [];
         this.setNoWorkflows(false);
         this.setReadOnly(false);
@@ -103,6 +131,7 @@ export class CoreViews implements vscode.Disposable {
         this.setContext('readOnly', on);
         if (!this.deps.isConnected()) return;
         this.subscribe();
+        if (!on && this.heldFor) this.sayHeld(this.heldFor);           // now it can be accepted here
         if (on) this.deps.sendCmd('list_instances').catch(() => {});   // the control seat pulls it when it opens the project
         this.panels.refreshAll();
     }
@@ -131,16 +160,28 @@ export class CoreViews implements vscode.Disposable {
             this.later('workflows', 200, () => void this.pullWorkflows());   // lanes and I/O are not in the event
         } else if (kind === 'lifecycle') {
             if (data?.event === 'project_open') this.handled.clear();
-            if (data?.event === 'dispatch_held') {
-                const accept = 'Accept As Is...';
-                void vscode.window.showWarningMessage('xInsp2: inspection is held: a configuration commit failed half way. '
-                    + 'It goes on when those instances are configured or rolled back.', accept)
-                    .then((c) => { if (c === accept) void vscode.commands.executeCommand('xinsp2.acceptPartialCommit'); });
-            }
+            if (data?.event === 'dispatch_held') this.sayHeld(data?.reason);
+            else if (['dispatch_up', 'project_open', 'project_close'].includes(data?.event)) this.heldFor = '';
             if (['project_open', 'project_close', 'script_swap', 'dispatch_up', 'dispatch_held'].includes(data?.event)) this.refresh();
         } else if (kind === 'config') {
             this.panels.onConfigChanged(data?.target);
         }
+    }
+
+    /** Inspection is held on a half-applied configuration. Only the seat in control can end
+     *  that; the others are told who must act. */
+    private sayHeld(reason: string): void {
+        this.heldFor = reason || 'partial_commit';
+        const what = `a ${reason === 'partial_recipe' ? 'recipe' : 'configuration commit'} was applied only in part.`;
+        if (this.readOnly) {
+            // Without a button VS Code shows one line of it: who must act comes first.
+            void vscode.window.showWarningMessage(`xInsp2: held until the client in control acts: ${what} `
+                + 'It must configure those instances, roll them back, or accept the configuration as it is.');
+            return;
+        }
+        const accept = 'Accept As Is...';
+        void vscode.window.showWarningMessage(`xInsp2: inspection is held: ${what} It goes on when those instances are configured or rolled back.`, accept)
+            .then((c) => { if (c === accept) void vscode.commands.executeCommand('xinsp2.acceptPartialCommit'); });
     }
 
     private later(key: string, ms: number, fn: () => void): void {
@@ -178,7 +219,62 @@ export class CoreViews implements vscode.Disposable {
                 this.panels.refreshHeader();
             }).catch(() => {});
             void this.pullWorkflows();
+            void this.findSwitches();
         });
+    }
+
+    // ---- on/off switches -----------------------------------------------------
+    /** Which instances have one. After a registry or project change (a rebuilt plugin may
+     *  have got one). Must not send `list_instances`: its broadcast ends up here again. */
+    private async findSwitches(): Promise<void> {
+        const epoch = this.epoch;
+        const r = await this.deps.sendCmd('list_plugins').catch(() => undefined);
+        if (epoch !== this.epoch || !r?.ok || !Array.isArray(r.data)) return;
+        const by = new Map<string, SwitchPlugin>(r.data.map((p: SwitchPlugin) => [p.name, p]));
+        this.switched = [...this.deps.instances()].flatMap(([name, plugin]) => {
+            const p = this.deps.isScriptInstance(name) ? undefined : by.get(plugin), kind = switchKind(p);
+            return kind ? [{ name, kind, asks: !!p?.readonly_commands?.includes('get_status') }] : [];
+        });
+        await this.pullSwitches();
+    }
+
+    async pullSwitches(): Promise<void> {
+        if (this.asking || !this.deps.isConnected()) return;   // a slow plugin gets one question at a time
+        if (!this.switched.length && !this.switches.size) return;
+        this.asking = true;
+        const epoch = this.epoch;
+        const now = new Map<string, SwitchState>();
+        try {
+            await Promise.all(this.switched.map(async ({ name, kind, asks }) => {
+                const r = asks ? await this.deps.sendCmd('exchange_instance', { name, cmd: { command: 'get_status' } }).catch(() => undefined) : undefined;
+                now.set(name, parseSwitch(kind, r?.ok ? r.data : undefined));
+            }));
+        } finally { this.asking = false; }
+        if (epoch !== this.epoch) return;
+        if (JSON.stringify([...now]) === JSON.stringify([...this.switches])) return;   // no flicker
+        this.switches = now;
+        this.deps.tree.setSwitches(now);
+    }
+
+    private async switchTo(arg: unknown, kind: SwitchKind, on: boolean): Promise<void> {
+        const name = instanceNameOf(arg);
+        if (!name || !this.deps.isConnected()) return;
+        if (kind === 'output' && on) {
+            const held = this.switches.get(name)?.held;
+            const enable = 'Enable Output';
+            const pick = await vscode.window.showWarningMessage(`Enable the output "${name}"?`, { modal: true,
+                detail: 'From now on it acts on the equipment it is connected to.' + (held ? ` ${held} held item(s) are sent at once.` : '') }, enable);
+            if (pick !== enable) return;
+        }
+        const { on: start, off, state } = SWITCH[kind];
+        const r = await this.deps.sendCmd('exchange_instance', { name, cmd: { command: on ? start : off } })
+            .catch((e) => ({ ok: false, error: String(e?.message ?? e) } as any));
+        if (!r?.ok || r.data?.[state] !== on)
+            void vscode.window.showErrorMessage(`xInsp2: ${name}: ${on ? start : off} failed: ${r?.error || `it reports "${state}": ${r?.data?.[state]}`}`);
+        if (r?.ok && this.switches.has(name)) {
+            this.switches = new Map(this.switches).set(name, parseSwitch(kind, r.data));
+            this.deps.tree.setSwitches(this.switches);
+        } else void this.pullSwitches();
     }
 
     private async pullWorkflows(): Promise<void> {
@@ -189,6 +285,7 @@ export class CoreViews implements vscode.Disposable {
         if (isUnknownCommand(r)) { this.setNoWorkflows(true); return; }
         if (!r.ok) return;
         this.workflows = parseWorkflows(r.data);
+        markIdle(this.workflows, this.seqSeen, Date.now());
         this.render();
     }
 

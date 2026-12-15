@@ -75,7 +75,8 @@ leaves it to FE). Rule everywhere: **whoever spawns BE passes it the project pat
 `python tools/export_bundle.py <project> <out> [--fps N] [--port P]` produces a self-contained
 folder (✅ implemented; `--fps` = the bundle's `--autostart-fps`, default 0 = project.json;
 `--port` = the throwaway dev backend used to compile, default 7920). The **target machine needs no toolchain** — the script +
-project plugins are **pre-compiled on the dev box** (via a throwaway dev backend)
+project plugins are **pre-compiled on the dev box** (via a throwaway dev backend
+with an empty machine directory, so this machine's overrides, `auto_enable` included, do not apply)
 and shipped as DLLs; the target backend loads them with **`--aot`** (a `.dll`
 `script` path is loaded directly; project plugins load the newest `build/*.dll`
 instead of compiling), so the target never runs `cl.exe`. Proven by

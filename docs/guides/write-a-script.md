@@ -1345,8 +1345,10 @@ fills:
 - **`block`** (opt-in): the producer parks until a slot frees (interruptible —
   a stop/teardown wakes it to drop, so it cannot hang teardown). Only for a
   back-pressure-tolerant source (a dedicated timer/emit thread, a file/disk
-  batch) — never a real-time camera callback thread or a self-feeding worker
-  lane. `queue_depth: 0` (rendezvous / synchronous hand-off) is valid **only**
+  batch) — never a real-time camera callback thread, and never two lanes whose
+  runs feed each other. A frame that a run emits into its own lane (the script calls
+  a source's pack door) does not wait: it is queued if there is room, else dropped
+  with a marker. `queue_depth: 0` (rendezvous / synchronous hand-off) is valid **only**
   with `block`.
 
 Any other value warns to stderr and falls back to `drop_oldest`

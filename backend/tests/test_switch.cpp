@@ -110,6 +110,35 @@ static void output() {
     CHECK(got.size() == 4 && o.counts().held == 0 && o.counts().expired == 3);
 }
 
+// The age counts at the send of each item, not at the start of the flush. The device is
+// "slow" until the youngest held item is too old.
+static void output_age_during_flush() {
+    std::vector<int> got;
+    Out o;
+    read(o, R"({"off_policy":"hold","hold_max_age_ms":300})");
+    auto never = [](const int&) { return false; };
+    for (int v : {1, 2, 3}) o.push(v, never);
+    const auto pushed = std::chrono::steady_clock::now();
+    o.set_enabled(true);
+    o.flush([&](const int& v) {
+        got.push_back(v);
+        std::this_thread::sleep_until(pushed + 350ms);
+        return true;
+    });
+    CHECK(got == std::vector<int>{1});
+    CHECK(o.counts().sent == 1 && o.counts().expired == 2 && o.counts().held == 0);
+}
+
+static void output_disabled_before_a_def() {
+    Out o;
+    o.command("disable");
+    read(o, R"({"auto_enable":true})");
+    CHECK(!o.enabled());
+    Out again;
+    read(again, def_of(o));
+    CHECK(!again.enabled());
+}
+
 static void output_rebuild() {
     auto o = std::make_unique<Out>();
     read(*o, R"({"auto_enable":true})");
@@ -148,6 +177,8 @@ int main() {
     source_stop_does_not_join();
     source_long_wait_and_fault();
     output();
+    output_age_during_flush();
+    output_disabled_before_a_def();
     output_rebuild();
     if (fails) { std::fprintf(stderr, "%d CHECK(s) FAILED\n", fails); return 1; }
     std::fprintf(stderr, "OK test_switch\n");

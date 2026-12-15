@@ -268,6 +268,13 @@ public:
     // PROJECT layer only (machine-patched keys restored). Null = no overrides.
     void set_machine_overrides(override_::Store* s) { overrides_ = s; }
     override_::Store* machine_overrides() const { return overrides_; }
+    // `def` for a NEW object of instance `name`, plus the live machine_only state of the one
+    // it replaces in this session (removed, or a discarded working copy): an output an
+    // operator switched off stays off. Uses the memory up.
+    std::string with_live_keys(const std::string& name, const std::string& plugin, const std::string& def) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return with_live_keys_locked_(name, plugin, def);
+    }
     // Why the last rename_instance could not move the machine override ("" = moved / none).
     const std::string& override_rename_error() const { return override_rename_error_; }
 
@@ -401,6 +408,9 @@ private:
         // Refresh the LV2-style capability handshake too, so a rebuilt plugin that
         // newly declares (or drops) a required interface is re-gated on reload.
         pi.declarations = parse_declarations(mc);
+        // list_plugins serves it, and clients read the switch kind from it.
+        pi.manifest_json.clear();
+        if (std::string m; detail_find_key(mc, "manifest", m)) pi.manifest_json = std::move(m);
         pi.required_ifaces = parse_iface_reqs(mc, "requires");
         pi.optional_ifaces = parse_iface_reqs(mc, "optional");
     }
@@ -601,6 +611,13 @@ private:
     std::vector<OpenWarning> last_open_warnings_;
     override_::Store* overrides_ = nullptr;   // P4a; not owned
     std::string override_rename_error_;
+    // Live machine_only keys of instances destroyed in this session (with_live_keys).
+    // `keys` nullopt: they could not be read, so a successor gets none at all.
+    struct LiveKeys { std::string plugin; std::optional<std::string> keys; };
+    std::unordered_map<std::string, LiveKeys> live_keys_;
+    bool reopening_ = false;   // open_project for a discard: live_keys_ stays
+    void keep_live_keys_locked_(const InstanceInfo& ii);
+    std::string with_live_keys_locked_(const std::string& name, const std::string& plugin, const std::string& def);
     // P2b-2 review #13: the instance rename the next save_project_locked applies
     // to the persisted workflows block (set + cleared inside rename_instance).
     std::pair<std::string, std::string> source_rename_;       // P4a: last rename's override-move failure ("" = ok)

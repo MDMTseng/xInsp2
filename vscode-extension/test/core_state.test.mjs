@@ -42,6 +42,36 @@ test('instance view: state first, then plugin, custom token, status, workflows',
     assert.equal(M.instanceBadge(row({ service: 'future_state' })), 'future_state', 'unknown tokens pass through');
 });
 
+test('a healthy instance whose switch is off does not look like a working one', () => {
+    const v = (sw, r = row()) => M.instanceView(r, 'plc', '', ['main'], { tip: 'Output: off', alert: false, on: false, text: 'Output off', ...sw });
+    assert.equal(v({}).description, 'Output off · plc · used by main');
+    assert.ok(v({}).tooltip.includes('Output: off'));
+    const ok = M.instanceView(row(), 'plc', '', []);
+    assert.notEqual(v({}).icon, ok.icon);
+    assert.equal(v({}).color, undefined);
+    assert.equal(v({ alert: true }).icon, 'warning');
+    assert.equal(v({ on: true }).icon, ok.icon);
+    assert.equal(v({ alert: true }, row({ service: 'fault' })).icon, 'error', 'a fault comes first');
+});
+
+test('a workflow without frames is idle, not running', () => {
+    const seen = new Map();
+    const at = (now, seq, lane = {}) => {
+        const list = M.parseWorkflows({ workflows: [{ name: 'w', state: 'running', health: 'ok', wf_seq: seq, lanes: [{ running: 0, queue_now: 0, ...lane }] }] });
+        M.markIdle(list, seen, now);
+        return M.workflowView(list[0]);
+    };
+    assert.equal(at(0, 5).description, 'Idle', 'nothing seen yet');
+    assert.equal(at(2000, 9).description, 'Running');
+    assert.equal(at(4000, 9).description, 'Running', 'a frame came a moment ago');
+    const idle = at(9000, 9);
+    assert.deepEqual([idle.description, idle.icon], ['Idle', 'pass']);
+    assert.match(idle.tooltip, /State: Idle \(ready, no frame lately\)/);
+    assert.equal(at(20000, 9, { running: 1 }).description, 'Running', 'one long run');
+    assert.equal(at(22000, 10).description, 'Running');
+    assert.equal(M.workflowView(M.parseWorkflows(LIST)[0]).description, 'Ready');
+});
+
 const LIST = { script_generation: 3, workflows: [
     { name: 'main', legacy: true, inputs: [], outputs: [], subscriptions: [{ source: '*', tags: [] }], lanes: [],
         state: 'ready', health: 'unknown', reason_code: '', wf_gen: 41, used: [] },

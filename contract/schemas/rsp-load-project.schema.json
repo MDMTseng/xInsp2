@@ -17,6 +17,7 @@
       "required": ["status"],
       "properties": {
         "status": { "type": "string", "enum": ["ok", "partial", "rejected"] },
+        "dispatch": { "type": "string", "const": "held", "description": "present when the recipe is half applied" },
         "param_warnings": { "type": "array", "items": { "type": "string" } },
         "instance_warnings": { "type": "array", "items": { "type": "string" } }
       }

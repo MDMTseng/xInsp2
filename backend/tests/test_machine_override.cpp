@@ -101,6 +101,16 @@ int main() {
     CHECK(C(ov::remove_keys(R"({"thr":7,"cam":{"gain":3}})", {"cam.gain"})) == C(R"({"thr":7})"));
     CHECK(C(ov::remove_keys(R"({"thr":7,"cam":{"gain":3,"exp":1}})", {"thr", "cam.exp"})) == C(R"({"cam":{"gain":3}})"));
 
+    // ---- machine_only keys are names: a dot in one is no path ----
+    {
+        const std::vector<std::string> mo = {"dev.auto", "arm"};
+        const std::string def = R"({"dev.auto":true,"dev":{"auto":1},"arm":2,"x":3})";
+        CHECK(C(ov::pick_keys(def, mo)) == C(R"({"dev.auto":true,"arm":2})"));
+        CHECK(C(ov::without_keys(def, mo)) == C(R"({"dev":{"auto":1},"x":3})"));
+        CHECK(C(ov::with_keys_of(def, R"({"dev.auto":false,"dev":{"auto":9}})", mo)) == C(R"({"dev.auto":false,"dev":{"auto":1},"x":3})"));
+        CHECK(C(ov::with_keys_of(def, "{}", mo)) == C(R"({"dev":{"auto":1},"x":3})"));
+    }
+
     // ---- the store ----
     namespace fs = std::filesystem;
     auto root = fs::current_path() / ("override-test-" + std::to_string(std::random_device{}()));
@@ -131,6 +141,39 @@ int main() {
         // a corrupt file is reported, not applied
         { std::ofstream f(root / "overrides" / "bad.json"); f << "{not json"; }
         CHECK(!s.get("bad", &err) && !err.empty());
+    }
+    {   // machine_only keys apply only in the project they were set in; the others everywhere
+        ov::Store s;
+        s.set_dir(root / "scoped");
+        s.set_machine_only("plc", {"dev.auto"});
+        const auto a = (root / "A").string(), b = (root / "B").string();
+        std::string err;
+        s.set_project_folder(a);
+        CHECK(s.put("o", {"plc", R"({"dev.auto":true,"ms":5})", "{}"}, err));
+        CHECK(C(s.get("o")->patch) == C(R"({"dev.auto":true,"ms":5})") && s.get("o")->ignored.empty());
+        s.set_project_folder(b);
+        auto o = s.get("o");
+        CHECK(C(o->patch) == C(R"({"ms":5})") && o->ignored == std::vector<std::string>{"dev.auto"});
+        o->patch = R"({"dev.auto":false,"ms":6})";   // confirmed here, with another value
+        CHECK(s.put("o", *o, err) && s.get("o")->ignored.empty());
+        CHECK(C(s.get("o")->patch) == C(R"({"dev.auto":false,"ms":6})"));
+        s.set_project_folder(a + "/");               // the same folder
+        CHECK(C(s.get("o")->patch) == C(R"({"dev.auto":true,"ms":6})"));
+        o = s.get("o");
+        o->patch = "{}";                             // cleared here: the other project keeps its own
+        CHECK(s.put("o", *o, err) && s.get("o") && C(s.get("o")->patch) == "{}");
+        CHECK(s.rename("o", "p", err));
+        s.set_project_folder(b);
+        CHECK(C(s.get("p")->patch) == C(R"({"dev.auto":false})"));
+        o = s.get("p");
+        o->patch = "{}";
+        CHECK(s.put("p", *o, err) && !s.get("p"));   // nothing left for anybody
+        // Written by hand or by an older backend, without a project: ignored, and kept as it is.
+        { std::ofstream f(root / "scoped" / "h.json"); f << R"({"plugin":"plc","patch":{"dev.auto":true,"ms":1},"base":{}})"; }
+        o = s.get("h");
+        CHECK(o && C(o->patch) == C(R"({"ms":1})") && o->ignored.size() == 1);
+        o->patch = R"({"ms":2})";
+        CHECK(s.put("h", *o, err) && s.get("h")->ignored.size() == 1);
     }
     std::error_code ec;
     fs::remove_all(root, ec);

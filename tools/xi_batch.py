@@ -33,9 +33,11 @@ import html as _html
 import json
 import math
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -953,10 +955,12 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def spawn_backend(exe: Path, log_path: Path) -> tuple[subprocess.Popen, str]:
+def spawn_backend(exe: Path, log_path: Path, machine: Path) -> tuple[subprocess.Popen, str]:
+    """`machine`: its own machine directory. The overrides of this machine may switch an
+    output on when the project opens, and a batch must never reach equipment."""
     port = _free_port()
     log = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen([str(exe), f"--port={port}"], stdout=log,
+    proc = subprocess.Popen([str(exe), f"--port={port}", f"--machine-dir={machine}"], stdout=log,
                             stderr=subprocess.STDOUT, cwd=str(REPO))
     return proc, f"ws://127.0.0.1:{port}/"
 
@@ -1101,7 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
         started = _dt.datetime.now()
         stamp = started.strftime("%Y%m%d-%H%M%S")
         base = out_dir / f"batch-{stamp}"
-        proc = None
+        proc = machine = None
         url = a.url
         c = None
         try:
@@ -1110,7 +1114,8 @@ def main(argv: list[str] | None = None) -> int:
                 if not exe.exists():
                     print(f"error: no backend at {exe}", file=sys.stderr)
                     return 2
-                proc, url = spawn_backend(exe, out_dir / f"batch-{stamp}-backend.log")
+                machine = Path(tempfile.mkdtemp(prefix="xi-batch-machine-"))
+                proc, url = spawn_backend(exe, out_dir / f"batch-{stamp}-backend.log", machine)
                 print(f"spawned backend pid {proc.pid} at {url}")
             c = connect(url, a.token, a.auth_mode, attempts=60 if a.spawn else 1, timeout=30)
             claim_control(c, a.force, sys.stdin.isatty())
@@ -1140,6 +1145,9 @@ def main(argv: list[str] | None = None) -> int:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=10)
+            if machine is not None:
+                shutil.rmtree(machine, ignore_errors=True)
 
     diff = None
     if a.compare:
