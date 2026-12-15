@@ -73,6 +73,12 @@ for the other stages).
   (another worktree). To stay on the VS generator everywhere, set
   `XINSP2_CMAKE_GENERATOR="Visual Studio 17 2022"` (gate.py then adds `-A x64`
   itself).
+- **Header dependencies need no care.** Ninja reads them from cl's `/showIncludes` text,
+  which is translated and written in the console's codepage; a tree configured in one
+  console and built in another used to record none, so an edited header rebuilt nothing.
+  `sdk/cmake/xi_header_deps.cmake` (backend, toolbox and the SDK plugin module include it)
+  puts a small launcher in front of cl that writes the line in one fixed form. A
+  CMakeLists.txt of your own that does not use the SDK module can include that file too.
 - **ccache is optional** (`backend/CMakeLists.txt:40`, no-op if not installed;
   ignored by the VS generator). It keys on the absolute source path, so every
   worktree starts with its own cold cache.

@@ -3,6 +3,7 @@
   "description": "Test-input source: emits image files from a folder or a project testset asset (xi.testset/1, docs/contracts/testset.md) as xi.frame/1 packs marked $origin:\"inject\" with $file and $label for result correlation. Driven by its pack door tick, by exchange (next / seek / list / status), or timed at fps after start. Decodes through the xi.image.decode capability (imgcodec).",
   "dll": "xi-folder_source.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": true,
   "readonly_commands": ["status", "get_status", "list"],
   "contracts": {

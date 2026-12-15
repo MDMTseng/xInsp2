@@ -608,7 +608,7 @@ static void test_emit_gate() {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(60));   // let it park
     keep_going.store(false);
-    { std::lock_guard<std::mutex> lk(g5.mu); g5.cv.notify_all(); }   // mirror stop_group_pool_
+    { std::lock_guard<std::mutex> lk(g5.mu); g5.cv.notify_all(); }   // mirror stop_dispatch_pool_
     sth.join();
     CHECK(verdict == false);            // woke for the stop, not its turn → skip the flush
     CHECK(g5.next == 0);               // complete() did NOT advance (next != seq)

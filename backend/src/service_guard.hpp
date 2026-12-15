@@ -91,11 +91,7 @@ PluginCallResult guarded_plugin_call(const char* name,
         char why[96]; std::snprintf(why, sizeof(why), "%s crashed: 0x%08X", what, e.code);
         note_instance_crash_(name, why);
         if (adapter) apply_on_fault_policy_(name, adapter);
-        // Swallowed on a surviving thread — restore the stack guard page after an
-        // overflow (or hard-exit for respawn) BEFORE returning toward deep code.
-        xi::recover_seh_stack_or_die(e.code, what);
         r.kind = K::Crashed; r.seh_code = e.code; r.what = e.what();
-        return r;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[xinsp2] %s '%s' threw: %s\n", what, name, e.what());
         char why[96]; std::snprintf(why, sizeof(why), "%s threw an exception", what);
@@ -115,6 +111,12 @@ PluginCallResult guarded_plugin_call(const char* name,
         r.what = "non-std exception";
         return r;
     }
+    // Crashed, swallowed on a surviving thread — restore the stack guard page after an
+    // overflow (or hard-exit for respawn) BEFORE returning toward deep code. Not inside
+    // the catch block: there the stack is still in use down to the fault, and an
+    // overflowed one can not be repaired.
+    xi::recover_seh_stack_or_die(r.seh_code, what);
+    return r;
 }
 
 // ---- guarded_script_call: the script-DLL sibling of guarded_plugin_call -----

@@ -184,9 +184,15 @@ std::string state_body_(const std::string& name, const Published& p) {
     o += ",\"reason_code\":"; xi::json_escape_into(o, p.reason);
     o += ",\"switching\":"; o += p.switching ? "true" : "false";
     o += ",\"wf_gen\":" + std::to_string((unsigned long long)p.gen);
+    o += ",\"script_generation\":" + std::to_string((long long)g_eng.script_generation.load(std::memory_order_relaxed));
     o += ",\"used\":" + p.used;
     return o + "}";
 }
+
+// workflow -> the instances it reached for that do not exist; true = only pushed to. Since
+// the last script swap. Bounded: names can be computed by the script.
+std::mutex g_missing_mu;
+std::map<std::string, std::map<std::string, bool>> g_missing;
 
 std::atomic<bool> g_down{false};   // wf_shutdown_ ran: no more reconciles / journal writes
 
@@ -327,6 +333,7 @@ std::vector<std::string> workflows_names_() {
 
 void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t script_generation) {
     std::vector<std::string> events;
+    { std::lock_guard<std::mutex> lk(g_missing_mu); g_missing.clear(); }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         std::vector<Decl> next = std::move(g_pending);
@@ -419,6 +426,14 @@ void wf_project_closed_() {
         xi::wf::TraceIndex::instance().compact();
     }
     wf_reconcile_();
+}
+
+void wf_note_missing_(const char* name, bool push) {
+    const std::string wf = g_run_ctx && g_run_ctx->wf_node.wf ? g_run_ctx->wf_node.wf->name : std::string();
+    std::lock_guard<std::mutex> lk(g_missing_mu);
+    auto& m = g_missing[wf];
+    if (auto it = m.find(name); it != m.end()) it->second = it->second && push;
+    else if (m.size() < 64) m.emplace(name, push);
 }
 
 void wf_instance_gone_(const std::string& name) {
@@ -603,6 +618,17 @@ static std::map<std::string, std::string> wf_lanes_json_() {
 void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) {
     const auto subs  = wf_subs_json_();
     const auto lanes = wf_lanes_json_();
+    std::map<std::string, std::string> missing;
+    {
+        std::lock_guard<std::mutex> lk(g_missing_mu);
+        for (auto& [w, names] : g_missing)
+            for (auto& [n, push] : names) {
+                std::string& o = missing[w];
+                o += o.empty() ? "{\"name\":" : ",{\"name\":";
+                xi::json_escape_into(o, n);
+                o += std::string(",\"push_only\":") + (push ? "true}" : "false}");
+            }
+    }
     std::string out = "{\"script_generation\":" +
                       std::to_string((long long)g_eng.script_generation.load(std::memory_order_relaxed)) +
                       ",\"workflows\":[";
@@ -629,7 +655,9 @@ void cmd_list_workflows_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) 
             out += ",\"calls\":" + std::to_string((unsigned long long)sn.calls);
             out += ",\"wf_gen\":" + std::to_string((unsigned long long)p.gen);
             out += ",\"wf_seq\":" + std::to_string((unsigned long long)sn.seq);
-            out += ",\"used\":" + p.used + "}";
+            out += ",\"used\":" + p.used;
+            out += ",\"used_complete\":"; out += sn.overflow ? "false" : "true";
+            out += ",\"missing\":[" + missing[d.name] + "]}";
         }
     }
     out += "]}";

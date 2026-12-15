@@ -53,6 +53,25 @@ Image sources are ordinary plugins too — they seal a frame pack and emit it vi
 thread (see the `mock_camera` plugin); there is no separate source interface or
 pull/`grab` model.
 
+**Optional — why a call failed.** The exports above never let an exception or a crash
+out of the plugin: they return their failure value (`""`, `-1`, `XI_PACK_NULL`, a null
+instance). So that the host can tell a crash from a refusal, `XI_PLUGIN_IMPL` also
+exports
+
+```c
+int xi_plugin_take_fault(uint32_t* code, char* what, int len);
+/* 0 = the export returned normally, 1 = C++ exception (`what`), 2 = hardware fault (`code`) */
+```
+
+The host asks on the calling thread after a failure value (and after `commit`, which has
+none) and handles the fault exactly like one it caught itself: error reply, health row,
+`crash_count`, `on_fault`. This works for `/EHa` and `/EHsc` builds alike. The export is
+additive (no ABI bump); a plugin built with an older SDK lacks it and, if built `/EHa`,
+still hides a crash behind the failure value until it is rebuilt. A `catch (...)` in your
+own code under `/EHa` also swallows hardware faults; catch `std::exception` subclasses
+you expect instead. A plugin with a private C runtime (`/MT`) reports a hardware fault as
+"non-std exception".
+
 **Optional (ABI v7) — frame-perfect config swap.** A heavy-resource plugin (one
 that loads big assets — model weights, templates, calibration — on a config
 change) can opt into a two-phase swap so the load never stalls the pipeline:
@@ -68,7 +87,8 @@ Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlug
 `process()`), so it must touch **only** the staging slot — never live state.
 `commit()` then **atomically swaps** staging → live; the host calls it **gated**
 (serialized vs `process()`, and under `commit_group` after draining dispatch).
-`commit()` has no return value and `XI_PLUGIN_STAGED` only logs an exception, so the
+`commit()` has no return value: an exception or crash in it fails the commit through
+`xi_plugin_take_fault`. For plugins without that export, and as a second check, the
 host compares `get_def()` with the prepared def afterwards: unchanged and different =
 the commit failed. Report in `get_def()` what `commit()` made live.
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const
@@ -829,6 +849,10 @@ typedef struct xi_events_v1 {
   journal's. `XI_PACK_NULL` = nothing attached, or no longer held, in which case the
   envelope says `"pack":{"id":N,"expired":true}`. Like every consumer ref, a retained
   pack is not swept on destroy: release it in your destructor.
+- **The instance goes** (destroy, reinit, reload, shutdown). What was journaled before is
+  still delivered, for at most 1 s; `xi.control@1` is closed by then. If that is not
+  enough, the last callback is an `events_lost` notice with `"closing":true`: a plugin that
+  must account for every event records it.
 - **`unsubscribe`**: no callback starts after it returns. It waits for a running one at
   most ~2 s (`XI_EVENTS_EBUSY` = still running); on the delivery thread it returns at
   once. Destroy, reload and shutdown end subscriptions by themselves (lifetime rules
@@ -896,6 +920,7 @@ inside `manifest` and `contributes` are not checked at load.
 | `reentrant` (alias `thread_safe`) | `process`/`exchange`/`get_def`/`set_def` are safe to call concurrently on one instance. Default `false` = host serializes per instance (so a parallel dispatch pool is safe by default). Set `true` only if internally thread-safe. **Which type are you + the caveats** (T0 stateless-free, T1 host-protected, T2 lock-it-yourself, T3 double-slot): see [`guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "Concurrency & config-change safety". |
 | `json_fallback` | **Omit from conventions v1 manifests.** The backend still parses this legacy field. The v12 Record removal deleted the corresponding load gate (`xi_cabi_adapter.hpp`). |
 | `sink` (alias `"role": "sink"`) | **Ordered output sink.** A script feeds it with `xi::use("<this instance>").push(pack)`; the push is NOT run inline during the inspect — the host **stages** it and flushes it AFTER the inspect, inside the ordered-emit gate, so the side effect (comm → PLC, `expose` push) lands in **frame (arrival) order** even under parallel dispatch (`dispatch_threads > 1`), instead of completion order. Fire-and-forget: there is no reply. `process()` on a declared sink is rejected fail-loud (returns an empty pack + a warn-once; `docs/new_gen/17`). Before sealing, the producer stamps `"$seq"` with `xi::run_id()` (the frame's arrival id, == the run's wire `run_id`) for correlation; a dropped frame simply never arrives (no head-of-line gap). The shipped `expose` plugin uses this; see `sdk/examples/comm` for a comm/PLC example. |
+| `external` | `true` = an instance acts on something outside the backend process: a PLC, a device, a network peer, another system. `false` = it does not. The host does nothing with it; a tool that runs a project offline (`tools/xi_repro.py`) does not create an `external` instance, like a `sink`. Declare it: a plugin that says neither is created and listed in the tool's output as undeclared. Not implied by `sink` alone, since a gateway can also answer `process()` or `exchange()`. |
 | `build` (alias `prebuilt`) | `"source"` (default) = backend compiles the plugin's `.cpp` with `cl.exe`. `"cmake"` (or `"prebuilt": true`) = the plugin owns its build (own `CMakeLists.txt`, for external libs / CUDA); the backend loads the prebuilt `<name>.dll` and `cmd:rebuild_plugins` runs its CMake. See `guides/write-a-plugin.md` (External libraries & CUDA). |
 | `abi_version` | The `XI_ABI_VERSION` compiled against — written only into a plugin.json that `cmd:export_project_plugin` **synthesizes** (`xi_plugin_export.hpp:137`; a source `plugin.json` is copied as-is). Informational: the load gate (§4) reads the DLL's `xi_plugin_abi_version()` export, not this field. |
 | `version` | Optional release version of a loose plugin ([packages](packages.md)). |

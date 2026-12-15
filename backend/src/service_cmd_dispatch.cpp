@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <set>
 #include <string_view>
 #include <vector>
 
@@ -251,26 +252,42 @@ void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
             else trigger_only = true;
         }
 
-        // Stop any existing pool before starting a new one. (A-P1-2: any events
-        // that arrived since the last stop are drained + their handles released
-        // inside stop_group_pool_, so the new run never fires on stale images.)
-        if (g_eng.timer_thread.joinable()) {
-            stop_dispatch_pool_();
+        // A partial commit left a group half applied: no production on it unless the
+        // caller says so.
+        if (config_fault_()) {
+            if (!xp::get_bool_field(parsed->args_json, "force")) {
+                send_rsp_err(srv, id, "start refused: a commit failed on instance(s) " + config_fault_text_() +
+                             " and the group is only partly applied; commit it again, roll back or set the "
+                             "instances' defs, or pass \"force\":true");
+                return;
+            }
+            std::fprintf(stderr, "[xinsp2] WARNING: start forced on a partly committed group (failed: %s)\n",
+                         config_fault_text_().c_str());
+            set_status_internal("@commit", "forced: running on a partly committed group");
+            config_fault_clear_();
+        }
+
+        // Frames that came before `start` run first: let the one in progress end, hold the
+        // rest, and hand them to the lanes ahead of every new frame.
+        g_eng.inflight.pause();
+        struct Unpause { ~Unpause() { g_eng.inflight.unpause(); oneshot_kick_(); } } unpause;
+        if (!g_eng.inflight.drain_while_progressing()) {
+            send_rsp_err(srv, id, "start: " + std::to_string(g_eng.inflight.inflight()) +
+                         " inspection(s) are stuck (none finished in 50 s); not started");
+            return;
         }
 
         g_eng.continuous_fps = trigger_only ? 0 : fps;
-        g_eng.continuous = true;
 
         // Seed the live timer rate (0 = trigger-only). Only when fps was explicit;
         // otherwise keep the existing g_eng.timer_interval_ms (runtime/prior/default).
         if (fps_explicit) g_eng.timer_interval_ms.store(trigger_only ? 0 : std::max(1, 1000 / std::max(fps, 1)));
-        int interval_ms = g_eng.timer_interval_ms.load();
 
-        // Bus-driven dispatch: with g_eng.continuous now true the sink enqueues to
+        // Bus-driven dispatch: once g_eng.continuous is true the sink enqueues to
         // the worker pool (single-shot otherwise). Timer thread emits synthetic
         // events on schedule for scripts without trigger sources.
         install_trigger_sink_(&srv);
-        spawn_group_pool_(&srv, interval_ms);
+        start_dispatch_pool_(&srv);
 
         // The watchdog now tracks a per-inspect slot, so it protects every
         // worker under N>1 (no longer bypassed). An overrunning inspect gets a
@@ -295,18 +312,14 @@ void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         // Health contract: draining the pool → `draining`, then `project_loaded`
         // once the lanes are joined and their queues drained.
         xi::health().set_state(xi::SysState::Draining);
-        g_eng.continuous = false;
-        xi::TriggerBus::instance().clear_sink();
-        stop_dispatch_pool_();   // joins lanes + drains their queues (handles released)
-        // Re-install the trigger sink now that the pool is stopped. clear_sink above
-        // only exists to stop the lanes being fed WHILE they drain; leaving the bus
-        // sink-less would kill the trigger-driven one-shot model (issue/replay works
-        // WITHOUT cmd:start — see install_trigger_sink_) until the next
-        // compile_and_load: every subsequent source emit would take the silent
-        // no-sink drop path. With g_eng.continuous now false the re-installed sink
-        // routes each emit through dispatch_one_shot_, exactly like the post-
-        // compile_and_load state and the lifecycle guard's restore_sink_ resume.
-        install_trigger_sink_(&srv);
+        // Runs in progress finish (in order for an ordered lane); queued frames get a drop
+        // marker. A source that keeps streaming is not cut off: from here its frames are
+        // one-shots (see dispatch_one_shot_). They wait until the lanes are done, so the
+        // sinks see them after everything the lanes delivered.
+        g_eng.inflight.pause();
+        struct Unpause { ~Unpause() { g_eng.inflight.unpause(); oneshot_kick_(); } } unpause;
+        stop_dispatch_pool_();
+        install_trigger_sink_(&srv);   // also when none was installed yet (start before a compile)
         xi::health().set_state(xi::SysState::ProjectLoaded);
         journal_lifecycle_("stop");
         send_rsp_ok(srv, id, R"({"stopped":true})");
@@ -515,17 +528,27 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
 // Script instances: the def last staged by prepare_one_, verified at commit.
 // Command thread only.
 static std::unordered_map<std::string, std::string> g_script_prepared;
+static std::set<std::string> g_script_superseded;   // see StagedDef::stale
 // Staged plugin instances: the same, with the instance it was staged on (a removed
 // and recreated one has nothing staged).
-// `abandoned`: the operation that staged it failed before its commit. The plugin cannot
-// be told to forget it (no such export in ABI v12), so the host does not call commit()
-// until something else is prepared.
+// `stale`: the plugin's staging slot holds a def that must never go live, because another
+// def went live after the prepare, or the rollback that staged it failed. The plugin
+// cannot be told to forget it (no such export in ABI v12), so the host does not call
+// commit() until something else is prepared; the text is the reason, for the reply.
 struct StagedDef {
     std::weak_ptr<xi::InstanceBase> inst;
     std::string def;
-    bool abandoned = false;
+    const char* stale = nullptr;
 };
 static std::unordered_map<std::string, StagedDef> g_staged_defs;
+static constexpr const char* kStaleSuperseded =
+    "nothing was committed: the prepared def was replaced by a later change; prepare it again";
+static constexpr const char* kStaleRollback =
+    "nothing was committed: what is staged comes from a failed rollback; prepare a def first";
+void staged_def_superseded_(const std::string& instance) {
+    if (auto it = g_staged_defs.find(instance); it != g_staged_defs.end()) it->second.stale = kStaleSuperseded;
+    if (g_script_prepared.erase(instance)) g_script_superseded.insert(instance);
+}
 
 // Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
 // success `data` is the reply payload, on failure `err` the error text.
@@ -573,7 +596,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 xi::health().set_lifecycle(*iname, prior);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str};
+                if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str, nullptr};
                 if (ok) return true;
                 set_inst_state(*iname, InstState::Faulted, "prepare returned false");
                 err = "prepare returned false";
@@ -615,6 +638,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                         // against it (a script instance without a prepare/commit
                         // handler answers {} to both and changes nothing — review #2).
                         g_script_prepared[name] = def_str;
+                        g_script_superseded.erase(name);
                         data.assign(buf.data(), (size_t)n);
                         return true;
                     }
@@ -720,7 +744,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
         std::vector<CommitOutcome> out(targets.size());
         for (size_t i = 0; i < targets.size(); ++i) {
             std::string r; bool ok = false;
-            bool backend = false;
+            bool backend = false, proved = true;
             auto inst = xi::InstanceRegistry::instance().find(targets[i]);
             if (inst) {
                 backend = true;
@@ -741,16 +765,21 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     g_staged_defs.erase(st);
                     st = g_staged_defs.end();
                 }
-                const bool abandoned = st != g_staged_defs.end() && st->second.abandoned;
+                const char* stale = st != g_staged_defs.end() ? st->second.stale : nullptr;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-                auto gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
-                                              "commit()", /*gate_quarantined=*/false, [&] {
-                    if (!abandoned) inst->commit();
-                    auto d = adapter ? adapter->read_def() : std::optional<std::string>(inst->get_def());
+                // Without a staged def to compare with, a commit() that returns proves
+                // nothing about a def that failed to apply earlier.
+                proved = !(adapter && adapter->staged()) || (st != g_staged_defs.end() && !stale);
+                PluginCallResult gr;
+                if (!stale)
+                    gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
+                                             "commit()", /*gate_quarantined=*/false, [&] { inst->commit(); });
+                if (gr.ok()) {   // a call of its own: a plugin that never could give its def still commits
+                    auto d = read_def_(inst);
                     out[i].unreadable = !d;
                     r = d.value_or("{}");
                     ok = true;
-                });
+                }
                 if (gr.kind == PluginCallResult::Kind::Crashed) {
                     char em[256];
                     std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", gr.seh_code);
@@ -763,7 +792,9 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     ok = false;
                     r = "{\"error\":\"the def could not be read back after commit(); whether it applied is unknown\"}";
                 }
-                if (st != g_staged_defs.end() && !abandoned) {
+                if (stale) {   // stays marked until the next prepare
+                    if (ok) out[i].warning = stale;
+                } else if (st != g_staged_defs.end()) {
                     if (ok) {
                         const auto chk = check_commit_(st->second.def, before[i], r);
                         if (chk == CommitCheck::NotApplied) {
@@ -779,7 +810,11 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             } else {
                 // Script-side instances keep the exchange convention.
                 bool found = false;
-                {
+                if (g_script_superseded.count(targets[i])) {
+                    if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
+                    out[i].warning = kStaleSuperseded;
+                    proved = false;
+                } else {
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                     // Script-side commit enters plugin code — guard like the backend
@@ -821,8 +856,10 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     }
                 }
             }
+            const ConfigFault fault = config_fault_get_();
             set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
                            ok ? "" : "commit failed");
+            if (!proved) config_fault_put_(fault);   // nothing new went live: an earlier partial commit is not resolved
             out[i].ok = ok;
             out[i].result = r;
             // Backend commit() echoes the now-live def; a script commit returns its
@@ -843,10 +880,12 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
 }
 
 // Resume dispatch (on any failure leave it stopped), then write `batch` to disk and
-// send the commit_group-shaped reply.
+// send the commit_group-shaped reply. `undone`: the failed target has its previous def
+// back for certain (rollback), so nothing is half applied: dispatch stays stopped, but
+// `start` is not refused on its account.
 static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& guard,
                            const std::vector<std::string>& targets, const std::vector<CommitOutcome>& outs,
-                           ConfigBatch* batch, std::string extra_fields = {}) {
+                           ConfigBatch* batch, std::string extra_fields = {}, bool undone = false) {
         std::string results = "[";
         bool any_fail = false;
         for (size_t i = 0; i < targets.size(); ++i) {
@@ -860,8 +899,20 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             if (!outs[i].ok) any_fail = true;
         }
         results += "]";
-        if (any_fail) guard.skip_resume();   // see PARTIAL COMMIT below
+        const bool was_running = guard.was_continuous;
+        if (any_fail) {   // see PARTIAL COMMIT below
+            std::vector<std::string> bad, good;
+            for (size_t i = 0; i < targets.size(); ++i) (outs[i].ok ? good : bad).push_back(targets[i]);
+            if (!undone) config_fault_set_(bad, good);
+            guard.skip_resume("config_fault", "dropped: partial commit, dispatch stopped");
+        }
         guard.resume();
+        if (any_fail && was_running) {   // get_health and the event stream say what happened
+            xi::health().set_state(xi::SysState::Draining);
+            xi::health().set_state(xi::SysState::ProjectLoaded);
+            journal_lifecycle_("stop", "{\"reason\":\"partial_commit\"}");
+            wf_reconcile_async_();
+        }
         if (batch) config_batch_write_(*batch);
         std::string status = any_fail ? "partial" : "committed";
         std::string data = "{\"status\":\"" + status + "\"" + extra_fields + ",\"results\":" + results + "}";
@@ -873,12 +924,11 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             // group and the line silently ran a mix of new+old config. That is the
             // dishonest auto-resume: on a partial commit we must NOT resume.
             //
-            // skip_resume() makes the guard leave dispatch STOPPED at scope end (it does
-            // not re-install the trigger sink or respawn continuous mode; one-shot
-            // launches are re-enabled when the guard's destructor releases the launch
-            // pause) — so continuous production stays halted and an operator must
-            // intervene. We also latch a sticky config-fault status under "@commit" so a
-            // status poll / the FE sees the degraded state after this rsp returns.
+            // skip_resume() makes the guard leave dispatch STOPPED. config_fault_set_
+            // keeps it so: frames (queued, or still arriving) are dropped with markers
+            // and `start` is refused until the group is consistent. We also latch a
+            // sticky config-fault status under "@commit" so a status poll / the FE sees
+            // the degraded state after this rsp returns.
             // NOTE: this fixes the dishonest resume + result status only; the all-or-none
             // commit SEMANTICS (targets still commit sequentially, no rollback of the
             // ones that took) are the deferred atomic-recipe rework and are unchanged.
@@ -890,7 +940,8 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
         } else {
             // All committed — clear any prior latched commit fault; dispatch already
             // resumed at the prior fps (config switch must not halt streaming).
-            set_status_internal("@commit", "ok");
+            // (another group's partial commit keeps its fault).
+            if (!config_fault_()) set_status_internal("@commit", "ok");
             send_rsp_ok(srv, id, data);
         }
 }
@@ -949,6 +1000,7 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<st
             const auto h = barrier.hold(now, workflow, from_trace, err);
             if (h == WorkflowBarrier::Hold::Failed) return send_rsp_err(srv, id, "commit_group: " + err);
             scoped = h == WorkflowBarrier::Hold::Ok;
+            if (scoped) ConfigBegan::drained();   // the workflows it touches are held
             if (scoped) retarget(std::move(now));
         }
         if (!scoped) {
@@ -1108,10 +1160,11 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         bool plan_written = false;
         const auto layer = [&] { return plan.write ? "both" : "project"; };
         // Undo what the rollback did outside the live slot.
-        auto unstage = [&] { if (staged) g_staged_defs[*iname] = {inst, {}, /*abandoned=*/true}; };
+        auto unstage = [&] { if (staged) g_staged_defs[*iname] = {inst, {}, kStaleRollback}; };
         auto restore_override = [&](std::string& e) {
-            if (plan_written && !override_finish_plan_(*iname, plan, false))
-                e += "; the machine override file could not be put back";
+            if (!plan_written || override_finish_plan_(*iname, plan, false)) return true;
+            e += "; the machine override file could not be put back";
+            return false;
         };
         auto fail = [&](std::string e) {
             restore_override(e);
@@ -1130,7 +1183,9 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         try { guard = quiesce_dispatch_for_lifecycle_op_("rollback", &srv); }
         catch (const std::exception& e) { unstage(); return fail(e.what()); }   // an inspection is stuck
         std::vector<CommitOutcome> outs;
+        bool undone = false;
         if (inst) {
+            const ConfigFault fault = config_fault_get_();
             auto is_before = [&] { auto d = read_def_(inst); return d && same_def_(*d, *before[0]); };
             const bool prepared = staged || prepare_one_(*iname, *def, std::nullopt, data, err);
             if (!prepared && is_before()) return fail(err);   // refused: nothing happened
@@ -1152,6 +1207,9 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                 }
                 unstage();
                 set_inst_state(*iname, InstState::Faulted, "rollback failed");
+                // Nothing moved in the end: a partial commit from before is as unresolved as it was.
+                config_fault_put_(fault);
+                undone = back;
                 outs[0].warning = back ? "the previous def is live" : "the previous def could not be put back for certain";
             }
         } else {
@@ -1170,8 +1228,10 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             }
             auto eff = rc == 0 ? snapshot_def_(*iname) : std::nullopt;
             outs[0].ok = eff && same_def_(*eff, *def);
-            if (outs[0].ok) { outs[0].after = eff; outs[0].result = *eff; }
-            else outs[0].result = rc != 0 ? "{\"error\":\"set_instance_def failed\"}"
+            if (outs[0].ok) {
+                outs[0].after = eff; outs[0].result = *eff;
+                staged_def_superseded_(*iname);   // an earlier prepare never goes live after this
+            } else outs[0].result = rc != 0 ? "{\"error\":\"set_instance_def failed\"}"
                                           : "{\"error\":\"effective def differs from the requested generation\"}";
             set_inst_state(*iname, outs[0].ok ? InstState::Active : InstState::Faulted,
                            outs[0].ok ? "" : "rollback failed");
@@ -1187,7 +1247,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             outs[0].def_gen = apply_config_change_(principal, *iname, "rollback", before[0], outs[0].after, extra);
         } else {
             ConfigExtra extra; extra.ok = false; extra.error = "rollback commit failed: " + outs[0].result;
-            restore_override(outs[0].warning);
+            if (!restore_override(outs[0].warning)) undone = false;
             if (!outs[0].warning.empty()) extra.error += "; " + outs[0].warning;
             extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
@@ -1197,5 +1257,5 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                        ",\"to_gen\":" + std::to_string((uint64_t)*to) +
                        ",\"from_gen\":" + std::to_string(from_gen) +
                        ",\"layer\":\"" + layer() + "\"" +
-                       ",\"def_gen\":" + std::to_string(outs[0].def_gen));
+                       ",\"def_gen\":" + std::to_string(outs[0].def_gen), undone);
 }

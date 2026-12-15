@@ -20,11 +20,13 @@
 #include "xi_health.hpp"        // FaultStreak (P2a)
 #include "xi_image_pool.hpp"
 #include "xi_instance.hpp"
+#include "xi_seh.hpp"           // seh_exception: a plugin's hardware fault, rethrown here
 #include "xi_workflow_table.hpp"  // P2b-1 use-trace index
 
 #include <atomic>
 #include <condition_variable>
 #include <shared_mutex>
+#include <stdexcept>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +37,40 @@
 #include <vector>
 
 namespace xi {
+
+// ---- faults caught inside a plugin export (xi_plugin_take_fault, optional) --------
+// Ask on the thread of the failed call. Throws what the trampoline caught: a hardware
+// fault as seh_exception (so it takes the same road as one that passed through a
+// plugin built /EHsc), a C++ exception as std::runtime_error. Returns when the export
+// simply returned its failure value, or the plugin is too old to say.
+inline void raise_plugin_fault(xi_plugin_take_fault_fn take) {
+    if (!take) return;
+    uint32_t code = 0;
+    char what[240] = {};
+    switch (take(&code, what, (int)sizeof(what))) {
+    case XI_PLUGIN_FAULT_HARDWARE: throw seh_exception(code);
+    case XI_PLUGIN_FAULT_THREW:    throw std::runtime_error(what);
+    default: return;
+    }
+}
+// Same as text, for calls whose failure is handled in place ("" = no fault). Restores
+// the stack guard page after an overflow.
+inline std::string take_plugin_fault_text(xi_plugin_take_fault_fn take) {
+    std::string out;
+    unsigned int code = 0;
+    try { raise_plugin_fault(take); }
+    catch (const seh_exception& e) {
+        char b[96];
+        std::snprintf(b, sizeof(b), "crashed: 0x%08X (%s)", e.code, e.what());
+        out = b;
+        code = e.code;
+    } catch (const std::exception& e) { out = std::string("threw: ") + e.what(); }
+    if (code) recover_seh_stack_or_die(code, "plugin call");   // outside the catch: the stack is unwound here
+    return out;
+}
+inline std::string take_plugin_fault_text(HMODULE dll) {
+    return take_plugin_fault_text(reinterpret_cast<xi_plugin_take_fault_fn>(GetProcAddress(dll, "xi_plugin_take_fault")));
+}
 
 // Plugin ABI compatibility check — the ABI VERSION gate, run at load (caller
 // FreeLibrary + skip + record the warning on a false return). Reads
@@ -301,6 +337,7 @@ public:
         // call it ungated (concurrent with process). Absent → gated set_def / no-op.
         prepare_fn_  = reinterpret_cast<xi_plugin_prepare_fn>(GetProcAddress(dll_, "xi_plugin_prepare"));
         commit_fn_   = reinterpret_cast<xi_plugin_commit_fn>(GetProcAddress(dll_, "xi_plugin_commit"));
+        take_fault_fn_ = reinterpret_cast<xi_plugin_take_fault_fn>(GetProcAddress(dll_, "xi_plugin_take_fault"));
         // prepare/commit are a CONTRACT PAIR — XI_PLUGIN_STAGED exports both, and the
         // staged path is only coherent when both are present: prepare() stages into the
         // background slot and commit() swaps it live. A plugin that exports exactly ONE
@@ -361,6 +398,8 @@ public:
             // genuinely forgot.
             ImagePool::OwnerGuard g(owner_id_);
             destroy_fn_(inst_);
+            if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
+                std::fprintf(stderr, "[xinsp2] '%s' destructor %s\n", name_.c_str(), why.c_str());
         }
         // Capability-plane sweep (doc 14 pilot; slot bridge — null until
         // install_cap_plane): drop any capability registrations this instance
@@ -406,6 +445,7 @@ public:
     }
 
     ImagePoolOwnerId owner_id() const { return owner_id_; }
+    HMODULE module() const { return dll_; }   // the plugin DLL this object runs
     // Replace the auto-allocated id with one the caller pre-allocated
     // (used by open_project / create_instance to tag handles the
     // plugin's ctor allocates BEFORE the adapter exists). The
@@ -423,7 +463,9 @@ public:
     const std::string& plugin_name() const override { return plugin_name_; }
 
     // get_def() for a caller that must tell "no def" from "the def could not be read":
-    // a get_def() that throws makes the export return 0 bytes, never a JSON text.
+    // a get_def() that fails makes the export return 0 bytes, never a JSON text. Throws
+    // when the plugin recorded the fault (xi_plugin_take_fault); nullopt is a plugin built
+    // with older headers.
     std::optional<std::string> read_def() const {
         if (!get_def_fn_ || !inst_) return "{}";
         auto d = get_def_raw_();
@@ -446,6 +488,7 @@ public:
         int n = get_def_fn_(inst_, buf.data(), (int)buf.size());
         // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
         if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = get_def_fn_(inst_, buf.data(), (int)buf.size()); }
+        if (n <= 0) raise_plugin_fault(take_fault_fn_);
         return (n > 0) ? std::string(buf.data(), (size_t)n) : std::string();
     }
 
@@ -461,6 +504,7 @@ public:
         // can restore it onto a freshly-created instance (dropping the in-flight
         // state a fault may have corrupted). Cached under the same gate as the call.
         if (ok) committed_def_ = j;
+        else raise_plugin_fault(take_fault_fn_);
         return ok;
     }
 
@@ -486,6 +530,7 @@ public:
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
         // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
         if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size()); }
+        if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
 
@@ -519,6 +564,8 @@ public:
         // runner, tests) routes through here, so this is the one central spot.
         if (out != XI_PACK_NULL)
             ImagePool::untag_pack_ref(out, owner_id_);
+        else
+            raise_plugin_fault(take_fault_fn_);   // a NULL output may hide a caught crash
         return out;
     }
 
@@ -545,6 +592,7 @@ public:
         // item 14: the staged config is what commit() will make live — cache it
         // so a later on_fault=reinit rebuild restores this config (see set_def).
         if (ok) committed_def_ = def;
+        else raise_plugin_fault(take_fault_fn_);
         return ok;
     }
 
@@ -560,9 +608,12 @@ public:
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
         commit_fn_(inst_);
+        raise_plugin_fault(take_fault_fn_);   // commit() has no status: this is how a throw shows
     }
 
     void* raw_instance() const { return inst_; }
+    // The last def the plugin accepted ("" = none yet).
+    const std::string& committed_def() const { return committed_def_; }
     bool reentrant() const { return reentrant_; }
     bool is_sink()   const { return is_sink_; }   // ordered output sink (see PluginInfo::is_sink)
 
@@ -699,7 +750,11 @@ public:
             try { fresh = reinit_factory_(reinit_host_, name_.c_str()); }
             catch (...) { fresh = nullptr; }       // SEH-translated ctor fault, or throw
         }
-        if (!fresh) return false;                  // keep the old instance live
+        if (!fresh) {                              // keep the old instance live
+            if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
+                std::fprintf(stderr, "[xinsp2] reinit '%s': constructor %s\n", name_.c_str(), why.c_str());
+            return false;
+        }
         void* old = inst_;
         inst_ = fresh;                             // swap BEFORE destroying old
         // A1/A2 (redteam doc 21): the cap funnel runs the provider handler with
@@ -727,6 +782,7 @@ public:
             // where the unguarded destroy bites.
             ImagePool::OwnerGuard g(owner_id_);
             if (destroy_fn_ && old) { try { destroy_fn_(old); } catch (...) {} }
+            (void)take_plugin_fault_text(take_fault_fn_);   // never left for a later call to find
         }
         rebind.now();
         // Restore the last committed config onto the fresh instance. (We do NOT
@@ -739,6 +795,9 @@ public:
         if (set_def_fn_ && !committed_def_.empty()) {
             ImagePool::OwnerGuard og(owner_id_);
             try { restore_ok_ = set_def_fn_(inst_, committed_def_.c_str()) == 0; } catch (...) { restore_ok_ = false; }
+            if (!restore_ok_)
+                if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
+                    std::fprintf(stderr, "[xinsp2] reinit '%s': set_def %s\n", name_.c_str(), why.c_str());
         }
         return true;
     }
@@ -835,6 +894,7 @@ private:
     xi_plugin_destroy_fn  destroy_fn_ = nullptr;
     xi_plugin_prepare_fn  prepare_fn_ = nullptr;   // ABI v7, optional
     xi_plugin_commit_fn   commit_fn_  = nullptr;   // ABI v7, optional
+    xi_plugin_take_fault_fn take_fault_fn_ = nullptr; // optional: what a failed export caught
     xi_plugin_get_interface_fn plugin_get_iface_fn_ = nullptr;  // wave-2, optional
     const xi_pack_proc_v1*    frame_proc_          = nullptr;  // xi.pack@1 door (null = absent)
     ImagePoolOwnerId      owner_id_ = 0;
@@ -856,6 +916,38 @@ private:
     // EXCLUSIVE (see cap_reinit_gate()).
     mutable std::shared_mutex cap_gate_;
 };
+
+// For the load / reload paths, which must go on when one plugin faults: log, restore
+// the stack guard page, and report false.
+template <class Fn>
+inline bool quiet_plugin_call(const InstanceBase& inst, const char* what, Fn&& fn) {
+    unsigned int code = 0;
+    try { return fn(); }
+    catch (const seh_exception& e) {
+        std::fprintf(stderr, "[xinsp2] '%s' %s crashed: 0x%08X (%s)\n", inst.name().c_str(), what, e.code, e.what());
+        code = e.code;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[xinsp2] '%s' %s threw: %s\n", inst.name().c_str(), what, e.what());
+    } catch (...) {
+        std::fprintf(stderr, "[xinsp2] '%s' %s threw a non-std exception\n", inst.name().c_str(), what);
+    }
+    if (code) recover_seh_stack_or_die(code, what);   // outside the catch: the stack is unwound here
+    return false;
+}
+inline bool set_def_quiet(InstanceBase& inst, const std::string& def) {
+    return quiet_plugin_call(inst, "set_def()", [&] { return inst.set_def(def); });
+}
+inline bool get_def_quiet(const InstanceBase& inst, std::string& out) {
+    return quiet_plugin_call(inst, "get_def()", [&] { out = inst.get_def(); return true; });
+}
+// The def to carry across a rebuild: the live one, or the last accepted one when the
+// plugin cannot report it.
+inline std::string def_to_carry(const InstanceBase& inst) {
+    std::string d;
+    if (!get_def_quiet(inst, d))
+        if (auto* a = dynamic_cast<const CAbiInstanceAdapter*>(&inst)) d = a->committed_def();
+    return d;
+}
 
 // Is `owner` the plugin instance registered under `name` now? False for one that was
 // removed or whose project was closed, also while a capability call still pins it.

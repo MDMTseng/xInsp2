@@ -54,14 +54,15 @@ public:
     // Dekker handshake with the drain: launch() bumps THEN reads the flag, while
     // begin_shutdown() sets the flag THEN drain() reads the count — so a launch
     // racing teardown is either counted by the drain or bails out.
+    // `capped` false: the caller bounds its own work (the one-shot queue's single thread).
     template <class Fn>
-    bool launch(Fn&& fn, bool* dropped_over_cap = nullptr) {
+    bool launch(Fn&& fn, bool* dropped_over_cap = nullptr, bool capped = true) {
         if (dropped_over_cap) *dropped_over_cap = false;
         // Atomically claim an in-flight slot, but only while under the cap. A plain
         // fetch_add-then-check would be a check-then-act race: N launches racing at
         // count_==cap-1 would each bump past the ceiling before any observed it. The
         // CAS loop guarantees count_ never exceeds cap_.
-        const int cap = cap_.load();
+        const int cap = capped ? cap_.load() : 0;
         int cur = count_.load();
         for (;;) {
             if (cap > 0 && cur >= cap) {          // at the ceiling → drop-newest
@@ -97,6 +98,7 @@ public:
     // unpause() after (the lifecycle guard owns this).
     void pause()   { paused_.fetch_add(1); }
     void unpause() { paused_.fetch_sub(1); }
+    bool paused() const { return paused_.load() > 0; }
 
     // Number of detached runs that have been launched but not yet finished.
     int  inflight() const { return count_.load(); }

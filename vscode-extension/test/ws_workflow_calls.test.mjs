@@ -349,13 +349,16 @@ test('a failed scoped commit stops dispatch and clears switching', { timeout: 40
         assert.equal(d.status, 'partial');
         assert.deepEqual(d.held_workflows, ['w1']);
         await s.pump(200);
-        const n = s.results.length;
+        const ran = () => s.results.filter((x) => x.class !== 'dropped').length;
+        const n = s.results.length, n0 = ran();
         await s.pump(500);
-        assert.equal(s.results.length, n, 'nothing runs after a partial commit');
+        assert.equal(ran(), n0, 'nothing runs after a partial commit');
+        assert.ok(s.results.slice(n).every((x) => x.reason_code === 'config_fault'), 'the frames are marked');
+        assert.equal((await s.raw('start', { fps: 0 })).ok, false, 'start is refused on a half-applied group');
         const w = await s.workflows();
         assert.equal(w.w1.switching, false);
         assert.equal(w.w2.state, 'ready');
-        await s.cmd('start', { fps: 0 });     // the operator restarts: lanes are not left held
+        await s.cmd('start', { fps: 0, force: true });     // the operator insists: lanes are not left held
         await s.until(() => s.results.slice(n).some((x) => x.workflow === 'w1' && x.class === 'ok'), 10000, 'w1 runs again');
     });
 });

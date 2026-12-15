@@ -36,6 +36,7 @@
 #include "xi_image_blob.hpp"     // xi::ImageBlobView + read_image_blob (xi/image consumer)
 #include "xi_json_escape.hpp"    // the ONE JSON string-escape primitive (std-only leaf)
 #include "xi_pack_contract.hpp"  // reserved $-keys + fault/provenance helpers (U1, doc 15)
+#include "xi_seh.hpp"            // seh_exception: a hardware fault as the host translates it
 
 #include <atomic>
 #include <cstdio>
@@ -962,20 +963,55 @@ private:
 };
 
 
+namespace detail {
+// What an export trampoline caught on this thread, until the host asks for it
+// (xi_plugin_take_fault). Written only when something was thrown.
+struct PluginFault { int kind = XI_PLUGIN_FAULT_NONE; uint32_t code = 0; char what[240] = {}; };
+inline PluginFault& plugin_fault() { thread_local PluginFault f; return f; }
+inline void note_plugin_fault(const char* where, int kind, uint32_t code, const char* what) {
+    PluginFault& f = plugin_fault();
+    f.kind = kind;
+    f.code = code;
+    f.what[0] = 0;
+    if (kind == XI_PLUGIN_FAULT_HARDWARE) return;   // the stack may be used up here; the host logs it
+    std::snprintf(f.what, sizeof(f.what), "%s", what ? what : "non-std exception");
+    std::fprintf(stderr, "[xinsp2] plugin %s threw: %s\n", where, f.what);
+}
+inline int take_plugin_fault(uint32_t* code, char* what, int len) {
+    PluginFault& f = plugin_fault();
+    const int kind = f.kind;
+    if (kind != XI_PLUGIN_FAULT_NONE) {
+        if (code) *code = f.code;
+        if (what && len > 0) std::snprintf(what, (size_t)len, "%s", f.what);
+        f.kind = XI_PLUGIN_FAULT_NONE;
+    }
+    return kind;
+}
+} // namespace detail
+
 } // namespace xi
 
 // --- XI_PLUGIN_IMPL macro ---
+
+// The catch ladder of every export: nothing leaves the plugin, the host learns what
+// happened through xi_plugin_take_fault. The first arm is what a hardware fault looks
+// like under /EHa (the host's translator turned it into a seh_exception); under /EHsc
+// the fault passes through here to the host's own handler.
+#define XI_PLUGIN_CATCH_(where)                                                \
+    catch (const ::xi::seh_exception& e) {                                     \
+        ::xi::detail::note_plugin_fault(where, XI_PLUGIN_FAULT_HARDWARE, e.code, nullptr); \
+    } catch (const std::exception& e) {                                        \
+        ::xi::detail::note_plugin_fault(where, XI_PLUGIN_FAULT_THREW, 0, e.what()); \
+    } catch (...) {                                                            \
+        ::xi::detail::note_plugin_fault(where, XI_PLUGIN_FAULT_THREW, 0, nullptr); \
+    }
 
 #define XI_PLUGIN_IMPL(ClassName)                                              \
                                                                                \
 extern "C" XI_EXPORT                                               \
 void* xi_plugin_create(const xi_host_api* host, const char* name) {            \
     try { return new ClassName(host, name); }                                   \
-    catch (const std::exception& e) {                                           \
-        std::fprintf(stderr, "[xinsp2] plugin create() threw: %s\n", e.what()); \
-    } catch (...) {                                                             \
-        std::fprintf(stderr, "[xinsp2] plugin create() threw (non-std)\n");     \
-    }                                                                          \
+    XI_PLUGIN_CATCH_("create()")                                               \
     return nullptr; /* fail-loud: the host logs a skipped instance either way */ \
 }                                                                              \
                                                                                \
@@ -983,7 +1019,7 @@ extern "C" XI_EXPORT                                               \
 void xi_plugin_destroy(void* inst) {                                           \
     /* A destructor throwing across the C ABI is UB — swallow it in-plugin. */  \
     try { delete static_cast<ClassName*>(inst); }                               \
-    catch (...) { std::fprintf(stderr, "[xinsp2] plugin destructor threw\n"); } \
+    XI_PLUGIN_CATCH_("destructor")                                             \
 }                                                                              \
                                                                                \
 /* B2 defense-in-depth: every per-call export catches C++ exceptions HERE, in   */ \
@@ -1007,11 +1043,7 @@ int xi_plugin_exchange(void* inst, const char* cmd,                            \
         std::memcpy(rsp, r.data(), r.size());                                  \
         rsp[r.size()] = 0;                                                     \
         return n;                                                              \
-    } catch (const std::exception& e) {                                        \
-        std::fprintf(stderr, "[xinsp2] plugin exchange() threw: %s\n", e.what()); \
-    } catch (...) {                                                            \
-        std::fprintf(stderr, "[xinsp2] plugin exchange() threw (non-std)\n");  \
-    }                                                                          \
+    } XI_PLUGIN_CATCH_("exchange()")                                           \
     return 0; /* safe sentinel: empty response, host won't re-grow the buf */  \
 }                                                                              \
                                                                                \
@@ -1025,22 +1057,14 @@ int xi_plugin_get_def(void* inst, char* buf, int buflen) {                     \
         std::memcpy(buf, d.data(), d.size());                                  \
         buf[d.size()] = 0;                                                     \
         return n;                                                              \
-    } catch (const std::exception& e) {                                        \
-        std::fprintf(stderr, "[xinsp2] plugin get_def() threw: %s\n", e.what()); \
-    } catch (...) {                                                            \
-        std::fprintf(stderr, "[xinsp2] plugin get_def() threw (non-std)\n");   \
-    }                                                                          \
+    } XI_PLUGIN_CATCH_("get_def()")                                            \
     return 0; /* safe sentinel: empty def */                                   \
 }                                                                              \
                                                                                \
 extern "C" XI_EXPORT                                               \
 int xi_plugin_set_def(void* inst, const char* json) {                          \
     try { return static_cast<ClassName*>(inst)->set_def(json) ? 0 : -1; }      \
-    catch (const std::exception& e) {                                          \
-        std::fprintf(stderr, "[xinsp2] plugin set_def() threw: %s\n", e.what()); \
-    } catch (...) {                                                            \
-        std::fprintf(stderr, "[xinsp2] plugin set_def() threw (non-std)\n");   \
-    }                                                                          \
+    XI_PLUGIN_CATCH_("set_def()")                                              \
     return -1; /* sentinel: config rejected */                                 \
 }                                                                              \
                                                                                \
@@ -1051,6 +1075,12 @@ int xi_plugin_set_def(void* inst, const char* json) {                          \
 extern "C" XI_EXPORT                                               \
 int xi_plugin_abi_version(void) {                                              \
     return XI_ABI_VERSION;                                                     \
+}                                                                              \
+                                                                               \
+/* What the failed export above caught (see xi_plugin_take_fault_fn). */       \
+extern "C" XI_EXPORT                                               \
+int xi_plugin_take_fault(uint32_t* code, char* what, int len) {                \
+    return ::xi::detail::take_plugin_fault(code, what, len);                   \
 }
 /* THE CUT (v12): the xi_yyjson_abi export is gone. It gated the in-process
    yyjson doc-pointer fast path of the Record process() dispatch — a path that
@@ -1069,21 +1099,13 @@ int xi_plugin_prepare(void* inst, const char* def_json, const char* folder) {  \
     try {                                                                      \
         return static_cast<ClassName*>(inst)->prepare(def_json ? def_json : "", \
                                                   folder ? folder : "") ? 0 : -1; \
-    } catch (const std::exception& e) {                                        \
-        std::fprintf(stderr, "[xinsp2] plugin prepare() threw: %s\n", e.what()); \
-    } catch (...) {                                                            \
-        std::fprintf(stderr, "[xinsp2] plugin prepare() threw (non-std)\n");   \
-    }                                                                          \
+    } XI_PLUGIN_CATCH_("prepare()")                                            \
     return -1; /* sentinel: staging failed -> host keeps the live config */    \
 }                                                                              \
 extern "C" XI_EXPORT                                               \
 void xi_plugin_commit(void* inst) {                                            \
     try { static_cast<ClassName*>(inst)->commit(); }                           \
-    catch (const std::exception& e) {                                          \
-        std::fprintf(stderr, "[xinsp2] plugin commit() threw: %s\n", e.what()); \
-    } catch (...) {                                                            \
-        std::fprintf(stderr, "[xinsp2] plugin commit() threw (non-std)\n");    \
-    }                                                                          \
+    XI_PLUGIN_CATCH_("commit()")                                               \
 }
 
 // Publish the xi.pack@1 pack-in/pack-out door (polaris2 wave-2). Place AFTER
@@ -1099,11 +1121,7 @@ extern "C" xi_pack_handle xi__frame_proc_##ClassName(void* inst,              \
                                                       xi_pack_handle in) {    \
     auto* self = static_cast<ClassName*>(inst);                                \
     try { return self->pack_door_abi(in); }                                  \
-    catch (const std::exception& e) {                                          \
-        std::fprintf(stderr, "[xinsp2] plugin pack-door process() threw: %s\n", e.what()); \
-    } catch (...) {                                                            \
-        std::fprintf(stderr, "[xinsp2] plugin pack-door process() threw (non-std)\n"); \
-    }                                                                          \
+    XI_PLUGIN_CATCH_("pack-door process()")                                    \
     return XI_PACK_NULL; /* hard failure sentinel (a CONTRACT failure is a    \
                              normal sealed pack carrying a $fault entry) */    \
 }                                                                              \

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <xi/xi_kv.hpp>      // round-3 #7: kKvHardCapBytes (capture-site bound)
+#include <xi/xi_plugin_manager.hpp>   // has_working_copy (param history)
 #include <xi/xi_script_compiler.hpp>
 
 #include "service_cmds.hpp"
@@ -151,13 +152,8 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // throw between stop and resume (or a 5th exit added later) left the
         // production stream permanently stopped. The guard's DESTRUCTOR resumes
         // continuous mode at the prior fps on EVERY exit, exceptions included.
-        // Deliberate deltas vs. the old ritual (both safe-side): the guard also
-        // (a) pauses detached one-shot launches + clears the bus sink for the
-        // whole compile window — a source-emit one-shot during the ~4 s compile
-        // is DROPPED instead of racing the swap (matching open/close/recompile)
-        // — and (b) drains in-flight runs up front (the swap block below still
-        // takes run_mu+script_mu itself, unchanged). The dtor unpauses,
-        // re-installs the sink it removed, and respawns continuous mode.
+        // Frames that arrive during the compile queue in the lanes (or the one-shot
+        // queue) and run with the new script; what does not fit gets a drop marker.
         auto reload_guard = quiesce_dispatch_for_lifecycle_op_("compile_and_load", &srv);
 
         // AOT / no-toolchain bundle: a `.dll` path is loaded DIRECTLY (no cl.exe).
@@ -293,6 +289,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             return;   // reload_guard's dtor keeps streaming the last-good script
         }
 
+        std::vector<std::string> param_warnings;   // saved values this script could not take
         {
             // Wait out any in-flight detached cmd:run before swapping the script
             // DLL (it holds g_eng.run_mu for the whole inspect and runs from the old
@@ -481,9 +478,31 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             // those entries stay in the cache but quietly no-op until
             // the user hits set_param again, which is the right
             // failure mode (no false positives, no spurious errors).
+            // A value that came from project.json is checked: a param the script does not
+            // declare, or declares with another type, keeps the script's default and is
+            // reported once per project open.
             if (g_eng.script().set_param) {
+                std::map<std::string, LiveParam> declared;
+                if (!g_eng.saved_param_types.empty() && g_eng.script().list_params) {
+                    std::vector<char> buf(64 * 1024);
+                    int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
+                        [&](char* b, int len) { return g_eng.script().list_params(b, len); });
+                    if (n > 0) declared = parse_params_(std::string(buf.data(), (size_t)n));
+                }
                 for (auto& [pname, pval] : g_eng.param_cache) {
-                    g_eng.script().set_param(pname.c_str(), pval.c_str());
+                    auto st = g_eng.saved_param_types.find(pname);
+                    std::string why;
+                    if (st != g_eng.saved_param_types.end()) {
+                        auto d = declared.find(pname);
+                        if (d == declared.end()) why = "the script does not declare it";
+                        else if (!st->second.empty() && st->second != d->second.type)
+                            why = "saved as " + st->second + ", the script declares " + d->second.type;
+                    }
+                    if (why.empty() && g_eng.script().set_param(pname.c_str(), pval.c_str()) == -2 &&
+                        st != g_eng.saved_param_types.end())
+                        why = "the script rejects the saved value " + pval;
+                    if (!why.empty() && g_eng.saved_param_warned.insert(pname).second)
+                        param_warnings.push_back(pname + ": " + why + "; the script default is kept");
                 }
                 if (!g_eng.param_cache.empty()) {
                     std::fprintf(stderr,
@@ -557,6 +576,11 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         const uint64_t def_gen = config_record_script_(config_principal_(srv), script_gen,
                                                        src_snapshot, res.dll_path, &wf_gen,
                                                        workflows_names_(), &wf_gens);
+        for (auto& w : param_warnings) {
+            const std::string msg = "saved param not applied: " + w;
+            std::fprintf(stderr, "[xinsp2] WARNING: %s\n", msg.c_str());
+            xp::LogMsg lm; lm.level = "warn"; lm.msg = msg; srv.send_text(lm.to_json());
+        }
         journal_lifecycle_("script_swap", "{\"script_generation\":" + std::to_string(script_gen) +
                                           ",\"def_gen\":" + std::to_string(def_gen) + "}");
         // Health contract: the script component is healthy again.
@@ -569,6 +593,14 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         xp::json_escape_into(data, res.dll_path);
         data += ",\"diagnostics\":" + build_diag_json();
         if (reload_guard.was_continuous) data += ",\"resumed_continuous\":true";
+        if (!param_warnings.empty()) {
+            data += ",\"param_warnings\":[";
+            for (size_t i = 0; i < param_warnings.size(); ++i) {
+                if (i) data += ",";
+                xp::json_escape_into(data, param_warnings[i]);
+            }
+            data += "]";
+        }
         data += ",\"script_generation\":" + std::to_string(script_gen) +
                 ",\"def_gen\":" + std::to_string(def_gen) + ",\"wf_gen\":" + std::to_string(wf_gen);
         {

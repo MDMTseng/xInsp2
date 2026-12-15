@@ -118,6 +118,7 @@ struct Client {
     std::mutex mu;
     std::condition_variable cv;
     bool closing = false;
+    bool drain = false;                     // closing, and what is journaled is still delivered
     bool in_cb = false;
     uint64_t cb_sub = 0;                    // the subscription whose callback runs
     int sync_cb = 0;                        // on_reply callbacks running in call()
@@ -138,6 +139,7 @@ public:
     static constexpr size_t kMaxCmd = 16u << 20;   // the WS message cap
     static constexpr size_t kMaxBytes = 64u << 20;   // commands + undelivered replies of all clients
     static constexpr int    kReplyBurst = 4;         // replies in a row before events get a turn
+    static constexpr Ms     kDrain{1000};            // of close_timeout_: the rest is for a running callback
     static constexpr size_t kMaxFaults = 256;        // faults waiting for the control thread
     static constexpr uint64_t kConnBase = 1ull << 52;   // pseudo-connection ids (exact in JSON numbers)
 
@@ -395,7 +397,7 @@ public:
             queued_.store(0);
         }
         set_hooks({});   // `wake` points at the WS server
-        for (auto& c : all) signal_(*c);
+        for (auto& c : all) signal_(*c, tl_sync_() != c.get() && std::this_thread::get_id() != c->tid);
         const auto until = std::chrono::steady_clock::now() + timeout;
         for (auto& c : all) (void)close_(c, until);
         return live_threads_.load() == 0;
@@ -547,10 +549,11 @@ private:
         c.cv.notify_all();
     }
 
-    static void signal_(Client& c) {
+    static void signal_(Client& c, bool drain = false) {
         std::lock_guard lk(c.mu);
         c.closing = true;
-        for (auto& [id, s] : c.subs) s->stop.store(true);
+        c.drain = drain;
+        if (!drain) for (auto& [id, s] : c.subs) s->stop.store(true);
         c.replies.clear();
         c.cv.notify_all();
     }
@@ -560,8 +563,11 @@ private:
     // unless the result is false). Called from one of the client's own callbacks it
     // cannot wait: false at once. False = the client stays in wedged_ until that
     // callback has returned, so a later close() of the same object waits for it.
+    // Events journaled before the close are still delivered, for at most kDrain; what is
+    // left then is announced by a last events_lost notice.
     bool close_(const std::shared_ptr<Client>& c, std::chrono::steady_clock::time_point until) {
-        signal_(*c);
+        const bool own = std::this_thread::get_id() == c->tid || tl_sync_() == c.get();   // cannot wait for itself
+        signal_(*c, !own);
         std::thread th;
         bool ended, clean;
         {
@@ -571,6 +577,8 @@ private:
                 c->cv.wait_until(lk, until, [&] { return (c->exited || c->tid == std::thread::id{}) && !c->sync_cb; });
             ended = c->exited;
             clean = !c->busy();
+            c->drain = false;   // from here on no callback starts
+            for (auto& [id, s] : c->subs) s->stop.store(true);
         }
         if (th.joinable()) { if (ended) th.join(); else th.detach(); }
         if (!clean) {
@@ -634,7 +642,7 @@ private:
     void enter_(Client& c, uint64_t sub, bool last, const std::function<void()>& fn) {
         {
             std::lock_guard lk(c.mu);
-            if (c.closing) return;
+            if (c.closing && !(sub && c.drain)) return;
             if (sub && !c.subs.count(sub)) return;   // unsubscribed meanwhile
             if (last) end_(c, sub);
             c.in_cb = true;
@@ -681,7 +689,12 @@ private:
                 auto work = [&] { return c.closing || !c.replies.empty(); };
                 if (c.subs.empty()) c.cv.wait(lk, [&] { return work() || !c.subs.empty(); });
                 else if (idle) c.cv.wait_for(lk, Ms(5), work);   // polls the ring, like the WS delivery
-                if (c.closing) return;
+                if (c.closing) {
+                    for (auto& [id, s] : c.subs) if (c.drain) subs.push_back(s);
+                    lk.unlock();
+                    for (auto& s : subs) drain_(c, *s);
+                    return;
+                }
                 if (!c.replies.empty() && (burst < kReplyBurst || c.subs.empty())) {
                     ++burst;
                     r = std::move(c.replies.front());
@@ -699,6 +712,28 @@ private:
             }
             idle = true;
             for (auto& s : subs) if (pump_(c, *s)) idle = false;
+        }
+    }
+
+    // The client closes: deliver what was journaled before, within the bound. A
+    // subscription still replaying an older boot just ends (it can resume from its seq).
+    void drain_(Client& c, Sub& s) {
+        auto* j = journal_.load(std::memory_order_acquire);
+        if (!j) return;
+        if (!s.cursor && s.from_boot == j->boot_id())
+            s.cursor = std::make_unique<journal::Cursor>(*j, s.from_boot, s.from_seq, s.kinds);
+        if (!s.cursor || s.cursor->lag() == UINT64_MAX) return;
+        const uint64_t head = j->next_seq();
+        const auto until = std::chrono::steady_clock::now() + kDrain;
+        while (!s.stop.load() && s.cursor->next() < head) {
+            if (std::chrono::steady_clock::now() >= until) {
+                lost_.fetch_add(1);
+                const uint64_t from = s.cursor->next();
+                notice_(c, s, true, "events_lost", "{\"resume_from\":" + std::to_string(from) + ",\"lag\":" +
+                                             std::to_string(head - from) + ",\"closing\":true}", *j);
+                return;
+            }
+            if (!pump_(c, s)) std::this_thread::sleep_for(Ms(1));   // a producer is still writing one
         }
     }
 

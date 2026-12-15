@@ -498,8 +498,8 @@ complete example and [`../reference/c-abi.md`](../reference/c-abi.md) §1.
 
 ### After a caught crash — `on_fault` policy (optional)
 
-The host **catches** a `process()`/`exchange()` fault (an access violation, a
-throw) so one bad frame can't take the backend down: the fault is logged, the
+The host **catches** a fault (an access violation, a throw) in any entry point —
+`process()`, `exchange()`, `set_def()`, `get_def()`, `prepare()`, `commit()` — so one bad frame can't take the backend down: the fault is logged, the
 instance is marked `degraded` in the health contract (`get_health`), the frame is
 dropped, and — by default — **the same instance is reused for the next frame**.
 That is exactly right for a **stateless** operator. But if your plugin faults
@@ -570,7 +570,17 @@ Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plu
 ### Issuing commands and following events — `xi.control@1`, `xi.events@1` (optional)
 
 A gateway that switches recipes, or an image saver that follows every result, does not
-need a WebSocket client inside the plugin. `<xi/xi_control.hpp>` has a helper for each:
+need a WebSocket client inside the plugin. `<xi/xi_control.hpp>` has a helper for each.
+
+**What a recipe switch does to the line.** Every `set_instance_def` holds the whole
+line once, and frames run with a mix of old and new defs between two of them. For more
+than one instance use `prepare_instance` for each and one `commit_group`: one short
+hold, and no frame sees half a recipe. Frames that arrive meanwhile queue under the
+lanes' `queue_depth`; what does not fit comes out as a `dropped` `run_result`, so size
+the queue for the hold times the frame rate. If the `commit_group` reply is
+`"status":"partial"` the line is **stopped** and `start` is refused: send the recipe
+again (or roll back the instances that took it), then `start`. Wait for the reply before
+you tell the PLC that the recipe is active.
 
 ```cpp
 #include <xi/xi_control.hpp>
@@ -612,14 +622,20 @@ public:
   false, so the pattern above starts it again) and marks the instance `plugin_fault`.
 - A command belongs to the project it was submitted under: a project switch answers the
   waiting ones with `XI_CTRL_ECANCELLED`.
-- Nothing is delivered once your destructor starts. Join your threads and release the
+- Before your destructor runs, the events journaled so far are still delivered, for at most
+  1 s; what did not make it is announced by a last `events_lost` notice with
+  `"closing":true`. Nothing is delivered once the destructor starts. Join your threads and release the
   packs you retained there. `ctl_.call(...)` returns `XI_CTRL_ECANCELLED` then, so a
   thread blocked in it can be joined.
 - The helpers need a new `bind()` / `subscribe()` after a reload or an
   `on_fault=reinit` rebuild; doing it in `set_def` covers both.
 
+A plugin that acts on something outside the backend (a PLC, a light, another system) says
+[`"external": true`](../reference/c-abi.md#7-plugin-manifest--pluginjson) in `plugin.json`, one that does not
+`false`: an offline tool then knows what it must not create.
+
 `toolbox/record_save` (`bundle_writer.hpp`) is a complete saver: a bounded queue, skipped
-frames counted and reported as `degraded`, and the config of each frame through
+frames counted and reported as `degraded`, a marker for everything lost, and the config of each frame through
 [`get_config_gen`](../reference/ws-protocol.md#get_config_gen).
 
 Packs come from [`xi::result_attach`](./write-a-script.md#xiresult_attachpack--hand-the-result-pack-to-a-saver)

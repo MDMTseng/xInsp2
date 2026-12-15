@@ -3,6 +3,7 @@
   "description": "demo.lut — the RESOURCE-HANDLE PATTERN demo lib plugin (docs/new_gen/14, appendix 'Resource-handle convention'). A TYPE-OWNER: heavy custom objects (an immutable sorted i64->i64 lookup table, the minimal honest build-once-query-many structure) never ride packs — this DLL constructs/destructs them and packs carry only the handle entry {type:'demo.lut', id, gen, $v} as a nested canonical-mp map. Ring of N slots with monotonic generation leases (a recycled slot's outstanding handles resolve to $fault stale_handle; generations are never reused, even across reinit); content-keyed build dedup (the zero-rebuild proof); demo.lut.dump is the byte-deterministic MATERIALIZER for persistence (handle entries are runtime-only).",
   "dll": "xi-lut_owner.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "lib": true,
   "_lib_doc": "lib plugin marker (informational, doc 14): a capability provider, not a pipeline stage — do not wire it as an input/output of anything; create one instance and let consumers reach it by capability name through the host funnel.",

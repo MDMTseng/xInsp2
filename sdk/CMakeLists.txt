@@ -8,6 +8,7 @@ project(xinsp2_sdk_examples CXX C)
 if(NOT DEFINED XINSP2_ROOT)
     set(XINSP2_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 endif()
+include(cmake/xi_header_deps.cmake)
 
 add_subdirectory(examples/hello)
 add_subdirectory(examples/counter)

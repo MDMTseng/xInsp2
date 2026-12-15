@@ -3,6 +3,7 @@
   "description": "Synthetic stereo camera pair (gathering source) — emits left+right images plus seq in ONE sealed pack under one trigger",
   "dll": "xi-synced_stereo.dll",
   "factory": "xi_plugin_create",
+  "external": false,
   "has_ui": false,
   "manifest": {
     "inputs": [],

@@ -43,6 +43,7 @@ if(CCACHE_PROGRAM)
     set(CMAKE_C_COMPILER_LAUNCHER   "${CCACHE_PROGRAM}")
     message(STATUS "xinsp2: ccache found (${CCACHE_PROGRAM}) — active under Ninja/Make; the VS generator ignores it")
 endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/../sdk/cmake/xi_header_deps.cmake)   # after the launcher, before any target
 
 # Faster linker: the build links ~76 executables (60 backend + 16 plugin tests),
 # and LINKING (not caching-friendly — ccache caches compiles, not links) is the
@@ -401,9 +402,19 @@ target_link_libraries(test_fault_policy PRIVATE xi_core)
 if(WIN32)
     target_link_libraries(test_fault_policy PRIVATE Ws2_32)
 endif()
-add_dependencies(test_fault_policy fault_plugin)
+# The SDK trampolines, built with both MSVC exception models.
+add_library(trampoline_fault_plugin_eha SHARED tests/trampoline_fault_plugin.cpp)
+add_library(trampoline_fault_plugin_ehsc SHARED tests/trampoline_fault_plugin.cpp)
+target_link_libraries(trampoline_fault_plugin_eha PRIVATE xi_core)
+target_link_libraries(trampoline_fault_plugin_ehsc PRIVATE xi_core)
+if(MSVC)
+    target_compile_options(trampoline_fault_plugin_ehsc PRIVATE /EHsc)
+endif()
+add_dependencies(test_fault_policy fault_plugin trampoline_fault_plugin_eha trampoline_fault_plugin_ehsc)
 target_compile_definitions(test_fault_policy PRIVATE
-    FAULT_PLUGIN_DLL="$<TARGET_FILE:fault_plugin>")
+    FAULT_PLUGIN_DLL="$<TARGET_FILE:fault_plugin>"
+    TRAMPOLINE_EHA_DLL="$<TARGET_FILE:trampoline_fault_plugin_eha>"
+    TRAMPOLINE_EHSC_DLL="$<TARGET_FILE:trampoline_fault_plugin_ehsc>")
 add_test(NAME fault_policy COMMAND test_fault_policy)
 
 # Capability plane pilot (docs/new_gen/14): host registry + forwarding funnel +

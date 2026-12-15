@@ -71,8 +71,8 @@ test('xi.health@1 self-report, core fill-ins, lifecycle, fault_streak', { timeou
             const sub = await s.cmd('subscribe_events', { kinds: ['instance_state'] });
             assert.equal(sub.ok, true, 'subscribe_events');
 
-            // Created -> starting; first set_def -> ready.
-            assert.equal((await s.row('hp')).lifecycle, 'starting');
+            // Constructed -> ready, before any def command.
+            assert.equal((await s.row('hp')).lifecycle, 'ready');
             assert.equal((await s.cmd('set_instance_def', { name: 'hp', def: {} })).ok, true);
             let r = await s.row('hp');
             assert.equal(r.lifecycle, 'ready');

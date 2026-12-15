@@ -304,6 +304,8 @@ void cmd_audit_tail_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* cmd) 
         out += xi::journal::data_of(recs[i].line);
     }
     const auto st = g_journal->stats();
-    out += "],\"dropped\":" + std::to_string(st.lost_events + st.write_errors + st.append_failures) + "}";
+    // lost_events is one count per lost record, whatever the cause (write_errors counts
+    // failed writes, append_failures one of the causes).
+    out += "],\"dropped\":" + std::to_string(st.lost_events) + "}";
     send_rsp_ok(srv, id, out);
 }

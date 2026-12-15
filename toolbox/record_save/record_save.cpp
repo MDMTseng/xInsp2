@@ -16,6 +16,7 @@
 //   - enabled: toggle saving on/off
 //   - bundle_dir: a folder for a save bundle (bundle_writer.hpp): every result with the
 //     pack the script attached and the config it ran with. Independent of the pack door.
+//     bundle_ok_every picks which OK results, bundle_max_mb / bundle_max_age_days bound it.
 //
 
 #include <xi/xi_abi.hpp>
@@ -156,6 +157,8 @@ public:
         return "{\"output_dir\":" + xi::json_escape(output_dir_) + ",\"naming_rule\":" + xi::json_escape(naming_rule_) +
                ",\"enabled\":" + yes(enabled_) + ",\"record_non_live\":" + yes(record_non_live_) +
                ",\"bundle_dir\":" + xi::json_escape(bundle_dir_) + ",\"bundle_queue\":" + std::to_string(bundle_queue_) +
+               ",\"bundle_ok_every\":" + std::to_string(bundle_ok_every_) + ",\"bundle_max_mb\":" + std::to_string(bundle_max_mb_) +
+               ",\"bundle_max_age_days\":" + std::to_string(bundle_max_age_days_) +
                ",\"count\":" + std::to_string(save_count_) + "}";
     }
 
@@ -170,6 +173,12 @@ public:
         if (auto* v = yyjson_obj_get(p, "bundle_dir"); v && yyjson_is_str(v)) bundle_dir_ = yyjson_get_str(v);
         if (auto* v = yyjson_obj_get(p, "bundle_queue"); yyjson_is_num(v))
             bundle_queue_ = (int)std::clamp(yyjson_get_num(v), 1.0, 4096.0);
+        if (auto* v = yyjson_obj_get(p, "bundle_ok_every"); yyjson_is_num(v))
+            bundle_ok_every_ = (int)std::clamp(yyjson_get_num(v), 0.0, 1e9);
+        if (auto* v = yyjson_obj_get(p, "bundle_max_mb"); yyjson_is_num(v))
+            bundle_max_mb_ = (int64_t)std::clamp(yyjson_get_num(v), 0.0, 1e9);
+        if (auto* v = yyjson_obj_get(p, "bundle_max_age_days"); yyjson_is_num(v))
+            bundle_max_age_days_ = (int64_t)std::clamp(yyjson_get_num(v), 0.0, 1e5);
         yyjson_doc_free(doc);
         apply_bundle_();
         return true;
@@ -183,11 +192,19 @@ private:
     int save_count_ = 0;
     std::string bundle_dir_;
     int bundle_queue_ = 64;
+    int bundle_ok_every_ = 1;
+    int64_t bundle_max_mb_ = 0, bundle_max_age_days_ = 0;
     BundleWriter bundle_;
 
     void apply_bundle_() {
-        bundle_.configure(host(), pack_iface(), pack4_iface(), enabled_ ? bundle_dir_ : std::string(),
-                          bundle_queue_, record_non_live_);
+        BundleOptions o;
+        o.dir = enabled_ ? bundle_dir_ : std::string();
+        o.max_frames = bundle_queue_;
+        o.non_live = record_non_live_;
+        o.ok_every = bundle_ok_every_;
+        o.max_bytes = (uint64_t)bundle_max_mb_ << 20;
+        o.max_age_ms = bundle_max_age_days_ * 86400000;
+        bundle_.configure(host(), pack_iface(), pack4_iface(), o);
     }
 
     static std::string render_filename(const std::string& pattern, int count) {

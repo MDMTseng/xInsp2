@@ -43,7 +43,7 @@ ignored. Progress is visible through `get_def` / `get_status`
 
 Nothing is emitted when `enabled` is false, `dir` is empty, or the files are
 exhausted with `loop:false` (the source simply stops). A parse failure
-(truncated/forged/tagless-v2-draft file) emits a sealed `$fault` pack instead
+(truncated/forged/tagless-v2-draft file), or an entry that cannot be rebuilt, emits a sealed `$fault` pack instead
 (fail loud: code `bad_replay_file`, `$fault_key` `file`, detail = the parser's
 reason, plus a `file` entry naming it); the cursor still advances, so one bad
 file cannot wedge a replay loop. Pre-v3 files are refused by design — see
@@ -60,8 +60,11 @@ file cannot wedge a replay loop. Pre-v3 files are refused by design — see
 Exchange commands: `{"command":"rewind"}` (rescan + restart),
 `{"command":"set_dir"|"set_loop"|"set_enabled", "value":...}`, `get_status`.
 `{"command":"emit_file","value":"<path>"}` emits that one dump at once, whatever `dir`, the
-cursor and `enabled` say, and replies `{"emitted":true}` or `{"emitted":false,"error":"..."}`
-(a corrupt file still emits its `$fault` pack). `tools/xi_repro.py` drives a replay with it.
+cursor and `enabled` say, and replies `{"emitted":true,"trigger_id":"<hex>"}` or
+`{"emitted":false,"error":"..."}`. The id is new for every call; the `run_result` of that frame
+has the same `trigger_id`. With `"sha256":"<hash>"` the bytes it parses must have that hash. It
+emits the whole dump or nothing, no `$fault` pack either: a corrupt file, or an image that
+cannot be allocated, is only an error. `tools/xi_repro.py` drives a replay with it.
 Every other command replies with the def, which also reflects `position`/`total` for
 progress display.
 

@@ -85,9 +85,20 @@ void run_one_inspection(xi::ws::Server& srv,
                         const std::shared_ptr<const xi::wf::Decl>* decl = nullptr);   // its bound decl (non-main)
 
 // ---- dispatch pool lifecycle -----------------------------------------------
-void spawn_group_pool_(xi::ws::Server* srv_ptr, int interval_ms);
-void stop_group_pool_();
-void stop_dispatch_pool_();
+// Start dispatch on a fresh lane set: the one-shot backlog moves into the lanes first,
+// in order. The caller holds the launch pause and has drained the in-flight runs.
+void start_dispatch_pool_(xi::ws::Server* srv);
+// End dispatch: runs in progress finish and are delivered in order; every queued frame
+// gets a drop marker with `reason_code` / `msg`.
+void stop_dispatch_pool_(const char* reason_code = "dispatch_stopped", const char* msg = "dropped: dispatch stopped");
+// Lifecycle hold: no worker runs, the lanes keep taking frames. resume_lanes_ binds them
+// to the active script and starts the workers again.
+void hold_dispatch_pool_();
+void resume_lanes_(xi::ws::Server* srv);
+// Run what waits in the one-shot queue (no-op while launches are paused).
+void oneshot_kick_();
+// Drop the one-shot backlog, each frame with a marker.
+void oneshot_drop_(const char* reason_code, const char* msg);
 void install_trigger_sink_(xi::ws::Server* srv);
 void controlled_shutdown_teardown_();
 // Project-boundary reset (Wave-2 #3, defined in service_sinks.cpp): drop the
@@ -112,21 +123,25 @@ BOOL WINAPI console_ctrl_handler_(DWORD type);
 void wf_reconcile_async_();   // service_workflows.cpp (declared again below)
 
 // ---- dispatch quiesce guard (used by lifecycle-op cmd handlers) ------------
+// While it lives no inspection runs and none can start. Frames that arrive meanwhile
+// are not lost: with dispatch started they queue in the lanes (normal queue_depth and
+// overflow), else in the one-shot queue (parallelism.max_inflight).
 struct DispatchPoolGuard {
     bool            was_continuous = false;
-    int             prior_fps = 10;
-    bool            quiesced = false;
     xi::ws::Server* srv = nullptr;
     bool            armed_ = true;
     bool            paused_launches_ = false;
-    bool            restore_sink_    = false;
+    bool            held_ = false;      // the lanes are held (else the pool was stopped)
+    bool            stop_ = false;      // skip_resume(): dispatch ends with this op
+    const char*     stop_code_ = "dispatch_stopped";
+    const char*     stop_msg_  = "dropped: dispatch stopped";
 
     DispatchPoolGuard() = default;
     DispatchPoolGuard(DispatchPoolGuard&& o) noexcept { *this = std::move(o); }
     DispatchPoolGuard& operator=(DispatchPoolGuard&& o) noexcept {
-        was_continuous = o.was_continuous; prior_fps = o.prior_fps;
-        quiesced = o.quiesced; srv = o.srv; armed_ = o.armed_;
-        paused_launches_ = o.paused_launches_; restore_sink_ = o.restore_sink_;
+        was_continuous = o.was_continuous; srv = o.srv; armed_ = o.armed_;
+        paused_launches_ = o.paused_launches_; held_ = o.held_;
+        stop_ = o.stop_; stop_code_ = o.stop_code_; stop_msg_ = o.stop_msg_;
         o.armed_ = false;
         return *this;
     }
@@ -140,38 +155,14 @@ struct DispatchPoolGuard {
     // one — a lifecycle op that forgets the quiesce guard no longer compiles.
     const xi::QuiesceToken& token() const { return token_; }
 
-    void resume() {
-        if (!armed_) return;
-        armed_ = false;
-        // The launch pause is ALWAYS released here — at scope end, never early
-        // (skip_resume() deliberately cannot release it; see O2 below).
-        if (paused_launches_) { g_eng.inflight.unpause(); paused_launches_ = false; }
-        if (restore_sink_ && srv) { install_trigger_sink_(srv); restore_sink_ = false; }
-        if (was_continuous && quiesced) {
-            bool trig_only = prior_fps <= 0;
-            g_eng.continuous_fps = trig_only ? 0 : prior_fps;
-            g_eng.continuous = true;
-            int interval_ms = trig_only ? 0 : std::max(1, 1000 / std::max(prior_fps, 1));
-            spawn_group_pool_(srv, interval_ms);
-            std::fprintf(stderr, "[xinsp2] continuous mode resumed\n");
-            // P2b-1 (#6): workflows reconciled while paused read `ready`; the
-            // lanes run again, so publish `running`.
-            wf_reconcile_async_();
-        }
-    }
-    // skip_resume() (formerly dismiss()): the op ends or replaces the stream
-    // (open/close_project) or must leave dispatch stopped (partial
-    // commit_group) — so on destruction do NOT respawn continuous mode and do
-    // NOT re-install the bus sink. Unlike the old dismiss(), it does NOT
-    // release the launch pause: that is ALWAYS done in the destructor
-    // (resume()), never early. Releasing the pause before scope end let a
-    // straggler source-emit one-shot (already past the sink read) launch into
-    // a just-unmapped DLL mid-teardown — the O2 use-after-unload class. With
-    // this split that bug is unwritable: the pause outlives every statement
-    // in the guarded scope by construction.
-    void skip_resume() {
-        was_continuous = false;   // don't respawn continuous mode at scope end
-        restore_sink_  = false;   // don't re-install the bus sink either
+    void resume();   // service_dispatch.cpp
+    // The op ends or replaces the stream (open/close/create_project) or must leave
+    // dispatch stopped (a partial commit): at the end nothing runs again, and the
+    // frames still queued are dropped, each with a marker. The launch pause is released
+    // only in resume() (the destructor), never early: releasing it before scope end let
+    // a straggler one-shot run into a just-unmapped DLL (the O2 use-after-unload class).
+    void skip_resume(const char* code = "dispatch_stopped", const char* msg = "dropped: dispatch stopped") {
+        stop_ = true; stop_code_ = code; stop_msg_ = msg;
     }
 
 private:
@@ -180,7 +171,30 @@ private:
     xi::QuiesceToken token_;
 };
 
-DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws::Server* srv);
+// `keep_frames` false: the op replaces the project, so the frames queued for the old
+// one are dropped (with markers) at once instead of held.
+DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws::Server* srv,
+                                                     bool keep_frames = true);
+
+// ---- partial commit (service_dispatch.cpp) -----------------------------------
+// After a commit in which a target failed, dispatch stays stopped: no frame runs on a
+// half-applied group (they are dropped with reason_code config_fault) and `start` is
+// refused. It ends when every failed instance, or every one that did take its new def,
+// has been configured again (commit_group, rollback, set_instance_def) or removed, by
+// start {force:true}, or with the project. Control thread; the flag is read by emitters.
+struct ConfigFault { std::set<std::string> failed, applied; };
+void config_fault_set_(const std::vector<std::string>& failed, const std::vector<std::string>& applied);   // adds to an earlier one
+ConfigFault config_fault_get_();
+void config_fault_put_(const ConfigFault& f);   // as it was
+void config_fault_resolved_(const std::string& instance);
+void config_fault_renamed_(const std::string& from, const std::string& to);
+void config_fault_clear_();
+bool config_fault_();
+std::string config_fault_text_();   // the failed instances, for messages
+
+// set_instance_def / clear_override replaced the def that an earlier prepare_instance
+// staged: the next commit_group must not put that one live (service_cmd_dispatch.cpp).
+void staged_def_superseded_(const std::string& instance);
 
 // ---- config choke point (production-ready-core.md §2.2/§2.3; service_main.cpp) ----
 // EVERY def mutation funnels through apply_config_change_. It writes one `config`
@@ -197,7 +211,7 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
 // config_batch_write_ does all file and journal writes after the lanes run again.
 struct ConfigBatch {
     std::vector<xi::config::History::Cause> causes;
-    std::vector<std::function<void()>> writes;
+    std::vector<std::function<void(const std::map<std::string, uint64_t>& wf_gens)>> writes;
     xi::config::History::WfBump bump;
 };
 void config_batch_publish_(ConfigBatch& b);
@@ -212,6 +226,18 @@ struct ConfigExtra {
     std::string warning;     // live, with a caveat (e.g. a restore the plugin rejected)
     std::optional<std::string> plugin;   // plugin name; default: looked up from the live instance
     std::string layer = "project";       // P4a: "machine" for override writes (set/clear), "both" = a rollback that wrote both
+    std::map<std::string, uint64_t> wf_gens;   // "$script" only: the generations the swap gave out
+};
+// When did the change being recorded begin, i.e. from which journal seq on can a published
+// result have seen the new value? Set around every command and around a plugin rebuild on a worker thread; the
+// config record carries it (`began_seq`) with the generations the change ended, so a reader
+// can tell the runs that overlapped it. Control plane and fault path only.
+struct ConfigBegan {
+    ConfigBegan();
+    ~ConfigBegan();
+    // Dispatch is stopped and empty: no result so far has seen what this command changes.
+    static void drained();
+    uint64_t outer;
 };
 uint64_t apply_config_change_(const std::string& principal, const std::string& target, const std::string& op,
                               std::optional<std::string> old_def, std::optional<std::string> new_def,
@@ -226,6 +252,8 @@ std::string config_plugin_of_(const std::string& target);
 std::optional<std::string> snapshot_def_(const std::string& name);
 // Effective value of a script param (raw JSON token from list_params); takes script_mu.
 std::optional<std::string> param_value_(const std::string& name);
+// The names of the instances the loaded script declares.
+std::vector<std::string> script_instances_();
 uint64_t config_gen_(const std::string& target);
 // A project was opened / created / closed (before its first config record).
 void config_begin_session_();
@@ -233,6 +261,20 @@ void config_begin_session_();
 // `warning` is set). Returns the new def_gen or 0. Used after restores/rebuilds.
 uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
                            const std::string& warning = {});
+// The active script's params: name -> {type, value as a raw JSON token}; takes script_mu.
+struct LiveParam { std::string type, value; };
+std::map<std::string, LiveParam> live_params_();
+std::map<std::string, LiveParam> parse_params_(const std::string& list_json);
+// Project open: the saved param values / script-instance defs of project.json become the
+// values the next compile_and_load replays into the script.
+void seed_saved_script_values_(const std::string& project_json);
+// Record every machine capability provider ("@auto:<plugin>") that is new in this project
+// session, changed or gone. After anything that can make, replace or drop one.
+void config_sync_providers_(const std::string& principal);
+// After a script swap: record the values the NEW script really has (a param it clamped, a
+// def it refused) and drop the params / script instances it does not declare any more.
+// Part of config_record_script_: the entries belong to the generations the swap gave out.
+void config_sync_script_(const std::string& principal);
 // Flip persisted for the heads of `targets` in the open project (and, with
 // `removed`, every unpersisted removal head of it).
 void config_mark_persisted_(const std::set<std::string>& targets, bool removed = false);
@@ -349,8 +391,8 @@ std::shared_ptr<const xi::wf::Decl> wf_main_decl_locked_();
 // P2b-2: run snapshot of any declared TABLE workflow by name (under
 // g_eng.script_mu); null = not declared by the active script (or legacy main).
 std::shared_ptr<const xi::wf::Decl> wf_decl_locked_(const std::string& name);
-// P2b-2: the workflows whose lane is spawned (set by spawn_group_pool_, cleared
-// by stop_group_pool_). `state: running` = listed here while dispatching. No
+// P2b-2: the workflows whose lane is spawned (set at start / resume, cleared
+// by a stop). `state: running` = listed here while dispatching. No
 // event is published from here (the callers' reconciles run after their reply).
 void wf_set_lanes_(const std::vector<std::string>& names);
 // P2b-2 routing bind (review #5/#20): the active script's table decls by name
@@ -399,6 +441,9 @@ void wf_reconcile_async_();
 void wf_project_closed_();
 // An instance was removed / renamed away (its old name): retire its trace index.
 void wf_instance_gone_(const std::string& name);
+// The running workflow reached for an instance that does not exist (the call was refused).
+// Error path only. list_workflows reports it as `missing`.
+void wf_note_missing_(const char* name, bool push);
 // P2b-3: the instances in `causes` (one renamed from `from` when set) reached new def
 // generations: make a new wf_gen current for every workflow whose trace contains one
 // of them, or for all when one is script_wide (memory only; the caller writes the returned bump). Config choke point only.

@@ -43,6 +43,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <yyjson.h>
@@ -144,6 +145,12 @@ struct RoutingSnap {
 };
 inline constexpr const char* kTimerSource = "$timer";
 
+// A frame that waits for a one-shot run (dispatch not started, see dispatch_one_shot_).
+struct OneShot {
+    xi::TriggerEvent                  ev;        // owns its pack ref
+    std::vector<xi::wf::WorkflowRt*>  targets;   // empty = legacy `main`
+};
+
 struct Engine {
     // pimpl: opaque holder for the two heaviest by-value members — the
     // xi::PluginManager and the xi::script::LoadedScript — reached via the
@@ -173,11 +180,22 @@ struct Engine {
     std::string persistent_kv_bytes;
     int persistent_kv_schema = 0;
     std::unordered_map<std::string, std::string> param_cache;
+    // Params that came from project.json (name -> its "type", "" = not given) and have
+    // not been set since; and those already reported as not applicable. With param_cache.
+    std::unordered_map<std::string, std::string> saved_param_types;
+    std::unordered_set<std::string> saved_param_warned;
     std::unordered_map<std::string, std::string> instance_def_cache;
     std::atomic<bool> continuous{false};
     std::atomic<int> continuous_fps{10};
     std::atomic<int> timer_interval_ms{100};
     std::thread timer_thread;
+    std::atomic<bool> timer_run{false};
+    // One-shots: one FIFO, run by one thread at a time, so they run (and reach the
+    // sinks) in arrival order. oneshot_mu also orders the hand-over between the queue
+    // and the lanes: `continuous` becomes true under it, after the backlog moved.
+    std::mutex          oneshot_mu;
+    std::deque<OneShot> oneshot_q;
+    bool                oneshot_running = false;
     std::mutex run_mu;
     xi::InflightRuns inflight;
     std::atomic<int> watchdog_ms{0};
@@ -246,15 +264,16 @@ struct GroupLane {
     // would confuse). Only meaningful for queue_depth==0 lanes; harmless otherwise.
     uint64_t                       taken_count = 0;
     // Per-lane death flag (guarded by `mu`, like taken_count — every reader holds
-    // lane->mu). Set true by the stop paths (stop_dispatch_pool_/stop_group_pool_)
-    // in the same critical section that notifies this lane's cvs. Producers check
-    // THIS — not only the global g_eng.continuous — after locking mu: a stop→resume
-    // cycle (hot-recompile via DispatchPoolGuard) re-arms the GLOBAL flag while
-    // g_eng.lanes holds NEW lanes, so a producer holding a stale shared_ptr to an
-    // OLD lane would otherwise pass the global re-check and deposit into (or park
-    // forever on) a dead, worker-less lane (lane-ABA; frame loss / pack-ref leak /
-    // teardown deadlock). Fresh lanes start unstopped; the flag is never cleared.
+    // lane->mu). Set true by the stop paths in the same critical section that notifies
+    // this lane's cvs. It is the ONLY thing producers check after locking mu: one that
+    // holds a stale shared_ptr to a dead lane must not deposit into (or park forever
+    // on) a lane without workers; its frame gets a drop marker instead. Never cleared.
     bool                           stopped = false;
+    // A lifecycle op holds the lane (guarded by `mu`): no worker exists, frames queue
+    // under the lane's own depth/overflow until resume_lanes_.
+    bool                           parked = false;
+    // The workers end after the run they are in (a hold or a stop).
+    std::atomic<bool>              quit{false};
     // P2b-3 workflow-scoped commit: while true the workers take nothing; frames
     // queue under this lane's own depth/overflow (guarded by `mu`, WorkflowBarrier).
     bool                           held = false;

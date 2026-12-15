@@ -26,8 +26,23 @@ From then on every live result is recorded. Saving runs on its own thread and ne
 an inspection up. When the disk cannot keep up, frames are skipped, not queued without
 limit: the instance turns `degraded` (`bundle_overload`), `bundle_status` counts them, and
 the bundle has a record for each one without an image. `bundle_queue` (default 64) is how
-many frames may wait in memory. There is no retention: use a new folder per batch or shift,
-and delete old ones.
+many frames may wait in memory. Results that could not even be recorded are counted as
+`lost`, in `bundle_status` and in the bundle.
+
+**What to keep** (settings of the instance):
+
+| Setting | Meaning |
+|---|---|
+| `bundle_ok_every` | `1` (default) every OK result, `0` none (NG only), `N` every Nth of each workflow. Everything that is not OK is always saved. What is left out is counted as `filtered`, not lost |
+| `bundle_max_mb` | size limit of the folder; the oldest frames go first. `0` (default) = none |
+| `bundle_max_age_days` | age limit. `0` (default) = none |
+
+A config snapshot, its defs and the script stay as long as a kept frame needs them, and the
+newest frame always stays.
+
+On a change of the folder or the filter, and when the project closes, the recording ends
+with a record that says whether it is complete. Closing takes at most about 5 s, also when
+the disk does not answer; what was cut is recorded.
 
 Config history must be on (it is, unless another backend owns the machine directory).
 
@@ -40,32 +55,59 @@ python tools/xi_repro.py path/to/bundle --out reports
 For each config and workflow in the bundle the tool writes a project into a temporary
 folder, starts its own backend on an empty machine directory, replays the frames one by
 one through `record_replay`, and compares the codes. It never opens the live project, its
-backend or the machine directory.
+backend or the machine directory, and does not pass `XINSP*` environment variables on.
 
 | Status | Meaning |
 |---|---|
-| `reproduced` | it ran and gave the same code |
+| `reproduced` | every condition the bundle knows was restored and checked, and the code is the same |
+| `same_code_unverified` | the same code, but the conditions were not the recorded ones or could not be checked. **Not a reproduction**; the reason says why |
 | `differs` | it ran and gave another code |
-| `cannot_reproduce` | with the reason; never counted as a success |
+| `cannot_reproduce` | with the reason |
 
-Reasons: a plugin is missing, or its version or DLL is not the recorded one; a file does
-not match its hash; the frame was skipped or never ran; the script uses `xi::kv` and the
-code differs; a setting was changed while the frame ran; the script does not compile; no
-result within `--timeout`.
+Checked before a frame counts as `reproduced`: the hashes of the image, script, defs and
+plugin DLLs; every def and param, read back from the running backend; that no setting was
+changed while the recorded frame ran; that the script calls no instance that is missing
+here; that the result belongs to this very frame (its trigger id). A script that uses
+`xi::kv` is never more than `same_code_unverified`.
 
-The report is printed and written to `repro-<time>.json` (`xi.repro/1`). Exit code: `0`
-every frame reproduced, `1` some differ, `3` none differ but some cannot be reproduced,
-`2` nothing was run.
+The report is printed and written to `repro-<time>.json` (`xi.repro/1`), with one line per
+frame in `repro-<time>.frames.jsonl`. Exit code: `0` every frame reproduced **and** the
+bundle accounts for every result of its recording; `1` some differ; `3` none differ, but
+some are not reproduced or results are missing; `2` nothing was run.
+
+### What it creates: real equipment stays alone
+
+Only the instances the replayed workflows really used (recorded by the host) and the
+capability providers are created. Never:
+
+- a plugin declared [`"sink": true`](../reference/c-abi.md#7-plugin-manifest--pluginjson). What the script
+  pushes to it goes nowhere; if the script also *asks* it something, the frame is not
+  reproduced;
+- a plugin declared `"external": true`: a PLC gateway, a real light or motion controller. A
+  workflow that used one `cannot_reproduce`.
+
+A plugin that declares neither is created. The tool lists those before it opens anything:
+**declare `external` in every plugin that talks to something outside the backend.**
+`record_save` writes into the temporary folder, whatever its def says.
 
 | Option | Use |
 |---|---|
-| `--project DIR` | copy `plugins/` and `assets/` of this project, for in-project plugins and files a script or def names by a project path. The files are today's, not the recorded ones |
-| `--skip INSTANCE` | do not create this instance. **Use it for anything that talks to real equipment**: every instance of the config is created except the image sources and `record_save` |
+| `--project DIR` | copy `plugins/` and `assets/` of this project, for in-project plugins and files a script or def names by a project path. An in-project plugin is compiled again, so it also needs `--allow-plugin-mismatch` |
+| `--plugins-dir DIR` | another plugin folder (repeatable) |
 | `--workflow NAME`, `--limit N` | only a part |
-| `--allow-plugin-mismatch` | run with another plugin build, for example to see what an update changes |
-| `--ignore-hashes` | run changed bundle files |
-| `--backend-arg=--autoload-lib` | when a plugin needs a machine-wide provider |
 | `--keep` | keep the temporary projects, to open one in VS Code |
+
+With one of these the replay goes on where it would stop, and a frame it affects is at best
+`same_code_unverified`:
+
+| Option | Use |
+|---|---|
+| `--allow-plugin-mismatch` | another plugin build, for example to see what an update changes |
+| `--allow-def-mismatch` | a def or param that could not be restored, or that the plugin reports differently |
+| `--ignore-hashes` | changed bundle files |
+| `--skip INSTANCE` | do not create this instance |
+| `--create INSTANCE` | create this one although it is a sink, `external` or was not used. **It connects to what it connects to in production** |
+| `--backend-arg FLAG` | an extra backend flag |
 
 To check a new script or setting against recorded images, see
 [batch testing](./batch-testing.md).

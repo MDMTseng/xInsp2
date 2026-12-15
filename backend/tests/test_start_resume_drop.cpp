@@ -1,6 +1,12 @@
 //
 // test_start_resume_drop.cpp — F2 START/RESUME WINDOW drop-accounting guard.
 //
+// Since fix/dogfood-core the window itself is gone: lanes are bound before
+// `continuous` is set and stay bound during a hold (service_dispatch.cpp
+// start_dispatch_pool_ / resume_lanes_). The no-lane branch remains for a one-shot
+// backlog frame of a workflow the script no longer declares; the rule this model
+// guards (that drop is counted and marked) still holds. Names below are historical.
+//
 // THE BUG (fix/f2-start-resume-drop): cmd_start_ (service_cmd_dispatch.cpp) and
 // DispatchPoolGuard::resume (service_internal.hpp) flip g_eng.continuous=true
 // BEFORE spawn_group_pool_ populates g_eng.lanes. The bus sink is already

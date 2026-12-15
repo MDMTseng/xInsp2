@@ -217,6 +217,7 @@ void cmd_recompile_project_plugin_(xi::ws::Server& srv, int64_t id, const xp::Pa
         // with their cached defs; a rebuilt plugin may reject/normalize them, so
         // record each effective def that differs from its history head.
         for (auto& n : rr.reattached_instances) config_reconcile_(config_principal_(srv), n, "recompile_project_plugin");
+        config_sync_providers_(config_principal_(srv));
         if (rr.ok) {
             send_rsp_ok(srv, id, data);
             if (!rr.warning.empty()) {
@@ -302,6 +303,7 @@ void cmd_rebuild_plugins_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             for (auto& [iname, ii] : g_eng.plugin_mgr().project().instances)
                 if (reloaded.count(ii.plugin_name) && ii.instance) names.push_back(iname);
             for (auto& n : names) config_reconcile_(config_principal_(srv), n, "rebuild_plugins");
+            config_sync_providers_(config_principal_(srv));
         }
         // Partial failures (failed[]) are still a completed run — return ok with
         // the per-plugin report; the client surfaces failures.

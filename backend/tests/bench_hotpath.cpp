@@ -30,7 +30,7 @@
 //   STUBBED: the dispatch lane's queue plumbing (GroupLane, welded into the
 //            backend exe behind the private service_internal.hpp) is reproduced
 //            here as MiniLane — a faithful copy of GroupLane's shape and its
-//            worker loop (service_dispatch.cpp spawn_group_pool_): same deque +
+//            worker loop (service_dispatch.cpp start_lane_workers_): same deque +
 //            mutex + cv, same enqueue drop policy (enqueue_to_lane_), same
 //            dequeue → arrival_id → eseq → dequeued_at_us stamp → EmitTurn emit →
 //            release sequence. The queue plumbing is not itself a per-frame cost
@@ -103,7 +103,7 @@ static volatile uint64_t g_sink = 0;
 
 // ---------------------------------------------------------------------------
 // MiniLane — a faithful stand-in for GroupLane (service_internal.hpp:126) and
-// its worker loop (service_dispatch.cpp spawn_group_pool_). Same fields that
+// its worker loop (service_dispatch.cpp start_lane_workers_). Same fields that
 // matter to the per-frame path: the event deque, its mutex+cv, the ordered
 // EmitGate + seq_next cursor, the queue_depth/overflow drop policy, and the
 // arrival_id counter (== g_eng.run_id, claimed at ENQUEUE in FIFO order).

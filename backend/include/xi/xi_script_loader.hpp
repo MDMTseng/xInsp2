@@ -199,7 +199,8 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
         return false;
     }
     if (!out.inspect && !out.inspect_tv && !out.has_main_workflow) {
-        err = "script missing xi_inspect_entry / xi_inspect_entry_tv export (or XI_WORKFLOW(main))";
+        err = "script missing xi_inspect_entry / xi_inspect_entry_tv export (or XI_WORKFLOW(main)); a script "
+              "with only other named workflows still needs a main, e.g. an empty XI_INSPECT_ENTRY(t, frame) {}";
         FreeLibrary(h);
         out.handle = nullptr;
         return false;

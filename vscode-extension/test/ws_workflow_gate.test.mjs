@@ -332,8 +332,7 @@ test('scoped commit: first use, first call and target growth during the commit; 
         await s.until(() => s.journal.slice(mark).some((e) => e.data.workflow === 'helper' && e.data.used.includes('a')), 10000, 'helper state published');
         p.clear('helper');
 
-        // A commit() that throws: XI_PLUGIN_STAGED swallows it, the host sees that the
-        // def did not move. A run waiting at the gate is turned away: it never gets
+        // A commit() that throws fails its target. A run waiting at the gate is turned away: it never gets
         // the half-applied pair, and dispatch can stop.
         from = await reload();
         await prepare('a', { value: 6 });
@@ -349,13 +348,14 @@ test('scoped commit: first use, first call and target growth during the commit; 
         assert.equal(r.ok, false);
         const d = parse(r.data);
         assert.equal(d.status, 'partial');
-        assert.match(JSON.stringify(d.results.find((x) => x.name === 'b')), /did not apply the prepared def/);
+        assert.match(JSON.stringify(d.results.find((x) => x.name === 'b')), /"error":"no"/);
         await s.pump(300);
         for (const m of msgs(s, 'w2', from).filter((x) => x.startsWith('pair:'))) assert.equal(m, 'pair:-1,-1', 'refused, never mixed');
         const n = s.results.length;
         await s.pump(400);
-        assert.equal(s.results.length, n, 'dispatch stopped');
-        await s.cmd('start', { fps: 0 });
+        assert.ok(s.results.slice(n).every((x) => x.class === 'dropped' && x.reason_code === 'config_fault'), 'dispatch stopped, frames marked');
+        assert.equal((await s.raw('start', { fps: 0 })).ok, false, 'refused on a half-applied group');
+        await s.cmd('start', { fps: 0, force: true });
         await s.until(() => msgs(s, 'w2', n).includes('pair:6,5'), 10000, 'the operator restarted on what is live');
     }, { args: [`--machine-dir=${machine}`, '--watchdog=1500'] });
 });
@@ -571,8 +571,11 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; if (flag("stuck")) { mark("ru
         await fails(/did not (apply|change).*the previous def is live/, 'partial');
         await mode('');
         await unchanged();
-        assert.equal((await s.cmd('commit_group', { instances: ['s'] })).status, 'committed');
+        const skipped = (await s.cmd('commit_group', { instances: ['s'] })).results[0];
+        assert.match(skipped.warning, /failed rollback/);
         await unchanged();                 // not the def it ignored
+        await s.cmd('start', { fps: 0 });  // the old def is live: nothing is half applied
+        await s.cmd('stop');
         await mode('once');
         await fails(/whether it applied is unknown.*the previous def is live/, 'partial');
         await mode('');
@@ -581,8 +584,15 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; if (flag("stuck")) { mark("ru
         await fails(/whether it applied is unknown.*could not be put back for certain/, 'partial');
         await fails(/cannot be read; nothing was changed/);
         await mode('');
+        // Nobody knows what is live: `start` is refused until a def is really set.
+        const refused = async () => assert.match((await s.raw('start', { fps: 0 })).error, /start refused.* s /);
+        await refused();
+        await s.cmd('commit_group', { instances: ['s'] });   // nothing prepared: proves nothing
+        await refused();
         // #11: the override file cannot be read: it is not "no override".
         await s.cmd('set_instance_def', { name: 's', def: { v: 3, m: 1 } });
+        await s.cmd('start', { fps: 0 });
+        await s.cmd('stop');
         const good = readFileSync(file, 'utf8');
         writeFileSync(file, before.f = '{"half');
         await fails(/unreadable override file/);

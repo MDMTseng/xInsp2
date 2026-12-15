@@ -238,6 +238,7 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         apply_config_change_(principal, *name, "clear_override", eff_now, *eff, extra);
         return send_rsp_err(srv, id, "clear_override: " + err);
     }
+    staged_def_superseded_(*name);
     uint64_t gen = apply_config_change_(principal, *name, "clear_override", eff_now, snapshot_def_(*name), extra);
     send_rsp_ok(srv, id, with_def_gen_("{\"patch\":" + next_patch + ",\"applied\":true}", gen));
 }

@@ -90,6 +90,7 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
         ConfigExtra extra; extra.persisted = persisted;
         apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
     }
+    config_sync_providers_(principal);
 }
 
 void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -190,11 +191,12 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
             send_rsp_err(srv, id, "no working copy active");
             return;
         }
-        auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv);  // resumes at block end
+        auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv, /*keep_frames=*/false);  // starts again at block end
         health_instances_stopping_();
         const bool reopened = g_eng.plugin_mgr().reopen_fresh_working_copy(_wc_discard_guard.token());
         health_project_replaced_(reopened);   // P2a rows (keeps survivors on failure)
         if (reopened) {
+            config_fault_clear_();   // every def was loaded again
             config_wc_discard_();
             record_loaded_instances_(srv, "discard_working_copy");
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
@@ -331,9 +333,9 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             !override_commit_plan_(iname, plan, perr)) {
                             instance_warnings.push_back(std::string(iname) + ": " + perr);
                         } else {
-                            const bool ok = inst->set_def(plan.apply);
+                            const bool ok = xi::set_def_quiet(*inst, plan.apply);
                             override_finish_plan_(iname, plan, ok);
-                            if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def returned false");
+                            if (!ok) instance_warnings.push_back(std::string(iname) + ": set_def failed");
                             else applied = true;
                         }
                     } else {
@@ -362,6 +364,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         instance_warnings.push_back(std::string(iname) + ": set_def threw: " + e.what());
                     }
                     free(def_str);
+                    if (applied) { staged_def_superseded_(iname); config_fault_resolved_(iname); }
                     if (applied) record_loaded(iname, std::move(ibefore), snapshot_def_(iname));
                 }
             }
@@ -410,7 +413,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         // this guard, a dispatch worker mid-inspect into one of those adapters
         // raced the teardown (the quiesce-hole kin of P0-AB-3). skip_resume:
         // whatever stream was running belonged to the project being replaced.
-        auto create_guard = quiesce_dispatch_for_lifecycle_op_("create_project", &srv);
+        auto create_guard = quiesce_dispatch_for_lifecycle_op_("create_project", &srv, /*keep_frames=*/false);
         // Wave-2 #3: create_project REPLACES the project just like open/close,
         // but never cleared the project-boundary state — the old project's bus
         // per-source map, param_cache / instance_def_cache replay shadows and
@@ -461,7 +464,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // continuous-resume (the new project drives its own autostart); the pause is
         // released by the guard's destructor at scope end — an early release is no
         // longer expressible.
-        auto open_guard = quiesce_dispatch_for_lifecycle_op_("open_project", &srv);
+        auto open_guard = quiesce_dispatch_for_lifecycle_op_("open_project", &srv, /*keep_frames=*/false);
         // Wave-2 #3: drop everything owned by the project being replaced — the
         // stale bus sink + per-source emit-time map AND the script replay
         // shadows / kv channel (see reset_project_boundary_state_ for the full
@@ -531,6 +534,8 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // IntelliSense config below both pick up the user's path fixes.
             g_eng.project_folder = *folder;
             config_begin_session_();
+            seed_saved_script_values_(xi::project::read_text(
+                (std::filesystem::path(proj.folder_path) / "project.json").string()));
             // Health contract: a project is open (boot/prior → project_loaded). Any
             // prior project's runtime-fault overlay belongs to the project we just
             // replaced, so drop it. The new project's instances register their
@@ -578,7 +583,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // to stream); the pause itself is released by the guard's destructor at scope end —
         // the old dismiss()'s early unpause is no longer expressible.
         auto close_guard = [&] {
-            try { return quiesce_dispatch_for_lifecycle_op_("close_project", &srv); }
+            try { return quiesce_dispatch_for_lifecycle_op_("close_project", &srv, /*keep_frames=*/false); }
             catch (...) { if (draining) xi::health().set_state(live); throw; }   // refused: still running
         }();
         // Wave-2 #3: drop the bus's captured sink (it points at `srv`) BEFORE

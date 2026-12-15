@@ -1,0 +1,1 @@
+{"name": "count_cam", "description": "Numbered frames at a set rate", "dll": "count_cam.dll", "factory": "xi_plugin_create", "readonly_commands": ["get_status"]}

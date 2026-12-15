@@ -5,10 +5,12 @@
 //
 //   producer  append(kind, data): one fetch_add for `seq` (gapless per boot) plus one
 //             ring-slot write under a per-slot try-flag. Never blocks, never spins,
-//             never waits on a consumer, never notifies one (they poll). A slot held
-//             by a reader (only possible a full ring lap behind) drops the new event
-//             instead (append_failures). A slot overwritten, or an event dropped, before
-//             the writer persisted it becomes a `journal_gap`.
+//             never waits on a consumer, never notifies one (they poll). A reader takes
+//             the flag only of a slot that already holds the event it wants; when that
+//             slot is needed for a newer event meanwhile (the reader is a full ring lap
+//             behind), the new event goes to a side table instead, so a reader never
+//             costs an event. An event overwritten before the writer persisted it (the
+//             ring was really full) becomes a `journal_gap`.
 //   writer    one background thread drains the ring into segment files under
 //             <machine-dir>/events/ (two families: `main` and `audit`), rotates by
 //             size and age, and applies retention (§4.2a) at startup, at rotation and
@@ -737,22 +739,30 @@ public:
 
     enum class Slot_ { Present, NotYet, Gone };
     // Ring lookup of one seq. `out` receives a copy (readers only; never the
-    // producer). Gone only when the slot really holds a newer event, or the event's
-    // producer (or a later lap's) found the slot busy and dropped it; a reserved but
-    // unpublished seq is NotYet however far the ring has moved on.
+    // producer). Gone only when the slot holds a newer event (or the side table moved
+    // on); a reserved but unpublished seq is NotYet however far the ring has moved on,
+    // and looking at it never touches the slot's flag (its producer needs it).
     Slot_ get(uint64_t seq, Event& out) const {
         if (seq == 0 || seq >= next_seq()) return Slot_::NotYet;
         Slot& s = ring_[seq & mask_];
-        lock_(s);   // a reader may wait briefly on a producer's swap; never the reverse
-        const uint64_t at = s.seq;
-        bool ok = true;
+        uint64_t at = s.seq.load(std::memory_order_acquire);
         if (at == seq) {
-            try { out = s.ev; } catch (...) { ok = false; }
+            lock_(s);   // a reader may wait briefly on a producer's swap; never the reverse
+            at = s.seq.load(std::memory_order_relaxed);
+            bool ok = true;
+            if (at == seq) {
+                try { out = s.ev; } catch (...) { ok = false; }
+            }
+            unlock_(s);
+            if (at == seq) return ok ? Slot_::Present : Slot_::Gone;
         }
-        unlock_(s);
-        if (at == seq) return ok ? Slot_::Present : Slot_::Gone;
-        if (at > seq || s.lost.load(std::memory_order_acquire) >= seq) return Slot_::Gone;
-        return Slot_::NotYet;
+        if (at > seq) return Slot_::Gone;
+        if (s.spilled.load(std::memory_order_acquire) < seq) return Slot_::NotYet;
+        std::lock_guard lk(spill_mu_);
+        auto it = spill_.find(seq);
+        if (it == spill_.end()) return Slot_::Gone;
+        try { out = it->second; } catch (...) { return Slot_::Gone; }
+        return Slot_::Present;
     }
     // Oldest seq that may still be in the ring.
     uint64_t ring_low() const {
@@ -799,8 +809,8 @@ public:
 private:
     struct Slot {
         std::atomic_flag lock = ATOMIC_FLAG_INIT;
-        std::atomic<uint64_t> lost{0};   // a seq dropped because the slot was busy
-        uint64_t seq = 0;
+        std::atomic<uint64_t> spilled{0};   // newest seq put in the side table: the slot was busy
+        std::atomic<uint64_t> seq{0};       // the event in `ev`; written under `lock`
         Event ev;
     };
     static void lock_(Slot& s) {   // readers only
@@ -808,9 +818,29 @@ private:
     }
     static void unlock_(Slot& s) { s.lock.clear(std::memory_order_release); }
 
-    // The producer never waits: if the slot is held (a reader a full ring lap behind
-    // is copying it, or a lapped producer is writing it) the event is dropped and
-    // marked `lost` in the slot; the writer then records it as a journal_gap.
+    // The producer never waits for a slot: if it is held (a reader a full ring lap
+    // behind is copying the old event, or a lapped producer is writing it) the event
+    // goes to the side table. Only an allocation failure there loses it.
+    void spill_event_(Slot& s, const char* kind, Family fam, std::string&& data, uint64_t pack, uint64_t seq,
+                      int64_t ts) noexcept {
+        {
+            std::lock_guard lk(spill_mu_);
+            const uint64_t low = ring_low();
+            while (!spill_.empty() && spill_.begin()->first < low) spill_.erase(spill_.begin());
+            try {
+                Event ev;
+                ev.seq = seq; ev.ts_ms = ts; ev.kind = kind; ev.family = fam; ev.pack = pack;
+                ev.data = std::move(data);
+                spill_.emplace(seq, std::move(ev));
+            } catch (...) {
+                append_failures_.fetch_add(1, std::memory_order_relaxed);
+                if (pack) refs_.drop(seq);
+            }
+        }
+        uint64_t cur = s.spilled.load(std::memory_order_relaxed);   // after the insert: readers look there
+        while (cur < seq && !s.spilled.compare_exchange_weak(cur, seq, std::memory_order_release)) {}
+    }
+
     uint64_t publish_(const char* kind, Family fam, std::string&& data, uint64_t pack, uint64_t bytes) noexcept {
         const uint64_t seq = next_.fetch_add(1, std::memory_order_acq_rel);
         if (pack && refs_.add(seq, pack, bytes, seq >= cfg_.ring_size ? seq - cfg_.ring_size + 1 : 0))
@@ -819,14 +849,11 @@ private:
         std::string old;
         Slot& s = ring_[seq & mask_];
         if (s.lock.test_and_set(std::memory_order_acquire)) {
-            s.lost.store(seq, std::memory_order_release);
-            append_failures_.fetch_add(1, std::memory_order_relaxed);
-            if (pack) refs_.drop(seq);
+            spill_event_(s, kind, fam, std::move(data), pack, seq, ts);
             return seq;
         }
-        // A lapped (slow) producer never overwrites a newer event, nor publishes past a
-        // newer drop (get() already reports it Gone).
-        const bool fresh = s.seq < seq && s.lost.load(std::memory_order_relaxed) < seq;
+        // A lapped (slow) producer never overwrites a newer event.
+        const bool fresh = s.seq.load(std::memory_order_relaxed) < seq;
         if (fresh) {
             s.ev.seq = seq;
             s.ev.ts_ms = ts;
@@ -835,7 +862,7 @@ private:
             s.ev.pack = pack;
             old.swap(s.ev.data);
             s.ev.data.swap(data);
-            s.seq = seq;
+            s.seq.store(seq, std::memory_order_release);
         }
         unlock_(s);
         if (!fresh) {
@@ -905,6 +932,11 @@ private:
 
     void drain_() {
         const uint64_t hi = next_seq();
+        {
+            std::lock_guard lk(spill_mu_);
+            const uint64_t low = ring_low();
+            while (!spill_.empty() && spill_.begin()->first < low) spill_.erase(spill_.begin());
+        }
         uint64_t gap_from = 0;
         auto close_gap = [&](uint64_t to) {
             if (!gap_from) return;
@@ -944,7 +976,7 @@ private:
         const int f = (int)ev.family;
         std::string line;
         try { line = envelope(cfg_.boot_id, ev); line += '\n'; }
-        catch (...) { write_errors_.fetch_add(1); return; }
+        catch (...) { write_errors_.fetch_add(1); lost_events_.fetch_add(1); return; }
         Open& o = open_[f];
         if (o.out.is_open() && o.good + o.pending > 0 && o.good + o.pending + line.size() > cfg_.segment_bytes) {
             close_segment_(f);
@@ -963,11 +995,12 @@ private:
                 if (!write_failing_) std::fprintf(stderr, "[xinsp2] WARNING: event journal: cannot open segment\n");
                 write_failing_ = true;
                 write_errors_.fetch_add(1);
+                lost_events_.fetch_add(1);
                 return;
             }
         }
         o.out.write(line.data(), (std::streamsize)line.size());
-        if (!o.out.good()) { fail_(f); return; }
+        if (!o.out.good()) { lost_events_.fetch_add(1); fail_(f); return; }   // this line; fail_ counts the buffered ones
         o.pending += line.size();
         ++o.pending_n;
         o.pending_max = ev.seq;
@@ -1114,6 +1147,8 @@ private:
     Config cfg_;
     size_t mask_ = 0;
     std::unique_ptr<Slot[]> ring_;
+    mutable std::mutex spill_mu_;          // the side table (rare: see spill_event_)
+    std::map<uint64_t, Event> spill_;
     PackRefs refs_;
     int64_t boot_ord_ = 0;
     std::atomic<uint64_t> next_{1};

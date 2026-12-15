@@ -65,8 +65,8 @@ lifecycle verb.
 | `project_loaded` | `running` | `start` (dispatch pool spawned) |
 | `running` | `degraded` | *(derived)* the script fails **or** an instance takes a runtime fault while running |
 | `degraded` | `running` | *(derived)* all runtime degradations clear |
-| `running` / `degraded` | `draining` | `stop`, or a lifecycle op quiesces the pool |
-| `draining` | `project_loaded` | drain complete, project still open (`stop`) |
+| `running` / `degraded` | `draining` | `stop`, a partial `commit_group`, or `close_project`. (Other lifecycle ops hold the lanes for a moment; the state stays `running`.) |
+| `draining` | `project_loaded` | drain complete, project still open (`stop`, partial commit) |
 | `draining` | `boot` | drain complete + project closed (`close_project` while running) |
 | `running` / `degraded` | `project_loaded` | re-open drops the run without a distinct drain phase |
 | any of the above | `fault` | watchdog hard trip / unrecoverable |

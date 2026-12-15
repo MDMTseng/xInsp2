@@ -1001,12 +1001,12 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         validate_config_against_manifest(
                             inst_name, *plugin, cfg_val,
                             pi.manifest_json, last_open_warnings_);
-                        ii.instance->set_def(apply_machine_override_on_load_(inst_name, *plugin, cfg_val));
+                        set_def_quiet(*ii.instance, apply_machine_override_on_load_(inst_name, *plugin, cfg_val));
                     } else if (overrides_ && overrides_->get(inst_name)) {
                         // No project config: the project layer is the plugin's default def.
-                        std::string dflt = ii.instance->get_def();
+                        std::string dflt = def_to_carry(*ii.instance);
                         auto eff = apply_machine_override_on_load_(inst_name, *plugin, dflt.empty() ? "{}" : dflt);
-                        if (eff != dflt) ii.instance->set_def(eff);
+                        if (eff != dflt) set_def_quiet(*ii.instance, eff);
                     }
                     InstanceRegistry::instance().add(ii.instance);
                 }
@@ -1016,11 +1016,11 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     // up. Clear the folder-registry entry so a stale
                     // reference doesn't outlive this open_project.
                     InstanceFolderRegistry::instance().clear(inst_name);
-                    last_open_warnings_.push_back(
-                        {inst_name, *plugin, "factory returned null"});
-                    std::fprintf(stderr,
-                        "[xinsp2] skip instance '%s' (%s): factory returned null\n",
-                        inst_name.c_str(), plugin->c_str());
+                    const std::string why = pi.handle ? take_plugin_fault_text(pi.handle) : std::string();
+                    const std::string msg = "factory " + (why.empty() ? std::string("returned null") : why);
+                    last_open_warnings_.push_back({inst_name, *plugin, msg});
+                    std::fprintf(stderr, "[xinsp2] skip instance '%s' (%s): %s\n",
+                        inst_name.c_str(), plugin->c_str(), msg.c_str());
                 } else {
                     // Only persist the InstanceInfo in project_.instances
                     // when we actually have a live adapter. Skip-bad

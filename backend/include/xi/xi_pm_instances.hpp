@@ -111,8 +111,9 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
         }
         if (!raw) {
             InstanceFolderRegistry::instance().clear(instance_name);
-            return fail("plugin '" + plugin_name + "' factory returned null "
-                        "(constructor failed/rejected the config)");
+            const std::string why = take_plugin_fault_text(pi.handle);
+            return fail("plugin '" + plugin_name + "' factory " +
+                        (why.empty() ? "returned null (constructor failed/rejected the config)" : why));
         }
         auto adapter = std::make_shared<CAbiInstanceAdapter>(
             instance_name, plugin_name, pi.handle, raw, pi.reentrant, /*max_concurrency=*/0, pi.is_sink);
@@ -226,7 +227,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     const OnFault     old_on_fault      = it->second.on_fault;   // item 14
     const int         old_fault_streak  = it->second.fault_streak;   // P2a
     std::string saved_def;
-    if (it->second.instance) saved_def = it->second.instance->get_def();
+    if (it->second.instance) saved_def = def_to_carry(*it->second.instance);
 
     // Move the folder. From here, any failure must roll this back so the OLD
     // instance (still fully registered, untouched below until success) keeps
@@ -259,6 +260,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
         return RenameResult::Rejected;
     }
     if (!raw) {
+        (void)take_plugin_fault_text(pi.handle);
         InstanceFolderRegistry::instance().clear(new_name);
         rollback_folder();
         return RenameResult::Rejected;
@@ -286,7 +288,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->set_fault_streak(ii.fault_streak);   // P2a
     adapter->arm_reinit(pi.c_factory, &host);
     ii.instance = std::move(adapter);
-    if (!saved_def.empty()) ii.instance->set_def(saved_def);
+    if (!saved_def.empty()) set_def_quiet(*ii.instance, saved_def);
     InstanceRegistry::instance().add(ii.instance);
 
     project_.instances.erase(old_name);
@@ -706,7 +708,8 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
     // P4a: instance.json holds the PROJECT layer only — machine-override keys are
     // restored to their project values, never baked in.
     {
-        std::string def = ii.instance ? ii.instance->get_def() : "{}";
+        std::string def = "{}";
+        if (ii.instance && !get_def_quiet(*ii.instance, def)) return false;   // keep the file: the def is unknown
         if (overrides_ && ii.instance) def = overrides_->project_layer(ii.name, ii.plugin_name, def);
         out += def;
     }

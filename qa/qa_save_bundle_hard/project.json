@@ -1,0 +1,20 @@
+{
+  "name": "qa_save_bundle_hard",
+  "script": "inspect.cpp",
+  "instances": [
+    { "name": "cam", "plugin": "mock_camera" },
+    { "name": "det", "plugin": "blob_analysis" },
+    { "name": "scale", "plugin": "scale" },
+    { "name": "gw", "plugin": "line_gw" },
+    { "name": "rec", "plugin": "record_save" }
+  ],
+  "plugins": {
+    "scale":   { "path": "scale", "compile": true },
+    "line_gw": { "path": "line_gw", "compile": true }
+  },
+  "parallelism": { "dispatch_threads": 2, "queue_depth": 256 },
+  "workflows": {
+    "main": { "subscribe": [{ "source": "cam" }], "queue_depth": 256 },
+    "aux":  { "subscribe": [{ "source": "cam" }], "queue_depth": 256 }
+  }
+}
