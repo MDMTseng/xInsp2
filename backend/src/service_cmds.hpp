@@ -182,7 +182,10 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
 // refused. It ends when every failed instance, or every one that did take its new def,
 // has been configured again (commit_group, rollback, set_instance_def) or removed, by
 // start {force:true}, or with the project. Control thread; the flag is read by emitters.
-void config_fault_set_(const std::vector<std::string>& failed, const std::vector<std::string>& applied);
+struct ConfigFault { std::set<std::string> failed, applied; };
+void config_fault_set_(const std::vector<std::string>& failed, const std::vector<std::string>& applied);   // adds to an earlier one
+ConfigFault config_fault_get_();
+void config_fault_put_(const ConfigFault& f);   // as it was
 void config_fault_resolved_(const std::string& instance);
 void config_fault_renamed_(const std::string& from, const std::string& to);
 void config_fault_clear_();
@@ -238,6 +241,8 @@ std::optional<std::string> snapshot_def_(const std::string& name);
 // Effective value of a script param (raw JSON token from list_params); takes script_mu.
 std::optional<std::string> param_value_(const std::string& name);
 uint64_t config_gen_(const std::string& target);
+// A project was opened / created / closed (before its first config record).
+void config_begin_session_();
 // Record `name`'s effective def when it differs from its history head (or when
 // `warning` is set). Returns the new def_gen or 0. Used after restores/rebuilds.
 uint64_t config_reconcile_(const std::string& principal, const std::string& name, const std::string& op,
@@ -422,7 +427,7 @@ void wf_project_closed_();
 void wf_instance_gone_(const std::string& name);
 // P2b-3: the instances in `causes` (one renamed from `from` when set) reached new def
 // generations: make a new wf_gen current for every workflow whose trace contains one
-// of them (memory only; the caller writes the returned bump). Config choke point only.
+// of them, or for all when one is script_wide (memory only; the caller writes the returned bump). Config choke point only.
 xi::config::History::WfBump wf_defs_changed_(const std::vector<xi::config::History::Cause>& causes,
                                              const std::string& from);
 // P2b-3 workflow-scoped commit (service_workflows.cpp). The active script's
@@ -453,18 +458,24 @@ public:
     WorkflowBarrier& operator=(const WorkflowBarrier&) = delete;
     // `also`: a workflow held regardless of its trace. `from_trace`: `targets` are the
     // instances in its trace; they are resolved again after each drain. Failed + err: a
-    // run did not finish in time. NeedGlobal: a held run and a run waiting at the gate
-    // seem to wait for each other (a lock in the script). Nothing stays held on either.
+    // run did not finish in time, or the trace is incomplete now. NeedGlobal: a target is
+    // also reached by something no trace shows (it provides a capability, or was used
+    // outside a run), or a held run and a run waiting at the gate seem to wait for each
+    // other (a lock in the script). Nothing stays held on either.
     Hold hold(std::vector<std::string>& targets, const std::string& also, bool from_trace, std::string& err);
-    // The commit failed half way: no waiting run may go on into a target. Follow with
-    // a full dispatch stop, then release().
+    // Threads no barrier can drain (CommitGate::Untraced): none is inside a target from
+    // here to release(). Part of hold(); under the global barrier call it once the runs
+    // are drained. False + err: one did not leave in time.
+    bool hold_untraced(const std::vector<std::string>& targets, std::string& err);
+    // The commit failed half way: nothing that waits may go on into a target. Follow
+    // with a full dispatch stop, then release().
     void refuse();
     void release();
     const std::set<std::string>& held() const { return names_; }
 private:
     std::set<std::string> names_;
     std::vector<std::shared_ptr<GroupLane>> lanes_;
-    bool active_ = false;
+    bool active_ = false, untraced_ = false;
 };
 
 // Shutdown: stop + join the reconcile worker; no workflow journal writes after.

@@ -1372,7 +1372,9 @@ once and is recorded as `op:"prepare_instance"`.
 Orchestrator **drain-barrier**: call the first-class `commit()` on a GROUP of
 instances atomically w.r.t. inspection runs. The host quiesces dispatch + drains
 in-flight runs so no `process()` is mid-flight, commits every target in that one
-no-process window (no run ever sees a half-committed group), then resumes dispatch
+no-process window (no run ever sees a half-committed group; a script thread outside any
+run waits at its `use()` meanwhile, see
+[dispatch](../internals/dispatch.md#3c-workflow-scoped-barrier-p2b-3)), then resumes dispatch
 at the prior fps — a config switch must not stop the stream.
 `args: { "instances"?: ["a","b"], "group"?: "line1", "plugin"?: "binarize",
 "workflow"?: "top_insp", "cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
@@ -1385,7 +1387,8 @@ An exception or crash in `commit()` fails the target. The host also reads the ef
 def back, since `commit()` has no return value. A target whose def did not change and
 contradicts the prepared one failed. When the def did change, or lacks prepared
 fields, but is not exactly the prepared one, the target is `ok` and carries a
-`"warning"` (so does its config record): `get_def` may normalize.
+`"warning"` (so does its config record): `get_def` may normalize. A target whose def
+can no longer be read after the commit failed: whether it applied is unknown.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
 script-loaded ones.
 
@@ -1393,13 +1396,15 @@ script-loaded ones.
 > field: `"committed"` (all targets committed) or `"partial"` (any target
 > faulted). The all-or-none commit **semantics** (sequential, no rollback) are unchanged.
 
-**Partial commit.** When any target failed (also a failed `rollback`) the line stays
+**Partial commit.** When any target failed (also a `rollback` that could not put
+the old def back) the line stays
 **stopped**: `get_health` says `project_loaded`, the journal has `stop
 {reason:"partial_commit"}`, and a sticky `@commit` status is set. No frame runs on the
 half-applied group: queued and arriving ones get `config_fault` drop markers (one-shots
 too; `cmd:run` still works, for a check). `start` is refused, naming the failed
 instances, until the group is consistent again: every failed instance got its def after
-all (`commit_group`, `rollback` or `set_instance_def`), or every instance that did take
+all (`prepare_instance` + `commit_group`, `rollback` or `set_instance_def`; a
+`commit_group` with nothing newly prepared proves nothing), or every instance that did take
 the new one was set back, or they were removed. `start {"force": true}` overrides. The
 line does not restart by itself.
 
@@ -1417,8 +1422,8 @@ loses no frame.
 
 - **Targets.** `instances` / `group` / `plugin` select them as above. `workflow`
   alone targets every instance in that workflow's use-trace, including what its last
-  runs add while they are drained; an empty or incomplete trace is an error (name the
-  instances).
+  runs add while they are drained; an empty or incomplete trace, also one that becomes
+  incomplete during the drain, is an error (name the instances) and commits nothing.
 - **Held:** the named workflow, plus every workflow whose use-trace contains a
   target (so a **shared** instance holds all its users), plus every routed workflow
   whose trace is empty or incomplete (unknown = touches everything), plus every
@@ -1434,7 +1439,9 @@ loses no frame.
   the new `wf_gen`.
 - **Fallback.** The global barrier above is used when dispatch is not continuous
   (one-shots and `cmd:run` are not separable by workflow) or when a target is not a
-  live backend instance (a script instance is in no use-trace), or when the held runs
+  live backend instance (a script instance is in no use-trace), or when it is reached by
+  something no trace shows (it provides a capability, or the script has used it from a
+  thread outside any run), or when the held runs
   do not finish while another run waits for the commit (the script holds a lock of its
   own across a `use()`). One-shots left over from before `start` are waited out in
   either case.
@@ -2159,10 +2166,10 @@ changes are audited, not versioned, and `history` / `rollback` fail).
 | `history.lock` | ownership lock |
 | `defs/<sha256>.json` | canonical JSON (keys sorted, no whitespace) of an effective def, one file per hash. Written to a unique temp file, flushed, closed and renamed (each step checked) before the index entry is appended. Reads verify the SHA-256; a missing or corrupt blob is rewritten by the next change with the same content |
 | `gens.json` | `{def_gen, wf_gen}`: no higher generation was ever used |
-| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, persisted[, from]}`; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed |
+| `index.jsonl` | `{def_gen, project, instance, plugin, op, hash, layer, principal, ts, boot_id, session, persisted[, from]}`; `session` is the same for everything recorded between opening a project and the next project switch; `layer` is `"project"`, `"machine"` or `"both"` (older lines without it read as `"project"`); `hash:null` = no def (removed). After retention the file starts with one `{pruned_to, project, instance}` line per target that lost entries: the newest generation removed |
 | `scripts.jsonl` | `{script_generation, project, source, source_hash, dll_hash, archived, principal, ts, boot_id}` |
 | `scripts/<source_hash>/` | the script's source tree (`.c/.cpp/.h/.hpp/...` under the script folder, skipping hidden folders, `instances/`, `plugins/`, `build/`) as read just before the compile, archived once per hash |
-| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen` |
+| `workflows.jsonl` | `{workflow, wf_gen, script_generation, used:[], project}` per declared workflow per script swap (one line each, generations from one counter; `used` is `[]` because a swap resets every trace), and one per workflow when an instance in its use-trace gets a new `def_gen`: `used: [{instance, def_gen, hash}]` = the defs that generation runs with, plus `cause: {instance, def_gen}`, or `causes: [...]` after a `commit_group` that changed several. An instance that was removed since it was used has `retired:true` and no def, also when another one has its name now. Trace growth alone does not advance `wf_gen`. A change of a `$param:` or of a script-declared instance advances every workflow's, since no trace shows who reads those. `session` is as in `index.jsonl`; `mark` is the last `def_gen` that belongs to the generation before this line |
 
 On open the backend truncates an unterminated (torn) last line of each `.jsonl`
 file, so the next append starts a clean line.
@@ -2193,7 +2200,10 @@ keeps the store over its bound:
 
 The `.jsonl` files are rewritten first (temp file, fsync, rename; changes made meanwhile
 are carried over), files are deleted after that. A crash at any point loses nothing that
-is named; the next pass removes what was left over. A pruned generation is gone from
+is named; the next pass removes what was left over. When a file's size or a folder
+cannot be read, the pass ends before it changes anything; an unreadable line is kept
+with every hash it contains; and a def that `get_history_def` / `rollback` has looked up
+stays until it is read. A pruned generation is gone from
 `history`, and `get_history_def` / `rollback` answer `generation N of '<name>' is no
 longer in the history: entries up to generation M were removed by the history retention`.
 
@@ -2246,6 +2256,29 @@ like `audit_tail` it is not on the observer list.
 for. Error when the generation is unknown, pruned, has no def (a removal), or its blob is
 missing or does not match its SHA-256. Control seat, like `history`.
 
+### `get_config_gen`
+`args: { "workflow": "top_insp", "gen": 42 }` → what `prov.wf_gen` of a `run_result`
+stands for, as the complete config of the open project:
+
+```json
+{"workflow":"top_insp","gen":42,"current":true,"project":"c:/lines/l1",
+ "script":{"script_generation":3,"source_hash":"...","dll_hash":"...","main":"inspect.cpp","archive":"D:/machine/history/scripts/<hash>"},
+ "targets":[{"name":"det","plugin":"blob_analysis","def_gen":17,"hash":"...","def":{...}},
+            {"name":"$param:limit","plugin":"","def_gen":19,"hash":"...","def":{"value":90}}]}
+```
+
+`targets` has every instance and script param with a def, not only those in the workflow's
+use-trace; a param that was never set is missing (the script's default applies). Each def
+is the newest one up to the change that ended the generation. An instance the workflow has
+not used yet can change without a new `wf_gen`, so **ask after the run**: the answer then
+holds what that run used. `script.archive` is the archived source tree; it and the hashes
+are `null` without a source. `current`: no later generation of this workflow exists.
+
+Error when the generation is unknown or pruned, when retention removed a def it needs, when
+a history write failed, or when a backend older than this command recorded it. Control
+seat, like `history`. A change through `exchange_instance` or `set_param` can land during a
+run; that run still reports the generation it started with.
+
 ### `rollback`
 `args: { "instance": "cam0", "to_gen": 17 }` → `data: { "status", "instance",
 "to_gen", "from_gen", "layer", "def_gen", "results": [...] }` (the `commit_group` shape).
@@ -2272,10 +2305,23 @@ project layer. So `merge(project, machine)` is the stored def now and after the 
 reply and the record say `layer:"both"` (else `"project"`). The override file is on
 disk at once; the project layer is live and written by the next save, like any other
 project edit. The file is written before the def is applied and put back when a later
-step fails, and a file that cannot be written refuses the rollback: after a failure
-both layers are what they were.
+step fails. A file that cannot be read or written refuses the rollback: unreadable is
+not "no override".
 
-A partial failure halts dispatch exactly like `commit_group`. Writes exactly one
+**Both layers or none.** The rollback succeeds only when the def was read back and moved.
+It fails with nothing changed when the current def cannot be read, when an inspection is
+stuck (none finished in 50 s), or when the plugin refuses the def. When the commit ran but
+the def did not change, or cannot be read back, the host puts the old def back; the
+result's `warning` says whether that worked (`the previous def is live` /
+`could not be put back for certain`). What a failed rollback staged in a
+`XI_PLUGIN_STAGED` plugin never goes live: `commit_group` leaves that instance alone until
+the next `prepare_instance`.
+
+A failure after the commit began halts dispatch like `commit_group` (`stop
+{reason:"partial_commit"}`, frames queued then are marked `config_fault`). `start` is
+refused as after a [partial commit](#commit_group), unless the previous def is live again:
+then nothing is half applied and `start` works. A partial commit from before the rollback
+stays unresolved when the rollback fails. Writes exactly one
 config record with `op:"rollback"` (also when the def already matches). Only
 instances can be rolled back (not `$param:` / `$script`). Mutating: control seat +
 role. For `commit_group` on a script instance, the effective def after `commit`

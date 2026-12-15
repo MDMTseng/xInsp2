@@ -2,13 +2,13 @@
 // gets, exercised PACK-ONLY in the live service (Gate P2 rows "generic
 // producer-agnostic walk", "typed-schema reads", "cross-thread pack capture").
 //
-// mock_camera runs in PACK MODE (entries: seq:i64, gain:f64, frame:image
-// 64x48x3 — gain is the ex-feedback closed-loop echo, see the decl). This
+// mock_camera runs in PACK MODE (entries: seq:i64, gain:f64, acq:mp,
+// frame:image 64x48x3 — gain is the ex-feedback closed-loop echo, see the decl). This
 // script never names xi::Record; observability is the run_result verdict plane
 // alone (pack-only end to end). Per pack it proves:
 //
-//   1. GENERIC WALK — for_each visits exactly the three entries with the right
-//      ABI tags (XI_PACK_TAG_I64 / XI_PACK_TAG_F64 / XI_PACK_TAG_BLOB), the
+//   1. GENERIC WALK — for_each visits exactly the four entries with the right
+//      ABI tags (XI_PACK_TAG_I64 / _F64 / _MP / _BLOB), the
 //      same producer-agnostic enumeration expose/record_save do host-side, in
 //      script hands.
 //   2. TYPED-SCHEMA READS — ScriptTypedPack over a declared keyset returns the
@@ -57,6 +57,7 @@ XI_INSPECT_ENTRY(t, frame) {
         keys.append(k);
         if (k == "seq"   && tag != XI_PACK_TAG_I64)  tags_ok = false;
         if (k == "gain"  && tag != XI_PACK_TAG_F64)  tags_ok = false;
+        if (k == "acq"   && tag != XI_PACK_TAG_MP)   tags_ok = false;
         // "frame" is an "xi/image" self-describing blob (spec 30); the raw walk
         // tag is XI_PACK_TAG_BLOB, read via image_blob (the @4 blob path).
         if (k == "frame" && tag != XI_PACK_TAG_BLOB) tags_ok = false;
@@ -80,7 +81,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (auto img = f.image_blob("frame")) local_sum = checksum(*img);
 
     bool xthread_ok = worker_sum >= 0 && worker_sum == local_sum;
-    bool pass = n == 3 && tags_ok && seq_str >= 0 && seq_str == seq_typed &&
+    bool pass = n == 4 && tags_ok && seq_str >= 0 && seq_str == seq_typed &&
                 gain_str > 0.0 && gain_str == gain_typed &&
                 img_typed && img_typed->channels == 3 && xthread_ok;
 

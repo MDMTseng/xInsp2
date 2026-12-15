@@ -585,6 +585,10 @@ keep up. WS clients see only the pack id. It returns `false` off a run. In a cal
 workflow it has no effect: return the pack to the caller instead. A run that does not
 call it pays nothing.
 
+To be able to [reproduce a frame offline](./save-bundle.md), attach the **input** pack
+first thing: `xi::result_attach(t.pack())`, in a workflow `xi::result_attach(wf.in)`.
+`record_save` with a `bundle_dir` then saves it with the config of the run.
+
 ## Step markers (`XI_STEP`)
 
 > **Experimental — API may change.** Branch `feat/step-map` (Step Map P0 → P3);
@@ -985,7 +989,10 @@ does the same (SEH + owner propagation) for independent-branch fan-out.
 > the run** (it is no longer silently dropped). A `xi::spawn_worker` worker gets
 > its own by-value snapshot: `run_id()` / `current_frame_path()` stay valid even
 > if the worker outlives the inspect, while its `xi::result()` is a deliberate
-> no-op (a detached worker can't verdict a finished run). The explicit trigger
+> no-op (a detached worker can't verdict a finished run). Such a worker is no run for a
+> `commit_group` either: each `use()` sees the group before or after the commit (it may
+> wait for it), but two `use()`s can fall on the two sides. Read what belongs together
+> in the run and hand it to the worker. The explicit trigger
 > also carries the identity self-contained: `t.run_id()` / `t.frame_path()`.
 > Off a run entirely, the free functions fail loud — Debug aborts; Release
 > warns once and returns the `0` / `""` sentinel. Needs `/openmp`
@@ -1040,6 +1047,10 @@ Survives:
   and restores it into the new one, **in memory** (host exports
   `xi_script_kv_get` / `xi_script_kv_set` — byte-length convention, never
   NUL-terminated).
+
+A result that depends on `kv` cannot be reproduced from a
+[save bundle](./save-bundle.md#what-a-bundle-does-not-hold): the store is not in it. If you
+need that, add the values the run read to the pack you attach.
 
 Does NOT survive (deliberately — the project boundary reset is pinned by
 `qa_param_state_isolation`):

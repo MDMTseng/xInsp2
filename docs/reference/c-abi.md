@@ -769,11 +769,13 @@ command table, role check and audit** as a client's, as principal
 - **Project switch.** A command belongs to the project it was submitted under. What an
   instance that survives the switch (a machine provider) submitted before or during it
   is cancelled, never run against the new project; instances of the new project may
-  submit from their first `set_def` on. Once shutdown teardown begins nothing runs any
+  submit from their first `set_def` on. Only a live instance is a client: an object
+  that was removed or whose project was closed, but that a capability call still keeps
+  alive, gets `XI_CTRL_ECANCELLED` for everything. Once shutdown teardown begins nothing runs any
   more: queued commands are cancelled, new ones get `ESTALE`.
 - **Machine providers** (`autoload`) are made after the journal and this interface are
-  connected and before the port opens, so `--lib-config`'s `set_def` may already
-  submit and subscribe. A command runs when the main loop starts; a `--project`
+  connected and before the port opens, so their first `set_def` (the `--lib-config`
+  entry, else `{}`) may already submit and subscribe. A command runs when the main loop starts; a `--project`
   autostart is a project switch and cancels it.
 - **What the host cannot detect.** Waiting in `process()` for a `done()`, joining a
   thread that is in `call()`, or calling while holding a lock `process()` needs
@@ -786,7 +788,7 @@ command table, role check and audit** as a client's, as principal
   | `-2` `XI_CTRL_ESTALE` | unknown token, its instance is gone, or the backend is shutting down |
   | `-3` `XI_CTRL_EDEADLK` | `call` on a thread that must not wait |
   | `-4` `XI_CTRL_EBUSY` | more than 256 outstanding commands of this instance, or more than 64 MiB of commands and undelivered replies of all instances together (one command: 16 MiB) |
-  | `-5` `XI_CTRL_ECANCELLED` | dropped before it ran (project switch, shutdown), or (`call`) the instance is being destroyed: whether the command ran is then unknown |
+  | `-5` `XI_CTRL_ECANCELLED` | dropped before it ran (project switch, instance gone, shutdown), or (`call`) the instance is being destroyed: whether the command ran is then unknown |
   | `-6` `XI_CTRL_ETIMEDOUT` | `call` timed out; the command was withdrawn and never ran |
   | `-7` `XI_CTRL_EINPROGRESS` | `call` timed out while the command was running; it completes, its reply is dropped |
 

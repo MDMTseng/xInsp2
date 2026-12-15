@@ -66,6 +66,10 @@ struct Hooks {
     // plugin object is still the live one: the delivery thread must take no lock a
     // destroy may hold while it waits for it.
     void (*on_fault)(const char* instance, const char* why) = nullptr;
+    // Is the object that submitted (its owner id) still the live instance of that name?
+    // Asked on the control thread just before a command runs. A pinned object outlives
+    // its project (or its removal), and the next project may have the same names.
+    bool (*live)(const char* instance, ImagePoolOwnerId owner) = nullptr;
     bool (*must_not_wait)() = nullptr;      // extra threads call() is refused on
     void (*thread_init)() = nullptr;
 };
@@ -261,7 +265,8 @@ public:
                 queue_.pop_front();
                 queued_.store(queue_.size(), std::memory_order_release);
             }
-            if (!current_(*c, *r)) { answer_(*c, r, XI_CTRL_ECANCELLED, kCancelled); continue; }
+            auto h = hooks();
+            if (!current_(*c, *r) || (h->live && !h->live(c->name.c_str(), c->owner))) { answer_(*c, r, XI_CTRL_ECANCELLED, kCancelled); continue; }
             {
                 std::lock_guard lk(c->mu);
                 if (c->closing) continue;
@@ -279,7 +284,9 @@ public:
     // submitted before it never runs. end() when the new project is in place (or the
     // switch failed). A command submitted in between runs only if it comes from an
     // instance made in between, i.e. one of the new project; a survivor (a machine
-    // provider) still meant the old one. The others get done(XI_CTRL_ECANCELLED) /
+    // provider) still meant the old one. Independent of that, only a live instance is a
+    // client (Hooks::live): an object of the old project that a capability call keeps
+    // alive never runs a command in the new one. The others get done(XI_CTRL_ECANCELLED) /
     // call() returns it. Odd generation = a switch is running.
     void project_switch_begin() {
         std::deque<std::pair<std::shared_ptr<Client>, std::shared_ptr<Request>>> q;
@@ -428,7 +435,7 @@ private:
         return hooks_;
     }
     static constexpr const char* kCancelled =
-        "{\"type\":\"rsp\",\"ok\":false,\"error\":\"cancelled: the project was switched (or the backend is shutting down) before the command ran\"}";
+        "{\"type\":\"rsp\",\"ok\":false,\"error\":\"cancelled: the project was switched, the instance is gone, or the backend is shutting down\"}";
     static Client*& tl_sync_() { static thread_local Client* v = nullptr; return v; }   // in its on_reply
     static bool& tl_host_() { static thread_local bool v = false; return v; }   // a delivery thread
 

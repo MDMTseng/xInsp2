@@ -72,7 +72,8 @@ v12 it compares `get_def()` with the prepared def (`check_commit_` in
 `service_cmd_dispatch.cpp`), which can only warn when a plugin normalizes its def.
 Change the export to `int xi_plugin_commit(void* inst)` (0 = live, as
 `xi_plugin_prepare`), return nonzero from the macro's catch blocks, and drop the
-comparison.
+comparison. In the same change, define how the host drops a staged def (v12 has no way to
+say it, so after a failed rollback the host skips `commit()`: `StagedDef::abandoned`).
 
 ### Return UTF-8 instance folders — pending
 

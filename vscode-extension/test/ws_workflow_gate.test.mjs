@@ -86,7 +86,74 @@ private:
 XI_PLUGIN_IMPL(Sk)
 XI_PLUGIN_PACK_DOOR(Sk)
 `;
-const PLUGINS = { lp: LP, sk: SK };
+// A staged provider: the capability "t.<instance>" replies the live value.
+const CP = LP.replace('using xi::Plugin::Plugin;', `Lp(const xi_host_api* h, const char* n) : xi::Plugin(h, n) {
+        pk_ = static_cast<const xi_pack_v1*>(h->get_interface("xi.pack", 1));
+        auto* p = static_cast<const xi_cap_provider_v1*>(h->get_interface("xi.cap.provider", 1));
+        p->register_capability((std::string("t.") + n).c_str(), [](void* self, xi_pack_handle) {
+            auto* me = static_cast<Lp*>(self);
+            auto b = me->pk_->builder_new();
+            me->pk_->builder_add_i64(b, "value", me->live_);
+            return me->pk_->builder_seal(b);
+        }, this);
+    }
+    const xi_pack_v1* pk_ = nullptr;`);
+// Its consumer: value = 100 * t.pa + t.pb.
+const CC = `
+#include <xi/xi_abi.hpp>
+class Cc : public xi::Plugin {
+public:
+    using xi::Plugin::Plugin;
+    void process(xi::PackIn&, xi::PackOut& out) override { out.i64("value", 100 * ask("t.pa") + ask("t.pb")); }
+private:
+    int64_t ask(const char* name) {
+        auto* cap = static_cast<const xi_cap_v1*>(host()->get_interface("xi.cap", 1));
+        auto* pk = static_cast<const xi_pack_v1*>(host()->get_interface("xi.pack", 1));
+        auto in = pk->builder_seal(pk->builder_new());
+        xi_pack_handle r = XI_PACK_NULL;
+        int64_t v = -1;
+        if (cap->call(name, in, &r) == 0) { pk->get_i64(r, "value", &v); pk->release(r); }
+        pk->release(in);
+        return v;
+    }
+};
+XI_PLUGIN_IMPL(Cc)
+XI_PLUGIN_PACK_DOOR(Cc)
+`;
+// A staged plugin that misbehaves after commit(): exchange {"mode":M}. ignore = commit()
+// does nothing; once / mute = get_def() throws once / always from then on.
+const ST = `
+#include <xi/xi_abi.hpp>
+#include <xi/xi_json.hpp>
+#include <stdexcept>
+#include <string>
+class St : public xi::Plugin {
+public:
+    using xi::Plugin::Plugin;
+    bool set_def(const std::string& j) override { live_ = j; return true; }
+    std::string get_def() const override {
+        if (throws_) { if (mode_ == "once") throws_ = false; throw std::runtime_error("no def"); }
+        return live_;
+    }
+    bool prepare(const std::string& d, const std::string&) override { staged_ = d; return true; }
+    void commit() override {
+        if (mode_ == "ignore") return;
+        if (!staged_.empty()) live_ = staged_;
+        staged_.clear();
+        if (mode_ == "mute" || (mode_ == "once" && !did_)) throws_ = did_ = true;
+    }
+    std::string exchange(const std::string& c) override { mode_ = xi::Json::parse(c)["mode"].as_string(); throws_ = did_ = false; return "{}"; }
+    void process(xi::PackIn&, xi::PackOut&) override {}
+private:
+    std::string live_ = "{}", staged_, mode_;
+    mutable bool throws_ = false;
+    bool did_ = false;
+};
+XI_PLUGIN_IMPL(St)
+XI_PLUGIN_STAGED(St)
+XI_PLUGIN_PACK_DOOR(St)
+`;
+const PLUGINS = { lp: LP, sk: SK, cp: CP, cc: CC, st: ST };
 
 function project(tag, instances, script, extra = {}) {
     const dir = tmpProject(`xi-wfg-${tag}-`);
@@ -330,6 +397,211 @@ XI_WORKFLOW(w2) {
         assert.ok(Date.now() - t0 < 15000, 'no 50 s wait');
         await s.until(() => msgs(s, 'w2').includes('a:2'), 10000, 'w2 runs on the new def');
     });
+});
+
+// A detached worker is in no trace and outlives its run.
+test('commit: a worker outside any run never sees a half-committed group', { timeout: 400000 }, async () => {
+    const p = project('worker', { a: lp(1), b: lp(1), z: lp(1), cam1: cam }, `
+#include <xi/xi_thread.hpp>
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
+static void worker(std::string n) {
+    wait((n + ".go").c_str());
+    mark((n + ".in").c_str());
+    xi::ScriptPackBuilder b; auto in = b.seal();
+    const int x = val("a", in);
+    const std::string got = std::to_string(x) + "," + std::to_string(val("b", in));
+    { std::ofstream(L + n + ".tmp") << got; }
+    std::filesystem::rename(L + n + ".tmp", L + n + ".out");
+}
+XI_WORKFLOW(w1) {
+    static std::string last;
+    for (const char* n : {"k1", "k2"})
+        if (flag(n) && last < n) { last = n; xi::spawn_worker(n, worker, std::string(n)).detach(); mark((last + ".up").c_str()); }
+    val("a", wf.in);
+    xi::result(1, "w1");
+}
+`, { workflows: { w1: { subscribe: [{ source: 'cam1' }] } } });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        await open(s, p.dir);
+        await startCams(s, 'cam1');
+        await s.until(() => msgs(s, 'w1').length, 20000, 'w1 runs');
+        for (const [k, v, barrier] of [['k1', 2, 'workflow'], ['k2', 3, 'global']]) {
+            p.set(k);
+            await p.reached(k + '.up');
+            await s.cmd('prepare_instance', { name: 'a', def: { value: v } });
+            await s.cmd('prepare_instance', { name: 'z', def: { value: v, latch: p.latch('z' + k) } });
+            await s.cmd('prepare_instance', { name: 'b', def: { value: v } });
+            const commit = s.cmd('commit_group', { workflow: 'w1', instances: ['a', 'z', 'b'] });
+            await p.reached(`z${k}.in`);          // a is new, b is old
+            p.set(k + '.go');
+            await p.reached(k + '.in');
+            await sleep(500);
+            assert.ok(!existsSync(join(p.dir, 'latch', k + '.out')), 'the worker waits');
+            p.set(`z${k}.go`);
+            // k2: the group is known to be used outside runs by now.
+            assert.equal((await commit).barrier, barrier);
+            await p.reached(k + '.out');
+            assert.equal(readFileSync(join(p.dir, 'latch', k + '.out'), 'utf8'), `${v},${v}`);
+        }
+        const n = s.results.length;
+        await s.until(() => s.results.length > n + 3, 10000, 'runs go on');
+    });
+});
+
+// w2 reaches pa and pb only through cc: no trace shows them.
+test('commit: capability providers are committed under the global barrier', { timeout: 400000 }, async () => {
+    const cp = (value) => ({ plugin: 'cp', config: { value } });
+    const p = project('cap', { pa: cp(1), pb: cp(1), z: lp(1), a: lp(1), cc: { plugin: 'cc', config: {} }, cam1: cam, cam2: cam }, `
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
+XI_WORKFLOW(w1) { val("a", wf.in); xi::result(1, "w1"); }
+XI_WORKFLOW(w2) { xi::result(1, "cc:" + std::to_string(val("cc", wf.in))); }
+`, { workflows: { w1: { subscribe: [{ source: 'cam1' }] }, w2: { subscribe: [{ source: 'cam2' }] } } });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        await open(s, p.dir);
+        await startCams(s, 'cam1', 'cam2');
+        await s.until(() => msgs(s, 'w1').length && msgs(s, 'w2').length, 20000, 'both run');
+        assert.deepEqual((await s.workflows()).w2.used, ['cc']);
+        await s.cmd('prepare_instance', { name: 'pa', def: { value: 2 } });
+        await s.cmd('prepare_instance', { name: 'z', def: { value: 2, latch: p.latch('z') } });
+        await s.cmd('prepare_instance', { name: 'pb', def: { value: 2 } });
+        const commit = s.cmd('commit_group', { workflow: 'w1', instances: ['pa', 'z', 'pb'] });
+        await p.reached('z.in');
+        await sleep(500);                  // a dozen frames of cam2
+        p.set('z.go');
+        const r = await commit;
+        assert.equal(r.barrier, 'global');
+        assert.equal(r.held_workflows, '*');
+        await s.until(() => msgs(s, 'w2').includes('cc:202'), 10000, 'the new pair');
+        assert.deepEqual([...new Set(msgs(s, 'w2'))].sort(), ['cc:101', 'cc:202'], 'never a mixed pair');
+        // Without a provider among the targets the scope stays narrow.
+        assert.deepEqual((await s.cmd('commit_group', { workflow: 'w1', instances: ['a'] })).held_workflows, ['w1']);
+    });
+});
+
+// The last run of w1 reaches an instance past the trace capacity (1024) while it is drained.
+test('commit: a trace that overflows during the drain commits nothing', { timeout: 600000 }, async () => {
+    const many = Object.fromEntries(Array.from({ length: 1030 }, (_, i) => ['x' + String(i).padStart(4, '0'), lp(1)]));
+    const p = project('overflow', { a: lp(1), cam1: cam, ...many }, `
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
+XI_WORKFLOW(w1) {
+    val("a", wf.in);
+    if (flag("grow")) { mark("w1.in"); wait("w1.go"); val("x1029", wf.in); }
+    xi::result(1, "w1");
+}
+`, { workflows: { w1: { subscribe: [{ source: 'cam1' }] } } });
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        await open(s, p.dir);
+        await s.cmd('subscribe_events', { kinds: ['workflow_state'] });
+        await startCams(s, 'cam1');
+        await s.until(() => msgs(s, 'w1').length, 20000, 'w1 runs');
+        await s.cmd('prepare_instance', { name: 'a', def: { value: 2 } });
+        await s.cmd('prepare_instance', { name: 'x1029', def: { value: 2 } });
+        p.set('grow');
+        await p.reached('w1.in');
+        const commit = s.raw('commit_group', { workflow: 'w1' });
+        await s.until(() => s.journal.some((e) => e.data.workflow === 'w1' && e.data.switching), 10000, 'w1 held');
+        p.set('w1.go');
+        const r = await commit;
+        assert.equal(r.ok, false);
+        assert.match(r.error, /incomplete use-trace; name the instances/);
+        for (const name of ['a', 'x1029']) assert.deepEqual(await s.cmd('get_instance_def', { name }), { value: 1 });
+        const n = s.results.length;
+        await s.until(() => s.results.length > n + 3, 10000, 'runs go on');
+        assert.equal((await s.cmd('commit_group', { workflow: 'w1', instances: ['a', 'x1029'] })).status, 'committed');
+        for (const name of ['a', 'x1029']) assert.deepEqual(await s.cmd('get_instance_def', { name }), { value: 2 });
+    });
+});
+
+// Both layers or none, and no success that was not read back.
+test('rollback: stuck runs, a commit that is ignored, a def that cannot be read back', { timeout: 600000 }, async () => {
+    const p = project('rollback', { s: { plugin: 'st', config: { v: 1, m: 1 } } }, `
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; if (flag("stuck")) { mark("run.in"); wait2("run.go"); } }
+`.replace('wait2("run.go")', 'while (!flag("run.go")) nap(20)'));
+    const machine = tmpProject('xi-wfg-rb-');
+    const file = join(machine, 'overrides', 's.json');
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        await open(s, p.dir);
+        const def = () => s.cmd('get_instance_def', { name: 's' });
+        const layers = () => s.cmd('get_instance_def', { name: 's', layers: true });
+        const mode = (m) => s.cmd('exchange_instance', { name: 's', cmd: { mode: m } });
+        const { def_gen: to_gen } = await s.cmd('set_instance_def', { name: 's', layer: 'machine', def: { m: 2 } });
+        await s.cmd('set_instance_def', { name: 's', def: { v: 3, m: 1 } });
+        await s.cmd('set_instance_def', { name: 's', layer: 'machine', def: { m: 3 } });
+        const before = { l: await layers(), f: readFileSync(file, 'utf8') };
+        assert.deepEqual(before.l.effective, { v: 3, m: 3 });
+        const fails = async (re, status) => {
+            const r = await s.raw('rollback', { instance: 's', to_gen });
+            assert.equal(r.ok, false, JSON.stringify(r));
+            assert.match(JSON.stringify(r), re);
+            if (status) assert.equal(parse(r.data).status, status);
+            assert.equal(readFileSync(file, 'utf8'), before.f, 'the override file is back');
+            return r;
+        };
+        const unchanged = async () => assert.deepEqual(await layers(), before.l);
+
+        // #3: an inspection makes no progress for 50 s.
+        p.set('stuck');
+        await s.cmd('run');
+        await p.reached('run.in');
+        await fails(/inspection\(s\) are stuck/);
+        await unchanged();
+        p.clear('stuck');
+        p.set('run.go');
+        await s.until(() => s.results.length === 1, 10000, 'the run ends');
+        // What the failed rollback staged never goes live ...
+        assert.equal((await s.cmd('commit_group', { instances: ['s'] })).status, 'committed');
+        await unchanged();
+        // ... and what is prepared afterwards does.
+        await s.cmd('prepare_instance', { name: 's', def: { v: 9, m: 3 } });
+        await s.cmd('commit_group', { instances: ['s'] });
+        assert.deepEqual(await def(), { v: 9, m: 3 });
+        await s.cmd('set_instance_def', { name: 's', def: { v: 3, m: 1 } });
+        before.f = readFileSync(file, 'utf8');
+
+        // #6: commit() does nothing; get_def() fails once; get_def() fails from then on.
+        await mode('ignore');
+        await fails(/did not (apply|change).*the previous def is live/, 'partial');
+        await mode('');
+        await unchanged();
+        const skipped = (await s.cmd('commit_group', { instances: ['s'] })).results[0];
+        assert.match(skipped.warning, /failed rollback/);
+        await unchanged();                 // not the def it ignored
+        await s.cmd('start', { fps: 0 });  // the old def is live: nothing is half applied
+        await s.cmd('stop');
+        await mode('once');
+        await fails(/whether it applied is unknown.*the previous def is live/, 'partial');
+        await mode('');
+        await unchanged();
+        await mode('mute');
+        await fails(/whether it applied is unknown.*could not be put back for certain/, 'partial');
+        await fails(/cannot be read; nothing was changed/);
+        await mode('');
+        // Nobody knows what is live: `start` is refused until a def is really set.
+        const refused = async () => assert.match((await s.raw('start', { fps: 0 })).error, /start refused.* s /);
+        await refused();
+        await s.cmd('commit_group', { instances: ['s'] });   // nothing prepared: proves nothing
+        await refused();
+        // #11: the override file cannot be read: it is not "no override".
+        await s.cmd('set_instance_def', { name: 's', def: { v: 3, m: 1 } });
+        await s.cmd('start', { fps: 0 });
+        await s.cmd('stop');
+        const good = readFileSync(file, 'utf8');
+        writeFileSync(file, before.f = '{"half');
+        await fails(/unreadable override file/);
+        writeFileSync(file, before.f = good);
+        await unchanged();
+        const ok = await s.cmd('rollback', { instance: 's', to_gen });
+        assert.equal(ok.layer, 'both');
+        assert.deepEqual(await def(), { v: 1, m: 2 });
+    }, { args: [`--machine-dir=${machine}`] });
 });
 
 const MISC = `

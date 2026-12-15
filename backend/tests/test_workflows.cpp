@@ -644,6 +644,46 @@ static void test_call_pool() {
         for (auto& t : ts) pool.wait(t);
         CHECK(done == 2 && pool.threads() > 2 && pool.live() == 0);
     }
+    SECTION("call pool: calls that wait for xi::async-style helpers polling ready(): all finish");
+    {
+        xi::wf::CallPool pool(2, 64);
+        xi::wf::CallNode run{&a, nullptr};
+        std::atomic<int> in{0}, done{0};
+        std::vector<std::shared_ptr<FnTask>> ts;
+        for (int i = 0; i < 2; ++i) {
+            ts.push_back(call_task(&run, &a, [&](FnTask& t) {
+                ++in;
+                until([&] { return in.load() == 2; });   // both pool threads wait for a helper from here on
+                std::thread([&] {                        // runs under the call's context, not on the pool
+                    xi::wf::CallNode link{nullptr, &t.node};
+                    auto c = call_task(&link, &b, [](FnTask&) {});
+                    pool.start(c);
+                    until([&] { return pool.ready(c); });
+                    if (c->ran) ++done;
+                    pool.drain(&link);
+                }).join();
+            }));
+            pool.start(ts.back());
+        }
+        until([&] { return in.load() == 2; });
+        for (auto& t : ts) pool.wait(t);
+        CHECK(done == 2 && pool.live() == 0);
+    }
+    SECTION("call pool: polling a call the run itself started adds no thread");
+    {
+        xi::wf::CallPool pool(1, 8);
+        xi::wf::CallNode run{&a, nullptr};
+        std::atomic<bool> go{false};
+        auto busy = call_task(&run, &b, [&](FnTask&) { until([&] { return go.load(); }); });
+        auto queued = call_task(&run, &b, [](FnTask&) {});
+        pool.start(busy);
+        until([&] { return busy->started.load(); });
+        pool.start(queued);
+        for (int i = 0; i < 50; ++i) CHECK(!pool.ready(queued));
+        CHECK(pool.threads() == 1 && !queued->ran);
+        go = true;
+        pool.drain(&run);
+    }
     SECTION("call pool: the owner may die as soon as it drained (completion is published)");
     {
         xi::wf::CallPool pool(4, 64);
@@ -800,6 +840,57 @@ static void test_commit_gate() {
         gate.release();
         run.join();
         CHECK(parks == 101 && slot == 7);
+    }
+    SECTION("gate: an untraced use waits for the commit; a started one holds it up");
+    {
+        CommitGate gate; Pair def; xi::wf::UntracedUse ua, ub, uc;
+        using U = CommitGate::Untraced;
+        std::atomic<bool> inside{false}, leave{false}, closed{false};
+        std::thread early([&] { U u(gate, &ua); CHECK(bool(u)); inside = true; until([&] { return leave.load(); }); CHECK(def.a == 1); });
+        until([&] { return inside.load(); });
+        CHECK(!gate.close_untraced({&ua, &ub}, std::chrono::milliseconds(30)));   // a stuck one: bounded
+        gate.open_untraced();
+        std::thread commit([&] {
+            CHECK(gate.close_untraced({&ua, &ub}, std::chrono::seconds(20)));
+            closed = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(!closed);                                   // `early` is in a target
+        { U other(gate, &uc); CHECK(bool(other)); }       // not a target: free
+        leave = true;
+        early.join(); commit.join();
+        def.a = 2;                                        // half committed
+        std::atomic<int> got{0};
+        std::thread worker([&] {
+            int a = 0, b = 0;
+            { U u(gate, &ua); if (u) a = def.a; }
+            { U u(gate, &ub); if (u) b = def.b; }
+            got = a * 10 + b;
+        });
+        until([&] { return gate.parked() == 1; });
+        CHECK(gate.parked() == 1 && got == 0);
+        def.b = 2;
+        gate.open_untraced();
+        worker.join();
+        CHECK(got == 22 && ua.ever && ub.ever && ua.in == 0 && ub.in == 0);
+        CHECK(!xi::wf::UntracedUse().ever);
+        // Half way failed: the waiting one and a later one are turned away until the end.
+        CHECK(gate.close_untraced({&ua}, std::chrono::seconds(1)));
+        std::atomic<int> r{-1};
+        std::thread w2([&] { U u(gate, &ua); r = bool(u); });
+        until([&] { return gate.parked() == 1; });
+        gate.refuse_untraced();
+        w2.join();
+        std::thread([&] { U u(gate, &ua); CHECK(!u); }).join();
+        CHECK(r == 0 && ua.in == 0);
+        gate.open_untraced();
+        { U u(gate, &ua); CHECK(bool(u)); }
+        // Bounded: the commit may be waiting for a lock the thread holds.
+        CHECK(gate.close_untraced({&ua}, std::chrono::seconds(1)));
+        { U u(gate, &ua, std::chrono::milliseconds(20)); CHECK(!u && ua.in == 0); }
+        gate.control = std::this_thread::get_id();
+        { U u(gate, &ua); CHECK(bool(u) && ua.in == 0); } // the committing thread itself
+        gate.open_untraced();
     }
     SECTION("gate: hammer — no run ever sees a mixed pair");
     {

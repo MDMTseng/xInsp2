@@ -211,7 +211,8 @@ verdict slot).
 - **Async.** `CallPool`: one mutex, 2–8 lazily started threads, at most 256 unfinished
   calls per run (then `start` refuses; it never runs a call on the caller). A
   waiter runs an unstarted call itself, so waiters only ever wait for RUNNING calls;
-  a pool thread that polls `ready()` with no thread free adds one. Each run keeps its
+  a poll of `ready()` on a call that an async call started (on its pool thread, or on
+  an `xi::async` helper it waits for) adds a thread when none is free. Each run keeps its
   own intrusive list of calls: cancel and drain look at that run's calls only, and
   enqueue, dequeue and completion are O(1). `never_ran()` (pack release) runs outside
   the mutex. `start()` checks the caller chain for a cancelled call under the mutex
@@ -253,11 +254,38 @@ set, a use costs one relaxed load and a branch.
   the ones with a lane and an empty trace, and everything that has called one of
   those. The set only grows, and a waiting run whose workflow becomes held goes on.
 - `{workflow}` alone resolves its targets again after each drain, until nothing
-  changes: a draining run may use an instance for the first time.
+  changes: a draining run may use an instance for the first time. When the trace
+  overflows there, the commit fails with nothing changed (also under the global
+  barrier): the trace no longer names what to commit.
 - A commit that fails half way turns waiting runs away (the use returns a refusal,
   a call returns `commit_failed`) so that dispatch can stop without any run seeing
   the half-applied set.
 - The time a run waits does not count against its watchdog deadline.
+
+**What no trace shows.** Two ways into an instance bypass the trace, so `hold()`
+gives them to the global barrier (`reached_untraced_`):
+
+- *Capabilities.* A target that provides one can be called by any plugin, in any run.
+- *Uses outside a run*: a detached `xi::spawn_worker`, a raw `std::thread`, an OpenMP
+  body. `use()` sees no live run context there and sets `UntracedUse::ever` on the
+  instance, which stays set for the life of the instance.
+
+The global barrier drains runs, but a detached thread outlives them. So both barriers
+also close the targets to untraced uses once the runs are drained
+(`WorkflowBarrier::hold_untraced`, `CommitGate::Untraced`): a thread that wants in
+waits until the commit is done, and the commit waits (up to 50 s, then it fails with
+nothing changed) for one that is inside. With a provider among the targets this covers
+every instance, because a thread inside any plugin may call the capability. The rule:
+
+> A run sees the whole group before or after the commit. A thread without a run gets
+> that per `use()`: never a half-committed group, and never an old definition after a
+> new one. Two uses by such a thread can still lie on the two sides of a commit.
+
+Not covered: a thread a *plugin* starts itself and that calls a capability. A waiting
+thread gives up after 50 s (its `use()` is refused): the commit may need a lock it
+holds. A failed commit refuses the waiting ones. After it they reach the half-applied
+group, as an operator's one-shot run does. Cost: two atomic adds per untraced use,
+none for a run.
 
 **Wait order.** The control thread takes gate mutex → workflow table mutex →
 registries, lane mutexes alone, and waits with none of them held: first for

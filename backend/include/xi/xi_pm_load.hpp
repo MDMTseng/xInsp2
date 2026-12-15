@@ -57,6 +57,17 @@ inline std::shared_ptr<CAbiInstanceAdapter> PluginManager::make_adapter_guarded_
 }
 
 // ---- V3 machine-level lib-plugin autoload (doc 14 / doc 19 V3) --------------
+// A machine provider's first set_def: its --lib-config entry, or `{}` without one, so
+// it has an entry point in which it can bind xi.control / subscribe to xi.events
+// (neither works in the constructor). Non-fatal: the compiled defaults stay.
+inline void PluginManager::configure_machine_provider_locked_(CAbiInstanceAdapter& inst, const std::string& name) {
+    auto ci = lib_config_.find(name);
+    const bool deployed = ci != lib_config_.end() && !ci->second.empty();
+    const bool ok = set_def_quiet(inst, deployed ? ci->second : std::string("{}"));
+    if (deployed)
+        std::fprintf(stderr, "[xinsp2] autoload: %s --lib-config to '%s'\n", ok ? "applied" : "REJECTED", name.c_str());
+}
+
 inline bool PluginManager::project_provides_plugin_locked_(const std::string& plugin_name) const {
     for (auto& [iname, ii] : project_.instances)
         if (ii.plugin_name == plugin_name) return true;
@@ -138,6 +149,7 @@ inline bool PluginManager::reinstate_machine_provider_locked_(PluginInfo& pi,
     }
     InstanceRegistry::instance().add(minst);
     machine_instances_[key] = minst;
+    configure_machine_provider_locked_(*minst, key);
     std::fprintf(stderr, "[xinsp2] %s: machine lib provider '%s' back up "
                  "on reloaded DLL (owner=%llu)\n", lane, key.c_str(),
                  (unsigned long long)minst->owner_id());
@@ -173,14 +185,9 @@ inline int PluginManager::autoload_machine_providers_locked_() {
         InstanceRegistry::instance().add(inst);
         machine_instances_[name] = inst;
         ++created;
-        // Deployment config (--lib-config): apply the per-machine def to this
-        // autoloaded provider BEFORE it serves. Non-fatal: a bad/rejected entry
-        // leaves the compiled defaults (logged). A project instance of the same
-        // plugin still wins later (it displaces this machine provider).
-        if (auto ci = lib_config_.find(name); ci != lib_config_.end() && !ci->second.empty()) {
-            std::fprintf(stderr, "[xinsp2] autoload: %s --lib-config to '%s'\n",
-                         set_def_quiet(*inst, ci->second) ? "applied" : "REJECTED", name.c_str());
-        }
+        // Its def BEFORE it serves. A project instance of the same plugin still wins
+        // later (it displaces this machine provider).
+        configure_machine_provider_locked_(*inst, name);
         std::fprintf(stderr, "[xinsp2] autoload: machine lib provider '%s' up (owner=%llu)\n",
                      name.c_str(), (unsigned long long)inst->owner_id());
     }

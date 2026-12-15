@@ -351,6 +351,22 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         gp = ok(ws, "set_param", name="thr", value=7)["def_gen"]
         rec = t.step("$param:thr", "set_param", gp)
         assert rec["new"] == {"value": 7} and rec["old"] == {"value": 5}   # the real source default
+        # A param is read without a use-trace, so it ends the generation of every workflow;
+        # get_config_gen gives the whole config a run of either generation had.
+        now = {w["name"]: w["wf_gen"] for w in ok(ws, "list_workflows")["workflows"]}["main"]
+        assert now == c2["wf_gen"] + 1
+        old, new = (ok(ws, "get_config_gen", workflow="main", gen=g) for g in (c2["wf_gen"], now))
+        assert (old["current"], new["current"]) == (False, True) and old["targets"] == []
+        assert [(x["name"], x["plugin"], x["def_gen"], x["def"]) for x in new["targets"]] == \
+               [("$param:thr", "", gp, {"value": 7})], new
+        assert new["script"]["source_hash"] == src_hash and new["script"]["main"] == "inspect.cpp"
+        assert Path(new["script"]["archive"]) == archive and new["script"]["script_generation"] == c2["script_generation"]
+        for bad in (dict(workflow="main"), dict(gen=1), dict(workflow="main", gen=0)):
+            assert "expected {workflow" in cmd(ws, "get_config_gen", **bad)["error"]
+        assert "no generation" in cmd(ws, "get_config_gen", workflow="main", gen=now + 1)["error"]
+        assert "no generation" in cmd(ws, "get_config_gen", workflow="nope", gen=now)["error"]
+        t.step("$param:thr", "get_config_gen", changes=0)
+
         rec = t.step("$param:thr", "set_param", ok(ws, "set_param", name="thr", value=8)["def_gen"])
         assert rec["old"] == {"value": 7}
         assert not cmd(ws, "set_param", name="nope", value=1)["ok"]   # unknown param: no record

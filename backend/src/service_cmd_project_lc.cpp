@@ -428,6 +428,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         create_guard.skip_resume();   // fresh empty project — nothing to stream; the launch pause is still released by the guard's destructor
         if (created) {
             g_eng.project_folder = *folder;   // history identity of the new project
+            config_begin_session_();
             config_wc_discard_();
             journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).set("created", true).dump());
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
@@ -531,6 +532,7 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             // override (project.json "toolchain" block) so the compiler and the
             // IntelliSense config below both pick up the user's path fixes.
             g_eng.project_folder = *folder;
+            config_begin_session_();
             seed_saved_script_values_(xi::project::read_text(
                 (std::filesystem::path(proj.folder_path) / "project.json").string()));
             // Health contract: a project is open (boot/prior → project_loaded). Any
@@ -605,6 +607,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // under the project just closed.
         const std::string closed_folder = std::move(g_eng.project_folder);
         g_eng.project_folder.clear();
+        config_begin_session_();
         journal_lifecycle_("project_close", xi::Json::object().set("folder", closed_folder).dump());
         wf_project_closed_();   // P2b-1: the instances are gone; reset the use-traces
         send_rsp_ok(srv, id, "{\"closed\":true}");

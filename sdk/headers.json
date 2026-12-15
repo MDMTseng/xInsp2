@@ -6,6 +6,7 @@
     "xi_crash_dump.hpp",
     "xi_cv.hpp",
     "xi_expose_gate.hpp",
+    "xi_frame.hpp",
     "xi_image.hpp",
     "xi_image_blob.hpp",
     "xi_image_blob_io.hpp",

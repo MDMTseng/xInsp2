@@ -444,6 +444,7 @@ xi::config::History::WfBump wf_defs_changed_(const std::vector<xi::config::Histo
             if (!from.empty() && u.name == from) uses = true;
             for (auto& c : causes) if (u.name == c.instance) uses = true;
         }
+        for (auto& c : causes) if (c.script_wide) uses = true;
         if (uses) hit.emplace(d.name, std::move(used));
     }
     auto bump = config_reserve_workflows_(hit, causes);

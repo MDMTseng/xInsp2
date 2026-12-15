@@ -139,11 +139,11 @@ public:
         n->fn = std::move(fn);
         std::lock_guard<std::mutex> g(mu_);
         if (st_ && st_->active()) return XI_EVENTS_EINVAL;
-        if (st_) {
-            std::lock_guard<std::mutex> s(st_->mu);
-            st_->id = 0;   // a callback of the old one must not resume it
-            if (st_->stuck) old_.push_back(st_);
-        }
+        // A callback of the old one must not resume it, and while the host may still
+        // enter one it is kept: the host holds a raw pointer. (Another thread may be
+        // in unsubscribe() with it; its reference ends with that call.)
+        std::erase_if(old_, [](auto& o) { return o->over(); });
+        if (st_ && !st_->over()) old_.push_back(st_);
         st_ = n;
         std::lock_guard<std::mutex> s(n->mu);
         return n->open(from_boot.c_str(), from_seq);
@@ -157,20 +157,18 @@ public:
         { std::lock_guard<std::mutex> g(s->mu); s->id = 0; last = s->last; }
         if (!last) return 0;
         const int32_t rc = s->iface->unsubscribe(s->token, last);
-        if (rc == XI_EVENTS_EBUSY) s->stuck = true;
         return rc == XI_EVENTS_ENOENT ? 0 : rc;   // ended before, and its callback is over
     }
     bool active() const { auto s = state_(); return s && s->active(); }
 
 private:
     // One per subscribe(). The host holds a raw pointer to it, so a callback keeps it
-    // alive itself and one the host reported stuck is never freed.
+    // alive itself, and one that may still get a callback is never freed.
     struct State : std::enable_shared_from_this<State> {
         const xi_events_v1* iface = nullptr;
         uint64_t            token = 0;
         std::string         kinds;
         Fn                  fn;
-        std::atomic<bool>   stuck{false};
         std::mutex          mu;
         uint64_t            id = 0, last = 0;   // id 0 = not wanted any more; last = newest id
 
@@ -180,6 +178,12 @@ private:
             id = rc == 0 ? n : 0;
             if (id) last = id;
             return rc;
+        }
+        // End it. True = the host runs no callback of it and will start none.
+        bool over() {
+            std::lock_guard<std::mutex> g(mu);
+            id = 0;
+            return !last || iface->active(token, last) == 0;
         }
         bool active() {
             std::lock_guard<std::mutex> g(mu);

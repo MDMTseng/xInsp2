@@ -24,8 +24,9 @@ bool override_plan_rollback_(const std::string& name, const std::string& plugin,
                              OverridePlan& plan, std::string& err);
 // Write the planned override file (before set_def). False = refuse.
 bool override_commit_plan_(const std::string& name, const OverridePlan& plan, std::string& err);
-// After set_def: remember the project layer, or restore the old file on failure.
-void override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok);
+// After set_def: remember the project layer, or restore the old file on failure. False =
+// it could not be restored.
+bool override_finish_plan_(const std::string& name, const OverridePlan& plan, bool set_def_ok);
 // {project, machine, effective[, machine_mismatch]} for get_instance_def {layers:true}.
 std::string override_layers_json_(const std::string& name, const std::string& plugin, const std::string& effective);
 // create_instance: adopt an override waiting under this name (same plugin).

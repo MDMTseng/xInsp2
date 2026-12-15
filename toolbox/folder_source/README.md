@@ -15,6 +15,7 @@ result with its file and expected label.
 | `$file` | str | Item path relative to the folder or testset root, `/`-separated, UTF-8 |
 | `$label` | str | The testset label. Omitted when the item has none |
 | `index` | i64 | Item index in this source's list |
+| `acq` | map | The [`acq`](../../docs/contracts/frame.md#acq-the-settings-really-used) object of the testset item, unchanged. Omitted when the item has none |
 
 An item that cannot be served still emits a sealed pack with the same
 metadata plus [`$fault`](../../docs/contracts/fault.md), and the cursor moves

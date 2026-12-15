@@ -131,10 +131,22 @@ thread_local std::vector<StagedEmit> g_staged;
 // read, one relaxed load and a branch. The first use by a workflow goes through
 // CommitGate and may wait there for a commit; false = refused (that commit failed
 // half way, dispatch is stopping): the instance must not be entered.
-static inline bool wf_note_use_(const xi::CAbiInstanceAdapter* a) {
-    const RunContext* c = g_run_ctx;
-    return !c || !a || xi::wf::CommitGate::instance().use(c->wf_node, a->trace_idx());
-}
+// A thread without a live run (no context, or a spawn_worker's snapshot: no
+// result_slot) is in no trace: the scope counts it inside the instance instead, and it
+// waits while that instance is being committed (CommitGate::Untraced).
+class UseScope {
+public:
+    explicit UseScope(const xi::CAbiInstanceAdapter* a)
+        : traced_(!a || (g_run_ctx && g_run_ctx->result_slot)),
+          untraced_(xi::wf::CommitGate::instance(), traced_ ? nullptr : &a->untraced()),
+          ok_(traced_ ? !a || xi::wf::CommitGate::instance().use(g_run_ctx->wf_node, a->trace_idx())
+                      : bool(untraced_)) {}
+    explicit operator bool() const { return ok_; }
+private:
+    bool                           traced_;
+    xi::wf::CommitGate::Untraced   untraced_;
+    bool                           ok_;
+};
 
 // ---- polaris2 gate P2: expose-from-script (use(sink).push(pack)) ----------------
 // Deliver a SEALED pack to `name`'s xi.pack@1 door NOW, on this thread. The pack
@@ -194,7 +206,8 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     if (!inst) return -1;
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!a || !a->has_pack_door()) return -4;
-    if (!wf_note_use_(a)) return -3;
+    UseScope use(a);
+    if (!use) return -3;
     if (a->is_sink()) {
         // Our staged ref: the script's own ScriptPack ref may die right after
         // push() returns, so retain BEFORE returning. Balanced by
@@ -237,7 +250,8 @@ int use_exchange_cb(const char* name, const char* cmd,
     // quarantine/reinit state — guarded_plugin_call skips the gates/policy for
     // a null adapter but keeps the culprit stamp + catch + stack recovery.
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!wf_note_use_(adapter)) return -3;
+    UseScope use(adapter);
+    if (!use) return -3;
     int n = 0;
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "exchange()",
                                  /*gate_quarantined=*/true, [&] {
@@ -294,7 +308,8 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter) return -4;                       // non-C-ABI instance: no door
-    if (!wf_note_use_(adapter)) return -3;
+    UseScope use(adapter);
+    if (!use) return -3;
     // U3: static misuse — checked BEFORE the fault gates (the plugin is never
     // entered, no health/quarantine state is touched).
     if (adapter->is_sink()) return -5;

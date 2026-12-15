@@ -21,6 +21,7 @@
 #include <xi/xi_abi.hpp>             // xi::PackIn
 #include <xi/xi_cap_abi.hpp>         // install_cap_plane
 #include <xi/xi_cabi_adapter.hpp>    // CAbiInstanceAdapter
+#include <xi/xi_frame.hpp>           // read_acq
 #include <xi/xi_image_pool.hpp>      // make_host_api, ImagePoolOwnerScope
 #include <xi/xi_instance.hpp>        // InstanceRegistry
 #include <xi/xi_instance_folders.hpp>
@@ -128,6 +129,7 @@ struct Got {
     bool has_label = false;
     std::string label;
     int64_t index = -1;
+    std::vector<uint8_t> acq;   // the `acq` entry's msgpack
     int w = 0, h = 0, c = 0;
     std::vector<uint8_t> px;
 };
@@ -150,6 +152,7 @@ static std::vector<Got> take() {
         g.fault     = std::string(in.str("$fault").value_or(""));
         g.fault_key = std::string(in.str("$fault_key").value_or(""));
         g.index = in.i64_or("index", -1);
+        if (auto a = xi::frame::read_acq(in)) g.acq.assign(a->data(), a->data() + a->bytes_size());
         if (auto img = in.image_blob("frame")) {
             g.w = img->width; g.h = img->height; g.c = img->channels;
             g.px.assign(img->payload.begin(), img->payload.end());
@@ -216,7 +219,8 @@ int main() {
       "schema": "xi.testset/1", "name": "demo", "description": "fixture",
       "defaults": {"label": "UNSET"},
       "items": [
-        {"file": "ok/1.png", "label": "OK", "tags": ["a"], "expect": {"area": {"min": 1, "max": 2}}},
+        {"file": "ok/1.png", "label": "OK", "tags": ["a"], "expect": {"area": {"min": 1, "max": 2}},
+         "acq": {"exposure_us": 1200.5, "gain": 3, "light": {"channel": "top"}, "roi": [1, -2]}},
         {"file": "ng\\2.png", "label": "NG"},
         {"file": "ok/missing.png", "label": "OK"},
         {"file": "../escape.png"},
@@ -391,6 +395,11 @@ int main() {
             CHECK(!g[5].has_label && g[5].fault.empty());
             CHECK(g[6].fault == "invalid_item" && g[6].index == 6);
             for (auto& x : g) CHECK(x.origin == "inject");
+            // xi.frame/1 `acq`: the item's object, every value with its type.
+            const xi::mp::MapReader acq(g[0].acq.data(), g[0].acq.size());
+            CHECK(acq.f64("exposure_us") == 1200.5 && acq.i64("gain") == 3);
+            CHECK(acq.map("light").str("channel") == "top" && acq.array("roi").i64(1) == -2);
+            for (size_t k = 1; k < g.size(); ++k) CHECK(g[k].acq.empty());
         }
         door(T);
         CHECK(take().empty());                          // end, loop off

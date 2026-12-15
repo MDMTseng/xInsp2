@@ -38,6 +38,14 @@ a key, applies that object via `set_def`. Boot log:
 [xinsp2] autoload: applied --lib-config to 'imgcodec'
 ```
 
+A provider without an entry gets `set_def` once with an empty object, `{}`, and keeps
+its defaults. So every provider has an entry point before the port opens in which it
+can bind [`xi.control@1`](./c-abi.md#65-xicontrol1--a-plugin-as-a-control-client) or
+subscribe to `xi.events@1` (neither works in the constructor). A key missing from the
+def must therefore mean "keep the default", not an error. The same def (entry or `{}`)
+is applied whenever the provider is made again: after its project instance goes away,
+or after a reload.
+
 ## Semantics
 
 - **Deployment-level, per machine.** The file lives wherever the deployment puts it

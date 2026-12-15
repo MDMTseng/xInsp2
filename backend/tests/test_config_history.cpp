@@ -31,8 +31,9 @@ static size_t count_files(const fs::path& dir) {
 static constexpr int64_t kDay = 86400000;
 
 // Make every line written so far `days` older.
-static void age(const fs::path& dir, int days) {
-    for (auto name : {"index.jsonl", "workflows.jsonl", "scripts.jsonl"}) {
+static void age(const fs::path& dir, int days,
+                std::vector<std::string> files = {"index.jsonl", "workflows.jsonl", "scripts.jsonl"}) {
+    for (auto& name : files) {
         std::string out;
         for (auto& l : lines(dir / name)) {
             std::smatch m;
@@ -162,6 +163,46 @@ static int retention(const fs::path& root, const std::string& self) {
         for (int i = 0; i < n; ++i) CHECK(h.def_at(P, "cam", 6 + 2 * i, err) == def_n(100 + i));
         h.close();
     }
+    {   // Metadata that cannot be read ends the pass before the first change.
+        const auto dir = root / "stat";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        std::string what;
+        auto fails_on = [&](const std::string& name) {
+            h.on_stat = [=](const fs::path& f, std::error_code& ec) {
+                if (f.filename().string().find(name) == 0) ec = std::make_error_code(std::errc::io_error);
+            };
+            try { h.prune({}); return false; } catch (const std::exception& e) { what = e.what(); return true; }
+        };
+        const auto count = [&] { return count_files(dir / "defs") + count_files(dir / "scripts") * 100 + lines(dir / "index.jsonl").size() * 1000; };
+        const auto before = count();
+        for (auto name : {"workflows.jsonl", "scripts.jsonl", "index.jsonl", "inspect.cpp"}) {
+            CHECK(fails_on(name) && what.find(name) != std::string::npos);
+            CHECK(count() == before && store_ok(dir, false) && blob(dir, def_n(1)) && blob(dir, def_n(2)));
+        }
+        h.on_stat = nullptr;
+        // An unreadable line still protects what it names.
+        const std::string hash = xi::sha256::sha256_bytes(def_n(2).data(), def_n(2).size());
+        std::ofstream(dir / "workflows.jsonl", std::ios::binary | std::ios::app) << "{\"hash\":\"" << hash << "\",,\n";
+        CHECK(h.prune({}).entries == 4 && blob(dir, def_n(2)) && !blob(dir, def_n(3)));
+        h.close();
+    }
+    {   // A def read while a pass removes its generation: looked up = readable.
+        const auto dir = root / "reader";
+        fill(dir);
+        History h;
+        h.open(dir, "boot-3");
+        size_t entries = 0;
+        h.on_def_lookup = [&] { entries = h.prune({}).entries; };
+        std::string plugin;
+        CHECK(h.def_at(P, "cam", 2, err, &plugin) == def_n(2) && entries == 4 && plugin == "probe");
+        h.on_def_lookup = nullptr;
+        CHECK(!h.def_at(P, "cam", 2, err) && blob(dir, def_n(2)));
+        h.prune({});                                                   // no reader any more
+        CHECK(!blob(dir, def_n(2)) && store_ok(dir, true));
+        h.close();
+    }
     {   // Size cap: oldest first, the last minutes and the newest of each target stay.
         const auto dir = root / "cap";
         {
@@ -248,6 +289,85 @@ static int retention(const fs::path& root, const std::string& self) {
                          R"({"history":{"max_age_days":0.5}})", R"({"history":5})", "{"})
             CHECK(!load(bad) && !err.empty() && r.max_age_days == 730);
     }
+    return 0;
+}
+
+// config_at: a wf_gen resolves to the script and the def of every target a run of it saw.
+static int resolve_generation(const fs::path& dir) {
+    using namespace xi::config;
+    History h;
+    std::string err;
+    h.open(dir, "boot-1");
+    auto set = [&](const std::string& project, const std::string& name, int n) {
+        return h.commit(project, name, name[0] == '$' ? "" : "probe", "set_instance_def", "a", def_n(n), false).gen;
+    };
+    auto bump = [&](std::vector<History::Cause> why) {
+        auto b = h.reserve_workflows(P, 1, {{"main", {{"cam"}}}}, why);
+        h.append_workflows(b);
+        return b.gens["main"];
+    };
+    auto defs = [&](uint64_t gen) {   // "cam=1 side=2 "
+        std::string s;
+        auto c = h.config_at(P, "main", gen, err);
+        if (!c) return "error: " + err;
+        for (auto& t : c->targets) {
+            auto d = h.def_of(t, err);
+            s += t.instance + "=" + std::to_string(std::stoi(d->substr(5))) + " ";
+        }
+        return s;
+    };
+    set(P, "stale", 9);   // an earlier opening of the project: not part of this one
+    h.begin_session();
+    set(P, "cam", 1);
+    set(P, "side", 2);
+    set(P, "gone", 3);
+    set(Q, "other", 4);
+    const auto g1 = h.record_script(P, 1, source("one"), {}, "a").wf_gens["main"];
+    CHECK(defs(g1) == "cam=1 gone=3 side=2 " && h.config_at(P, "main", g1, err)->current);
+    set(P, "side", 5);    // no trace names it: still generation g1, whose later runs may use it
+    CHECK(defs(g1) == "cam=1 gone=3 side=5 ");
+    auto c = set(P, "cam", 6);
+    const auto g2 = bump({{"cam", c}});
+    h.commit(P, "gone", "probe", "remove_instance", "a", std::nullopt, false);
+    c = set(P, "$param:lim", 7);
+    const auto g3 = bump({{"$param:lim", c, true}});
+    set(P, "side", 8);
+    const auto s4 = h.record_script(P, 2, source("two"), {}, "a");
+    const auto g4 = s4.wf_gens.at("main");
+    set(P, "side", 10);
+    CHECK(defs(g1) == "cam=1 gone=3 side=5 ");   // up to the change that ended it
+    CHECK(defs(g2) == "cam=6 side=5 ");
+    CHECK(defs(g3) == "$param:lim=7 cam=6 side=8 ");
+    CHECK(defs(g4) == "$param:lim=7 cam=6 side=10 ");
+    auto at = h.config_at(P, "main", g2, err);
+    CHECK(at && !at->current && at->script_generation == 1 && at->source_hash == source("one").hash);
+    CHECK(h.config_at(P, "main", g4, err)->source_hash == source("two").hash);
+    // Two changes of one commit: neither belongs to the generation before.
+    const auto a = set(P, "cam", 11), b = set(P, "side", 12);
+    const auto g5 = bump({{"side", b}, {"cam", a}});
+    CHECK(defs(g4) == "$param:lim=7 cam=6 side=10 " && defs(g5) == "$param:lim=7 cam=11 side=12 ");
+    CHECK(defs(g5 + 1).find("no generation") != std::string::npos && defs(0).find("error") == 0);
+    CHECK(!h.config_at(Q, "main", g1, err) && !h.config_at(P, "nope", g1, err));
+    // Opened again: the old generation keeps its own defs.
+    h.begin_session();
+    set(P, "cam", 13);
+    h.record_script(P, 3, source("one"), {}, "a");
+    CHECK(defs(g5) == "$param:lim=7 cam=11 side=12 ");
+    h.close();
+    {
+        History h2;   // the same after a restart
+        h2.open(dir, "boot-2");
+        auto x = h2.config_at(P, "main", g2, err);
+        CHECK(x && x->targets.size() == 2 && x->script_generation == 1);
+        h2.close();
+        age(dir, 400, {"index.jsonl"});
+    }
+    // Retention took a def this generation needs: an error, never an older def or a hole.
+    History h3;
+    h3.open(dir, "boot-3");
+    CHECK(h3.prune({}).entries > 0);
+    CHECK(!h3.config_at(P, "main", g5, err) && err.find("removed by the history retention") != std::string::npos);
+    h3.close();
     return 0;
 }
 
@@ -506,6 +626,7 @@ int main(int argc, char** argv) {
         CHECK(r.line().find("\"history_error\":\"index: disk full\"") != std::string::npos);
         r.old_def.reset();
         CHECK(r.line().find("\"old\":null") != std::string::npos);
+        if (int rc = resolve_generation(root / "resolve")) return rc;
         return retention(root, fs::absolute(argv[0]).string());
     }();
     std::error_code ec;

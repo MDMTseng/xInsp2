@@ -25,6 +25,7 @@
 #include <xi/xi_pack_abi.hpp>       // install_pack_abi + pack_v1_iface + PackRegistry
 #include <xi/xi_pack_contract.hpp>  // reserved keys: xi::pack_contract::kChannel/kSeq
 #include <xi/xi_trigger_bus.hpp>    // the pack dispatch sink (TriggerBus)
+#include <xi/xi_frame.hpp>           // write_acq / read_acq
 #include <xi/xi_mp.hpp>             // xi::mp::Writer (build the nested-mp fixture entry)
 
 #include "xex1_pack_dump.hpp"       // encode_pack_v3 — the shared encoder (the oracle)
@@ -287,6 +288,45 @@ int main() {
         { std::lock_guard<std::mutex> lk(m); CHECK(got.size() == 1); }
         drain();
         CHECK(replayer.ad->set_def("{\"loop\":false}"));
+    }
+
+    // -----------------------------------------------------------------------
+    // (E2) emit_file: one named dump, whatever the cursor says. Uses the settings
+    // entry of xi.frame/1 (`acq`): a replayed frame still says what it was taken with.
+    // -----------------------------------------------------------------------
+    SECTION("emit_file: emits the named dump; `acq` survives save + replay");
+    {
+        xi::PackOut o(fi, xi::pack_v4_iface());
+        xi::frame::write_acq(o, [](xi::mp::MapBuilder& a) { a.add("exposure_us", 800.0).add("gain", (int64_t)2); });
+        o.i64("count", 1);
+        xi_pack_handle in = o.seal();
+        auto ack = saver.ad->run_pack_door(in);
+        const std::string name(xi::PackIn(fi, ack).str("base_name").value_or(""));
+        fi->release(ack);
+        fi->release(in);
+        auto cmd = [&](const std::string& path) {
+            return replayer.ad->exchange("{\"command\":\"emit_file\",\"value\":\"" + path + "\"}");
+        };
+        const auto position = replayer.ad->get_def();
+        const auto file = outdir / u8"\u5f71\u50cf" / name;   // a UTF-8 path, like every path in a command
+        std::filesystem::create_directories(file.parent_path());
+        std::filesystem::rename(outdir / name, file);
+        const auto u8 = file.generic_u8string();
+        CHECK(cmd(std::string(u8.begin(), u8.end())) == "{\"emitted\":true}");
+        {
+            std::lock_guard<std::mutex> lk(m);
+            CHECK(got.size() == 1);
+            if (got.size() == 1) {
+                auto acq = xi::frame::read_acq(xi::PackIn(fi, got[0].pack));
+                CHECK(acq && acq->f64("exposure_us") == 800.0 && acq->i64("gain") == 2);
+            }
+        }
+        drain();
+        CHECK(cmd((outdir / "nothing.xex1").generic_string()).find("\"emitted\":false") != std::string::npos);
+        drain();   // the $fault pack
+        CHECK(cmd("").find("\"emitted\":false") != std::string::npos);
+        CHECK(replayer.ad->get_def() == position);
+        std::filesystem::remove_all(file.parent_path());
     }
 
     // -----------------------------------------------------------------------
