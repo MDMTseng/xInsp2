@@ -17,7 +17,7 @@ the entry point is `src/extension.ts`. All code is TypeScript.
                      │   activate() — wires everything          │
                      │     ├─ WsClient ────────► backend (WS)   │
                      │     ├─ TreeView provider                  │
-                     │     │    instanceTree                      │
+                     │     │    instanceTree, workflowTree        │
                      │     ├─ WebviewPanel(s)                    │
                      │     │    pluginBrowser, pluginUI,          │
                      │     │    projectSettings, pipelineGraph,   │
@@ -77,7 +77,8 @@ Existing examples to mimic:
 
 ## Adding a tree view item
 
-The only tree view is `xinsp2.instances` (left of the activity bar).
+There are two tree views, `xinsp2.instances` (`instanceTree.ts`) and
+`xinsp2.workflows` (`workflowTree.ts`); see [Core state views](#core-state-views).
 Plugins are **not** a tree — they're managed in the **Plugin Browser**
 webview panel (`pluginBrowser.ts`, opened by `xinsp2.pluginBrowser`);
 the last-known plugin set is just cached in `pluginRegistry.ts` (a plain
@@ -478,6 +479,38 @@ so it survives reconnects — don't rely on the event alone.
 
 ---
 
+## Core state views
+
+`src/coreViews.ts` feeds the instance rows, the **Workflows** view and the
+instance settings page. Texts and icons come from the `vscode`-free
+`src/coreState.ts`; layers, edits, history and diff from `src/instanceConfig.ts`.
+
+- **Refresh.** `get_health`, `list_workflows` and `open_project_warnings` are
+  pulled on connect and on project / script changes. Between pulls the journal
+  (`subscribe_events`: `instance_state`, `workflow`, `workflow_state`,
+  `lifecycle`, `config`) updates the rows. Only lane counters (queue, drops) have
+  no event: they are re-read every 2 s while the Workflows view is visible and a
+  lane is active.
+- **Settings and history page** (`instanceConfigPanel.ts` +
+  `media/instance-config/`, opened by `xinsp2.openInstanceConfig`). The host sends
+  plain state, the webview draws it; every confirm is a VS Code modal. `history`
+  returns hashes only, so a generation's def is read from
+  `<machine_dir>/history/defs/<hash>.json` (hash checked) or, when that folder is
+  not reachable, from the `config` records of `audit_tail` (defs above 2048 bytes
+  are truncated there and cannot be compared).
+- **Open warnings** stay in `open_project_warnings` until the next open. A
+  warning the user resolved is hidden here until then.
+- **Read-only.** `xinsp2.readOnly` is true while another client holds the control
+  seat. Put `&& !xinsp2.readOnly` on every menu entry that changes something;
+  `xinsp2.takeControl` gets the seat back.
+- **Older backend.** An "unknown command" reply removes only what needs the
+  command: `xinsp2.noWorkflows` hides the view, the page drops its history section
+  or its machine layer.
+- A command called from a tree menu gets the tree *element*, not a name: use
+  `instanceNameOf(arg)`.
+
+---
+
 ## Run-outcome + compile-lifecycle events
 
 Beyond the `status` channel, the extension consumes the run and compile
@@ -534,7 +567,7 @@ For each task type, the closest existing example to mimic:
 |---|---|
 | Add a command | `xinsp2.compile` in `extension.ts` |
 | Add a setting | `xinsp2.backendPort` declaration + read |
-| Add a tree provider | `instanceTree.ts` |
+| Add a tree provider | `workflowTree.ts` |
 | Add a webview view | none ships today — follow the VS Code `WebviewViewProvider` API |
 | Add a webview panel | `pluginBrowser.ts` / `imageViewerPanel.ts` |
 | Plugin UI panel | The medium-template `ui/index.html` + the

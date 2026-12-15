@@ -107,6 +107,17 @@ auto out  = det.process(t.pack());     // ScriptPack in → ScriptPack out (the 
 
 - Open an instance's panel with the **⚙ (Open Instance UI)** inline icon. Edits
   call `set_def(json)` live — no recompile.
+- The row shows the instance's state: a problem comes first (`Unavailable:
+  link_down`), then the plugin, its custom state and the workflows that use it.
+  Hover for the lifecycle, the reason and its detail. **Workflows** below lists
+  each workflow's state, inputs, outputs, subscriptions and drops.
+- **Instance Settings and History** (inline icon) edits any setting in the
+  **Project** or for **This machine** only
+  ([machine override](../reference/ws-protocol.md#machine-base-overrides)), clears
+  an override, and compares or rolls back an earlier generation. A rollback goes
+  live at once; **Write to Disk** keeps it. It does not change a machine override.
+- **Warnings** lists what the last open reported, including overrides that clash
+  with a changed project value, fit another plugin, or have no instance.
 - **Save Project** (or `save_project`) walks every instance: `get_def()` →
   atomic write back to its `instance.json` (crash-safe via `xi_atomic_io.hpp`).
 - Next **Open Project** scans `instances/`, and for each reads `instance.json`,

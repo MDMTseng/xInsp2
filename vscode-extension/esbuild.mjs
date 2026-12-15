@@ -28,14 +28,29 @@ const panel = await esbuild.context({
     minify: !watch,
 });
 
+// The instance settings + history webview (instanceConfigPanel.ts).
+const config = await esbuild.context({
+    entryPoints: ['media/instance-config/panel.mjs'],
+    bundle: true,
+    outfile: 'out/instance-config/panel.js',
+    format: 'iife',
+    platform: 'browser',
+    target: 'chrome108',
+    sourcemap: true,
+    minify: !watch,
+});
+
 if (watch) {
     await ctx.watch();
     await panel.watch();
+    await config.watch();
     console.log('[esbuild] watching...');
 } else {
     await ctx.rebuild();
     await ctx.dispose();
     await panel.rebuild();
     await panel.dispose();
+    await config.rebuild();
+    await config.dispose();
     console.log('[esbuild] done');
 }
