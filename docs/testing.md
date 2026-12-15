@@ -721,6 +721,8 @@ Precise wording so the baselines aren't over-read:
   project via `tools/export_bundle.py`, then runs the bundle backend with `--aot`
   and a **stripped PATH** (no `cl.exe`) and still inspects — proving prebuilt
   plugin/script DLLs load with no compiler on the target.
+  It also removes a toolbox plugin, a package plugin and an asset from a bundle, with and without
+  their entry in `deploy.json`: the open check and `verify_bundle.py` must fail although the repo has them.
 - **Production mode, end to end** — `qa/qa_production_mode/` exports a project with a package, an
   encoded template, a licence plugin, an `auto_enable` output and a plugin that stands for real equipment. It
   verifies the bundle (same, another def, a missing frame, a script that needs the equipment), then

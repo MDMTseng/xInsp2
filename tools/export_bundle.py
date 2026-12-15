@@ -177,8 +177,9 @@ def build(project: Path, port: int, plugin_dirs: list[str]) -> dict:
                    "config": c.call("get_config_gen", {"workflow": flows[0]["name"], "gen": flows[0]["wf_gen"]}) if flows else None}
             c.call("close_project")
         return out
-    except BaseException:
+    except BaseException as e:
         remove_tree(tmp)
+        if type(e).__name__ == "ProtocolError": raise ExportError(str(e))   # it does not open or compile
         raise
 
 
