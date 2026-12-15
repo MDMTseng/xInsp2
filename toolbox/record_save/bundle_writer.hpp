@@ -115,6 +115,7 @@ public:
     static inline uint64_t max_log = 512ull << 20;
     static inline size_t max_waiting = 4096;   // frames known to wait for the compressor; the rest is looked up again
     static inline std::chrono::milliseconds zip_retry{10000};   // after the compressor could not write
+    static inline std::chrono::milliseconds tick_every{1000};   // ranges, sync, retention
 
     void configure(const xi_host_api* host, const xi_pack_v1* pack, const xi_pack_v4* pack4, const BundleOptions& o) {
         ctl_.bind(host);
@@ -422,7 +423,7 @@ private:
             }
         }
         if (Clock::now() >= tick_) {
-            tick_ = Clock::now() + std::chrono::seconds(1);
+            tick_ = Clock::now() + tick_every;
             if (!want_.empty() && ready_()) {
                 check_space_();
                 flush_pending_();
@@ -433,7 +434,7 @@ private:
         }
         ref.reset();
         if (!zip_.saving) compress_step_();
-        zip_waiting_ = waiting_.size() + missed_ + looked_for_ + (zip_.idle() ? scan_due_ : 1);
+        zip_waiting_ = order_.size() + missed_ + looked_for_ + (zip_.idle() ? scan_due_ : 1);
         for (int n = have ? 2 : 32; n > 0 && !trash_.empty(); --n) {
             std::error_code ec;
             fs::remove_all(*trash_.begin(), ec);
@@ -713,10 +714,10 @@ private:
             const auto jpeg = root_ / "frames" / (hash + ".xex1j");
             std::error_code ec;
             if (const auto n = fs::file_size(jpeg, ec); !ec && fs::remove(jpeg, ec)) bytes_ -= n;
-            // Retention had removed it: the compressor works on the old file, for results that
-            // are gone. What it makes must not replace this one.
+            // Retention had removed it: what the compressor makes of the old file must not
+            // replace this one.
             if (hash == active_) { stale_ = true; zip_.cancel(); }
-            wait_for_compressor_(hash, keep);
+            compress_later_(hash, keep);
         }
         forget_last_();
         pack_->retain(h);   // keeps the handle from meaning another pack while we compare with it
@@ -730,22 +731,24 @@ private:
     }
 
     // ---- compressed frames --------------------------------------------------------------
-    // Is the frame there, as good as `keep` asks for? One that is raw and still waiting is
-    // kept as the more careful of its results says.
+    // One rule for every frame that waits, is worked on, or may come out of a running scan:
+    // rule_ has the most careful setting of all results that name it. Each result puts its
+    // own in (have_frame_), whatever state the frame is in, and the rule is looked at again
+    // right before the raw file goes (compressed_). All of that is this thread, so nothing
+    // comes in between. A frame that is not in rule_ is not going to change; the scan reads
+    // the rule of those it finds from the records.
+
+    // Is the frame there, as good as `keep` asks for?
     bool have_frame_(const std::string& hash, int keep, uint64_t size = 0) {
         const auto path = root_ / "frames" / hash;
         const auto with = [&](const char* ext) { auto p = path; p += ext; return p; };
-        for (auto* ext : {".xex1", ".xex1z", ".xex1j"}) trash_.erase(with(ext));
+        if (auto r = rule_.find(hash); r != rule_.end()) r->second.keep = Keep::careful(r->second.keep, keep);
+        else if (scanning_) rule_.emplace(hash, Rule{keep, false});   // the scan does not see this result
+        const bool was_trash = trash_.erase(with(".xex1")) != 0;
+        for (auto* ext : {".xex1z", ".xex1j"}) trash_.erase(with(ext));
         std::error_code ec;
         if (const auto n = fs::file_size(with(".xex1"), ec); !ec && (!size || n == size)) {
-            if (auto w = waiting_.find(hash); w != waiting_.end()) {
-                w->second = Keep::careful(w->second, keep);
-                if (w->second == Keep::kOff) waiting_.erase(w);
-            } else if (hash == active_) active_keep_ = Keep::careful(active_keep_, keep);
-            else if (scan_due_ || scanning_) {   // it may come out of the scan, which does not see this result
-                auto [s, fresh] = since_scan_.try_emplace(hash, keep);
-                if (!fresh) s->second = Keep::careful(s->second, keep);
-            }
+            if (was_trash) compress_later_(hash, keep);
             return true;
         }
         return fs::exists(with(".xex1z"), ec) || (keep > Keep::kLossless && jpeg_quality_(with(".xex1j")) >= keep);
@@ -758,19 +761,22 @@ private:
     }
     // The folder changes, or its settings: what waits is found again by the scan.
     void drop_waiting_() {
-        waiting_.clear();
+        rule_.clear();
         order_.clear();
         leave_.clear();
         fails_.clear();
-        since_scan_.clear();
         missed_ = looked_for_ = 0;
         scan_due_ = false;
         if (!zip_.idle()) { stale_ = true; zip_.cancel(); }
     }
-    void wait_for_compressor_(const std::string& hash, int keep) {
-        if (keep == Keep::kOff || leave_.count(hash) || waiting_.count(hash)) return;
-        if (waiting_.size() >= max_waiting) { ++missed_; return; }
-        waiting_.emplace(hash, keep);
+    // A raw file is there for a result that wants it `keep`.
+    void compress_later_(const std::string& hash, int keep) {
+        auto r = rule_.find(hash);
+        if (r != rule_.end()) r->second.keep = Keep::careful(r->second.keep, keep);
+        if ((r != rule_.end() && r->second.queued) || keep == Keep::kOff || leave_.count(hash)) return;
+        if (order_.size() >= max_waiting) { ++missed_; return; }
+        if (r == rule_.end()) r = rule_.emplace(hash, Rule{keep, false}).first;
+        r->second.queued = true;
         order_.push_back(hash);
     }
     // Take what the compressor finished and give it the next one. Never waits for it.
@@ -781,7 +787,7 @@ private:
     void next_compress_() {
         if (want_.empty() || !zip_.idle() || Clock::now() < zip_at_ || !begun_) return;
         const auto start = [this](FrameCompressor::Job j) { zip_.start(std::move(j), [this] { cv_.notify_all(); }); };
-        if (waiting_.empty() && missed_) scan_due_ = true;
+        if (order_.empty() && missed_) scan_due_ = true;
         if (std::exchange(scan_due_, false)) {
             scanning_ = true;
             looked_for_ += std::exchange(missed_, 0);   // it finds those, not what is missed from here on
@@ -789,24 +795,24 @@ private:
             return;
         }
         while (!order_.empty()) {
-            const auto w = waiting_.find(order_.front());
+            const std::string hash = order_.front();
+            auto& rule = rule_.at(hash);
             std::error_code ec;
-            const auto raw = root_ / "frames" / (order_.front() + ".xex1");
-            const uint64_t size = w == waiting_.end() ? 0 : (uint64_t)fs::file_size(raw, ec);
-            if (w != waiting_.end() && !ec && !trash_.count(raw)) {
+            const auto raw = root_ / "frames" / (hash + ".xex1");
+            const uint64_t size = (uint64_t)fs::file_size(raw, ec);
+            const bool wanted = !ec && rule.keep != Keep::kOff && !trash_.count(raw);
+            if (wanted) {
                 // It frees space in the end, so also below the floor; but it needs room first.
                 uint64_t room;
                 { std::lock_guard<std::mutex> g(mu_); room = free_; }
                 if (room && room < size + (64ull << 20)) { zip_at_ = Clock::now() + std::chrono::seconds(5); return; }
-                active_ = w->first;
-                active_keep_ = w->second;
-                waiting_.erase(w);
-                order_.pop_front();
-                start({FrameCompressor::Job::Frame, root_, active_, active_keep_});
-                return;
             }
-            if (w != waiting_.end()) waiting_.erase(w);
             order_.pop_front();
+            if (!wanted) { rule_.erase(hash); continue; }
+            rule.queued = false;
+            active_ = hash;
+            start({FrameCompressor::Job::Frame, root_, active_, rule.keep});
+            return;
         }
     }
     void compressed_() {
@@ -823,23 +829,24 @@ private:
                 z.temp_bytes = 0;
             }
         } temp{job.kind == job.Frame ? FrameCompressor::temp(job.root, job.hash, job.keep) : fs::path(), zip_};
+        // Not queued = of this job, or noted for this scan: no longer needed when it is over.
+        struct Done {
+            BundleCore& c;
+            ~Done() { std::erase_if(c.rule_, [](auto& e) { return !e.second.queued; }); }
+        } done{*this};
         if (std::exchange(stale_, false)) return;
         if (scan) {
             if (!r.error.empty()) { scan_due_ = true; zip_at_ = Clock::now() + std::chrono::seconds(2); return; }
             missed_ += r.more;
             looked_for_ = 0;
-            for (auto [h, keep] : r.found) {
-                if (auto s = since_scan_.find(h); s != since_scan_.end()) keep = Keep::careful(keep, s->second);
-                wait_for_compressor_(h, keep);
-            }
-            since_scan_.clear();
+            for (auto& [h, keep] : r.found) compress_later_(h, keep);
             return;
         }
         const auto failed = [&](const std::string& why) {
             zip_failed_(why);
             if (r.damaged || ++fails_[hash] >= 3) leave_.insert(hash);   // until the folder is opened again
             else {
-                wait_for_compressor_(hash, active_keep_);
+                compress_later_(hash, job.keep);
                 zip_at_ = Clock::now() + zip_retry;
             }
         };
@@ -849,7 +856,8 @@ private:
         const auto raw = root_ / "frames" / (hash + ".xex1");
         const auto size = fs::file_size(raw, ec);
         if (ec || trash_.count(raw)) return;             // retention was faster
-        if (active_keep_ != job.keep) { wait_for_compressor_(hash, active_keep_); return; }   // another result needs it better
+        // The rule now, not when the job began: another result may want it better, or raw.
+        if (const int keep = rule_.at(hash).keep; keep != job.keep) { compress_later_(hash, keep); return; }
         const auto path = root_ / "frames" / (hash + Keep::ext(r.quality));
         const auto old = fs::file_size(path, ec);   // a crash came between the rename and the removal
         const uint64_t replaced = ec ? 0 : old;
@@ -862,6 +870,9 @@ private:
             append_("{\"type\":\"lossy\",\"frame\":\"" + hash + "\",\"codec\":\"jpeg\",\"quality\":" + std::to_string(r.quality) + "}");
         if (failing_("unraw") || !fs::remove(raw, ec)) return failed("cannot remove " + raw.filename().string());   // open elsewhere
         bytes_ -= size;
+        if (!r.quality)   // a crash had left a JPEG beside the raw file
+            if (auto j = root_ / "frames" / (hash + ".xex1j"); true)
+                if (const auto n = fs::file_size(j, ec); !ec && fs::remove(j, ec)) bytes_ -= n;
         ++zipped_;
         zip_saved_ += size - r.size;
         if (fails_.erase(hash)) zip_failed_({});
@@ -1343,13 +1354,13 @@ private:
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
     BundleOptions rules_;              // of this session: ok_every, non_live, keep_*
     bool          begun_ = false;      // its `begin` is on disk; then log_ is open, or torn_
-    std::unordered_map<std::string, int> waiting_;     // raw frames for the compressor, and how to keep them
-    std::deque<std::string>              order_;       // of waiting_, oldest first; may name ones that left it
+    struct Rule { int keep; bool queued; };
+    std::unordered_map<std::string, Rule> rule_;       // see have_frame_
+    std::deque<std::string>              order_;       // the queued ones, oldest first
     std::string                          active_;      // the one it works on
-    int                                  active_keep_ = 0;
     uint64_t missed_ = 0, looked_for_ = 0;   // raw frames beyond max_waiting; those of them that a scan looks for
     bool scan_due_ = false, scanning_ = false, stale_ = false;
-    std::unordered_map<std::string, int> since_scan_, fails_;
+    std::unordered_map<std::string, int> fails_;
     std::unordered_set<std::string>      leave_;       // stay raw: damaged, or not smaller
     Clock::time_point                    zip_at_;
     xi_pack_handle last_ = XI_PACK_NULL;
