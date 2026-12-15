@@ -94,6 +94,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_metrics.hpp` | minimal observability export (OQ-7a, core_fix_plan §21 / §27.5). |
 | `xi_mp.hpp` | the canonical msgpack codec for the xInsp3 (v3) pack plane. |
 | `xi_mp_build.hpp` | sequential, count-free builders and read-views over the canonical msgpack codec (xi_mp.hpp). |
+| `xi_native_deps.hpp` | load-time diagnostics for shared native DLLs (ORT, OpenCV, camera SDKs, ...). |
 | `xi_owner_lock.hpp` | advisory single-writer stamp for a project folder (F5). |
 | `xi_pack.hpp` | the uniform keyed-buffer pack container, SLAB representation, SELF-DESCRIBING BLOB plane (decision ⑤-final, docs/new_gen/30-self-describing-blob-plane.md; supersedes the @3 image/tensor/ type_id… |
 | `xi_pack_abi.hpp` | the HOST side of the xi.pack@1 data-plane door (polaris2 wave-2, docs/new_gen/07-uniform-keyed-buffer-plane.md + 08 Wave 2). |

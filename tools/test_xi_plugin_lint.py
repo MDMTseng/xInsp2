@@ -6,6 +6,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).parent))
+from xi_plugin_lint import IGNORE, SCHEMA_PATH, validate  # noqa: E402
+
 
 class PluginLintTest(unittest.TestCase):
     def setUp(self):
@@ -128,6 +131,48 @@ class PluginLintTest(unittest.TestCase):
         output = self.check(1, "--strict")
         self.assertIn("$.readonly_commands[1]", output)
         self.assertIn("$.readonly_commands[2] duplicates an earlier item", output)
+
+    def test_unknown_keys(self):
+        self.doc.update(reentrent=True, _note="free text", abi=12)
+        self.doc["requires"] = [{"iface": "xi.pack", "mim": 1}]
+        self.doc["contributes"] = {"card": []}
+        output = self.check(1, "--strict")
+        self.assertIn("$.reentrent is not allowed (did you mean 'reentrant'?)", output)
+        self.assertIn("$.abi is not allowed", output)
+        self.assertIn("$.contributes.card is not allowed (did you mean 'cards'?)", output)
+        self.assertIn("$.requires[0]", output)
+        self.assertNotIn("_note", output)
+
+    def test_every_host_field(self):
+        self.doc.update({"$schema": "../../sdk/plugin.schema.json", "version": "1.0.0", "abi_version": 12,
+                         "build": "cmake", "prebuilt": True, "pluginlets": ["controls"],
+                         "reentrant": True, "thread_safe": True, "sink": False, "role": "sink",
+                         "lib": False, "autoload": False, "on_fault": "reinit", "conn_events": True,
+                         "optional": [{"iface": "xi.health", "min": 1}],
+                         "native_deps": [{"name": "onnxruntime", "version": "1.17"}]})
+        self.assertIn("0 warning(s)", self.check(0, "--strict"))
+        self.doc.update(build="make", on_fault="retry", reentrant="true", dll="../evil.dll",
+                        native_deps=[{"name": "onnxruntime"}, {"name": "x", "version": "v1"}])
+        output = self.check(1, "--strict")
+        for field in ("build", "on_fault", "reentrant", "dll", "native_deps[0].version",
+                      "native_deps[1].version"):
+            self.assertIn(f"$.{field} ", output)
+
+    def test_repository_manifests(self):
+        """Every toolbox, SDK example and SDK template manifest passes the schema."""
+        repo = SCHEMA_PATH.parents[1]
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf8"))
+        seen = 0
+        for root in (repo / "toolbox", repo / "sdk"):
+            for pattern in ("plugin.json", "plugin.json.tpl"):
+                for path in root.rglob(pattern):
+                    if IGNORE & set(path.relative_to(repo).parts):
+                        continue
+                    seen += 1
+                    with self.subTest(str(path.relative_to(repo))):
+                        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+                        self.assertEqual([], list(validate(doc, schema, schema["$defs"])))
+        self.assertGreater(seen, 25)
 
     def test_nested_manifest(self):
         nested = self.plugin / "example" / "plugins" / "nested"

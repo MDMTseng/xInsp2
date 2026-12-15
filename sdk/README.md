@@ -449,6 +449,22 @@ Use the [SDK plugin schema](plugin.schema.json) for conventions v1 manifests.
 - `has_ui` — set to `true` for a webview, which defaults to `ui/index.html`
 - `manifest` — declares fixed pack inputs and outputs
 
+All other fields are optional and described in the schema. The lint rejects a key
+that is not in the schema. The host only warns and ignores it. Start a key with `_`
+to leave a note.
+
+## Which headers to include
+
+[`headers.json`](headers.json) lists every header in `backend/include/xi` by
+audience: `shared`, `plugin`, `script` or `core`. Plugin code includes only `shared`
+and `plugin` headers. The `core` ones are host internals and change without notice.
+Tests that stand in for the host may use them.
+
+`python tools/check_sdk_headers.py` fails when a header has no audience, when a
+plugin-facing header includes a core one, or when an SDK template or example does.
+Add each new header to the list. All headers still live in one folder; moving them
+apart is [roadmap item 10](../docs/roadmap/README.md).
+
 ---
 
 ## Building

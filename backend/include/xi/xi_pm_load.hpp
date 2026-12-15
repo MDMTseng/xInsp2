@@ -294,7 +294,7 @@ inline bool PluginManager::reattach_plugin_from_dll_locked_(const std::string& p
                                new_dll_path.c_str(), &still) && still != nullptr)
             stale_module = true;
     }
-    HMODULE h = load_plugin_dll_(new_dll_path);
+    HMODULE h = load_plugin_dll_(pi, new_dll_path);
     if (!h) {
         if (err) *err = "LoadLibrary failed on rebuilt DLL — instances for "
                         "this plugin are gone; reopen the project to recover";
@@ -590,7 +590,7 @@ inline int PluginManager::compile_plugin_folders_locked_(const std::vector<std::
             auto dll_path = std::filesystem::path(pi.folder_path) / pi.dll_name;
             // Search the plugin's own folder for its dependency DLLs (see
             // load_plugin_dll_ for the search-flag rationale).
-            pi.handle = load_plugin_dll_(dll_path.string());
+            pi.handle = load_plugin_dll_(pi, dll_path.string());
             if (!pi.handle) {
                 last_open_warnings_.push_back(
                     {pname, pname, "DLL built but LoadLibrary failed"});
@@ -836,7 +836,7 @@ inline PluginManager::RecompileResult PluginManager::recompile_project_plugin(co
     apply_manifest_flags_(pi, source_dir);
     // Search the plugin's own folder for its dependency DLLs (see
     // load_plugin_dll_ for the rationale).
-    pi.handle = load_plugin_dll_(cres.dll_path);
+    pi.handle = load_plugin_dll_(pi, cres.dll_path);
     if (!pi.handle) {
         r.error = "LoadLibrary failed on freshly-built DLL — instances "
                   "for this plugin are gone; reopen the project to "
@@ -1112,7 +1112,7 @@ inline bool PluginManager::load_plugin_locked_(const std::string& name, std::str
                     "(copy into <project>/plugins/ + open_project) to compile from source, "
                     "or build + certify it for the scan path.");
 
-    pi.handle = load_plugin_dll_(dll_path.string());
+    pi.handle = load_plugin_dll_(pi, dll_path.string());
     if (!pi.handle)
         return fail("plugin '" + name + "': LoadLibrary failed for " + dll_path.string() +
                     " (Windows error " + std::to_string(GetLastError()) + ")");

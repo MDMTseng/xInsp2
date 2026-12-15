@@ -17,6 +17,7 @@
 #include "xi_cabi_adapter.hpp"   // PluginInfo (parse_manifest result)
 #include "xi_dynlib.hpp"         // platform_module_path (.dll -> .so/.dylib)
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,8 +26,50 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace xi {
+
+// Every top-level plugin.json key the host, the build or a client gives a meaning.
+// test_plugin_load_checks holds this list equal to sdk/plugin.schema.json.
+inline constexpr const char* kManifestKeys[] = {
+    "name", "version", "description", "dll", "factory", "abi_version",
+    "build", "prebuilt", "native_deps", "pluginlets",
+    "reentrant", "thread_safe", "sink", "role", "lib", "autoload", "on_fault",
+    "readonly_commands", "conn_events", "json_fallback",
+    "has_ui", "contributes", "provides", "requires", "optional", "contracts", "manifest",
+};
+
+// Edit distance, ignoring case. Manifest keys are short, so the plain DP is enough.
+inline size_t key_distance(const std::string& a, const std::string& b) {
+    auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; };
+    std::vector<size_t> row(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) row[j] = j;
+    for (size_t i = 1; i <= a.size(); ++i) {
+        size_t diag = row[0];
+        row[0] = i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            size_t up = row[j];
+            row[j] = (std::min)({up + 1, row[j - 1] + 1,
+                                 diag + (lower(a[i - 1]) == lower(b[j - 1]) ? 0u : 1u)});
+            diag = up;
+        }
+    }
+    return row[b.size()];
+}
+
+// "" for a known key or an annotation ("_note", "$schema"); otherwise the quoted
+// key plus the nearest known name, when one is close enough to be a typo.
+inline std::string unknown_key_hint(const std::string& key) {
+    if (key.empty() || key[0] == '_' || key == "$schema") return {};
+    const char* nearest = nullptr;
+    size_t best = (std::max)(size_t(2), key.size() / 3) + 1;
+    for (auto* known : kManifestKeys) {
+        if (key == known) return {};
+        if (auto d = key_distance(key, known); d < best) { best = d; nearest = known; }
+    }
+    return "'" + key + "'" + (nearest ? " (did you mean '" + std::string(nearest) + "'?)" : "");
+}
 
 // D-P1-2 (extended to flags): a tolerant boolean-flag probe that honours ONLY a
 // top-level object key. The former implementation was a flat substring scan
@@ -176,6 +219,16 @@ inline PluginInfo::Declarations parse_declarations(const std::string& json) {
     result.has_contributes = capture("contributes", nullptr);
     capture("provides", &result.provided_caps);
     capture("requires", &result.required_caps);
+    size_t di, dn;
+    yyjson_val *dep, *key, *value;
+    yyjson_arr_foreach(yyjson_obj_get(root, "native_deps"), di, dn, dep) {
+        auto* name = yyjson_get_str(yyjson_obj_get(dep, "name"));
+        auto* version = yyjson_get_str(yyjson_obj_get(dep, "version"));
+        if (name && *name) result.native_deps.push_back({name, version ? version : ""});
+    }
+    yyjson_obj_foreach(root, di, dn, key, value)
+        if (auto hint = unknown_key_hint(yyjson_get_str(key)); !hint.empty())
+            result.unknown_keys.push_back(std::move(hint));
     yyjson_doc_free(doc);
     return result;
 }

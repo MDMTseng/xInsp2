@@ -40,6 +40,7 @@
 #include <cassert>            // door_matches_fields freeze-guard (default_host_api)
 #include <algorithm>
 #include <charconv>
+#include <set>
 #include "xi_packages.hpp"
 #include "xi_pm_parse.hpp"     // parse_manifest / extract_string / detail_find_key
 #include "xi_plugin_export.hpp" // export_project_plugin_impl (deploy packaging, extracted leaf)
@@ -412,6 +413,28 @@ private:
         if (pi.declarations.has_contributes) pi.ui_path = (mpath.parent_path() / "ui").string();
     }
 
+    // Load-time manifest and native DLL diagnostics. They only warn: a plugin with
+    // a misspelled key or a clashing dependency still loads, as it always did.
+    // mu_ MUST be held.
+    void warn_load_checks_(const PluginInfo& pi, const std::string& dll_path) {
+        if (!pi.declarations.unknown_keys.empty()) {
+            std::string keys;
+            for (auto& k : pi.declarations.unknown_keys) keys += (keys.empty() ? "" : ", ") + k;
+            // Once per plugin; fixing one typo and making another warns again.
+            if (warned_unknown_keys_.insert(pi.name + "\n" + keys).second)
+                std::fprintf(stderr, "[xinsp2] WARNING: plugin '%s': plugin.json has unknown keys, "
+                             "ignored: %s\n", pi.name.c_str(), keys.c_str());
+        }
+        try {
+            for (auto& w : native_deps::warnings(pi.name, dll_path, pi.declarations.native_deps))
+                std::fprintf(stderr, "[xinsp2] WARNING: %s\n", w.c_str());
+        } catch (const std::exception& e) {   // e.g. a path the narrow codepage cannot show
+            std::fprintf(stderr, "[xinsp2] WARNING: plugin '%s': native DLL check skipped: %s\n",
+                         pi.name.c_str(), e.what());
+        }
+    }
+    std::set<std::string> warned_unknown_keys_;
+
     // The one DLL-load primitive every load site routes through, so a plugin
     // resolves its sidecar dependency DLLs the same way no matter how it was
     // discovered (project compile/recompile/reattach vs. global/auto-load).
@@ -424,7 +447,10 @@ private:
     // module per base name per process (see docs/guides/write-a-plugin.md).
     // TODO(linux): dlopen resolves deps via RPATH/$ORIGIN + LD_LIBRARY_PATH;
     // build plugin .so with -Wl,-rpath,$ORIGIN for the same "deps beside me".
-    static HMODULE load_plugin_dll_(const std::string& path) {
+    HMODULE load_plugin_dll_(const PluginInfo& pi, const std::string& path) {
+        // Before the load, not after: a wrong dependency version is a common reason
+        // for LoadLibrary itself to fail.
+        warn_load_checks_(pi, path);
         // `path` is already the resolved platform module file: a JIT build emits a
         // .so directly, and a manifest-derived name was fs-aware-mapped once in
         // parse_manifest (xi-<name>.dll -> .so only when the .so exists; a

@@ -307,6 +307,19 @@ add_executable(test_pm_parse tests/test_pm_parse.cpp)
 target_link_libraries(test_pm_parse PRIVATE xi_core)
 add_test(NAME pm_parse COMMAND test_pm_parse)
 
+# Load-time plugin diagnostics: unknown plugin.json keys (and the known-key list ==
+# sdk/plugin.schema.json) and shared native DLL conflicts (xi_native_deps.hpp).
+add_executable(test_plugin_load_checks tests/test_plugin_load_checks.cpp)
+target_link_libraries(test_plugin_load_checks PRIVATE xi_core)
+if(WIN32)
+    target_link_libraries(test_plugin_load_checks PRIVATE Ws2_32)
+endif()
+add_dependencies(test_plugin_load_checks test_teardown_plugin)
+target_compile_definitions(test_plugin_load_checks PRIVATE
+    TEST_PLUGIN_DLL="$<TARGET_FILE:test_teardown_plugin>"
+    PLUGIN_SCHEMA="${CMAKE_CURRENT_SOURCE_DIR}/../sdk/plugin.schema.json")
+add_test(NAME plugin_load_checks COMMAND test_plugin_load_checks)
+
 add_executable(test_project_versioning tests/test_project_versioning.cpp)
 target_link_libraries(test_project_versioning PRIVATE xi_core)
 add_test(NAME project_versioning COMMAND test_project_versioning)
@@ -1424,6 +1437,13 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_image_slots.py)
     set_tests_properties(image_slot_guard PROPERTIES LABELS "docs")
+    # sdk_headers: sdk/headers.json says who each backend/include/xi header is for.
+    # Fails on an unclassified header, a plugin-facing header that includes a
+    # core-only one, or an SDK template/example that includes one.
+    add_test(NAME sdk_headers
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_sdk_headers.py)
+    set_tests_properties(sdk_headers PROPERTIES LABELS "docs")
     # backend_map_check: the freeze guard for backend/src/MAP.md, the coding-agent
     # navigation index. gen_backend_map.py DISCOVERS its inputs from source — the
     # g_cmd_table dispatch table, the cmd_*_ handler definitions across the
