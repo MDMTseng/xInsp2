@@ -80,6 +80,17 @@ test('compile + start continuous triggers multiple inspections', async () => {
         const stopRsp = await c.nextRsp();
         assert.equal(stopRsp.ok, true);
 
+        // A frame in flight when the timer stopped still finishes.
+        for (let id = 4; ; id++) {
+            c.send({ type: 'cmd', id, name: 'dispatch_stats' });
+            const stats = await c.nextRsp();
+            assert.equal(stats.ok, true, stats.error);
+            if (stats.data.idle) break;
+            assert.ok(id < 600, 'the queues did not empty');
+            await sleep(50);
+        }
+        c.drainText();
+
         await sleep(500);
         const after = c.drainText().filter(isRun);
         assert.equal(after.length, 0, 'no runs after stop');
