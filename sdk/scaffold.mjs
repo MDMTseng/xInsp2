@@ -7,6 +7,9 @@
 //          [--name <name>]
 //          [--template easy|medium|expert]    (default: easy)
 //          [--description "<text>"]
+//          [--external true|false]            (plugin.json "external": does it work with a
+//                                              device, PLC, network, other system or files of
+//                                              its own? default: true for expert, else false)
 //          [--force]
 //
 // Examples:
@@ -34,16 +37,18 @@ let outDir = null;
 let name = null;
 let template = 'easy';
 let description = null;
+let external;
 let force = false;
 for (let i = 0; i < args.length; ++i) {
     const a = args[i];
     if (a === '--name' && i + 1 < args.length)        name = args[++i];
     else if (a === '--template' && i + 1 < args.length) template = args[++i];
     else if (a === '--description' && i + 1 < args.length) description = args[++i];
+    else if (a === '--external' && i + 1 < args.length) external = args[++i];
     else if (a === '--force')                         force = true;
     else if (a === '-h' || a === '--help') {
         console.log(`usage: scaffold.mjs <output-dir> [--name <name>] `
-            + `[--template easy|medium|expert] [--description <text>] [--force]`);
+            + `[--template easy|medium|expert] [--description <text>] [--external true|false] [--force]`);
         process.exit(0);
     } else if (!a.startsWith('--')) outDir = resolve(a);
     else { console.error(`unknown flag: ${a}`); process.exit(2); }
@@ -63,6 +68,11 @@ if (!TEMPLATE_IDS.includes(template)) {
     process.exit(2);
 }
 
+if (external !== undefined && external !== 'true' && external !== 'false') {
+    console.error(`error: --external must be true or false (got "${external}")`);
+    process.exit(2);
+}
+
 if (existsSync(outDir) && !force) {
     // Renderer overwrites unconditionally; we gate that here so a
     // stray re-run of scaffold can't clobber edits.
@@ -75,14 +85,18 @@ if (existsSync(outDir) && !force) {
 
 // ---- render via the SDK's shared renderer (same as VS Code extension) -
 
-await renderAndWrite(template, {
+const files = await renderAndWrite(template, {
     NAME: name,
     DESCRIPTION: description || `${template} template plugin: ${name}`,
-}, outDir, { mode: 'standalone' });
+}, outDir, {
+    mode: 'standalone', external: external === undefined ? undefined : external === 'true',
+});
 
 // ---- final summary ----------------------------------------------------
 
 console.log(`scaffolded plugin "${name}" (template: ${template}) → ${outDir}\n`);
+console.log(`plugin.json says "external": ${JSON.parse(files.get('plugin.json')).external}. It must be true when the plugin works with a`);
+console.log(`device, PLC, network, other system or files of its own: an offline replay never starts those.\n`);
 console.log(`next steps:`);
 console.log(`  set XINSP2_ROOT=${XINSP2_ROOT}`);
 console.log(`  cmake -S "${outDir}" -B "${outDir}/build" -A x64`);

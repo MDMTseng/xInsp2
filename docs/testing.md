@@ -8,8 +8,8 @@ compatibility tests retain those slots until v13.
 The `ctest` stage of `tools/gate.py` runs `python tools/test_xi_plugin_lint.py`,
 `python tools/test_xi_batch.py` (the batch tool's stats / confusion / compare /
 testset-loader units), `python tools/test_header_deps.py` (a touched header rebuilds, in every console codepage), `python tools/test_xi_repro.py` (save bundle reading, what
-counts as complete, overlapping config changes, which instances are created, status and exit
-code rules), `python tools/test_check_sdk_headers.py`,
+counts as complete, overlapping config changes, which instances are created, that every shipped plugin and template declares `external`,
+status and exit code rules), `python tools/test_check_sdk_headers.py`,
 `python tools/test_native_dll_lint.py` and the advisory `python tools/xi_plugin_lint.py toolbox`
 scan. The lint test also validates every toolbox, SDK example and SDK template
 `plugin.json` against the schema. Backend CTest `plugin_load_checks` covers the
@@ -22,12 +22,13 @@ proof that injected runs never reach `record_save`. The save bundle's live leg i
 def change under load and a param change; `tools/xi_repro.py` must give the same code for
 every frame and leave the live project and machine directory untouched. A tampered def or
 image, a torn record and another plugin DLL must not pass, and an overloaded saver must
-skip, count and report frames without holding up the line. `qa/qa_save_bundle_hard` has the
+skip, count and report frames without holding up the line; below the free-space floor it saves
+nothing and says so. `qa/qa_save_bundle_hard` has the
 conditions a replay cannot restore: a param tuned while frames flow, a changed capability
 provider, a plugin rebuilt with the same def, a renamed instance, a gateway declared
-`external`, a def the plugin does not take, an unreadable frame, and a close in the middle of
+`external`, a plugin that does not declare it, a def the plugin does not take, an unreadable frame, and a close in the middle of
 the stream. No such frame may count as reproduced. `bundle_writer_test` (toolbox ctest)
-covers the writer's losses and retention. See
+covers the writer's losses, retention and a full disk (with a made-up disk). See
 [plugin conventions](guides/plugin-conventions.md) for strict mode.
 
 This is the live picture of test surface, organisation, and how to run.

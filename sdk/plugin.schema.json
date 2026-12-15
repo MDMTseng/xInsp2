@@ -33,7 +33,7 @@
     "reentrant": { "type": "boolean", "description": "true = process/exchange/get_def/set_def may run concurrently on one instance. Default false: the host serializes calls per instance." },
     "thread_safe": { "type": "boolean", "description": "Alias of reentrant." },
     "sink": { "type": "boolean", "description": "true = ordered output sink: pushes are staged and flushed in frame order after the inspect." },
-    "external": { "type": "boolean", "description": "true = an instance acts on something outside the backend process (a PLC, a device, another system); a tool that runs a project offline does not create it. false = it does not. Absent = not stated." },
+    "external": { "type": "boolean", "description": "true = an instance works with something outside the backend process: a device, a PLC, the network, another system, or files it finds or writes itself. false = it does not. A tool that runs a project offline creates only plugins that say false." },
     "role": { "enum": ["sink"], "description": "Alias: \"sink\" equals \"sink\": true." },
     "lib": { "type": "boolean", "description": "true = capability provider with no data plane." },
     "autoload": { "type": "boolean", "description": "Lib provider eligible for one machine-level instance at service boot. The deployment must also opt in." },

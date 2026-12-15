@@ -28,8 +28,9 @@ walk (doc 07 §2 self-description).
 | `bundle_dir`  | string | `""`             | folder of a save bundle; `""` = none. Relative to the backend's working directory |
 | `bundle_queue` | int   | `64`             | frames that may wait for the bundle writer (1..4096); each holds its images in memory |
 | `bundle_ok_every` | int | `1`             | `1` = every OK result, `0` = none, `N` = every Nth of a workflow. Other classes are always saved |
-| `bundle_max_mb` | int  | `0`              | size limit of the folder, oldest frames first; `0` = none |
+| `bundle_max_mb` | int  | `-1`             | size limit of the folder, oldest frames first; `-1` = 50 GB but at most a tenth of the disk, `0` = none |
 | `bundle_max_age_days` | int | `0`         | age limit; `0` = none |
+| `bundle_min_free_mb` | int | `5120`       | with less free on the disk no frame is saved; `0` = no floor |
 
 `get_def` also reports the read-only `count`. The sink checks the incoming
 pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md).
@@ -43,7 +44,7 @@ pack only. Cache replay arrives marked [`replay`](../../docs/contracts/origin.md
 | `set_enabled`     | `value` (bool)   | set `enabled` |
 | `reset_count`     | —                | `count = 0` |
 | `set_bundle_dir`  | `value` (string) | set `bundle_dir` |
-| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, filtered, lost, pruned, bytes, queued, error}}` |
+| `bundle_status`   | —                | replies `{"bundle":{active, dir, records, frames, skipped, skipped_by, filtered, lost, pruned, bytes, queued, max_bytes, free_bytes, low_disk, error}}`; `max_bytes` is the limit in force, `0` = none |
 
 Every other command replies with the current def.
 
@@ -65,6 +66,14 @@ them and its `end` is not `complete`. On destroy the writer gets 2 s for what is
 rest is counted in one marker. A disk call that has not returned 2 s later is left behind
 with its thread (the DLL then stays loaded) and finishes the marker when it can.
 `record_non_live` applies here too. Use one instance per folder.
+
+The writer looks at the disk when it opens the folder and then once a second. Below
+`bundle_min_free_mb` results are only counted (`skipped_by.low_disk`) and written as
+`omitted` ranges, the instance is `degraded` (`bundle_low_disk`), and the recording does not
+end `complete`. It goes on when a tenth more than the floor is free. Retention counts and
+removes only files with the names the writer gives. Reasons for the defaults:
+[guide](../../docs/guides/save-bundle.md#record). The pack door (`output_dir`) has no limit
+and no floor: the script decides what it writes there.
 
 ## The ack pack
 
@@ -159,7 +168,8 @@ truncated file is refused, and checks the image pool + pack registry return to
 baseline.
 
 `bundle_writer_test` drives the bundle writer under trouble: filter, full queue, torn
-append, a folder that cannot be opened, a stalled disk at close, retention. End to end:
+append, a folder that cannot be opened, a stalled disk at close, retention, foreign files in
+the folder, a disk that runs full and is emptied (`BundleCore::space` stands for the disk). End to end:
 `qa/qa_save_bundle` and `qa/qa_save_bundle_hard`.
 
 End to end: `example/` (`python tools/run_qa.py example_record_save`),

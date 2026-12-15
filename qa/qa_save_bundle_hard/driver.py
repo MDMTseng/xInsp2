@@ -8,6 +8,7 @@ of the stream. Then tools/xi_repro.py, with the production environment variables
   1. `main`: no frame differs, and none that overlapped a change counts as reproduced
   2. the gateway (plugin.json external) is never created, also when a workflow used it
   3. a rebuilt plugin: cannot reproduce; allowed = the same code, but not a reproduction
+     a plugin that does not declare external: not created, unless --allow-undeclared
   4. a def the plugin does not take, and a frame file that cannot be parsed: cannot
      reproduce, and the frames after it are not credited with its result
 
@@ -136,6 +137,8 @@ def main() -> int:
         assert len({n["@auto:imgcodec"] for n in names}) == 2, "both defs of the machine provider"
         builds = {p["dll_sha256"] for x in configs.values() for p in x["plugins"] if p["name"] == "scale"}
         assert len(builds) == 2 and "" not in builds, f"both builds of scale: {builds}"
+        said = {(p["name"], p.get("external")) for x in configs.values() for p in x["plugins"]}
+        assert {("line_gw", True), ("scale", False)} <= said, f"what in-project plugins declare: {said}"
         assert len(line.read_text().splitlines()) == 1
         print(f"{len(frames)} records, {len(configs)} configs")
 
@@ -171,6 +174,28 @@ def main() -> int:
         assert code == 3 and rep["summary"]["cannot_reproduce"] == 3 and "scale: DLL" in str(rep["summary"]["reasons"]), rep["summary"]
         code, rep, _ = repro(bundle, "--workflow", "aux", "--limit", "3", "--project", str(proj), "--allow-plugin-mismatch")
         assert code == 3 and rep["summary"]["same_code_unverified"] == 3, rep["summary"]
+
+        def undeclared(rs_):
+            new = {}
+            for h, x in configs.items():
+                for p in (x := json.loads(json.dumps(x)))["plugins"]:
+                    if p["name"] == "scale":
+                        p.pop("external", None)
+                new[h] = put(tmp / "silent", "configs", ".json", json.dumps(x).encode())
+            return [{**r, "config": new[r["config"]]} if "config" in r and r["type"] == "frame" else r for r in rs_]
+
+        old = tmp / "old_project"
+        shutil.copytree(proj, old)
+        f = old / "plugins" / "scale" / "plugin.json"
+        f.write_text(json.dumps({k: v for k, v in json.loads(f.read_text(encoding="utf-8")).items() if k != "external"}))
+        silent = variant(bundle, tmp / "silent", undeclared)
+        args = ("--workflow", "aux", "--limit", "3", "--project", str(old), "--allow-plugin-mismatch")
+        code, rep, _ = repro(silent, *args)
+        assert code == 3 and rep["summary"]["cannot_reproduce"] == 3 and "scale (scale)" in str(rep["summary"]["reasons"]), rep["summary"]
+        assert rep["undeclared_plugins"] == ["scale"], rep["undeclared_plugins"]
+        code, rep, _ = repro(silent, *args, "--allow-undeclared", "scale")
+        assert code == 3 and rep["summary"]["same_code_unverified"] == 3, rep["summary"]
+        assert "does not declare external" in str(rep["summary"]["unverified"]), rep["summary"]
 
         # --- 4. a def that does not take, a frame that cannot be replayed -------------------------
         mains = [r for r in frames if r["result"]["workflow"] == "main" and r["seq"] not in overlapped]

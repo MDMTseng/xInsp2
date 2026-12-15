@@ -3,6 +3,7 @@
   "description": "Saves each sealed pack to disk as one canonical XEX1-v3 .xex1 file (the same bytes expose pushes on the wire), with a configurable naming rule; optionally a save bundle (xi.bundle/1) of every result with its attached pack and config",
   "dll": "xi-record_save.dll",
   "factory": "xi_plugin_create",
+  "external": true,
   "has_ui": true,
   "readonly_commands": ["get_status", "bundle_status"],
   "optional": [ { "iface": "xi.control", "min": 1 }, { "iface": "xi.events", "min": 1 }, { "iface": "xi.health", "min": 1 } ],

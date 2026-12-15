@@ -11,6 +11,8 @@ so the bundle spans several generations of both workflows. Then tools/xi_repro.p
   3. a torn last record is reported; another plugin DLL = cannot reproduce
   4. overload: frames skipped, counted in bundle_status and in the instance's health,
      recorded as skipped; the inspection itself drops nothing
+  5. less free disk than the floor: nothing is saved, health and counter say so, and the
+     bundle does not claim to be complete
 
 Run:  python qa/qa_save_bundle/driver.py   (needs build/Release + toolbox)
 """
@@ -160,6 +162,25 @@ def main() -> int:
         take(c, many, 4.5)
         row = next(x for x in c.call("get_health")["components"] if x.get("name") == "rec")
         assert row.get("reason_code", "") == "", row   # caught up again
+
+        # --- less free than the floor ---------------------------------------------------
+        full, some = tmp / "full", []
+        c.call("set_instance_def", {"name": "rec", "def": {"enabled": True, "bundle_dir": str(full), "bundle_min_free_mb": 10**9}})
+        time.sleep(1.5)
+        cam("start")
+        take(c, some, 1.0)
+        cam("stop")
+        idle(c, some)
+        st = settle(c)
+        row = next(x for x in c.call("get_health")["components"] if x.get("name") == "rec")
+        print(f"low disk: {st}")
+        assert some and st["low_disk"] and st["skipped_by"]["low_disk"] == len(some), (st, len(some))
+        assert row.get("reason_code") == "bundle_low_disk" and not list((full / "frames").iterdir()), row
+        assert 0 < st["max_bytes"] <= 50 << 30, st   # a limit without being asked for
+        c.call("set_instance_def", {"name": "rec", "def": {"bundle_dir": "", "bundle_min_free_mb": 0}})
+        end = [json.loads(x) for x in (full / "records.jsonl").read_text(encoding="utf-8").splitlines()] \
+            if settle(c) and not time.sleep(1.5) else []
+        assert end[-1]["type"] == "end" and not end[-1]["complete"], end[-1]
         c.call("close_project")
         c.close()
         proc.terminate(); proc.wait(timeout=15)

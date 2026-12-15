@@ -17,7 +17,11 @@
 // Crash safety: every file but records.jsonl is named after the SHA-256 of its content and
 // written with a temp name + rename BEFORE the record that names it. So a record never
 // names a file that was not completely written, and a torn record line is not valid JSON.
-// Retention goes the other way round: records.jsonl is replaced first, then files go.
+// Retention goes the other way round: records.jsonl is replaced first, then files go. It
+// counts and removes only files this writer made.
+//
+// A full disk takes the whole station down, so the writer stops well before: below
+// `min_free` bytes free no frame is saved and the instance is degraded.
 
 #include <xi/xi_abi.hpp>
 #include <xi/xi_atomic_io.hpp>
@@ -70,8 +74,10 @@ struct BundleOptions {
     int         max_frames = 64;  // packs that may wait
     bool        non_live = false;
     int         ok_every = 1;     // 1 = every OK result, 0 = none, N = every Nth of a workflow
-    uint64_t    max_bytes = 0;    // 0 = no limit
-    int64_t     max_age_ms = 0;   // 0 = no limit
+    static constexpr uint64_t kAuto = UINT64_MAX;
+    uint64_t    max_bytes = kAuto;         // 0 = no limit; kAuto = 50 GB, at most a tenth of the disk
+    int64_t     max_age_ms = 0;            // 0 = no limit
+    uint64_t    min_free = 5ull << 30;     // no frame is saved with less than this free; 0 = no floor
 };
 
 // The writer and its state. Shared with its thread: one that is stuck in a disk call at
@@ -85,6 +91,15 @@ public:
     // Test seam: called before each disk step ("open", "append", "put", "prune"); true
     // makes it fail.
     static inline std::function<bool(const char* step)> test_fail;
+    // Test seam: the free space and size of the disk a folder is on. nullopt = cannot tell.
+    static inline std::function<std::optional<fs::space_info>(const fs::path&)> space = [](const fs::path& p) {
+        std::error_code ec;
+        const auto s = fs::space(p, ec);
+        return ec ? std::nullopt : std::optional(s);
+    };
+    // Retention reads records.jsonl into memory, and results without a frame add to it too:
+    // with a size limit on, it has this one of its own.
+    static inline uint64_t max_log = 512ull << 20;
 
     void configure(const xi_host_api* host, const xi_pack_v1* pack, const xi_pack_v4* pack4, const BundleOptions& o) {
         ctl_.bind(host);
@@ -97,7 +112,7 @@ public:
         // New rules start a new session, whose `begin` says them. Results omitted so far
         // belong to the old one.
         if (move || (rules && !o.dir.empty())) {
-            for (auto& [k, r] : omit_pending_) queue_.push_back({Item::Marker, omit_line_(k, r), std::get<0>(k)});
+            for (auto& [k, r] : omit_pending_) queue_.push_back(omit_item_(k, r, 0));
             omit_pending_.clear();
             queue_.push_back({Item::Open, o.dir});
         }
@@ -105,7 +120,8 @@ public:
     }
 
     // {"active":..,"dir":..,"records":..,"frames":..,"skipped":N,"skipped_by":{reason:n},
-    //  "filtered":..,"lost":..,"pruned":..,"bytes":..,"queued":..,"error":..}
+    //  "filtered":..,"lost":..,"pruned":..,"bytes":..,"queued":..,"max_bytes":..,"free_bytes":..,
+    //  "low_disk":..,"error":..}
     std::string status_json() {
         std::lock_guard<std::mutex> g(mu_);
         const auto num = [](uint64_t n) { return std::to_string(n); };
@@ -120,7 +136,8 @@ public:
         }
         o += ",\"skipped\":" + num(total) + ",\"skipped_by\":{" + by + "},\"filtered\":" + num(filtered_) +
              ",\"lost\":" + num(lost_total_) + ",\"pruned\":" + num(pruned_) + ",\"bytes\":" + num(bytes_) +
-             ",\"queued\":" + num(queue_.size()) + ",\"error\":" + xi::json_escape(error_) + "}";
+             ",\"queued\":" + num(queue_.size()) + ",\"max_bytes\":" + num(cap_) + ",\"free_bytes\":" + num(free_) +
+             ",\"low_disk\":" + (low_disk_ ? "true" : "false") + ",\"error\":" + xi::json_escape(error_) + "}";
         return o;
     }
 
@@ -175,6 +192,11 @@ public:
             omit_({boot, wf, filtered ? "filtered" : "non_live"}, yyjson_get_uint(yyjson_obj_get(prov, "wf_seq")), full, seq);
             return;
         }
+        if (low_disk_) {   // one range on disk, not a record each
+            ++skipped_[kLowDisk];
+            omit_({boot, wf, kLowDisk}, yyjson_get_uint(yyjson_obj_get(prov, "wf_seq")), full, seq);
+            return;
+        }
         if (full) { lose_("overload", boot, seq); return; }
         Item i{Item::Result, text, boot, seq};
         if (pack != XI_PACK_NULL) {
@@ -211,6 +233,7 @@ private:
         std::string    skip;                  // why the pack is not here
         bool           final = false;         // Marker: nothing resumes after this loss
     };
+    static constexpr const char* kLowDisk = "low_disk";
     static constexpr size_t kMaxItems = 20000;   // waiting, with or without a pack
 
     // ---- under mu_ ------------------------------------------------------------------
@@ -227,13 +250,19 @@ private:
                xi::json_escape(std::get<0>(k)) + ",\"workflow\":" + xi::json_escape(std::get<1>(k)) +
                ",\"from\":" + std::to_string(r.from) + ",\"to\":" + std::to_string(r.to) + "}";
     }
+    // `low_disk` is the one reason the settings did not ask for: the session is not complete.
+    static Item omit_item_(const OmitKey& k, const Range& r, uint64_t seq) {
+        Item i{Item::Marker, omit_line_(k, r), std::get<0>(k), seq};
+        i.final = std::get<2>(k) == kLowDisk;
+        return i;
+    }
     // Consecutive ones become one range; the writer takes the open ranges once a second.
     void omit_(const OmitKey& k, uint64_t wf_seq, bool full, uint64_t seq) {
         auto [it, fresh] = omit_pending_.try_emplace(k, Range{wf_seq, wf_seq});
         if (fresh) return;
         if (wf_seq == it->second.to + 1) { it->second.to = wf_seq; return; }
         if (full) { lose_("overload", std::get<0>(k), seq); return; }
-        push_({Item::Marker, omit_line_(k, it->second), std::get<0>(k), seq});
+        push_(omit_item_(k, it->second, seq));
         it->second = {wf_seq, wf_seq};
     }
     void lose_(const char* why, const std::string& boot, uint64_t seq) {
@@ -249,7 +278,9 @@ private:
     }
     // Health row of the instance: frames that were not saved must be seen.
     void report_() {
-        if (!error_.empty()) health_.report(XI_HEALTH_DEGRADED, "bundle_write_failed", error_.c_str());
+        if (low_disk_) health_.report(XI_HEALTH_DEGRADED, "bundle_low_disk",
+                                      "the disk is almost full: no frame is saved (bundle_status counts them)");
+        else if (!error_.empty()) health_.report(XI_HEALTH_DEGRADED, "bundle_write_failed", error_.c_str());
         else if (overload_) health_.report(XI_HEALTH_DEGRADED, "bundle_overload",
                                            "the saver cannot keep up: frames are skipped (bundle_status counts them)");
         else health_.report(XI_HEALTH_OK);
@@ -315,6 +346,7 @@ private:
         if (Clock::now() >= tick_) {
             tick_ = Clock::now() + std::chrono::seconds(1);
             if (!want_.empty() && ready_()) {
+                check_space_();
                 flush_pending_();
                 sync_();
                 prune_if_due_();
@@ -364,7 +396,9 @@ private:
         if (auto have = read_(head)) {
             if (have->find("\"xi.bundle/1\"") == std::string::npos)
                 throw std::runtime_error(want_ + " is not an xi.bundle/1 folder");
-        } else if (!xi::atomic_write(head, std::string("{\"schema\":\"xi.bundle/1\"}\n")))
+        } else if (fs::exists(root_ / "records.jsonl", ec))   // ours always comes after bundle.json
+            throw std::runtime_error(want_ + " has a records.jsonl that is not a bundle's");
+        else if (!xi::atomic_write(head, std::string("{\"schema\":\"xi.bundle/1\"}\n")))
             throw std::runtime_error("cannot write in " + want_);
         // A crash can leave half a line: end it, so the next record starts its own.
         log_path_ = root_ / "records.jsonl";
@@ -383,6 +417,8 @@ private:
         }
         bytes_ = disk_bytes_();
         next_age_check_ = Clock::now();
+        prune_again_ = 0;
+        check_space_();
         session_lost_ = false;
         BundleOptions o;
         { std::lock_guard<std::mutex> g(mu_); o = opt_; }
@@ -407,12 +443,29 @@ private:
         torn_ = false;
         std::lock_guard<std::mutex> g(mu_);
         open_ = false;
+        if (std::exchange(low_disk_, false)) report_();
+    }
+    // The size limit and the floor, from the disk as it is now.
+    void check_space_() {
+        auto s = space(root_);
+        if (s && !s->capacity) s.reset();   // some network drives
+        std::lock_guard<std::mutex> g(mu_);
+        free_ = s ? s->available : 0;
+        uint64_t cap = opt_.max_bytes;
+        if (cap == BundleOptions::kAuto) cap = std::min<uint64_t>(50ull << 30, s ? s->capacity / 10 : UINT64_MAX);
+        if (std::exchange(cap_, cap) != cap) prune_again_ = 0;
+        // Back on only a step above the floor, so that it does not flap.
+        const bool low = s && free_ < opt_.min_free + (low_disk_ ? opt_.min_free / 10 : 0);
+        if (std::exchange(low_disk_, low) != low) report_();
     }
     void flush_pending_() {
         flush_lost_();
         std::map<OmitKey, Range> omit;
         { std::lock_guard<std::mutex> g(mu_); omit.swap(omit_pending_); }
-        for (auto& [k, r] : omit) append_(omit_line_(k, r));   // one that fails leaves a gap the reader reports
+        for (auto& [k, r] : omit) {
+            session_lost_ = session_lost_ || std::get<2>(k) == kLowDisk;
+            append_(omit_line_(k, r));   // one that fails leaves a gap the reader reports
+        }
     }
     void flush_lost_() {
         for (;;) {
@@ -515,6 +568,10 @@ private:
         if (str_(data, "class") == "dropped") why = "dropped";   // it never ran
         else if (why.empty() && i.pack == XI_PACK_NULL)
             why = yyjson_is_true(yyjson_obj_get(yyjson_obj_get(d.root, "pack"), "expired")) ? "pack_expired" : "no_pack";
+        else if (why.empty()) {   // it was waiting when the disk fell below the floor
+            std::lock_guard<std::mutex> g(mu_);
+            if (low_disk_) why = kLowDisk;
+        }
         std::string note;
         if (why.empty()) {
             try { frame = frame_(i.pack); }
@@ -653,12 +710,16 @@ private:
         std::string o;
         for (auto& [name, hash] : plugins) {
             std::string version, flags;
-            if (auto f = folders.find(name); f != folders.end())
-                if (auto manifest = read_(u8path_(f->second) / "plugin.json")) {
+            // The folder is the DLL's: of a plugin the host built, a build/ below its plugin.json.
+            auto dir = u8path_(folders[name]);
+            for (int up = 0; up < 3 && !dir.empty(); ++up, dir = dir.parent_path())
+                if (auto manifest = read_(dir / "plugin.json")) {
                     Doc m(*manifest);
+                    if (str_(m.root, "name") != name) continue;
                     version = str_(m.root, "version");
                     if (yyjson_is_true(yyjson_obj_get(m.root, "sink")) || str_(m.root, "role") == "sink") flags += ",\"sink\":true";
                     if (yyjson_val* x = yyjson_obj_get(m.root, "external"); yyjson_is_bool(x)) flags += ",\"external\":" + json_(x);
+                    break;
                 }
             o += (o.empty() ? "" : ",") + std::string("{\"name\":") + xi::json_escape(name) +
                  ",\"version\":" + xi::json_escape(version) + ",\"dll_sha256\":" + xi::json_escape(hash) + flags + "}";
@@ -667,22 +728,47 @@ private:
     }
 
     // ---- retention --------------------------------------------------------------------
+    // Only what this writer makes is counted and ever removed: <sha256><ext>, or that + ".tmp"
+    // from a write that was cut off.
+    static bool ours_(const fs::path& p, std::string_view ext) {
+        std::u8string u = p.filename().u8string();
+        std::string_view n(reinterpret_cast<const char*>(u.data()), u.size());
+        if (n.ends_with(".tmp")) n.remove_suffix(4);
+        return n.size() == 64 + ext.size() && n.ends_with(ext) &&
+               n.substr(0, 64).find_first_not_of("0123456789abcdef") == std::string_view::npos;
+    }
+    static constexpr std::pair<const char*, const char*> kKinds[] = {
+        {"frames", ".xex1"}, {"configs", ".json"}, {"defs", ".json"}, {"scripts", ""}};
     uint64_t disk_bytes_() const {
         uint64_t n = 0;
         std::error_code ec, e2;
-        for (fs::recursive_directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec))
-            if (it->is_regular_file(e2)) n += it->file_size(e2);
+        const auto add = [&](const fs::directory_entry& f) {
+            if (!f.is_regular_file(e2)) return;
+            if (const auto size = f.file_size(e2); !e2) n += size;
+        };
+        for (auto* f : {"bundle.json", "records.jsonl"}) add(fs::directory_entry(root_ / f, e2));
+        for (auto& [dir, ext] : kKinds)
+            for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec)) {
+                if (!ours_(it->path(), ext)) continue;
+                if (*ext) { add(*it); continue; }
+                std::error_code e3;
+                for (fs::recursive_directory_iterator f(it->path(), e3), last; !e3 && f != last; f.increment(e3)) add(*f);
+            }
         return n;
     }
     void prune_if_due_() {
         uint64_t max;
         int64_t age;
-        { std::lock_guard<std::mutex> g(mu_); max = opt_.max_bytes; age = opt_.max_age_ms; }
-        const bool over = max && bytes_ > max;
+        { std::lock_guard<std::mutex> g(mu_); max = cap_; age = opt_.max_age_ms; }
+        // Below a limit by a step, so this does not run for every frame.
+        const auto under = [](uint64_t n) { return n - std::min<uint64_t>(n / 10, 512u << 20); };
+        const auto excess = [&](uint64_t have, uint64_t limit) { return max && have > limit; };
+        const bool over = (excess(bytes_, max) || excess(good_, max_log)) && bytes_ >= prune_again_;
         if (!over && !(age && Clock::now() >= next_age_check_)) return;
         next_age_check_ = Clock::now() + std::chrono::minutes(10);
-        // Below the limit by a step, so this does not run for every frame.
-        prune_(over ? max - std::min<uint64_t>(max / 10, 512u << 20) : 0, age ? xi::wall_ms() - age : 0);
+        prune_(excess(bytes_, max) ? under(max) : 0, excess(good_, max_log) ? under(max_log) : 0, age ? xi::wall_ms() - age : 0);
+        // Still over: what is left cannot go. Not again before the folder has grown.
+        prune_again_ = excess(bytes_, max) || excess(good_, max_log) ? bytes_ + max / 100 : 0;
     }
 
     struct Rec {
@@ -692,10 +778,11 @@ private:
         uint64_t wf_seq = 0;
         std::string boot, wf, frame, config;
     };
-    // Drop the oldest frame records until the folder is at `to_bytes` (0 = no such limit)
-    // and none is older than `cutoff`; the newest always stays. Then every file that no
-    // record and no kept config names. What a kept frame needs is named, so it stays.
-    void prune_(uint64_t to_bytes, int64_t cutoff) {
+    // Drop the oldest frame records until the folder is at `to_bytes` and records.jsonl at
+    // `to_log` (0 = no such limit), and none is older than `cutoff`; the newest always stays.
+    // Then every file that no record and no kept config names. What a kept frame needs is
+    // named, so it stays.
+    void prune_(uint64_t to_bytes, uint64_t to_log, int64_t cutoff) {
         const auto text = read_(log_path_);
         if (!text) return;
         std::vector<Rec> recs;
@@ -725,12 +812,14 @@ private:
             recs.push_back(std::move(r));
         }
         size_t cut = 0;   // records before it lose their frames
-        uint64_t freed = 0, gone = 0;
+        uint64_t freed = 0, freed_log = 0, gone = 0;
         for (size_t i = 0; i < newest; ++i) {
             auto& r = recs[i];
             if (r.type != 'f') continue;
-            if (!(to_bytes && bytes_ > to_bytes + freed) && !(cutoff && r.ts < cutoff)) break;
+            if (!(to_bytes && bytes_ > to_bytes + freed) && !(to_log && good_ > to_log + freed_log) && !(cutoff && r.ts < cutoff))
+                break;
             freed += r.len;
+            freed_log += r.len;
             std::error_code ec;
             if (!r.frame.empty() && last_use[r.frame] == i)
                 if (const auto n = fs::file_size(root_ / "frames" / (r.frame + ".xex1"), ec); !ec) freed += n;
@@ -794,18 +883,14 @@ private:
             yyjson_val* v;
             yyjson_arr_foreach(yyjson_obj_get(d.root, "targets"), i, n, v) defs.insert(str_(v, "def"));
         }
-        const auto sweep = [&](const char* dir, const std::unordered_set<std::string>& keep) {
+        const auto sweep = [&](const char* dir, const char* ext, const std::unordered_set<std::string>& keep) {
             std::error_code ec;
-            for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec)) {
-                const auto name = it->path().filename().string();
-                const auto hash = name.substr(0, 64);
-                if (hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == std::string::npos && !keep.count(hash))
-                    trash_.insert(it->path());
-            }
+            for (fs::directory_iterator it(root_ / dir, ec), end; !ec && it != end; it.increment(ec))
+                if (ours_(it->path(), ext) && !keep.count(it->path().filename().string().substr(0, 64))) trash_.insert(it->path());
         };
-        sweep("frames", frames);
-        sweep("configs", configs);
-        if (whole) { sweep("defs", defs); sweep("scripts", scripts); }
+        sweep("frames", ".xex1", frames);
+        sweep("configs", ".json", configs);
+        if (whole) { sweep("defs", ".json", defs); sweep("scripts", "", scripts); }
         uint64_t left = disk_bytes_();
         std::error_code ec;
         for (auto& p : trash_)
@@ -856,8 +941,9 @@ private:
     const xi_pack_v4*       pack4_ = nullptr;
     BundleOptions           opt_;
     int                     packs_queued_ = 0;
-    bool                    open_ = false, overload_ = false, stopping_ = false, done_ = false;
+    bool                    open_ = false, overload_ = false, low_disk_ = false, stopping_ = false, done_ = false;
     uint64_t                records_ = 0, frames_ = 0, filtered_ = 0, lost_total_ = 0, pruned_ = 0;
+    uint64_t                cap_ = 0, free_ = 0;   // what check_space_ found; cap_ 0 = no size limit
     std::map<std::string, uint64_t> skipped_, ok_seen_;   // by reason; OK results by workflow
     std::map<OmitKey, Range>    omit_pending_;
     std::map<std::string, Lost> lost_pending_;            // by reason
@@ -875,6 +961,7 @@ private:
     bool           dirty_ = false;     // appended since the last sync_
     bool           session_lost_ = false;
     Clock::time_point  tick_, retry_, next_age_check_;
+    uint64_t           prune_again_ = 0;   // not before the folder holds this much
     std::set<fs::path> trash_;         // files nothing names, deleted a few at a time
     xi_pack_handle last_ = XI_PACK_NULL;
     std::string    last_hash_;

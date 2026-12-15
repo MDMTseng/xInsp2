@@ -14,13 +14,15 @@ one by one, and reports each frame as
   cannot_reproduce      with the reason
 
 Only what the replayed workflows really used is created: the instances of their recorded
-use-trace and the capability providers. Never a sink, and nothing whose plugin is declared
-"external" (it acts on real equipment), unless --create names it. The live project, its
-backend and the machine directory are never opened or written.
+use-trace and the capability providers. Never a sink, and nothing whose plugin declares
+"external": true (it works with real equipment) or does not declare it, unless the command
+line names it. The live project, its backend and the machine directory are never opened or
+written.
 
 Usage:
   python tools/xi_repro.py <bundle> [--project DIR] [--out DIR] [--workflow NAME]
-                           [--limit N] [--create INSTANCE] [--skip INSTANCE] [--keep]
+                           [--limit N] [--create INSTANCE] [--allow-undeclared PLUGIN]
+                           [--skip INSTANCE] [--keep]
 Exit code: 0 every frame reproduced and the bundle accounts for every result; 1 some
 differ; 3 none differ, but some are not reproduced or results are missing from the bundle;
 2 nothing was run (bad bundle, no backend).
@@ -64,6 +66,7 @@ SKIP_TEXT = {
     "pack_expired": "frame skipped: the attached pack had expired",
     "write_failed": "frame skipped: it could not be written",
     "no_config": "no config snapshot",
+    "low_disk": "frame skipped: the disk was almost full",
 }
 KV_RE = re.compile(rb"\bxi::kv\s*\(|\bxi_kv\.hpp|\bXI_KV_SCHEMA\b|\bxi::set_kv_migrate\b")
 
@@ -200,6 +203,7 @@ class Bundle:
         self.lost: Counter = Counter()     # reason -> events
         self.omitted: Counter = Counter()  # reason -> results
         self.pruned = 0
+        self.undeclared: set[str] = set()  # plugins a replay needs that do not say whether they are external
         self._scan(workflow, limit)
 
     def _scan(self, workflow: str | None, limit: int) -> None:
@@ -265,7 +269,8 @@ class Bundle:
                         self.uses_cut.add(k)
                 elif kind == "omitted":
                     covers[key].add(a, b)
-                    self.omitted[str(r.get("reason"))] += b - a + 1
+                    # The one reason that is not a setting: the saver had no room.
+                    (self.lost if r.get("reason") == "low_disk" else self.omitted)[str(r.get("reason"))] += b - a + 1
                 elif kind == "lost":
                     why, events = str(r.get("reason")), int(r.get("events") or 0)
                     if why == "events_lost" and not r.get("closing"):
@@ -401,7 +406,7 @@ class Plan:
         self.check: dict[str, dict] = {}      # instance -> the def it must report
         self.absent: dict[str, bool] = {}     # not created: True = a sink (a push to it has no reply), False = --skip
         self.script_defs = [t for t in cfg["targets"] if t["name"].startswith("$param:") or not t["plugin"]]
-        self.undeclared: set[str] = set()
+        blocked: list[str] = []
 
         def says(plugin: str, key: str):
             """The stricter of what was recorded and what is installed. None: not declared."""
@@ -421,16 +426,23 @@ class Plan:
                 self.relaxed.append(f"{name} was not created (--skip)")
                 continue
             sink, external = says(plugin, "sink"), says(plugin, "external")
-            if (sink or external) and name not in a.create:
-                if sink:
-                    self.absent[name] = True
-                    continue
-                raise Cannot(f"{name} ({plugin}) acts on something outside the backend (plugin.json external): not "
+            if plugin == SAVER_PLUGIN:
+                external = False   # it writes files, but here into the temporary folder (below)
+            if name in a.create:
+                if sink or external is not False or name not in used:
+                    self.relaxed.append(f"{name} was created on request (--create)")
+            elif sink:
+                self.absent[name] = True
+                continue
+            elif external:
+                raise Cannot(f"{name} ({plugin}) works with something outside the backend (plugin.json external): not "
                              f"created. --create {name} runs the real one")
-            if name in a.create and (sink or external or name not in used):
-                self.relaxed.append(f"{name} was created on request (--create)")
-            if sink is None and external is None:
-                self.undeclared.add(plugin)
+            elif external is None:
+                b.undeclared.add(plugin)
+                if plugin not in a.allow_undeclared:
+                    blocked.append(f"{name} ({plugin})")
+                    continue
+                self.relaxed.append(f"{plugin} does not declare external (--allow-undeclared)")
             config = t["def"]
             if plugin == SAVER_PLUGIN and isinstance(config, dict):   # its folders are the operator's
                 config = {**config, "bundle_dir": ""}
@@ -440,6 +452,9 @@ class Plan:
             self.create[made] = {"plugin": plugin, "config": config}
             self.check[made] = {k: v for k, v in config.items() if plugin != SAVER_PLUGIN or k != "count"} \
                 if isinstance(config, dict) else config
+        if blocked:
+            raise Cannot(f"not created: {', '.join(blocked)}: plugin.json does not say whether it works with something "
+                         "outside the backend (external: true or false). Declare it, or --allow-undeclared PLUGIN")
         for name in a.create:
             if name not in by_name and (note := f"--create {name}: no such instance in a config") not in b.notes:
                 b.notes.append(note)
@@ -730,7 +745,6 @@ def judge(item: dict, invalid: list[str], relaxed: list[str]) -> None:
 
 def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
     P = _import_live()[0]
-    undeclared: dict[str, None] = {}
     live_project = Path(a.project).resolve() if a.project else None
     for r in b.records(b.skipped):
         item = item_of(r)
@@ -760,11 +774,6 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                     have = s.manifests(live_project)
                     if plan is None:
                         plan = Plan(b, cfg, group, have, a, tmp)
-                        new = [p for p in sorted(plan.undeclared) if p not in undeclared]
-                        if new:
-                            undeclared.update(dict.fromkeys(new))
-                            log(f"    these plugins do not declare whether they act outside the backend and will run: "
-                                f"{', '.join(new)}")
                         if sinks := sorted(k for k, push in plan.absent.items() if push):
                             note = f"not created, they are sinks: {', '.join(sinks)}"
                             if note not in b.notes:
@@ -815,7 +824,7 @@ def reproduce(b: Bundle, a, rep: Report, log=print) -> dict:
                 log(f"    kept: {tmp}")
             else:
                 shutil.rmtree(tmp, ignore_errors=True)
-    return {"undeclared_plugins": list(undeclared)}
+    return {"undeclared_plugins": sorted(b.undeclared)}
 
 
 # =============================================================================
@@ -862,8 +871,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workflow", help="only this workflow")
     ap.add_argument("--limit", type=int, default=0, help="only the first N records")
     ap.add_argument("--create", action="append", default=[], metavar="INSTANCE",
-                    help="create this instance although it is a sink, declared external or was not used (repeatable). "
+                    help="create this instance although it is a sink, external, undeclared or was not used (repeatable). "
                          "IT MAY MOVE REAL EQUIPMENT")
+    ap.add_argument("--allow-undeclared", action="append", default=[], metavar="PLUGIN",
+                    help="create the instances of this plugin although its plugin.json does not declare external "
+                         "(repeatable). IT MAY MOVE REAL EQUIPMENT")
     ap.add_argument("--skip", action="append", default=[], metavar="INSTANCE", help="do not create this instance (repeatable)")
     ap.add_argument("--timeout", type=float, default=20.0, help="per frame, seconds")
     ap.add_argument("--allow-plugin-mismatch", action="store_true", help="run although a plugin is not the recorded one")

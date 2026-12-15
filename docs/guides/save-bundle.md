@@ -34,11 +34,25 @@ many frames may wait in memory. Results that could not even be recorded are coun
 | Setting | Meaning |
 |---|---|
 | `bundle_ok_every` | `1` (default) every OK result, `0` none (NG only), `N` every Nth of each workflow. Everything that is not OK is always saved. What is left out is counted as `filtered`, not lost |
-| `bundle_max_mb` | size limit of the folder; the oldest frames go first. `0` (default) = none |
+| `bundle_max_mb` | size limit of the folder; the oldest frames go first. `-1` (default) = automatic: 50 GB, but at most a tenth of the disk. `0` = none |
 | `bundle_max_age_days` | age limit. `0` (default) = none |
+| `bundle_min_free_mb` | free disk space below which nothing is saved. Default `5120` (5 GB). `0` = no floor |
 
 A config snapshot, its defs and the script stay as long as a kept frame needs them, and the
-newest frame always stays.
+newest frame always stays. Only files the saver wrote are counted and removed; others in the
+folder stay. **Copy a bundle you want to keep**: in the folder itself the limit removes it
+in time.
+
+Why these defaults: 50 GB is about 10 000 frames of 5 MP mono. That is long for NGs, but
+under 20 minutes of every frame at 10 per second: set `bundle_ok_every` for a longer history. A
+tenth of the disk leaves a 256 GB panel PC its space. With a limit, `records.jsonl` itself
+stays below 512 MB (about half a million results), also when the script attaches no packs.
+5 GB is what Windows, its page file and the project need to go on. The inspection matters more
+than its recording, so the saver stops first: the instance turns `degraded`
+(`bundle_low_disk`), `bundle_status` counts each result under `skipped_by.low_disk`, and the
+bundle says which are missing. Saving goes on by itself once a tenth more than the floor is free.
+The floor is for the bundle; packs the script saves itself (`output_dir`) have no limit and
+no floor.
 
 On a change of the folder or the filter, and when the project closes, the recording ends
 with a record that says whether it is complete. Closing takes at most about 5 s, also when
@@ -83,12 +97,15 @@ capability providers are created. Never:
 - a plugin declared [`"sink": true`](../reference/c-abi.md#7-plugin-manifest--pluginjson). What the script
   pushes to it goes nowhere; if the script also *asks* it something, the frame is not
   reproduced;
-- a plugin declared `"external": true`: a PLC gateway, a real light or motion controller. A
-  workflow that used one `cannot_reproduce`.
+- a plugin declared `"external": true`: a PLC gateway, a real light or motion controller, one
+  that reads or writes files of its own. A workflow that used one `cannot_reproduce`;
+- a plugin that **does not declare `external`**: it could be any of those. A workflow that
+  used one `cannot_reproduce`, and the reason names the plugin. Declare it, true or false, in
+  its `plugin.json`: what the installed plugin says also counts for older bundles. Or run it
+  once with `--allow-undeclared`.
 
-A plugin that declares neither is created. The tool lists those before it opens anything:
-**declare `external` in every plugin that talks to something outside the backend.**
-`record_save` writes into the temporary folder, whatever its def says.
+`record_save` is `external` but is created: it writes into the temporary folder, whatever its
+def says.
 
 | Option | Use |
 |---|---|
@@ -106,7 +123,8 @@ With one of these the replay goes on where it would stop, and a frame it affects
 | `--allow-def-mismatch` | a def or param that could not be restored, or that the plugin reports differently |
 | `--ignore-hashes` | changed bundle files |
 | `--skip INSTANCE` | do not create this instance |
-| `--create INSTANCE` | create this one although it is a sink, `external` or was not used. **It connects to what it connects to in production** |
+| `--create INSTANCE` | create this one although it is a sink, `external`, undeclared or was not used. **It connects to what it connects to in production** |
+| `--allow-undeclared PLUGIN` | create the instances of this plugin although it does not declare `external`. Same warning. It does not help a plugin that says `true` |
 | `--backend-arg FLAG` | an extra backend flag |
 
 To check a new script or setting against recorded images, see

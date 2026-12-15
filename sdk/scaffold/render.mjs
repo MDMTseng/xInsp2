@@ -50,7 +50,8 @@ export const TEMPLATE_IDS = ['easy', 'medium', 'expert'];
  *
  * @param {string} templateId one of 'easy' | 'medium' | 'expert'
  * @param {Record<string, string>} vars    { NAME, CLASS, DESCRIPTION, ... }
- * @param {{ mode?: 'in-project' | 'standalone' }} options
+ * @param {{ mode?: 'in-project' | 'standalone', external?: boolean }} options
+ *        external: plugin.json `external`, instead of what the template says
  * @returns {Promise<Map<string, string>>}
  */
 export async function renderTemplate(templateId, vars, options = {}) {
@@ -70,7 +71,10 @@ export async function renderTemplate(templateId, vars, options = {}) {
         const out = decideOutPath(relPath, mode);
         if (!out) continue;
         const raw = await readFile(f, 'utf8');
-        const expanded = await render(raw, filledVars);
+        let expanded = await render(raw, filledVars);
+        if (out === 'plugin.json' && options.external !== undefined) {
+            expanded = expanded.replace(/("external":\s*)(true|false)/, `$1${options.external}`);
+        }
         files.set(out, expanded);
     }
     return files;
