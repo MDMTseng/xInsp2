@@ -600,7 +600,8 @@ add_test(NAME record_save_pack_test COMMAND record_save_pack_test)
 # The save bundle's writer under trouble: full queue, torn append, folder that cannot be
 # opened, stalled disk at close, retention. Compiles bundle_writer.hpp itself (its test seam).
 # bundle_compress_test: compressed frames, cut off at each step.
-foreach(_t bundle_writer_test bundle_compress_test)
+# bundle_random_test: random results, settings, retention, failing disk steps and reopens.
+foreach(_t bundle_writer_test bundle_compress_test bundle_random_test)
     add_executable(${_t} record_save/tests/${_t}.cpp ../backend/src/stb_impl.cpp $<TARGET_OBJECTS:bundle_zstd>)
     target_include_directories(${_t} PRIVATE
         ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${CMAKE_CURRENT_SOURCE_DIR}/expose/src)

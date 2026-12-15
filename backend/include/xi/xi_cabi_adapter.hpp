@@ -638,8 +638,10 @@ public:
     std::string committed_def() const { std::lock_guard<std::mutex> lk(def_mu_); return committed_def_; }
     // The last accepted def as far as it may be given to a NEW object when the old one can
     // no longer be asked. The machine_only keys hold live state too (an operator switched an
-    // output off): without knowing it they are left out, and the plugin's default, off, holds.
-    std::string fallback_def() const { return override_::without_keys(committed_def(), machine_only_); }
+    // output off): without knowing it they are left out, and the output is off.
+    std::string fallback_def() const {
+        return override_::overlay(override_::without_keys(committed_def(), machine_only_), override_::off_def(machine_only_));
+    }
     bool reentrant() const { return reentrant_; }
     bool is_sink()   const { return is_sink_; }   // ordered output sink (see PluginInfo::is_sink)
 
@@ -768,7 +770,7 @@ public:
         // since, by whatever command. Read in this CallScope, so no command can slip in.
         std::string restore = committed_def();
         if (!machine_only_.empty()) {
-            const std::string live = def_in_call_().value_or("{}");
+            const std::string live = def_in_call_().value_or(override_::off_def(machine_only_));
             restore = override_::with_keys_of(restore.empty() ? "{}" : restore, live, machine_only_);
         }
         // Capability plane (doc 14 pilot): the registry's handler/self pointers
@@ -830,9 +832,14 @@ public:
         if (set_def_fn_ && !restore.empty()) {
             ImagePool::OwnerGuard og(owner_id_);
             try { restore_ok_ = set_def_fn_(inst_, restore.c_str()) == 0; } catch (...) { restore_ok_ = false; }
-            if (!restore_ok_)
+            if (!restore_ok_) {
                 if (auto why = take_plugin_fault_text(take_fault_fn_); !why.empty())
                     std::fprintf(stderr, "[xinsp2] reinit '%s': set_def %s\n", name_.c_str(), why.c_str());
+                if (override_::says_off(restore)) {   // see set_first_def()
+                    try { set_def_fn_(inst_, override_::off_def(machine_only_).c_str()); } catch (...) {}
+                    (void)take_plugin_fault_text(take_fault_fn_);
+                }
+            }
         }
         return true;
     }
@@ -982,6 +989,14 @@ bool quiet_plugin_call(const InstanceBase& inst, const char* what, Fn&& fn) {
 }
 inline bool set_def_quiet(InstanceBase& inst, const std::string& def) {
     return quiet_plugin_call(inst, "set_def()", [&] { return inst.set_def(def); });
+}
+// The first def of an object that replaces another one. When the plugin does not take it, it
+// runs its defaults, but still has to know that it is switched off: a later def would be
+// its first and could switch it on.
+inline bool set_first_def(InstanceBase& inst, const std::string& def, const std::vector<std::string>& machine_only) {
+    if (set_def_quiet(inst, def)) return true;
+    if (override_::says_off(def)) set_def_quiet(inst, override_::off_def(machine_only));
+    return false;
 }
 inline bool get_def_quiet(const InstanceBase& inst, std::string& out) {
     return quiet_plugin_call(inst, "get_def()", [&] { out = inst.get_def(); return true; });

@@ -58,6 +58,17 @@ int main() {
         const auto carry = xi::Json::parse(xi::def_to_carry(*a));
         CHECK(carry["n"].as_int() == 7 && !carry["auto_enable"].is_bool());
         CHECK(a->reinit() && !status(*a)["enabled"].as_bool(true) && status(*a)["n"].as_int() == 7);
+        CHECK(xi::override_::says_off(a->get_def()));   // in doubt: until somebody enables it
+    }
+    {   // The successor does not take the def: it knows at least that it is off.
+        auto old = make();
+        CHECK(old->set_def(on));
+        old->exchange(R"({"command":"disable"})");
+        const auto carry = xi::def_to_carry(*old);
+        auto a = make();
+        a->exchange(R"({"reject":1})");
+        CHECK(!xi::set_first_def(*a, carry, {"auto_enable", "switched_off"}));
+        CHECK(a->set_def(on) && !status(*a)["enabled"].as_bool(true) && xi::override_::says_off(a->get_def()));
     }
     {   // disabled before any def: the first def does not switch it on
         auto a = make();

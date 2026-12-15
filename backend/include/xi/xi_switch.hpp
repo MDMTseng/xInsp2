@@ -109,9 +109,11 @@ private:
 // plugin.json: "machine_only": ["auto_enable", "switched_off"].
 //
 // `switched_off` is how "an operator switched this off" survives whatever replaces the
-// instance in this session (rebuild, fault reinit, discarded working copy): the host gives
-// the new instance the machine_only keys the old one had. It names this process, so a copy
-// of it that got stored means nothing after a restart.
+// instance while this process runs (rebuild, fault reinit, discarded working copy, project
+// closed and opened): the host keeps it (xi_machine_override.hpp kSwitchedOff) and puts it
+// in the first def of the new one. This process' id = switched off; "" = it was, and then
+// somebody enabled it; id + ":idle" = off, but not because somebody said so (auto_enable was
+// set after the open): off in each new object until the project is opened again.
 template <class T>
 class OutputSwitch {
 public:
@@ -125,14 +127,22 @@ public:
         if (d["off_policy"].is_string()) hold_ = d["off_policy"].as_string() == "hold";
         if (d["hold_max"].is_number()) max_ = (size_t)(std::max)(0, d["hold_max"].as_int());
         if (d["hold_max_age_ms"].is_number()) age_ = std::chrono::milliseconds((std::max)(0, d["hold_max_age_ms"].as_int()));
-        if (first_.exchange(false) && auto_ && d["switched_off"].as_string() != process_()) enabled_ = true;
+        if (first_.exchange(false)) {
+            const std::string was = d["switched_off"].as_string("-");
+            off_ = was == process_();
+            const bool idle = was == process_() + ":idle";
+            told_ = off_ || idle || was.empty();
+            enabled_ = auto_ && !off_ && !idle;
+        }
         trim_();
     }
     void write_def(Json& d) const {
         std::lock_guard<std::mutex> lk(mu_);
         d.set("auto_enable", auto_).set("off_policy", hold_ ? "hold" : "drop")
          .set("hold_max", (int)max_).set("hold_max_age_ms", (int)age_.count());
-        if (auto_ && !enabled_) d.set("switched_off", process_());
+        if (off_) d.set("switched_off", process_());
+        else if (enabled_ && told_) d.set("switched_off", "");
+        else if (!enabled_ && (told_ || auto_)) d.set("switched_off", process_() + ":idle");
     }
 
     bool enabled() const { return enabled_.load(); }
@@ -145,6 +155,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);   // off: a send in progress ends before this returns
         first_ = false;                        // said by an operator: no def turns it on after this
         enabled_ = on;
+        off_ = !on;
+        told_ = told_ || off_;
     }
 
     // `send(const T&) -> bool`; false = the device did not take it: the output counts as
@@ -210,6 +222,7 @@ private:
     mutable std::mutex        mu_;
     std::atomic<bool>         enabled_{false}, connected_{true}, first_{true};
     bool                      auto_ = false, hold_ = false;
+    bool                      off_ = false, told_ = false;   // an operator switched it off; the host may know a state of it
     size_t                    max_ = 100;
     std::chrono::milliseconds age_{5000};
     std::deque<Held>          q_;

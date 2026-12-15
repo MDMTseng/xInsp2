@@ -1,0 +1,488 @@
+"""Random sequences of what can happen to an instance and its machine override, over the real
+backend, against a small reference model: rename, create, remove, enable, disable, override
+edits, save, commit, discard, opening another project, a killed backend, and files that cannot
+be written. After each step every live instance must say what the model says:
+
+  1. an output somebody switched off is off until somebody enables it (or the backend restarts);
+  2. an override applies to exactly the instance it was written for, under whatever name;
+  3. a machine_only value applies only in the project it was set in;
+  4. a command replies ok exactly when it happened.
+
+  test_ws_override_model.py <backend> <switch_probe_plugin> [--seeds A-B] [--steps N]
+
+A failing seed prints its steps; the same seed does the same again."""
+import argparse
+import copy
+import ctypes
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import websocket
+except ImportError:
+    sys.exit(77)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("exe"); ap.add_argument("plugin")
+ap.add_argument("--seeds", default="1-12")
+ap.add_argument("--steps", type=int, default=60)
+A = ap.parse_args()
+WIN = os.name == "nt"
+NAMES = ["a", "b", "c", "d"]
+PLUGINS = ["plc", "robot"]          # the same DLL; an override is for one of them
+PROJECTS = ["p1", "p2"]
+
+
+# ---- the model -----------------------------------------------------------------------------
+# An instance is known by its key: the name it was created with, or a fresh one when another
+# instance of the project has that. disk = {"inst": {name: [key, plugin, n]}, "dirs": {names}}.
+
+class Model:
+    def __init__(self):
+        self.ov = {}        # key -> {"plugin", "n": int|None, "auto": {project: bool}}
+        self.canon = {p: {"inst": {}, "dirs": set()} for p in PROJECTS}
+        self.work = {p: None for p in PROJECTS}      # the scratch
+        self.pending = set()                         # projects whose commit was cut short
+        self.proj = None; self.wc = False
+        self.live = {}                               # name -> dict(key, plugin, n, auto, on, off)
+        self.off = set()                             # (project, key) somebody switched off
+        self.idle = set()                            # off, but nobody said so: until the project is closed
+
+    @property
+    def disk(self): return self.work[self.proj] if self.wc else self.canon[self.proj]
+
+    def eff(self, i):
+        o = self.ov.get(i["key"])
+        return o["n"] if o and o["plugin"] == i["plugin"] and o["n"] is not None else i["n"]
+
+    def gone(self, i):
+        k = (self.proj, i["key"])
+        (self.off.add if i["off"] else self.off.discard)(k)
+        (self.idle.add if i["auto"] and not i["on"] and not i["off"] else self.idle.discard)(k)
+        self.last_plugin[k] = i["plugin"]
+
+    last_plugin = None
+
+    def make(self, key, plugin, n):
+        k = (self.proj, key)
+        o = self.ov.get(key)
+        auto = bool(o and o["plugin"] == plugin and o["auto"].get(self.proj))
+        known = self.last_plugin.get(k, plugin)
+        if (k in self.off or k in self.idle or k in self.known) and known != plugin: self.off.add(k)   # in doubt
+        off = k in self.off
+        return dict(key=key, plugin=plugin, n=n, auto=auto, off=off, on=auto and not off and k not in self.idle)
+
+    @property
+    def known(self): return self.last_plugin
+
+    def close(self):
+        for i in self.live.values(): self.gone(i)
+        self.live = {}
+
+    def end_session(self):
+        self.idle.clear()
+        self.last_plugin = {k: p for k, p in self.last_plugin.items() if k in self.off}
+
+    def roll(self, p):
+        if p in self.pending:
+            self.pending.discard(p)
+            if self.work[p] is not None: self.canon[p] = copy.deepcopy(self.work[p])
+
+    def load(self):
+        self.live = {n: self.make(*v) for n, v in self.disk["inst"].items()}
+
+    def open(self, p, wc, same_session=False):
+        self.close()
+        if not same_session: self.end_session()
+        self.roll(p)
+        if wc and self.work[p] is None: self.work[p] = copy.deepcopy(self.canon[p])
+        self.proj, self.wc = p, wc
+        self.load()
+
+    def new_key(self, name):
+        have = {i["key"] for i in self.live.values()}
+        if name not in have: return name
+        key, n = f"{name}~{self.proj}", 2
+        while key in have: key, n = f"{name}~{self.proj}.{n}", n + 1
+        return key
+
+    def save(self, name):
+        i = self.live[name]
+        self.disk["inst"][name] = [i["key"], i["plugin"], i["n"]]
+        self.disk["dirs"].add(name)
+
+    # One command, done. False = it must be refused, and nothing changes.
+    def do(self, op, *a):
+        return getattr(self, "do_" + op)(*a)
+
+    def do_create(self, name, plugin):
+        if name in self.live: return None
+        i = self.make(self.new_key(name), plugin, 0)
+        self.live[name] = i
+        self.save(name)
+        return True
+
+    def do_remove(self, name, delete):
+        if name not in self.live: return False
+        self.gone(self.live.pop(name))
+        self.disk["inst"].pop(name, None)
+        if delete: self.disk["dirs"].discard(name)
+        return True
+
+    def do_rename(self, a, b):
+        if a not in self.live or b in self.live or b in self.disk["dirs"]: return False
+        i = self.live[b] = self.live.pop(a)
+        i["on"] = i["on"] and i["auto"]          # a new object: what was enabled by hand only is off
+        self.disk["inst"].pop(a); self.disk["dirs"].discard(a)
+        self.save(b)
+        return True
+
+    def do_switch(self, name, on):
+        self.live[name].update(on=on, off=not on)
+        return True
+
+    def do_project(self, name, n):
+        self.live[name]["n"] = n
+        self._applied(self.live[name])
+        return True
+
+    def _applied(self, i):   # an effective def: the plugin takes auto_enable from it, if it is there
+        o = self.ov.get(i["key"])
+        if o and o["plugin"] == i["plugin"] and self.proj in o["auto"]: i["auto"] = o["auto"][self.proj]
+
+    def do_machine(self, name, d):
+        i = self.live[name]
+        o = self.ov.get(i["key"])
+        if o and o["plugin"] != i["plugin"]: return False
+        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "auto": {}})
+        if "n" in d: o["n"] = d["n"] if d["n"] != i["n"] else None
+        if "auto_enable" in d: o["auto"][self.proj] = d["auto_enable"]
+        self._applied(i)
+        self._tidy(i["key"])
+        return True
+
+    def _tidy(self, key):
+        o = self.ov[key]
+        if o["n"] is None and not o["auto"]: del self.ov[key]
+
+    def do_clear(self, name, key):
+        i = self.live[name]
+        o = self.ov.get(i["key"])
+        if not o: return False
+        if key != "n" and o["plugin"] == i["plugin"]: i["auto"] = False
+        if key is None: del self.ov[i["key"]]; return True
+        if key == "n": o["n"] = None
+        else: o["auto"].pop(self.proj, None)
+        self._applied(i)
+        self._tidy(i["key"])
+        return True
+
+    def do_save(self, name):
+        self.save(name)
+        return True
+
+    def do_commit(self):
+        for n in self.live: self.save(n)
+        if not self.wc: return False
+        self.pending.discard(self.proj)
+        self.canon[self.proj] = copy.deepcopy(self.work[self.proj])
+        return True
+
+    def do_discard(self):
+        if not self.wc: return False
+        self.roll(self.proj)
+        self.close()
+        self.work[self.proj] = copy.deepcopy(self.canon[self.proj])
+        self.load()
+        return True
+
+    def restart(self):
+        self.live = {}; self.off.clear(); self.idle.clear(); self.last_plugin.clear(); self.proj = None
+
+
+# ---- the backend ---------------------------------------------------------------------------
+
+class Lost(Exception): pass
+
+
+class Backend:
+    def __init__(self, base):
+        self.base, self.proc, self.ws, self.n = base, None, None, 0
+        self.log = open(base / "be.log", "ab")
+
+    def start(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+        self.proc = subprocess.Popen([A.exe, f"--port={port}", f"--plugins-dir={self.base / 'plugins'}"],
+                                     env=dict(os.environ, XINSP2_MACHINE_DIR=str(self.base / "machine"), XINSP2_AUTH=""),
+                                     stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        for _ in range(400):
+            try:
+                self.ws = websocket.create_connection(f"ws://127.0.0.1:{port}/", timeout=60)
+                return
+            except (ConnectionRefusedError, OSError):
+                assert self.proc.poll() is None, "the backend did not start"
+                time.sleep(.02)
+        raise AssertionError("no connection")
+
+    def kill(self):
+        self.proc.kill(); self.proc.wait(timeout=20)
+        try: self.ws.close(timeout=0)
+        except Exception: pass
+
+    def send(self, cmd, args):
+        self.n += 1
+        self.ws.send(json.dumps(dict(type="cmd", name=cmd, id=self.n, args=args)))
+
+    def cmd(self, _cmd, **args):
+        self.send(_cmd, args)
+        while True:
+            m = json.loads(self.ws.recv())
+            if m["type"] == "rsp" and m["id"] == self.n: return m
+
+    def ok(self, _cmd, **args):
+        r = self.cmd(_cmd, **args)
+        assert r["ok"], (_cmd, args, r)
+        d = r.get("data")
+        return json.loads(d) if isinstance(d, str) else d
+
+
+WIRE = {
+    "create": lambda n, p: ("create_instance", dict(name=n, plugin=p)),
+    "remove": lambda n, d: ("remove_instance", dict(name=n, delete_folder=d)),
+    "rename": lambda a, b: ("rename_instance", dict(name=a, new_name=b)),
+    "switch": lambda n, on: ("exchange_instance", dict(name=n, cmd=dict(command="enable" if on else "disable"))),
+    "project": lambda n, v: ("set_instance_def", {"name": n, "def": {"n": v}}),
+    "machine": lambda n, d: ("set_instance_def", {"name": n, "layer": "machine", "def": d}),
+    "clear": lambda n, k: ("clear_override", dict(instance=n, **({} if k is None else {"keys": [k]}))),
+    "save": lambda n: ("save_instance_config", dict(name=n)),
+    "commit": lambda: ("commit_working_copy", {}),
+    "discard": lambda: ("discard_working_copy", {}),
+}
+
+
+class Locked:
+    """A file nobody else can open, replace or remove while this is alive (Windows)."""
+    def __init__(self, path):
+        k = ctypes.windll.kernel32
+        k.CreateFileW.restype = ctypes.c_void_p
+        self.h = k.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x02000000, None)
+        assert self.h not in (None, ctypes.c_void_p(-1).value), path
+
+    def close(self): ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self.h))
+
+
+class Blocked:
+    """atomic_write() of `path` fails: its temp name is a folder."""
+    def __init__(self, path):
+        self.d = Path(str(path) + ".tmp")
+        self.made = not self.d.exists()
+        if self.d.is_file(): self.d.unlink(); self.made = True
+        self.d.mkdir(parents=True, exist_ok=True)
+
+    def close(self): self.d.rmdir()
+
+
+def run(seed, base):
+    rnd = random.Random(seed)
+    trace = []
+    for p in PLUGINS:
+        d = base / "plugins" / p
+        d.mkdir(parents=True)
+        shutil.copy(A.plugin, d / (p + ".dll"))
+        (d / "plugin.json").write_text(json.dumps(dict(name=p, dll=p + ".dll", factory="xi_plugin_create", has_ui=False,
+                                                       machine_only=["auto_enable", "switched_off"])))
+    (base / "machine").mkdir()
+    for p in PROJECTS:
+        (base / p / "instances").mkdir(parents=True)
+        (base / p / "project.json").write_text(json.dumps(dict(name=p)))
+        (base / p / "notes.txt").write_text("nobody reads this")
+    be = Backend(base)
+    be.start()
+    M = Model()
+    M.last_plugin = {}
+    count = dict(steps=0, refused=0, faults=0, kills=0)
+
+    def root(m): return base / m.proj / (".xinsp_work" if m.wc else "")
+
+    def real_key(m, key): return key.replace("~" + m.proj, real_key.suffix[m.proj]) if "~" in key else key
+    real_key.suffix = {}
+    for p in PROJECTS:   # xi_machine_override.hpp new_key()
+        f = (base / p).resolve().as_posix()
+        h = 2166136261
+        for c in (f.lower() if WIN else f).encode(): h = ((h ^ c) * 16777619) & 0xffffffff
+        real_key.suffix[p] = "~%08x" % h
+
+    def check(m):
+        """What is wrong, or None."""
+        data = be.ok("list_instances")
+        names = {i["name"] for i in (data if isinstance(data, list) else data["instances"]) if not i["name"].startswith("@")}
+        if names != set(m.live): return f"instances {names} != {set(m.live)}"
+        for n, i in m.live.items():
+            lay = be.ok("get_instance_def", name=n, layers=True)
+            st = be.ok("exchange_instance", name=n, cmd={})
+            o = m.ov.get(i["key"])
+            want = None
+            if o and o["plugin"] == i["plugin"]:
+                want = {}
+                if o["n"] is not None: want["n"] = o["n"]
+                if m.proj in o["auto"]: want["auto_enable"] = o["auto"][m.proj]
+            have = (lay["effective"]["n"], lay["project"]["n"], lay["machine"], lay.get("machine_file", n + ".json"), st["enabled"])
+            need = (m.eff(i), i["n"], want, real_key(m, i["key"]) + ".json", i["on"])
+            if have != need: return f"{n}: (effective n, project n, machine, file, enabled) {have} != {need}"
+        dirs = {d.name for d in (root(m) / "instances").iterdir()}
+        if dirs != m.disk["dirs"]: return f"folders {dirs} != {m.disk['dirs']}"
+        files = {f.stem for f in (base / "machine" / "overrides").glob("*.json")}
+        keys = set()
+        for k in m.ov:
+            p = k.split("~")[1].split(".")[0] if "~" in k else ""
+            keys.add(k.replace("~" + p, real_key.suffix[p]) if p else k)
+        if files != keys: return f"override files {files} != {keys}"
+        return None
+
+    def opened(p, wc):
+        be.ok("open_project", folder=str(base / p), working_copy=wc)
+        M.open(p, wc)
+
+    def recover(candidates):
+        """After a kill: one of these is the truth."""
+        nonlocal M
+        be.start()
+        p, wc = rnd.choice(PROJECTS) if rnd.random() < .3 else candidates[0].proj, rnd.random() < .8
+        trace.append(("restart", p, wc))
+        for c in candidates: c.restart()
+        be.ok("open_project", folder=str(base / p), working_copy=wc)
+        why, left = [], []
+        for c in candidates:
+            c.open(p, wc)
+            w = check(c)
+            if w: why.append(w)
+            else: left.append(c)
+        assert left, "after a kill: " + " / ".join(why)
+        M = left[0]
+        # Candidates that look the same now may differ in the project that is not open: look.
+        if len(left) > 1:
+            q = next(x for x in PROJECTS if x != p)
+            for proj, w in ((q, True), (q, False), (p, not wc), (p, wc)):
+                be.ok("open_project", folder=str(base / proj), working_copy=w)
+                for c in left: c.open(proj, w)
+                left = [c for c in left if check(c) is None]
+                assert left, "after a kill, in " + proj
+            M = left[0]
+
+    def pick():
+        live = sorted(M.live)
+        r = rnd.random()
+        if not live or r < .10: return "create", rnd.choice(NAMES), rnd.choice(PLUGINS) if rnd.random() < .3 else PLUGINS[0]
+        n = rnd.choice(live)
+        if r < .28: return "rename", n, rnd.choice(NAMES)
+        if r < .34: return "remove", n, rnd.random() < .6
+        if r < .43: return "switch", n, True
+        if r < .54: return "switch", n, False
+        if r < .68: return "machine", n, {"auto_enable": rnd.random() < .8} if rnd.random() < .6 else {"n": rnd.randint(1, 5)}
+        if r < .73: return "project", n, rnd.randint(1, 5)
+        if r < .79: return "clear", n, rnd.choice([None, "n", "auto_enable"])
+        if r < .82: return "save", n
+        if r < .88: return ("commit",)
+        return ("discard",)
+
+    def fault(op, a):
+        """Make a file operation of this command fail. -> (undo, the command must fail) or None."""
+        i = M.live.get(a[0]) if a else None
+        ov = base / "machine" / "overrides"
+        if op == "machine" and i and (i["key"] not in M.ov or M.ov[i["key"]]["plugin"] == i["plugin"]):
+            t = copy.deepcopy(M); t.do(op, *a)
+            if i["key"] in t.ov: return Blocked(ov / (real_key(M, i["key"]) + ".json"))
+        if op in ("save", "rename") and i: return Blocked(root(M) / "instances" / a[0] / "instance.json")
+        if not WIN: return None
+        if op == "remove" and i: return Locked(root(M) / "instances" / a[0] / "instance.json")
+        if op == "rename" and i: return Locked(root(M) / "instances" / a[0])
+        if op == "discard" and M.wc: return Locked(root(M) / "notes.txt")
+        if op == "commit" and M.wc: return Locked(base / M.proj / "project.json")
+        return None
+
+    try:
+        opened(PROJECTS[0], True)
+        for _ in range(A.steps):
+            count["steps"] += 1
+            r = rnd.random()
+            if r < .07:
+                p, wc = rnd.choice(PROJECTS), rnd.random() < .75
+                trace.append(("open", p, wc))
+                opened(p, wc)
+            elif r < .10:
+                trace.append(("kill",)); count["kills"] += 1
+                be.kill()
+                recover([M])
+            else:
+                op, *a = pick()
+                if op == "create" and a[0] in M.live: continue
+                if op == "rename" and a[0] == a[1]: continue
+                name, args = WIRE[op](*a)
+                after = copy.deepcopy(M)
+                want = after.do(op, *a)
+                f = fault(op, a) if rnd.random() < .15 and want else None
+                if f:
+                    trace.append((op, *a, "(its file operation fails)")); count["faults"] += 1
+                    try: rsp = be.cmd(name, **args)
+                    finally: f.close()
+                    assert not rsp["ok"], f"ok, but the file could not be written: {rsp}"
+                    if op == "discard": # the project was closed and opened, with what had been saved
+                        M.close(); M.load()
+                    elif op == "commit":
+                        for n in M.live: M.save(n)
+                        M.pending.add(M.proj)
+                elif want and rnd.random() < .04 and not (op == "commit" and any(
+                        M.disk["inst"][n][2] != i["n"] for n, i in M.live.items())):
+                    trace.append((op, *a, "(killed meanwhile)")); count["kills"] += 1
+                    be.send(name, args)
+                    time.sleep(rnd.choice([0, .001, .003, .01, .03]))
+                    be.kill()
+                    both = [copy.deepcopy(M), after]
+                    if op in ("create", "remove"):       # only its folder is there
+                        c = copy.deepcopy(after if op == "remove" else M)
+                        c.disk["dirs"].add(a[0]); both.append(c)
+                    if op == "rename":                   # the def of the last save, not the live one
+                        c = copy.deepcopy(after)
+                        c.disk["inst"][a[1]][2] = M.disk["inst"][a[0]][2]; both.append(c)
+                    recover(both)
+                else:
+                    trace.append((op, *a))
+                    rsp = be.cmd(name, **args)
+                    assert rsp["ok"] == want, f"reply {rsp}, expected ok={want}"
+                    if want or op == "commit": M = after
+                    if not want: count["refused"] += 1
+            w = check(M)
+            assert w is None, w
+        return count
+    except Exception as e:
+        print(f"\nseed {seed} FAILED after {count['steps']} steps: {type(e).__name__}: {e}")
+        for t in trace: print("   ", *t)
+        raise
+    finally:
+        be.kill()
+        be.log.close()
+
+
+lo, _, hi = A.seeds.partition("-")
+total, failed, t0 = {}, [], time.time()
+for seed in range(int(lo), int(hi or lo) + 1):
+    tmp = Path(tempfile.mkdtemp(prefix=f"ovm-{seed}-", dir="."))
+    try:
+        for k, v in run(seed, tmp.resolve()).items(): total[k] = total.get(k, 0) + v
+        shutil.rmtree(tmp, ignore_errors=True)
+    except Exception as e:  # noqa: BLE001
+        failed.append(seed)
+        print(f"    kept: {tmp.resolve()}")
+        if not isinstance(e, AssertionError): import traceback; traceback.print_exc()
+        if len(failed) >= 3: break
+print(f"test_ws_override_model: seeds {A.seeds}, {total}, {time.time() - t0:.0f} s, failed: {failed or 'none'}")
+sys.exit(1 if failed else 0)

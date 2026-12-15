@@ -94,6 +94,10 @@ decides what a frame is kept as. The order of the steps leaves a whole copy at a
 - The queue holds 4096 frames. What is beyond, and what an earlier start left, is found by
   looking through the folder and `records.jsonl`, which the same thread does. Each frame is kept
   as the recording it is from said (`begin.compress`). `compress_waiting` counts all of them.
+- **One rule**: results that share a frame share its file, and the most careful setting of all
+  of them counts (`off`, `lossless`, then the higher JPEG quality). A result adds its setting
+  whatever the frame is doing: waiting, being compressed, removed by retention and saved again.
+  The writer looks at the rule again right before it removes the raw file.
 - When the copy cannot be written (full disk), the raw frame stays, `compress_error` says so
   and it is tried again after 10 s. It does not start with less free space than the frame
   plus 64 MB. None of this makes the instance `degraded`: nothing is lost.
@@ -212,7 +216,9 @@ for their turn or for the config, retention, foreign files in
 the folder, a disk that runs full and is emptied (`BundleCore::space` stands for the disk).
 `bundle_compress_test` has the compressed frames: every image kind and cut or changed files, a
 copy of the folder at each step of a swap, a damaged raw file, no room for the copy, a
-backlog on a busy machine, shared frames, retention, a folder from before. End to end:
+backlog on a busy machine, shared frames, retention, a folder from before.
+`bundle_random_test [first seed] [last seed]` runs results, settings, retention, failing disk steps
+and reopens in random order and checks the rule below for every frame. End to end:
 `qa/qa_save_bundle` and `qa/qa_save_bundle_hard`.
 
 End to end: `example/` (`python tools/run_qa.py example_record_save`),

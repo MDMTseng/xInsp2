@@ -533,7 +533,8 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         const std::string old_plugin = config_plugin_of_(*iname);
         if (xi::InstanceRegistry::instance().find(*iname))
             xi::health().set_lifecycle(*iname, xi::Lifecycle::Stopping);
-        if (g_eng.plugin_mgr().remove_instance(_rm_guard.token(), *iname, delete_folder)) {
+        std::string rm_err = "instance not found: " + *iname;
+        if (g_eng.plugin_mgr().remove_instance(_rm_guard.token(), *iname, delete_folder, &rm_err)) {
             // remove_instance drops the lifecycle state internally (atomic with the
             // unregister) — no separate drop_inst_state needed. Health contract:
             // drop any runtime-fault overlay for the removed instance so it no
@@ -548,7 +549,8 @@ void cmd_remove_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
             wf_instance_gone_(*iname);         // P2b-1: users -> dependency_missing (they got their new wf_gen above)
             send_rsp_ok(srv, id, with_def_gen_(g_eng.plugin_mgr().to_json(), gen));
         } else {
-            send_rsp_err(srv, id, "instance not found: " + *iname);
+            health_project_replaced_(false);   // it is still there: no longer stopping
+            send_rsp_err(srv, id, rm_err);
         }
 }
 
@@ -569,7 +571,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         using RR = xi::PluginManager::RenameResult;
         RR rr = g_eng.plugin_mgr().rename_instance(_rn_guard.token(), *old_name, *new_name);
         if (rr == RR::Rejected) {
-            const std::string& why = g_eng.plugin_mgr().override_rename_error();
+            const std::string& why = g_eng.plugin_mgr().rename_error();
             send_rsp_err(srv, id, "rename failed — " + (why.empty() ? std::string("name in use or instance missing") : why));
         } else {
             // Ok OR NotPersisted: the runtime + folder were renamed. rename_instance
