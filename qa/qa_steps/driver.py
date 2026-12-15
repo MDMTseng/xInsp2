@@ -346,10 +346,10 @@ def main() -> int:
         params(mode=4, level=1, ok_hz=2)
         before = set(col.results)
         t0 = time.time()
-        c.call("start", {"fps": 40})
+        c.call("set_timer_fps", {"fps": 40})
         time.sleep(2.0)
         try:
-            c.call("stop")
+            c.call("set_timer_fps", {"fps": 0})
         except Exception:
             pass
         dur = time.time() - t0

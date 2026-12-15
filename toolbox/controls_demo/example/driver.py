@@ -33,7 +33,7 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
 
         results = []
         end = time.time() + 3.0
@@ -45,7 +45,7 @@ def main() -> int:
             if ev.get("name") == "run_result":
                 d = ev.get("data", {})
                 results.append((d.get("code"), d.get("msg")))
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
 
         print(f"run_results in 3s: {len(results)}")
         if results:

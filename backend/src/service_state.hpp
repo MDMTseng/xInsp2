@@ -113,12 +113,11 @@ struct RecentError {
 struct GroupLane;
 
 // P2b-2 routing snapshot (review fix): an IMMUTABLE table built at quiescent
-// points (install_trigger_sink_ / spawn / stop — i.e. start, resume, project
-// switch, script swap) and published by one atomic shared_ptr swap. An emitter
+// points (dispatch up / down: compile, project switch, every lifecycle op) and published by one atomic shared_ptr swap. An emitter
 // loads it ONCE per emit, matches tags outside any global lock and never touches
 // project storage, the PluginManager mutex or lanes_mu.
 struct WfRoute {
-    std::shared_ptr<GroupLane>          lane;   // null when no lane is spawned (one-shot / start window)
+    std::shared_ptr<GroupLane>          lane;   // null when no lane is spawned
     xi::wf::WorkflowRt*                 wf = nullptr;     // immortal
     std::vector<std::string>            tags;   // empty = every frame
 };
@@ -132,7 +131,8 @@ struct LegacyRoute {
 };
 struct RoutingSnap {
     bool wf_mode   = false;   // the project has a `workflows` block
-    bool has_lanes = false;   // a lane set is spawned (continuous)
+    bool has_lanes = false;   // dispatch is up
+    std::shared_ptr<GroupLane> manual_lane;   // where cmd:run goes: the lane of `main`
     // wf_mode: per source (incl. the generic timer source "$timer") the
     // DECLARED subscribers. A subscription to a workflow the active script does
     // not declare is not routed (listed in `undeclared`).
@@ -144,12 +144,6 @@ struct RoutingSnap {
     LegacyRoute legacy_default;
 };
 inline constexpr const char* kTimerSource = "$timer";
-
-// A frame that waits for a one-shot run (dispatch not started, see dispatch_one_shot_).
-struct OneShot {
-    xi::TriggerEvent                  ev;        // owns its pack ref
-    std::vector<xi::wf::WorkflowRt*>  targets;   // empty = legacy `main`
-};
 
 struct Engine {
     // pimpl: opaque holder for the two heaviest by-value members — the
@@ -185,19 +179,14 @@ struct Engine {
     std::unordered_map<std::string, std::string> saved_param_types;
     std::unordered_set<std::string> saved_param_warned;
     std::unordered_map<std::string, std::string> instance_def_cache;
-    std::atomic<bool> continuous{false};
-    std::atomic<int> continuous_fps{10};
-    std::atomic<int> timer_interval_ms{100};
+    // Synthetic ticks ($timer), only when configured: 0 = none. Set with
+    // set_timer_interval_; the timer thread waits on timer_cv and costs nothing at 0.
+    std::atomic<int> timer_interval_ms{0};
     std::thread timer_thread;
-    std::atomic<bool> timer_run{false};
-    // One-shots: one FIFO, run by one thread at a time, so they run (and reach the
-    // sinks) in arrival order. oneshot_mu also orders the hand-over between the queue
-    // and the lanes: `continuous` becomes true under it, after the backlog moved.
-    std::mutex          oneshot_mu;
-    std::deque<OneShot> oneshot_q;
-    bool                oneshot_running = false;
-    std::mutex run_mu;
-    xi::InflightRuns inflight;
+    bool timer_run = false;   // guarded by timer_mu
+    std::mutex timer_mu;
+    std::condition_variable timer_cv;
+    xi::InflightRuns inflight;   // detached plugin notices (service_seat.cpp), never an inspection
     std::atomic<int> watchdog_ms{0};
     std::atomic<int64_t> wd_deadlines[WD_SLOTS];
     std::atomic<int> watchdog_trips{0};
@@ -229,7 +218,7 @@ struct Engine {
     std::vector<std::shared_ptr<GroupLane>> lanes;
     std::mutex lanes_mu;
     std::string default_group_snapshot;
-    bool lanes_spawned = false;   // a lane set is live (guarded by lanes_mu; spawn sets, stop clears)
+    bool lanes_spawned = false;   // dispatch is up (guarded by lanes_mu; the control thread writes it)
     // P2b-2 routing snapshot (see RoutingSnap). Writers serialize on
     // routing_pub_mu (control plane); emitters do one atomic load.
     std::atomic<std::shared_ptr<const RoutingSnap>> routing;
@@ -237,6 +226,8 @@ struct Engine {
     // Frames no subscription accepted (source not subscribed / no tag matched),
     // process-uptime cumulative. Released at once — not a drop (no lane had it).
     std::atomic<uint64_t> unrouted_lifetime{0};
+    // Frames that came while no script was loaded (project open, before its compile).
+    std::atomic<uint64_t> not_ready_lifetime{0};
     std::string boot_id;
     std::string station_id;
 };
@@ -269,14 +260,14 @@ struct GroupLane {
     // holds a stale shared_ptr to a dead lane must not deposit into (or park forever
     // on) a lane without workers; its frame gets a drop marker instead. Never cleared.
     bool                           stopped = false;
-    // A lifecycle op holds the lane (guarded by `mu`): no worker exists, frames queue
-    // under the lane's own depth/overflow until resume_lanes_.
+    // A lifecycle op holds the lane (guarded by `mu`): frames queue under the lane's own
+    // depth/overflow until dispatch_up_.
     bool                           parked = false;
     // The workers end after the run they are in (a hold or a stop).
     std::atomic<bool>              quit{false};
-    // P2b-3 workflow-scoped commit: while true the workers take nothing; frames
-    // queue under this lane's own depth/overflow (guarded by `mu`, WorkflowBarrier).
-    bool                           held = false;
+    // While true the workers take nothing; frames queue under this lane's own
+    // depth/overflow (written under `mu`): a lifecycle op, or a P2b-3 workflow-scoped commit.
+    std::atomic<bool>              held{false};
     std::vector<std::thread>       workers;
     // P2b-2: the workflow's declaration resolved when the lane set was bound to
     // the active script (null = legacy `main` entry). No per-run lookup.

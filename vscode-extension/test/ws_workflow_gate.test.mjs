@@ -210,7 +210,6 @@ const lp = (value) => ({ plugin: 'lp', config: { value } });
 const cam = { plugin: 'mock_camera', config: { width: 64, height: 48, fps: 40 } };
 const msgs = (s, wf, from = 0) => s.results.slice(from).filter((r) => r.workflow === wf && r.class === 'ok').map((r) => r.msg);
 async function startCams(s, ...cams) {
-    await s.cmd('start', { fps: 0 });
     for (const c of cams) await s.cmd('exchange_instance', { name: c, cmd: { command: 'start' } });
 }
 
@@ -353,10 +352,11 @@ test('scoped commit: first use, first call and target growth during the commit; 
         for (const m of msgs(s, 'w2', from).filter((x) => x.startsWith('pair:'))) assert.equal(m, 'pair:-1,-1', 'refused, never mixed');
         const n = s.results.length;
         await s.pump(400);
-        assert.ok(s.results.slice(n).every((x) => x.class === 'dropped' && x.reason_code === 'config_fault'), 'dispatch stopped, frames marked');
-        assert.equal((await s.raw('start', { fps: 0 })).ok, false, 'refused on a half-applied group');
-        await s.cmd('start', { fps: 0, force: true });
-        await s.until(() => msgs(s, 'w2', n).includes('pair:6,5'), 10000, 'the operator restarted on what is live');
+        assert.ok(s.results.slice(n).every((x) => x.class === 'dropped' && x.reason_code === 'config_fault'), 'dispatch held, frames marked');
+        assert.equal((await s.raw('run')).ok, false, 'refused on a half-applied group');
+        await prepare('b', { value: 6 });
+        await s.cmd('commit_group', { instances: ['b'] });   // a good commit ends the hold
+        await s.until(() => msgs(s, 'w2', n).includes('pair:6,6'), 10000, 'running again');
     }, { args: [`--machine-dir=${machine}`, '--watchdog=1500'] });
 });
 
@@ -574,8 +574,7 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; if (flag("stuck")) { mark("ru
         const skipped = (await s.cmd('commit_group', { instances: ['s'] })).results[0];
         assert.match(skipped.warning, /failed rollback/);
         await unchanged();                 // not the def it ignored
-        await s.cmd('start', { fps: 0 });  // the old def is live: nothing is half applied
-        await s.cmd('stop');
+        await s.cmd('run');                // the old def is live: nothing is half applied
         await mode('once');
         await fails(/whether it applied is unknown.*the previous def is live/, 'partial');
         await mode('');
@@ -584,15 +583,14 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; if (flag("stuck")) { mark("ru
         await fails(/whether it applied is unknown.*could not be put back for certain/, 'partial');
         await fails(/cannot be read; nothing was changed/);
         await mode('');
-        // Nobody knows what is live: `start` is refused until a def is really set.
-        const refused = async () => assert.match((await s.raw('start', { fps: 0 })).error, /start refused.* s /);
+        // Nobody knows what is live: dispatch is held until a def is really set.
+        const refused = async () => assert.match((await s.raw('run')).error, /run refused.* s /);
         await refused();
         await s.cmd('commit_group', { instances: ['s'] });   // nothing prepared: proves nothing
         await refused();
         // #11: the override file cannot be read: it is not "no override".
         await s.cmd('set_instance_def', { name: 's', def: { v: 3, m: 1 } });
-        await s.cmd('start', { fps: 0 });
-        await s.cmd('stop');
+        await s.cmd('run');
         const good = readFileSync(file, 'utf8');
         writeFileSync(file, before.f = '{"half');
         await fails(/unreadable override file/);
@@ -751,34 +749,4 @@ test('calls: failed calls keep their sink commands, edge outcomes, overlap with 
         assert.equal(code, 0);
         assert.match(err, /teardown: packs_live=0 image_handles=0/);
     });
-});
-
-// #5: the source stalls between its routing lookup and the launch while the script is
-// replaced; the frame then runs the NEW script's workflow.
-test('a one-shot admitted across a reload runs the script that is loaded', { timeout: 400000 }, async () => {
-    const wf = (v) => `
-XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
-XI_WORKFLOW(w1) { (void)wf; xi::result(1, "${v}"); }
-`;
-    const p = project('oneshot', { cam1: { ...cam, config: { ...cam.config, fps: 2 } } }, wf('old'), { workflows: { w1: { subscribe: [{ source: 'cam1' }] } } });
-    process.env.XINSP2_TEST_ONESHOT_STALL_MS = '15000';
-    try {
-        await withBackend(async (c, child) => {
-            await c.nextText(); // hello
-            let err = '';
-            child.stderr.on('data', (d) => { err += d; });
-            const s = session(c);
-            await open(s, p.dir);
-            writeFileSync(join(p.dir, 'inspect.cpp'), p.head + wf('new'));
-            await s.cmd('exchange_instance', { name: 'cam1', cmd: { command: 'start' } });
-            await s.until(() => err.includes('TEST one-shot stalled'), 10000, 'stalled');
-            await s.cmd('compile_and_load', { path: slash(join(p.dir, 'inspect.cpp')) });
-            assert.equal(s.results.length, 0, 'the frame is still on its way');
-            assert.equal(err.split('TEST one-shot stalled').length, 2, 'the reload finished inside the stall');
-            await s.until(() => s.results.length > 0, 20000, 'the stalled frame runs');
-            assert.equal(s.results[0].workflow, 'w1');
-            assert.equal(s.results[0].msg, 'new');
-            assert.equal(s.results[0].class, 'ok');
-        });
-    } finally { delete process.env.XINSP2_TEST_ONESHOT_STALL_MS; }
 });

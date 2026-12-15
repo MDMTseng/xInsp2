@@ -77,7 +77,7 @@ async function runCamera(s, dir, ms) {
     assert.equal(op.ok, true, 'open_project: ' + JSON.stringify(op.error || ''));
     const comp = await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) });
     assert.equal(comp.ok, true, 'compile: ' + JSON.stringify(comp.error || '').slice(0, 2000));
-    assert.equal((await s.cmd('start', { fps: 0 })).ok, true, 'start');
+    assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true, 'start');
     const mark = s.results.length;
     assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
     await s.pump(ms);
@@ -161,10 +161,10 @@ test('workflows block: fan-out to every subscriber, own wf_seq, $tag routing, pe
         assert.equal(dsw.all_a.dropped, 0);
         assert.equal(dsw.all_b.workers, 2);
 
-        assert.equal((await s.cmd('stop')).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         const lw2 = parse((await s.cmd('list_workflows')).data).workflows;
-        assert.equal(lw2.find((x) => x.name === 'top_insp').state, 'ready', 'stopped: lane inactive');
-        assert.deepEqual(lw2.find((x) => x.name === 'top_insp').lanes, []);
+        assert.equal(lw2.find((x) => x.name === 'top_insp').state, 'running', 'lanes stay up');
+        assert.equal(lw2.find((x) => x.name === 'top_insp').lanes.length, 1);
     });
 });
 
@@ -197,7 +197,7 @@ test('no workflows block: legacy routing unchanged (main gets every frame, group
         assert.deepEqual(ds.workflows.map((x) => x.workflow), ['main']);
         assert.equal(ds.groups[0].name, 'g1');
         assert.equal(ds.groups[0].workflow, 'main');
-        assert.equal((await s.cmd('stop')).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
     });
 });
 
@@ -258,7 +258,7 @@ test('fan-out ordering + tag destinations by trigger id / source seq (inverted c
         assert.deepEqual(top.map((x) => x.trig), wantTop, 'rec_top: exactly the top frames, in order');
         assert.deepEqual(side.map((x) => x.trig), wantSide, 'rec_side: exactly the side frames, in order');
         for (const x of [...top, ...side]) assert.ok(tagOf.has(x.trig), 'no frame outside the source stream');
-        assert.equal((await s.cmd('stop')).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
     });
 });
 
@@ -303,14 +303,14 @@ test('fan-out ownership: pack + image pool baselines across drops, block, reload
         const base = await pool(s);
         assert.equal(typeof base.packs, 'number', 'image_pool_stats reports packs_live');
 
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         await cam(s, 'start');
         await s.pump(900);                       // drop_newest drops + a parked block producer
         await compile(s);                        // hot reload while capturing (quiesce + resume)
         await s.pump(600);
-        assert.equal((await s.cmd('stop')).ok, true);   // stop while capturing (parked producer wakes -> drop)
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);   // stop while capturing (parked producer wakes -> drop)
         await s.pump(300);
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         await s.pump(600);
         // Project replacement while the camera captures and lanes hold frames.
         assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
@@ -367,10 +367,7 @@ test('workflow lifecycle: replies precede workflow events (active capture, faile
         await check('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) }, true);
         assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
         // Active capture from here on (the camera keeps emitting -> reconciles in flight).
-        await check('start', { fps: 0 }, true, (m) => state(m, 'all_a', 'running'));
         await check('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) }, true);
-        await check('stop', {}, true, (m) => state(m, 'all_a', 'ready'));
-        await check('start', { fps: 0 }, true, (m) => state(m, 'all_a', 'running'));
         await check('open_project', { folder: slash(join(dir, 'does-not-exist')) }, false);
         await check('discard_working_copy', {}, false);
         await check('load_project', { path: slash(join(dir, 'nope', 'project.json')) }, false);
@@ -406,20 +403,20 @@ test('project switch unloads the script; undeclared subscriptions are reported a
         assert.equal((await s.cmd('compile_and_load', { path: slash(join(dirA, 'inspect.cpp')) })).ok, true);
         // Switch to B and start WITHOUT compiling B: A's all_a must not run.
         assert.equal((await s.cmd('open_project', { folder: slash(dirB) })).ok, true);
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         let mark = s.results.length;
         await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } });
         await s.pump(700);
         await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'stop' } });
         await s.pump(400);
         assert.equal(s.results.slice(mark).filter((r) => r.class === 'ok').length, 0, 'no inspection ran before B compiled');
-        assert.equal((await s.cmd('stop')).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         // Compile B: `ghost` is reported, not routed.
         const comp = await s.cmd('compile_and_load', { path: slash(join(dirB, 'inspect.cpp')) });
         assert.equal(comp.ok, true, JSON.stringify(comp.error || '').slice(0, 2000));
         assert.deepEqual(parse(comp.data).unrouted_workflows, ['ghost']);
         const u0 = parse((await s.cmd('dispatch_stats')).data).unrouted_lifetime;
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         mark = s.results.length;
         await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } });
         await s.pump(700);
@@ -433,7 +430,7 @@ test('project switch unloads the script; undeclared subscriptions are reported a
         const ds = parse((await s.cmd('dispatch_stats')).data);
         assert.deepEqual(ds.unrouted_workflows, ['ghost']);
         assert.equal(ds.unrouted_lifetime, u0, 'a frame routed to all_a is not counted unrouted');
-        assert.equal((await s.cmd('stop')).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
     });
 });
 
@@ -448,13 +445,13 @@ test('source rename: subscriptions follow, live and persisted', { timeout: 40000
         const s = session(c);
         assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
         assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         const rn = await s.cmd('rename_instance', { name: 'cam', new_name: 'cam1' });
         assert.equal(rn.ok, true, JSON.stringify(rn.error || ''));
         const mark = s.results.length;
         assert.equal((await s.cmd('exchange_instance', { name: 'cam1', cmd: { command: 'start' } })).ok, true);
         await s.pump(700);
-        assert.equal((await s.cmd('stop')).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         const rs = s.results.slice(mark).filter((r) => r.workflow === 'all_a' && r.class === 'ok');
         assert.ok(rs.length >= 5, `frames routed after the rename (${rs.length})`);
         for (const r of rs) assert.equal(r.source, 'cam1');
@@ -480,9 +477,9 @@ test('$timer is a source: only its subscribers tick; without one ticks are disca
             assert.equal((await s.cmd('compile_and_load', { path: slash(join(d, 'inspect.cpp')) })).ok, true);
             const u0 = parse((await s.cmd('dispatch_stats')).data).unrouted_lifetime;
             const mark = s.results.length;
-            assert.equal((await s.cmd('start', { fps: 50 })).ok, true);   // the camera stays idle
+            assert.equal((await s.cmd('set_timer_fps', { fps: 50 })).ok, true);   // the camera stays idle
             await s.pump(800);
-            assert.equal((await s.cmd('stop')).ok, true);
+            assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
             assert.equal(parse((await s.cmd('dispatch_stats')).data).unrouted_lifetime, u0, 'ticks never count as unrouted frames');
             return byWorkflow(s.results.slice(mark));
         };
@@ -492,34 +489,6 @@ test('$timer is a source: only its subscribers tick; without one ticks are disca
         for (const r of w.all_a) assert.equal(r.source, undefined, 'a tick has no source instance');
         assertGapless(w.all_a, 'all_a');
         assert.deepEqual(await ticks(dir2), {}, 'no $timer subscriber: nothing runs (main included)');
-    });
-});
-
-// Not started, each frame is ONE admission for all its subscribers: over
-// max_inflight the whole frame drops (a marker per subscriber) — never one
-// subscriber's share of it.
-test('one-shot cap drops a frame for every subscriber or for none', { timeout: 400000 }, async () => {
-    const dir = tmpProject('xi-wfcap-');
-    writeProject(dir, {
-        parallelism: { max_inflight: 1 },
-        workflows: { all_a: { subscribe: [{ source: 'cam' }] }, slow: { subscribe: [{ source: 'cam' }] } },
-    }, { width: 64, height: 48, fps: 40 });
-    await withBackend(async (c) => {
-        await c.nextText(); // hello
-        const s = session(c);
-        assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
-        assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
-        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
-        await s.pump(1200);
-        assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'stop' } })).ok, true);
-        await s.pump(600);
-        const frames = {};
-        for (const r of s.results) (frames[r.trigger_id] ||= []).push(`${r.workflow}:${r.class}`);
-        const kinds = Object.values(frames).map((f) => f.sort().join());
-        const ran = kinds.filter((k) => k === 'all_a:ok,slow:ok').length;
-        const dropped = kinds.filter((k) => k === 'all_a:dropped,slow:dropped').length;
-        assert.equal(ran + dropped, kinds.length, 'every frame is all-or-nothing: ' + [...new Set(kinds)].join(' | '));
-        assert.ok(ran >= 3 && dropped >= 3, `both happened (${ran} ran, ${dropped} dropped)`);
     });
 });
 
@@ -543,7 +512,7 @@ test('shutdown with frames queued, parked and in flight releases every ref', { t
         const s = session(c);
         assert.equal((await s.cmd('open_project', { folder: slash(dir) })).ok, true);
         assert.equal((await s.cmd('compile_and_load', { path: slash(join(dir, 'inspect.cpp')) })).ok, true);
-        assert.equal((await s.cmd('start', { fps: 0 })).ok, true);
+        assert.equal((await s.cmd('set_timer_fps', { fps: 0 })).ok, true);
         assert.equal((await s.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } })).ok, true);
         await s.pump(900);
         const lanes = parse((await s.cmd('dispatch_stats')).data).workflows;

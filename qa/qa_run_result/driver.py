@@ -222,9 +222,9 @@ def main() -> int:
         if c2:
             c2.call("open_project", {"path": str(sd)})
             c2.compile_and_load(str(sd / "inspect.cpp"), timeout=300)
-            c2.call("start", {"fps": 50})   # 20ms ticks vs 120ms inspect, depth 1 -> drops
+            c2.call("set_timer_fps", {"fps": 50})   # 20ms ticks vs 120ms inspect, depth 1 -> drops
             time.sleep(2.5)
-            c2.call("stop")
+            c2.call("set_timer_fps", {"fps": 0})
             dropped = 0
             dropped_class_ok = True
             while True:

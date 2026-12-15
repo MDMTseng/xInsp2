@@ -61,7 +61,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})       # compiles frame_source too
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})                        # trigger-only: no timer, the sources self-drive
 
         # Collect run_result events for a few seconds, bucketed by group.
         by_group_src = defaultdict(lambda: defaultdict(int))   # group -> source(msg) -> count
@@ -98,7 +97,7 @@ def main() -> int:
         # Independent cadence: the 40fps path clearly outruns the 8fps one.
         if not (nf > ns): fails.append(f"fast ({nf}) did not outrun slow ({ns}) — paths not independent?")
 
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e}")
     finally:

@@ -5,8 +5,8 @@
 // Every DESTRUCTIVE PluginManager method — one that mutates or frees adapters,
 // instances, or plugin DLLs that dispatch workers could otherwise still be
 // calling into — takes a `const xi::QuiesceToken&` as its FIRST parameter:
-// proof the caller has quiesced dispatch (stopped + joined the pool, drained
-// in-flight runs, taken run_mu). The token cannot be constructed by ordinary
+// proof the caller has quiesced dispatch (drained the runs in progress and
+// joined the lane workers). The token cannot be constructed by ordinary
 // code, so FORGETTING the quiesce is a compile error instead of a review
 // finding. This retires the recurring "lifecycle op X forgot the quiesce
 // ritual" use-after-free family (RT5 / J2 / J3 / G2 / L1 / O2 / N1 — ~9

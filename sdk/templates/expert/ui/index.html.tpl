@@ -85,10 +85,10 @@
           return;
       }
       if (m.type !== 'status') return;
-      if (typeof m.running === 'boolean') {
-          stateEl.textContent = m.running ? 'running' : 'stopped';
-          stateEl.classList.toggle('running', m.running);
-          stateEl.classList.toggle('stopped', !m.running);
+      if (typeof m.streaming === 'boolean') {
+          stateEl.textContent = m.streaming ? 'running' : 'stopped';
+          stateEl.classList.toggle('running', m.streaming);
+          stateEl.classList.toggle('stopped', !m.streaming);
       }
       if (typeof m.count === 'number') countEl.textContent = m.count;
       if (typeof m.width  === 'number' && document.activeElement !== w)  w.value  = m.width;

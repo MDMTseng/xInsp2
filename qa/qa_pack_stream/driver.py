@@ -100,7 +100,6 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         subscribe(c, ["stream"])          # gate the expose channel ON so frames push
 
-        c.call("start", {"fps": 0})       # enable the pipeline; the source drives it
         c.drain_binary()                  # zero the binary baseline
         drain_verdicts(c)                 # zero the event baseline
 
@@ -124,7 +123,6 @@ def main() -> int:
             time.sleep(0.1)
 
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
         ok, ng = drain_verdicts(c)
         ok_verdicts += ok; ng_verdicts += ng
 

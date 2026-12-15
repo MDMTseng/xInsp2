@@ -57,7 +57,7 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 20})
+        c.call("set_timer_fps", {"fps": 20})
 
         # Let lanes run a bit. VAR() is a no-op in this core (the vars wire
         # channel was purged), so we no longer count `vars` frames. Instead we
@@ -92,7 +92,7 @@ def main() -> int:
                     if f not in g: fails.append(f"group {g.get('name')} missing field {f}")
         if ran < 1: fails.append("no inspects completed under grouped continuous mode")
         print(f"  inspects completed (run_finished): {ran}")
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         c.call("close_project")
         c.close()
     except Exception as e:
@@ -145,12 +145,12 @@ def main() -> int:
         if c3:
             c3.call("open_project", {"path": str(pB)})
             c3.compile_and_load(str(pB / "inspect.cpp"), timeout=300)
-            c3.call("start", {"fps": 5})   # spawns the lane (clamped) so dispatch_stats shows it
+            c3.call("set_timer_fps", {"fps": 5})   # spawns the lane (clamped) so dispatch_stats shows it
             g = (c3.call("dispatch_stats").get("groups") or [{}])[0]
             print(f"Test B clamp: main max_parallel = {g.get('max_parallel')}")
             if g.get("max_parallel") != 32:
                 fails.append(f"B: max_parallel not clamped to 32 (got {g.get('max_parallel')})")
-            c3.call("stop"); c3.close()
+            c3.call("set_timer_fps", {"fps": 0}); c3.close()
     except Exception as e: fails.append(f"B: {e}")
     finally:
         proc3.terminate()
@@ -177,11 +177,11 @@ def main() -> int:
                     fails.append(f"D: expected a '{needle}' warning, none found")
             # the dup group must yield exactly one 'dup' lane (2nd skipped at parse)
             c4.compile_and_load(str(pD / "inspect.cpp"), timeout=300)
-            c4.call("start", {"fps": 5})
+            c4.call("set_timer_fps", {"fps": 5})
             g2 = c4.call("dispatch_stats").get("groups") or []
             if sum(1 for g in g2 if g.get("name") == "dup") != 1:
                 fails.append("D: duplicate group name produced != 1 lane")
-            c4.call("stop"); c4.close()
+            c4.call("set_timer_fps", {"fps": 0}); c4.close()
     except Exception as e: fails.append(f"D: {e}")
     finally:
         proc4.terminate()
@@ -211,7 +211,7 @@ def main() -> int:
             if cc:
                 cc.call("open_project", {"path": str(d)})
                 cc.compile_and_load(str(d / "inspect.cpp"), timeout=300)
-                cc.call("start", {"fps": 50})
+                cc.call("set_timer_fps", {"fps": 50})
                 end = time.time() + 3.0
                 while time.time() < end:
                     try:
@@ -222,7 +222,7 @@ def main() -> int:
                         rid = ev.get("data", {}).get("run_id")
                         if rid is not None:
                             ids.append(rid)
-                cc.call("stop"); cc.close()
+                cc.call("set_timer_fps", {"fps": 0}); cc.close()
         finally:
             p.terminate()
             try: p.wait(5)

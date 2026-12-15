@@ -54,7 +54,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})   # trigger-only: the auto worker is the driver
 
         results = []          # (code, msg) tuples from cam
         end = time.time() + 3.0
@@ -64,7 +63,6 @@ def main() -> int:
             if ev.get("name") == "run_result":
                 d = ev.get("data", {})
                 results.append((d.get("code"), d.get("msg")))
-        c.call("stop")
 
         n_ok = sum(1 for code, _ in results if code == 1)
         print(f"auto-emitted run_results in 3s: {len(results)} (ok={n_ok})")

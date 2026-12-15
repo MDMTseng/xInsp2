@@ -117,6 +117,14 @@ for fr in collect_frames(c):          # {v, channel, seq, values, images, ...}
 This is the single Python decoder (golden-tested in `tests/test_xex1_frames.py`);
 `qa/lib/xex1.py` re-exports it for the qa / example drivers.
 
+Inspections run whenever a source emits. To count results of a burst, stop the source and
+wait until the queues are empty:
+
+```python
+c.exchange_instance("cam0", {"command": "stop"})
+c.wait_idle()                         # returns the last dispatch_stats
+```
+
 ## What's NOT in scope
 
 - Multi-client concurrency (single-client v1 backend).

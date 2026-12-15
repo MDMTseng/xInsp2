@@ -1,15 +1,14 @@
 //
 // service_cmd_dispatch.cpp — dispatch-control command handlers, split from
 // service_main.cpp (behavior-preserving; see service_state.hpp / service_cmds.hpp).
-// The WS verbs that drive the run loop + the staged-config plane: cmd:run / start /
-// stop / set_timer_fps and cmd:exchange_instance / prepare_instance / commit_group.
+// The WS verbs around dispatch + the staged-config plane: cmd:run / set_timer_fps /
+// reset_dispatch_stats / accept_partial_commit and cmd:exchange_instance / prepare_instance / commit_group.
 //
 // Deliberately NOT here: the dispatch-pool MACHINERY these verbs steer — the
 // per-group lanes, pool lifecycle, trigger sink, controlled teardown — lives in the
 // sibling-named service_dispatch.cpp. The guarded_plugin_call / script_grow_retry
 // fault boundaries live in service_guard.hpp.
 //
-#include <future>
 #include <xi/xi_image_blob_io.hpp>
 #include <algorithm>
 #include <cstdio>
@@ -21,6 +20,7 @@
 
 #include <yyjson.h>
 
+#include <xi/xi_json.hpp>
 #include <xi/xi_pack_contract.hpp>
 #include <xi/xi_pack_abi.hpp>   // v12: cmd:run injects a sealed pack (pack_v1_iface)
 
@@ -30,6 +30,7 @@
 #include <xi/xi_health.hpp>            // IWYU: xi::health()/CompHealth/SysState (formerly transitive via service_state.hpp)
 #include <xi/xi_plugin_manager.hpp>  // IWYU: PluginManager methods (formerly transitive via service_state.hpp; now pimpl-hidden)
 #include <xi/xi_script_loader.hpp>    // IWYU: LoadedScript members (formerly transitive via service_state.hpp; now pimpl-hidden)
+#include <xi/xi_ws_server.hpp>
 
 // Item-14 caught-fault policy helpers are DEFINED in service_sinks.cpp and
 // declared in service_cmds.hpp (guarded_plugin_call — the shared plugin-
@@ -37,293 +38,174 @@
 
 // ---- dispatch-control ------------------------------------------------------
 void cmd_set_timer_fps_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        // Live synthetic-tick rate. fps <= 0 = trigger-only (no ticks). Takes
-        // effect on the next timer loop while continuous mode is running; persisted
-        // by the UI to project.json runtime.timer_fps.
+        // Live synthetic-tick rate. fps <= 0 = no ticks (the default). Persisted by the
+        // UI to project.json runtime.timer_fps.
         auto f = xp::get_number_field(parsed->args_json, "fps");
-        int fps = f ? (int)*f : 0;
+        int fps = f && *f > 0 ? (int)std::min(*f, 100000.0) : 0;   // clamp first: (int)1e300 is UB
         // max(1,..) so a high fps (>1000) doesn't round to 0, which the timer
         // loop reads as "off" (the opposite of what was asked). fps<=0 = off.
         int iv = fps > 0 ? std::max(1, 1000 / fps) : 0;
-        g_eng.timer_interval_ms.store(iv);
+        set_timer_interval_(iv);
         std::string out = "{\"fps\":" + std::to_string(fps) +
                           ",\"interval_ms\":" + std::to_string(iv) + "}";
         send_rsp_ok(srv, id, out);
 }
 
+static constexpr const char* kEndHold =
+    "commit it again, roll back or set the instances' defs, or accept_partial_commit";
+
+// The input of a cmd:run as a sealed PACK (frame image + flat meta entries): the same
+// payload shape a source's emit_pack produces. Nothing to inject = no trigger
+// (current_trigger().is_active() == false). Runs on the lane worker.
+void build_manual_pack_(xi::TriggerEvent& ev, int64_t run_id) {
+    const std::string& frame_path = ev.manual->frame_path;
+    const std::string& meta_json  = ev.manual->meta_json;
+    bool inject = false;
+    const xi_pack_v1* pf = xi::pack_v1_iface();
+    xi_pack_builder pb = pf ? pf->builder_new() : XI_PACK_BUILDER_NULL;
+    if (pb != XI_PACK_BUILDER_NULL) {
+        if (!frame_path.empty()) {
+            // Decode via the internal host helper (capability-only at v12:
+            // requires an xi.image.decode provider — imgcodec instance or
+            // --autoload-lib). 0 handle ⇒ nothing to inject.
+            if (auto fn = xi::ImagePool::decode_image_fn()) {
+                if (xi_image_handle h = fn(frame_path.c_str())) {
+                    const xi_host_api* ha = script_host_api_();
+                    // The decoded handle owns raw pixels. Copy into a headed blob.
+                    inject = xi::add_u8_image(xi::pack_v4_iface(), pb, "frame",
+                        ha->image_width(h), ha->image_height(h), ha->image_channels(h),
+                        ha->image_data(h));
+                    ha->image_release(h);
+                }
+            }
+        }
+        if (!meta_json.empty()) {
+            if (yyjson_doc* idoc = yyjson_read(meta_json.data(), meta_json.size(), 0)) {
+                yyjson_val* root = yyjson_doc_get_root(idoc);
+                if (root && yyjson_is_obj(root)) {
+                    size_t idx, max;
+                    yyjson_val *k, *v;
+                    yyjson_obj_foreach(root, idx, max, k, v) {
+                        const char* key = yyjson_get_str(k);
+                        if (!key) continue;
+                        if (xi::pack_contract::kOrigin == key) {
+                            inject = true;  // even origin-only input cannot claim live
+                            continue;
+                        }
+                        if (yyjson_is_str(v)) {
+                            const char* s = yyjson_get_str(v);
+                            pf->builder_add_str(pb, key, s, (int32_t)std::strlen(s));
+                            inject = true;
+                        } else if (yyjson_is_bool(v) && pf->builder_add_bool) {
+                            pf->builder_add_bool(pb, key, yyjson_get_bool(v) ? 1 : 0);
+                            inject = true;
+                        } else if (yyjson_is_int(v)) {
+                            pf->builder_add_i64(pb, key, yyjson_get_sint(v));
+                            inject = true;
+                        } else if (yyjson_is_real(v)) {
+                            pf->builder_add_f64(pb, key, yyjson_get_real(v));
+                            inject = true;
+                        }
+                        // nested obj/arr: skipped (see note above)
+                    }
+                }
+                yyjson_doc_free(idoc);
+            }
+        }
+        if (inject) {
+            // A headless run may have no plugin factory to publish the
+            // pack reader and event releaser. The script needs both.
+            xi::install_pack_abi();
+            constexpr auto marker = xi::pack_contract::kOriginInject;
+            pf->builder_add_str(pb, xi::pack_contract::kOrigin.data(),
+                                marker.data(), (int32_t)marker.size());
+            ev.pack = pf->builder_seal(pb);   // rc=1; the event owns our ref
+            inject = (ev.pack != XI_PACK_NULL);
+        } else {
+            pf->builder_abandon(pb);
+        }
+    }
+    if (inject) ev.id = { (uint64_t)run_id, 0 };   // synthesized, unique per run
+}
+
+// One run without a source, on the lane of `main` like any frame: it waits behind what is
+// queued there, runs next to a live source, and a `drop_oldest` lane may evict it (its
+// run_id then gets a drop marker).
 void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        if (g_eng.continuous.load()) {
-            send_rsp_err(srv, id, "cannot run while continuous mode is active — stop first");
-            return;
-        }
-        // No script loaded: return a clear error NOW, before the ok+detached-run
-        // path. `run` sends its rsp before vars, so without this a no-script run
-        // would reply ok, then silently emit no vars — a headless driver waiting
-        // for vars times out with an empty error and drops the WS. open_project
-        // does not compile the project's script (that's compile_and_load's job),
-        // so this is the common headless gotcha. (Reported bug BUG-3.)
-        if (!g_eng.script().ok()) {
-            send_rsp_err(srv, id, "no script loaded — call compile_and_load first");
-            return;
-        }
-        int64_t run_id = ++g_eng.run_id;
-
-        // Optional `frame_path` arg — plumbed to the script via
-        // `xi::current_frame_path()`. Was previously parsed by tests /
-        // SDKs but ignored by this handler ("phantom argument"). Now
-        // wired end to end.
-        std::string frame_path;
-        if (auto fp = xp::get_string_field(parsed->args_json, "frame_path")) {
-            frame_path = *fp;
-        }
-
-        // Stage 1b — optional inline `meta` object: its raw JSON is parsed into a
-        // metadata doc and injected into this run's current_trigger() so a
-        // headless cmd:run feeds the script the same record (frame image + meta)
-        // a source's emit_record would, with no source plugin needed.
-        std::string meta_json;
+        // open_project does not compile the project's script (that's compile_and_load's
+        // job), so this is the common headless gotcha (BUG-3).
+        if (!g_eng.script().ok())
+            return send_rsp_err(srv, id, "no script loaded — call compile_and_load first");
+        if (config_fault_())
+            return send_rsp_err(srv, id, "run refused: a commit failed and left instance(s) " + config_fault_text_() +
+                                " half applied; " + kEndHold);
+        auto rs = g_eng.routing.load();
+        auto lane = rs ? rs->manual_lane : nullptr;
+        if (!lane) return send_rsp_err(srv, id, "run: the script has no `main`");
+        auto m = std::make_shared<xi::ManualRun>();
+        m->frame_path = xp::get_string_field(parsed->args_json, "frame_path").value_or("");
+        xp::detail::find_key(parsed->args_json.data(), parsed->args_json.data() + parsed->args_json.size(),
+                             "meta", m->meta_json);
         {
-            std::string m;
-            if (xp::detail::find_key(parsed->args_json.data(),
-                                     parsed->args_json.data() + parsed->args_json.size(),
-                                     "meta", m)) {
-                meta_json = std::move(m);
-            }
+            // Never park the control thread, never ack a run that is then refused.
+            std::lock_guard<std::mutex> lk(lane->mu);
+            if ((int)lane->q.size() >= std::max(1, lane->cfg.queue_depth))
+                return send_rsp_err(srv, id, "run not launched: the queue is full");
         }
-
-        // The rsp must precede the run's vars, but a refused launch (in-flight cap,
-        // launch pause, teardown, thread-creation failure) must be reported as an
-        // error, not acked. So the run thread is launched GATED and waits until the
-        // ok rsp has been sent (one promise per cmd:run - not a per-frame path).
-        auto rsp_sent = std::make_shared<std::promise<void>>();
-        std::shared_future<void> rsp_gate = rsp_sent->get_future().share();
-
-        // Run inspection on a detached thread so a long inspect doesn't block
-        // the WS poll loop (and so the watchdog can observe its deadline slot).
-        // Serialised on g_eng.run_mu so 8 quick `cmd:run` calls produce
-        // vars entries in run_id order.
-        // SEH translator must be installed inside the thread.
-        //
-        // cmd:run is INTENTIONALLY serial — it's the deterministic single-shot
-        // path (UI "Run", driver step-through) and is rejected outright while
-        // continuous mode is active (above). Burst/throughput parallelism is the
-        // continuous-mode dispatch pool's job (parallelism.dispatch_threads +
-        // emit_trigger / fps); fanning out cmd:run would break this run_id-order
-        // contract for no real burst gain (bursts arrive via the trigger path).
+        const int64_t run_id = ++g_eng.run_id;
         crash_set(crash_ctx().last_cmd, sizeof(crash_ctx().last_cmd), "run");
-        crash_ctx().last_run_id = (int)run_id;
-        // The detached thread dereferences the main-local srv, so g_eng.inflight owns
-        // the bump/bail/drain; teardown waits it out. A refused launch runs nothing
-        // and is answered with an error rsp below (audited ok:false).
-        const bool launched = g_eng.inflight.launch([&srv, run_id, rsp_gate,
-                     frame_path = std::move(frame_path),
-                     meta_json  = std::move(meta_json)]() {
-            rsp_gate.wait();
-            reserve_fault_stack();   // BUG 2: dump survives a script stack overflow
-            xi::install_seh_translator();
-            std::lock_guard<std::mutex> lk(g_eng.run_mu);
-
-            // Stage 1b (v12, pack-only): build a one-shot sealed PACK (frame image
-            // + flat meta entries) and expose it as this run's current_trigger —
-            // the same payload shape a source's emit_pack produces, with no source
-            // plugin needed. The script reads it via t.pack(). Only injected when
-            // there's something to inject, so a plain cmd:run keeps the previous
-            // "no trigger" behaviour (current_trigger().is_active() == false).
-            // [THE CUT: the Record image-map + meta_doc injection is gone. Nested
-            //  meta objects are NOT converted (no in-tree caller uses them) — only
-            //  top-level scalars (str/i64/f64/bool) become pack entries.]
-            xi::TriggerEvent ev;
-            bool inject = false;
-            const xi_pack_v1* pf = xi::pack_v1_iface();
-            xi_pack_builder pb = pf ? pf->builder_new() : XI_PACK_BUILDER_NULL;
-            if (pb != XI_PACK_BUILDER_NULL) {
-                if (!frame_path.empty()) {
-                    // Decode via the internal host helper (capability-only at v12:
-                    // requires an xi.image.decode provider — imgcodec instance or
-                    // --autoload-lib). 0 handle ⇒ nothing to inject.
-                    if (auto fn = xi::ImagePool::decode_image_fn()) {
-                        if (xi_image_handle h = fn(frame_path.c_str())) {
-                            const xi_host_api* ha = script_host_api_();
-                            // The decoded handle owns raw pixels. Copy into a headed blob.
-                            inject = xi::add_u8_image(xi::pack_v4_iface(), pb, "frame",
-                                ha->image_width(h), ha->image_height(h), ha->image_channels(h),
-                                ha->image_data(h));
-                            ha->image_release(h);
-                        }
-                    }
-                }
-                if (!meta_json.empty()) {
-                    if (yyjson_doc* idoc = yyjson_read(meta_json.data(), meta_json.size(), 0)) {
-                        yyjson_val* root = yyjson_doc_get_root(idoc);
-                        if (root && yyjson_is_obj(root)) {
-                            size_t idx, max;
-                            yyjson_val *k, *v;
-                            yyjson_obj_foreach(root, idx, max, k, v) {
-                                const char* key = yyjson_get_str(k);
-                                if (!key) continue;
-                                if (xi::pack_contract::kOrigin == key) {
-                                    inject = true;  // even origin-only input cannot claim live
-                                    continue;
-                                }
-                                if (yyjson_is_str(v)) {
-                                    const char* s = yyjson_get_str(v);
-                                    pf->builder_add_str(pb, key, s, (int32_t)std::strlen(s));
-                                    inject = true;
-                                } else if (yyjson_is_bool(v) && pf->builder_add_bool) {
-                                    pf->builder_add_bool(pb, key, yyjson_get_bool(v) ? 1 : 0);
-                                    inject = true;
-                                } else if (yyjson_is_int(v)) {
-                                    pf->builder_add_i64(pb, key, yyjson_get_sint(v));
-                                    inject = true;
-                                } else if (yyjson_is_real(v)) {
-                                    pf->builder_add_f64(pb, key, yyjson_get_real(v));
-                                    inject = true;
-                                }
-                                // nested obj/arr: skipped (see note above)
-                            }
-                        }
-                        yyjson_doc_free(idoc);
-                    }
-                }
-                if (inject) {
-                    // A headless run may have no plugin factory to publish the
-                    // pack reader and event releaser. The script needs both.
-                    xi::install_pack_abi();
-                    constexpr auto marker = xi::pack_contract::kOriginInject;
-                    pf->builder_add_str(pb, xi::pack_contract::kOrigin.data(),
-                                        marker.data(), (int32_t)marker.size());
-                    ev.pack = pf->builder_seal(pb);   // rc=1; the event owns our ref
-                    inject = (ev.pack != XI_PACK_NULL);
-                } else {
-                    pf->builder_abandon(pb);
-                }
-            }
-            if (inject) {
-                ev.id = { (uint64_t)run_id, 0 };   // synthesized, unique per run
-                CurrentTriggerScope trig(ev);      // clears g_current_trigger + releases ev.pack on scope exit
-                run_one_inspection(srv, /*frame_hint=*/1, run_id, frame_path);
-            } else {
-                run_one_inspection(srv, /*frame_hint=*/1, run_id, frame_path);
-            }
-        });
-        if (!launched) {
-            send_rsp_err(srv, id, "run " + std::to_string(run_id) +
-                         " not launched (in-flight limit reached, launches paused, or shutting down)");
-            return;
-        }
-        // Open the gate even if the reply throws, so the run never parks forever.
-        struct OpenGate { std::shared_ptr<std::promise<void>> p; ~OpenGate() { p->set_value(); } } gate{rsp_sent};
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), R"({"run_id":%lld,"ms":0})", (long long)run_id);
+        crash_ctx().last_run_id = run_id;
         note_command_run_id_(run_id);   // the `control` record carries it (outcome = the run_result)
-        send_rsp_ok(srv, id, buf);
+        // Reply first (it precedes the run's events), then queue. A frame that took the
+        // slot meanwhile only makes the queue one longer.
+        send_rsp_ok(srv, id, "{\"run_id\":" + std::to_string(run_id) + ",\"ms\":0}");
+        xi::TriggerEvent ev;
+        ev.arrival_id = run_id;
+        ev.group = lane->cfg.name;
+        ev.manual = std::move(m);
+        { std::lock_guard<std::mutex> lk(lane->mu); lane->q.push_back(std::move(ev)); }
+        lane->cv.notify_one();
 }
 
+// start / stop: accepted for old clients, and nothing more. Dispatch is up whenever a
+// script is loaded; what stops is a source, what is disabled is an output.
 void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        WfEventHold wf_hold;   // P2b-2 #8: workflow_state events (running, a fast first run) follow this reply
-        // Start continuous trigger mode. The backend runs a timer thread
-        // that calls inspect() at a configurable interval. The script's
-        // own ImageSource (if any) runs its acquisition thread inside
-        // the DLL — the backend doesn't manage it.
-        if (g_eng.continuous.load()) {
-            send_rsp_ok(srv, id, R"({"already":true})");
-            return;
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            xp::LogMsg lm; lm.level = "warn";
+            lm.msg = "cmd '" + std::string(parsed->name) + "' is deprecated and does nothing: dispatch is always on. "
+                     "Switch the sources and outputs instead; synthetic ticks: set_timer_fps.";
+            std::fprintf(stderr, "[xinsp2] WARNING: %s\n", lm.msg.c_str());
+            srv.reply_text(lm.to_json());
         }
-
-        // Parse optional fps from args (default 10). fps <= 0 means TRIGGER-ONLY:
-        // start continuous (spawn the lanes) but run NO synthetic timer tick — the
-        // project's sources are the only dispatch driver. (Avoids loading the
-        // default group with timer ticks; see docs/internals/dispatch.md.)
-        // fps here is the SYNTHETIC-TIMER-TICK rate, NOT a real inspection driver —
-        // see "CONTINUOUS RUN HAS TWO DRIVERS" at the top of this file. fps>0 ticks
-        // a source-less script; fps<=0 = trigger-only (sources drive, the normal
-        // case). An EXPLICIT fps seeds the live timer rate; if absent, keep whatever
-        // g_eng.timer_interval_ms already holds (project.json runtime.timer_fps, a prior
-        // set_timer_fps, or the default 10fps) — so a project's saved pref isn't
-        // clobbered by a bare start.
-        int  fps = 10;
-        bool trigger_only = false;
-        bool fps_explicit = false;
-        auto fps_val = xp::get_number_field(parsed->args_json, "fps");
-        if (fps_val) {
-            fps_explicit = true;
-            // Clamp the WS-supplied double before the cast: (int)1e300 is UB.
-            if (*fps_val > 0) fps = (int)std::min(*fps_val, 100000.0);
-            else trigger_only = true;
-        }
-
-        // A partial commit left a group half applied: no production on it unless the
-        // caller says so.
-        if (config_fault_()) {
-            if (!xp::get_bool_field(parsed->args_json, "force")) {
-                send_rsp_err(srv, id, "start refused: a commit failed on instance(s) " + config_fault_text_() +
-                             " and the group is only partly applied; commit it again, roll back or set the "
-                             "instances' defs, or pass \"force\":true");
-                return;
-            }
-            std::fprintf(stderr, "[xinsp2] WARNING: start forced on a partly committed group (failed: %s)\n",
-                         config_fault_text_().c_str());
-            set_status_internal("@commit", "forced: running on a partly committed group");
-            config_fault_clear_();
-        }
-
-        // Frames that came before `start` run first: let the one in progress end, hold the
-        // rest, and hand them to the lanes ahead of every new frame.
-        g_eng.inflight.pause();
-        struct Unpause { ~Unpause() { g_eng.inflight.unpause(); oneshot_kick_(); } } unpause;
-        if (!g_eng.inflight.drain_while_progressing()) {
-            send_rsp_err(srv, id, "start: " + std::to_string(g_eng.inflight.inflight()) +
-                         " inspection(s) are stuck (none finished in 50 s); not started");
-            return;
-        }
-
-        g_eng.continuous_fps = trigger_only ? 0 : fps;
-
-        // Seed the live timer rate (0 = trigger-only). Only when fps was explicit;
-        // otherwise keep the existing g_eng.timer_interval_ms (runtime/prior/default).
-        if (fps_explicit) g_eng.timer_interval_ms.store(trigger_only ? 0 : std::max(1, 1000 / std::max(fps, 1)));
-
-        // Bus-driven dispatch: once g_eng.continuous is true the sink enqueues to
-        // the worker pool (single-shot otherwise). Timer thread emits synthetic
-        // events on schedule for scripts without trigger sources.
-        install_trigger_sink_(&srv);
-        start_dispatch_pool_(&srv);
-
-        // The watchdog now tracks a per-inspect slot, so it protects every
-        // worker under N>1 (no longer bypassed). An overrunning inspect gets a
-        // grace window; if the same frame is still wedged after it, the backend
-        // exits for the FE to respawn. See the watchdog monitor thread in
-        // service_main.cpp + docs/guides/write-a-script.md.
-
-        int n_threads = std::max(1, g_eng.plugin_mgr().project().dispatch_threads);
-        // Health contract: dispatch is live → `running` (recompute may immediately
-        // fold it to `degraded` if a component is already unhealthy).
-        xi::health().set_state(xi::SysState::Running);
-        char buf[64];
-        std::snprintf(buf, sizeof(buf),
-                      R"({"started":true,"dispatch_threads":%d})", n_threads);
-        journal_lifecycle_("start", "{\"dispatch_threads\":" + std::to_string(n_threads) + "}");
-        send_rsp_ok(srv, id, buf);
-        wf_reconcile_();   // P2b-1: main's lane is dispatching -> workflow_state running (deferred by the hold; published when it releases, after the reply)
+        send_rsp_ok(srv, id, R"({"deprecated":true})");
 }
 
-void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
-        WfEventHold wf_hold;   // P2b-2 #8: workflow_state events follow this reply
-        // Health contract: draining the pool → `draining`, then `project_loaded`
-        // once the lanes are joined and their queues drained.
-        xi::health().set_state(xi::SysState::Draining);
-        // Runs in progress finish (in order for an ordered lane); queued frames get a drop
-        // marker. A source that keeps streaming is not cut off: from here its frames are
-        // one-shots (see dispatch_one_shot_). They wait until the lanes are done, so the
-        // sinks see them after everything the lanes delivered.
-        g_eng.inflight.pause();
-        struct Unpause { ~Unpause() { g_eng.inflight.unpause(); oneshot_kick_(); } } unpause;
-        stop_dispatch_pool_();
-        install_trigger_sink_(&srv);   // also when none was installed yet (start before a compile)
-        xi::health().set_state(xi::SysState::ProjectLoaded);
-        journal_lifecycle_("stop");
-        send_rsp_ok(srv, id, R"({"stopped":true})");
-        wf_reconcile_();   // P2b-1: workflow_state back to ready (deferred by the hold; published after the reply)
+// The per-lane counters of dispatch_stats start again; the *_lifetime ones do not.
+void cmd_reset_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) {
+        std::lock_guard<std::mutex> lk(g_eng.lanes_mu);
+        for (auto& l : g_eng.lanes) {
+            std::lock_guard<std::mutex> ll(l->mu);
+            l->dropped.store(0);
+            l->high_watermark.store(l->q.size());
+        }
+        send_rsp_ok(srv, id, "{}");
+}
+
+// The operator takes a half-applied commit as it is: the hold ends although the group is
+// not consistent. Audited (control record + a lifecycle event that names the instances).
+void cmd_accept_partial_commit_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*) {
+        WfEventHold wf_hold;   // workflow_state events follow the reply
+        if (!config_fault_()) return send_rsp_err(srv, id, "there is no partial commit to accept");
+        const std::string names = config_fault_text_();
+        auto guard = quiesce_dispatch_for_lifecycle_op_("accept_partial_commit", &srv);
+        config_fault_clear_();
+        set_status_internal("@commit", ("accepted: running on a partly committed group (" + names + ")").c_str());
+        std::fprintf(stderr, "[xinsp2] WARNING: partial commit accepted as it is (%s)\n", names.c_str());
+        const std::string data = xi::Json::object().set("instances", names).set("principal", config_principal_(srv)).dump();
+        journal_lifecycle_("partial_commit_accepted", data);
+        guard.resume();
+        send_rsp_ok(srv, id, data);
 }
 
 // ---- config choke point helpers (exchange / prepare / commit / rollback) ------
@@ -474,7 +356,11 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             });
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (track) record_transition_(principal, *iname, "exchange_instance", before, snapshot_def_(*iname));
+                if (track) {
+                    auto after = snapshot_def_(*iname);
+                    if (adapter && before && after && !same_def_(*before, *after)) adapter->note_def(*after);
+                    record_transition_(principal, *iname, "exchange_instance", before, after);
+                }
                 send_rsp_ok(srv, id, result);
                 break;
             case PluginCallResult::Kind::Quarantined:
@@ -701,6 +587,8 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         DispatchPoolGuard guard;
         auto inst = xi::InstanceRegistry::instance().find(*iname);
         auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        if (inst && !machine_only_unchanged_(*iname, inst->plugin_name(), def_str, err))
+            return send_rsp_err(srv, id, "prepare_instance: " + err);
         if (adapter && !adapter->staged()) {
             std::vector<std::string> one{*iname};
             const auto h = barrier.hold(one, {}, /*from_trace=*/false, err);
@@ -879,12 +767,12 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
         return out;
 }
 
-// Resume dispatch (on any failure leave it stopped), then write `batch` to disk and
-// send the commit_group-shaped reply. `undone`: the failed target has its previous def
-// back for certain (rollback), so nothing is half applied: dispatch stays stopped, but
-// `start` is not refused on its account.
+// Resume dispatch (on a partial commit hold it), then write `batch` to disk and send the
+// commit_group-shaped reply. `undone`: the failed target has its previous def back for
+// certain (rollback), so nothing is half applied and dispatch goes on.
 static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& guard,
-                           const std::vector<std::string>& targets, const std::vector<CommitOutcome>& outs,
+                           const std::vector<std::string>& targets,
+                           const std::vector<std::optional<std::string>>& before, const std::vector<CommitOutcome>& outs,
                            ConfigBatch* batch, std::string extra_fields = {}, bool undone = false) {
         std::string results = "[";
         bool any_fail = false;
@@ -899,48 +787,44 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             if (!outs[i].ok) any_fail = true;
         }
         results += "]";
-        const bool was_running = guard.was_continuous;
-        if (any_fail) {   // see PARTIAL COMMIT below
-            std::vector<std::string> bad, good;
-            for (size_t i = 0; i < targets.size(); ++i) (outs[i].ok ? good : bad).push_back(targets[i]);
-            if (!undone) config_fault_set_(bad, good);
-            guard.skip_resume("config_fault", "dropped: partial commit, dispatch stopped");
+        const bool partial = any_fail && !undone;
+        const bool was_running = dispatch_is_up_();
+        if (partial) {   // see PARTIAL COMMIT below
+            FaultGroup g;
+            for (size_t i = 0; i < targets.size(); ++i) {
+                if (outs[i].ok && before[i] && outs[i].after && same_def_(*before[i], *outs[i].after)) continue;   // did not move
+                g.targets[targets[i]] = {before[i], outs[i].ok ? FaultGroup::State::New : FaultGroup::State::Unknown};
+            }
+            config_fault_add_(std::move(g));
         }
         guard.resume();
-        if (any_fail && was_running) {   // get_health and the event stream say what happened
+        if (partial && was_running) {   // get_health and the event stream say what happened
+            dispatch_drop_queued_();    // nothing unless a stuck run kept the lanes up
             xi::health().set_state(xi::SysState::Draining);
             xi::health().set_state(xi::SysState::ProjectLoaded);
-            journal_lifecycle_("stop", "{\"reason\":\"partial_commit\"}");
+            journal_lifecycle_("dispatch_held", "{\"reason\":\"partial_commit\"}");
             wf_reconcile_async_();
         }
         if (batch) config_batch_write_(*batch);
         std::string status = any_fail ? "partial" : "committed";
         std::string data = "{\"status\":\"" + status + "\"" + extra_fields + ",\"results\":" + results + "}";
-        if (any_fail) {
+        if (partial) {
             // PARTIAL COMMIT (review 04 #5, P0). The group did NOT commit as a unit —
             // some targets took the new def, at least one faulted (already latched to
-            // InstState::Faulted per-target above). The old behaviour let `guard`
-            // resume dispatch at end-of-scope, so production RESUMED on a half-applied
-            // group and the line silently ran a mix of new+old config. That is the
-            // dishonest auto-resume: on a partial commit we must NOT resume.
-            //
-            // skip_resume() makes the guard leave dispatch STOPPED. config_fault_set_
-            // keeps it so: frames (queued, or still arriving) are dropped with markers
-            // and `start` is refused until the group is consistent. We also latch a
-            // sticky config-fault status under "@commit" so a status poll / the FE sees
-            // the degraded state after this rsp returns.
-            // NOTE: this fixes the dishonest resume + result status only; the all-or-none
-            // commit SEMANTICS (targets still commit sequentially, no rollback of the
-            // ones that took) are the deferred atomic-recipe rework and are unchanged.
+            // InstState::Faulted per-target above). Running on would silently mix new and
+            // old config, so dispatch is held: frames (queued, or still arriving) are
+            // dropped with markers until THAT group is consistent (config_fault_settle_)
+            // or the operator accepts it. A sticky status under "@commit" lets a status
+            // poll / the FE see it after this rsp returns. There is no automatic rollback
+            // of the targets that took their def.
             set_status_internal("@commit",
-                "config fault: partial commit — dispatch stopped, operator intervention required");
-            send_rsp_err(srv, id,
-                "one or more commits failed — partial commit, dispatch stopped (config fault latched)",
-                data);
+                "config fault: partial commit — dispatch held, operator intervention required");
+            send_rsp_err(srv, id, "one or more commits failed — partial commit, dispatch held; " +
+                                  std::string(kEndHold), data);
+        } else if (any_fail) {
+            send_rsp_err(srv, id, "the rollback failed; the previous def is live", data);
         } else {
-            // All committed — clear any prior latched commit fault; dispatch already
-            // resumed at the prior fps (config switch must not halt streaming).
-            // (another group's partial commit keeps its fault).
+            // All committed (another group's partial commit keeps its hold).
             if (!config_fault_()) set_status_internal("@commit", "ok");
             send_rsp_ok(srv, id, data);
         }
@@ -959,20 +843,19 @@ static void commit_group_global_(xi::ws::Server& srv, int64_t id, DispatchPoolGu
         config_batch_publish_(batch);
         for (auto& o : outs) if (!o.ok) threads.refuse();
         threads.release();
-        finish_commit_(srv, id, guard, targets, outs, &batch, std::move(extra_fields));
+        finish_commit_(srv, id, guard, targets, before, outs, &batch, std::move(extra_fields));
 }
 
 // P2b-3: commit_group {workflow}. Holds only the workflows a target touches while
 // the others keep running. Falls back to the global barrier ("barrier":"global")
-// when the scope cannot be known or there is no lane to hold: dispatch is not
-// continuous (one-shots carry no separately drainable workflow), a target is
-// not a live backend instance (script instances are in no use-trace), or it is reached
+// when the scope cannot be known or there is no lane to hold: dispatch is not up, a
+// target is not a live backend instance (script instances are in no use-trace), or it is reached
 // by something no trace shows (WorkflowBarrier::hold).
 // `from_trace`: the targets are whatever the workflow's trace holds once it is drained.
 static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<std::string> targets,
                                  std::vector<std::optional<std::string>> before,
                                  const std::string& principal, const std::string& workflow, bool from_trace) {
-        bool scoped = g_eng.continuous.load();
+        bool scoped = dispatch_is_up_();
         for (auto& t : targets)
             if (!dynamic_cast<xi::CAbiInstanceAdapter*>(xi::InstanceRegistry::instance().find(t).get())) scoped = false;
         auto fields = [](const char* barrier, const std::set<std::string>* held) {
@@ -1016,18 +899,21 @@ static void commit_group_scoped_(xi::ws::Server& srv, int64_t id, std::vector<st
         config_batch_publish_(batch);   // before any run can use the new defs
         bool failed = false;
         for (auto& o : outs) failed = failed || !o.ok;
-        // A partial commit leaves ALL dispatch stopped, like the global barrier. Stop
+        // A partial commit holds ALL dispatch, like the global barrier. Stop
         // it while the lanes are still held and the gate is closed, so no frame runs
         // on the half-applied set; a run that waits at the gate is turned away (its
         // use() fails) so that it can end.
         DispatchPoolGuard guard;   // inert unless a partial commit stops dispatch
         if (failed) {
             barrier.refuse();
-            guard = quiesce_dispatch_for_lifecycle_op_("partial commit_group", &srv);
+            try { guard = quiesce_dispatch_for_lifecycle_op_("partial commit_group", &srv); }
+            catch (const std::exception& e) {   // a run is stuck: finish_commit_ still lets no frame in
+                std::fprintf(stderr, "[xinsp2] %s\n", e.what());
+            }
         }
         const auto held = barrier.held();
         barrier.release();
-        finish_commit_(srv, id, guard, targets, outs, &batch, fields("workflow", &held));
+        finish_commit_(srv, id, guard, targets, before, outs, &batch, fields("workflow", &held));
 }
 
 void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
@@ -1035,8 +921,7 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // Commit a GROUP of instances atomically w.r.t. inspection runs: quiesce
         // dispatch + drain in-flight runs so NO process() is mid-flight, call the
         // first-class commit() slot on every target in that one no-process window
-        // (so no run ever sees a half-committed group), then resume dispatch at the
-        // prior fps — a config switch must not stop the camera stream. Reuses the
+        // (so no run ever sees a half-committed group), then resume dispatch — a config switch must not stop the camera stream. Reuses the
         // same quiesce primitive as recompile/rebuild. The expensive asset load has
         // already happened off the barrier via `prepare_instance`; commit() is just
         // a cheap pointer swap, so this barrier is one in-flight run (~ms).
@@ -1113,7 +998,7 @@ void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         std::vector<std::optional<std::string>> before;
         for (auto& t : targets) before.push_back(snapshot_def_(t));
         // DRAIN-BARRIER: after this returns there is provably no process() running
-        // (pool stopped + workers joined + in-flight cmd:run drained via g_eng.run_mu).
+        // (the lanes are drained + their workers joined).
         if (wf_sel)
             return commit_group_scoped_(srv, id, std::move(targets), std::move(before), principal, *wf_sel, from_trace);
         auto guard = quiesce_dispatch_for_lifecycle_op_("commit_group", &srv);
@@ -1172,6 +1057,8 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             apply_config_change_(principal, *iname, "rollback", before[0], *def, extra);
             send_rsp_err(srv, id, "rollback: " + e);
         };
+        // What belongs to the machine is not rolled back: those keys keep their live value.
+        if (inst && before[0]) *def = xi::override_::with_keys_of(*def, *before[0], machine_only_keys_(current_plugin));
         if (inst && !before[0]) return fail("the current def of '" + *iname + "' cannot be read; nothing was changed");
         if (inst && (!override_plan_rollback_(*iname, current_plugin, *def, plan, err) ||
                      !override_commit_plan_(*iname, plan, err)))
@@ -1252,7 +1139,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             extra.layer = layer();
             apply_config_change_(principal, *iname, "rollback", before[0], std::nullopt, extra);
         }
-        finish_commit_(srv, id, guard, targets, outs, nullptr,
+        finish_commit_(srv, id, guard, targets, before, outs, nullptr,
                        ",\"instance\":" + [&] { std::string q; xp::json_escape_into(q, *iname); return q; }() +
                        ",\"to_gen\":" + std::to_string((uint64_t)*to) +
                        ",\"from_gen\":" + std::to_string(from_gen) +

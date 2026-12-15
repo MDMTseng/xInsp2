@@ -339,8 +339,8 @@ auto async(F&& f, Args&&... args)
          tok = token,
          parent_owner,
          parent_run_ctx]() mutable -> R {
-            // Reserve fault-stack headroom FIRST (mirrors the dispatch lane +
-            // one-shot worker paths) so the crash filter can still write a
+            // Reserve fault-stack headroom FIRST (mirrors the dispatch lane
+            // worker path) so the crash filter can still write a
             // minidump after a STACK_OVERFLOW on this worker; then install the
             // SEH translator so segfaults become seh_exception and propagate
             // through std::promise to the .get() / await site.

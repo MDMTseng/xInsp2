@@ -95,8 +95,8 @@ struct Context {
 // claimed slots and flags the one matching the faulting thread.
 //
 // Reclaim matters because the dispatch model produces a steady stream of distinct
-// thread ids: every non-continuous frame runs on a fresh detached thread, and
-// stop/reload joins + respawns the lane workers. Without reclaim the 64 slots
+// thread ids: every command that holds dispatch
+// joins + respawns the lane workers. Without reclaim the 64 slots
 // filled monotonically and, after 64 lifetime threads, every later inspect fell
 // through to a racy shared slot 0 — collapsing attribution and listing 64 dead
 // threads in the report as if live. The reclaim uses the same thread_local-dtor

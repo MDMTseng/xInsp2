@@ -96,7 +96,7 @@ def main() -> int:
             fails.append("no xi.image.decode provider (codec instance missing?)")
 
         # ---- phase 1: the source's own timed mode, trigger-only dispatch -----
-        c.call("start", {"fps": -1})
+        c.call("set_timer_fps", {"fps": -1})
         ex(c, {"command": "configure", "fps": 20})
         r = ex(c, {"command": "start"})
         if not r.get("ok"):
@@ -135,7 +135,7 @@ def main() -> int:
         c.call("set_timer_fps", {"fps": 10})
         got = items(drain(c, 3.0))
         more = items(drain(c, 1.5))
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         print(f"phase3 (pump): {len(got)} items, {len(more)} after the end")
         check_full_pass(got, fails, "phase3")
         if more:

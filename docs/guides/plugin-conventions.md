@@ -57,6 +57,91 @@ See the [pack contract catalogue](../contracts/README.md).
    output and route faults as failures, never successful production.
    Use `builder.inherit_origin(t.pack())` for each rebuilt pack.
 
+## Switches
+
+Dispatch is always on: the core runs what the sources emit, whenever a script is loaded.
+Stopping an inspection is the **source's** job, and protecting equipment is the **output
+plugin's**. Both do it with a switch of their own, in the same way. The helper for both is
+`<xi/xi_switch.hpp>`. Declare the switch, so that a client's "stop all" button finds it:
+`"manifest": {"switch": "source"}` or `"output"`.
+
+### Source: on / off
+
+`xi::SourceSwitch` owns the capture thread. Rules:
+
+- Off after every open. The state is not configuration: do not turn the source on in
+  `set_def`.
+- `exchange {"command":"start"}` / `{"command":"stop"}`; the status carries `streaming`.
+- `stop` replies **at once and never joins the thread**. The thread may wait inside `emit()`
+  for a slot in a full `"block"` lane, and the run that would free the slot may be waiting to
+  enter your plugin, which is inside `exchange`. Joining there is a deadlock. One frame that
+  was being made may still come out after the reply.
+- `stop` ends the stream, not the queue: frames already emitted are still inspected. Poll
+  `dispatch_stats` until `idle` to wait for them.
+
+```cpp
+~Cam() override { source_.close(); }              // joins
+...
+if (command == "start") source_.start(name() + "-source", [this](bool first) { return frame_(first); });
+if (command == "stop")  source_.stop();
+...
+xi::SourceSwitch source_;                         // the last member
+```
+
+A source without such a switch (a hardware trigger) is stopped where it is triggered. The
+templates and `mock_camera`, `synced_stereo` and `folder_source` work this way. A source that
+only emits when it is asked (a pack-door tick, `next`) needs no switch.
+
+### Output: enabled / disabled
+
+For a plugin that acts on equipment: a PLC, a robot, a rejector. `xi::OutputSwitch<T>` is the
+gate in front of the device. (A recorder such as `record_save` is not one: what it saves is
+configuration.) Rules:
+
+- Off after every open. `exchange {"command":"enable"}` / `{"command":"disable"}`.
+- The status carries `enabled`, `connected`, `sent`, `blocked` (arrived while the gate was
+  closed), `held` and `expired`. Show them in the plugin's UI: a closed output must be
+  visible, and so must what it cost.
+- After the reply to `disable` nothing is sent any more, the backlog of the lanes included.
+- `auto_enable` (def key) turns the output on with the first def after an open. It is a
+  decision about **this machine**, so declare it
+  [`machine_only`](../reference/c-abi.md#7-plugin-manifest--pluginjson): a project copied to
+  another machine never moves anything there. Set it with `set_instance_def
+  {layer:"machine"}`.
+- A plugin rebuild or a fault reinit must not re-enable an output an operator switched off.
+  The helper carries that over in the def as `switched_off`, also `machine_only`. An output
+  enabled by hand, without `auto_enable`, is off after a rebuild.
+- `off_policy`: `"drop"` (default) forgets what arrives while the gate is closed. `"hold"`
+  keeps at most `hold_max` items for at most `hold_max_age_ms`, and sends them in order when
+  the gate opens; older ones are dropped and counted in `expired`. Use it only for a device
+  that may act late (a database, not a rejector).
+- A lost connection closes the same gate: `send` returns false, or `set_connected(false)`.
+
+```json
+"machine_only": ["auto_enable", "switched_off"],
+"manifest": { "switch": "output", "inputs": [...], "outputs": [] }
+```
+
+```cpp
+bool set_def(const std::string& j) override { auto d = xi::Json::parse(j); ... out_.read_def(d); return true; }
+std::string get_def() const override { auto d = xi::Json::object(); ... out_.write_def(d); return d.dump(); }
+void process(xi::PackIn& in, xi::PackOut&) override { out_.push(command_of(in), send_); }
+std::string exchange(const std::string& j) override {
+    if (out_.command(c)) out_.flush(send_);        // enable / disable / reset_counts
+    auto s = xi::Json::object(); out_.write_status(s); return s.dump();
+}
+```
+
+`qa/qa_source_output_switch` has a complete output plugin and checks all of this.
+
+A switch does not replace an emergency stop. What must be safe when the backend dies belongs
+in the plugin's [sidecar](../internals/comms-sidecar.md) and in the wiring.
+
+### Stop all
+
+VS Code's **Stop All** switches every `"output"` off first and then every `"source"`, and
+reports each one that did not confirm.
+
 ## ROI that follows a locator
 
 1. Run [blob_pose](../../toolbox/blob_pose/README.md) on the template
@@ -101,6 +186,7 @@ Run `python tools/xi_plugin_lint.py toolbox` or pass a single plugin
 directory. Warnings include file and line. Use `--strict` to fail on
 warnings. The scan flags legacy pack APIs, preview encoding in
 `get_preview` and interval polling in UI code. A top-level key outside the
-schema is reported too; prefix notes with `_`. Use `tools/native_dll_lint.py` to find
+schema is reported too; prefix notes with `_`. A plugin with `auto_enable` in its source must
+list it in `machine_only`. Use `tools/native_dll_lint.py` to find
 [native DLL conflicts](write-a-plugin.md#shared-native-dlls) between plugins. Check behaviour and
 declarations together during review.

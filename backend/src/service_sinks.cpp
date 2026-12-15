@@ -352,45 +352,22 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
 
 // ---- Trigger loop state ----
 //
-// CONTINUOUS RUN HAS TWO DRIVERS — don't confuse them:
+// DISPATCH HAS TWO DRIVERS — don't confuse them:
 //
-//   1. TRIGGERS (the real driver). Image sources emit_trigger() → the bus/lanes
-//      run inspect() per frame. This is the production path: a source (camera,
-//      PLC-trigger bridge, or any self-emitting plugin like burst_source /
-//      frame_source / local_image_source) decides WHEN an inspection happens. A
-//      run without a source/trigger is, semantically, meaningless.
+//   1. TRIGGERS (the real driver). Image sources emit packs → the bus/lanes run
+//      inspect() per frame. This is the production path: a source (camera, PLC-trigger
+//      bridge, or any self-emitting plugin) decides WHEN an inspection happens.
 //
-//   2. The SYNTHETIC TIMER TICK (a convenience). A timer thread injects an EMPTY
-//      trigger every g_eng.timer_interval_ms so a SOURCE-LESS script still ticks (the
-//      dev edit→run loop, the no-camera HMI demo). It's NOT a real inspection
-//      driver — there's no image/trigger behind it; xi::current_trigger() is
-//      inactive. Set it to 0 (cmd:start {fps:0} / --autostart-fps=-1 /
-//      runtime.timer_fps:0) for TRIGGER-ONLY, which is what any source-driven
-//      project should use. If you need periodic runs WITH meaning, write a source
-//      plugin that emits on a timer (that's the supported way) rather than relying
-//      on this empty tick.
-//
-// Kept because it's harmless and handy for source-less bring-up; just remember
-// when reading/writing tests: fps>0 = "tick a source-less script", fps<=0 =
-// "sources are the only driver".
-//
-// When running in continuous mode (cmd: start), a worker thread waits for
-// trigger signals from image sources and calls inspect() for each frame.
-// FPS the most recent cmd:start was launched with. compile_and_load
-// captures this to re-arm continuous mode at the same rate after the
-// reload completes — without it, mid-run hot-reload would silently
-// halt the stream.
-// Live timer-tick interval (ms). The continuous timer thread reads this every
-// loop, so the synthetic-tick rate can be retuned WHILE RUNNING (cmd:set_timer_fps)
-// — 0 = trigger-only (no ticks). Seeded from cmd:start's fps / project.json
-// runtime.timer_fps. Default 100 (10fps) matches the historical default.
+//   2. The SYNTHETIC TIMER TICK (a convenience, off unless configured). A timer thread
+//      injects an EMPTY trigger every g_eng.timer_interval_ms so a SOURCE-LESS script
+//      still ticks (the no-camera HMI demo). There is no image behind it;
+//      xi::current_trigger() is inactive. Set by project.json runtime.timer_fps, a
+//      workflow that subscribes $timer, --autostart-fps or cmd:set_timer_fps. Periodic
+//      runs WITH meaning need a source plugin that emits on a timer.
 // Reserve stack headroom so the crash filter can dump after a script
 // STACK_OVERFLOW; called at the top of each inspect-running thread. Forwards to
 // the extracted forensics leaf (xi_crash_dump.hpp).
 void reserve_fault_stack() { xi::crash::reserve_fault_stack(); }
-// Synthetic-tick timer thread (`g_eng.timer_thread`): pushes an empty event at the
-// configured fps so scripts without a trigger source still get periodic
-// dispatch. The worker threads themselves are per-lane (see GroupLane).
 // Result ordering (parallelism.result_order / per-group result_order). When
 // ordered, each popped event gets a gapless emit sequence (assigned at dequeue
 // under the lane lock so it follows arrival order) and an EmitTurn gate makes
@@ -401,19 +378,9 @@ void reserve_fault_stack() { xi::crash::reserve_fault_stack(); }
 // EmitGate (per-lane cursor) + EmitTurn (the ordered-emit RAII gate) live in
 // xi_emit_gate.hpp so the primitive is unit-testable. EmitTurn is claimed at the top
 // of run_one_inspection, wait_turn()'d before the emit, complete()'d after, and its
-// dtor backstops any early-return — see that header. We pass &g_eng.continuous as the
-// "keep going" flag so a stop unblocks a waiter.
+// dtor backstops any early-return — see that header.
 using xi::EmitGate;
 using xi::EmitTurn;
-// Serialise cmd:run dispatch threads so vars arrive in run_id
-// order. Threads queue up here and the watchdog operates on whichever
-// one is currently inside run_one_inspection — only one at a time.
-
-// Structural owner for the detached cmd:run / one-shot inspect threads — owns the
-// bump-before-detach + bail-if-shutting-down + drain-on-teardown protocol that was
-// the shutdown-window UAF class when hand-copied at every site. Defined + unit-
-// tested in xi_inflight_runs.hpp.
-
 // Crash breadcrumb model + minidump machinery moved to xi_crash_dump.hpp
 // (xi::crash::). These thin forwarders keep the dispatch hot-path call sites
 // (crash_ctx()/crash_set()/crash_set_phase()) terse and unchanged.
@@ -721,9 +688,8 @@ const xi_host_api* script_host_api_() {
 
 // ---- project-boundary reset (Wave-2 #3) --------------------------------------
 // Drop every piece of engine state that belongs to the project being replaced:
-//   * the bus sink + per-source emit-time map (source names are per-project;
-//     a stale sink can fire into a torn-down project, and the emit-time map
-//     otherwise accumulates across every open→emit→close cycle);
+//   * the bus's per-source emit-time map (source names are per-project; it otherwise
+//     accumulates across every open→emit→close cycle);
 //   * the script replay shadows (param_cache / instance_def_cache) and the U2
 //     kv channel. open/close/create_project do NOT unload the inspection script
 //     DLL (script lifecycle is independent of the project's plugin DLLs), so
@@ -737,8 +703,6 @@ const xi_host_api* script_host_api_() {
 // cmd_create_project_ (which also replaces the project) — one primitive, three
 // callers, no third copy to drift.
 PluginClientsSwitch reset_project_boundary_state_() {   // decl in header (cross-TU)
-    config_fault_clear_();
-    xi::TriggerBus::instance().clear_sink();
     xi::TriggerBus::instance().reset();
     journal_drop_packs_();   // the event window must not keep the old project's packs alive
     {

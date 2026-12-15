@@ -71,14 +71,18 @@
         "title": "xInsp2: Load Project"
       },
       {
-        "command": "xinsp2.start",
-        "title": "xInsp2: Start Continuous",
-        "icon": "$(debug-start)"
+        "command": "xinsp2.stopAll",
+        "title": "xInsp2: Stop All (outputs, then sources)",
+        "icon": "$(debug-stop)"
       },
       {
-        "command": "xinsp2.stop",
-        "title": "xInsp2: Stop Continuous",
-        "icon": "$(debug-stop)"
+        "command": "xinsp2.resetVerdicts",
+        "title": "xInsp2: Reset Result Counts",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "xinsp2.acceptPartialCommit",
+        "title": "xInsp2: Accept Half-Applied Configuration..."
       },
       {
         "command": "xinsp2.createProject",
@@ -258,18 +262,23 @@
         },
         {
           "command": "xinsp2.run",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.running && !xinsp2.readOnly",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
           "group": "navigation@2"
         },
         {
-          "command": "xinsp2.stop",
-          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.running && !xinsp2.readOnly",
-          "group": "navigation@2"
+          "command": "xinsp2.stopAll",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly",
+          "group": "navigation@3"
+        },
+        {
+          "command": "xinsp2.resetVerdicts",
+          "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject",
+          "group": "navigation@5"
         },
         {
           "command": "xinsp2.openStepMap",
           "when": "view == xinsp2.instances && xinsp2.connected && xinsp2.hasProject",
-          "group": "navigation@3"
+          "group": "navigation@4"
         },
         {
           "command": "xinsp2.restartBackend",
@@ -353,6 +362,14 @@
       ],
       "commandPalette": [
         {
+          "command": "xinsp2.stopAll",
+          "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly"
+        },
+        {
+          "command": "xinsp2.acceptPartialCommit",
+          "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly"
+        },
+        {
           "command": "xinsp2.openInstanceConfig",
           "when": "false"
         },
@@ -370,12 +387,12 @@
       {
         "command": "xinsp2.run",
         "key": "ctrl+f5",
-        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.running && !xinsp2.readOnly"
+        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly"
       },
       {
-        "command": "xinsp2.stop",
+        "command": "xinsp2.stopAll",
         "key": "ctrl+shift+f5",
-        "when": "xinsp2.connected && xinsp2.running && !xinsp2.readOnly"
+        "when": "xinsp2.connected && xinsp2.hasProject && !xinsp2.readOnly"
       },
       {
         "command": "xinsp2.compile",
@@ -483,6 +500,7 @@
     "test:compat": "node --experimental-strip-types --test test/version_compat.test.mjs",
     "test:health": "node --experimental-strip-types --test test/health_state.test.mjs",
     "test:corestate": "node --experimental-strip-types --test test/core_state.test.mjs test/instance_config.test.mjs",
+    "test:stopall": "node --experimental-strip-types --test test/stop_all.test.mjs",
     "test:stepmap": "node --experimental-strip-types --test test/step_map_sources.test.mjs test/step_map_editor.test.mjs test/step_map_model.test.mjs test/step_map_panel.test.mjs",
     "test:integration": "node --test test/ws_basic.test.mjs"
   },

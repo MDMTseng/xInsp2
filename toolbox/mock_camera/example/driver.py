@@ -46,7 +46,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})           # trigger-only: the camera drives
         c.call("exchange_instance", {"name": "cam", "cmd": {"command": "start"}})
 
         runs = drain(c, 6.0)
@@ -70,7 +69,6 @@ def main() -> int:
             if not all(code == 1 for code in late):
                 fails.append(f"last 3 runs not converged: codes={late}")
 
-        c.call("stop")
         c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e}")

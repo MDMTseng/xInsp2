@@ -58,7 +58,6 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})
 
         n = defaultdict(int)
         t0 = time.time(); end = t0 + WINDOW
@@ -70,7 +69,7 @@ def main() -> int:
         elapsed = time.time() - t0
 
         st = {g["name"]: g for g in (c.call("dispatch_stats").get("groups") or [])}
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
 
         mi = st.get("limited", {}).get("min_interval_ms")
         lim_rate = n["limited"] / elapsed

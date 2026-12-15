@@ -81,7 +81,6 @@ def phase_live(fails: list[str], port: int) -> None:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 0})            # the camera drives
         c.drain_binary()
         c.exchange_instance("cam", {"command": "start"})
 
@@ -106,7 +105,6 @@ def phase_live(fails: list[str], port: int) -> None:
         got = gather(c, {"ui/cam"}, T)
         now = stats(c)
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
 
         frames = got["ui/cam"]
         pushed = int(now.get("pushes", 0)) - int(base.get("pushes", 0))
@@ -155,13 +153,11 @@ def phase_no_egress(fails: list[str], port: int) -> None:
         c.call("open_project", {"path": str(proj)})
         c.compile_and_load(str(proj / "inspect.cpp"), timeout=300)
         subscribe(c, ["cam", "ui/cam"], inst="view")   # product AND live view
-        c.call("start", {"fps": 0})
         c.drain_binary()
         c.exchange_instance("cam", {"command": "start"})
 
         got = gather(c, {"cam", "ui/cam"}, 4.0)
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
         prod, live = got["cam"], got["ui/cam"]
         print(f"no egress: product={len(prod)} live={len(live)}")
 

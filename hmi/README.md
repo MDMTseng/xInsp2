@@ -18,7 +18,7 @@ from expose channels. The app uses plain ES modules. Design:
 node hmi/serve.mjs
 ```
 
-This spawns the backend headless on `hmi/demo/` (continuous via `--autostart-fps`),
+This spawns the backend headless on `hmi/demo/` (timer ticks via `--autostart-fps`),
 serves this folder over HTTP with a same-origin `/ws` proxy, and prints the URL to
 open (`http://127.0.0.1:8770/`). You should see the demo
 `dashboard.json` cards updating live: an OK/NG **verdict**, a **yield** %, a

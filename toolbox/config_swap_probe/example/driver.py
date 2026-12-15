@@ -74,7 +74,6 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})   # seeds probe via set_def(42)
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
-        c.call("start", {"fps": 0})           # trigger-only: the camera drives
         pump(c); oks.clear(); ngs.clear()     # zero the baseline
         c.exchange_instance("cam", {"command": "start"})
 
@@ -103,7 +102,6 @@ def main() -> int:
 
         c.exchange_instance("cam", {"command": "stop"})
         until(c, lambda: False, 0.8)          # final drain
-        c.call("stop")
         final = c.exchange_instance("probe", {"command": "get_status"})
 
         by_seq = sorted(oks, key=lambda v: v[0])

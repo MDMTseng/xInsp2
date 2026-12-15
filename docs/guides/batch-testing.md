@@ -70,8 +70,8 @@ up under `<project>/assets/testsets/`. Any folder path also works.
 
 `cmd:run` needs the control seat, so the batch takes it from a VS Code or HMI
 client that holds it. That client becomes read-only until it presses Take
-control again. `cmd:run` is refused while continuous mode is running. Stop the
-line first.
+control again. Dispatch is always on: sources that stream mix their runs in and
+push to the same outputs. Switch them and the PLC output off first.
 
 `frame_path` is read by the backend, so the tool sends absolute paths and the
 backend must see the same file system as the tool.

@@ -6,7 +6,8 @@ export type Json = null | boolean | number | string | Json[] | { [k: string]: Js
 export type JsonObject = { [k: string]: Json };
 export type Layer = 'project' | 'machine';
 
-export interface Layers { project: JsonObject; machine: JsonObject | null; effective: JsonObject; mismatchPlugin?: string }
+export interface Layers { project: JsonObject; machine: JsonObject | null; effective: JsonObject; mismatchPlugin?: string;
+    machineOnly?: string[] }   // top-level keys the plugin declares machine_only
 
 const isObj = (v: unknown): v is JsonObject => !!v && typeof v === 'object' && !Array.isArray(v);
 export const sameJson = (a: unknown, b: unknown): boolean => canonical(a) === canonical(b);
@@ -28,6 +29,7 @@ export function parseLayers(data: unknown): { supported: boolean; layers: Layers
                 project: d.project, effective: d.effective,
                 machine: isObj(d.machine) && Object.keys(d.machine).length ? d.machine : null,
                 ...(typeof mm === 'string' ? { mismatchPlugin: mm } : {}),
+                ...(Array.isArray(d.machine_only) ? { machineOnly: d.machine_only.filter((k): k is string => typeof k === 'string') } : {}),
             },
         };
     }
@@ -59,6 +61,7 @@ export interface SettingRow {
     effective?: Json;
     overridden: boolean;
     machine?: Json;           // the patch value (null = the key is removed on this machine)
+    machineOnly?: boolean;    // the project layer cannot hold it
     clearKey?: string;        // clear_override key; absent when a key contains a dot
 }
 
@@ -72,6 +75,7 @@ export function settingRows(l: Layers): SettingRow[] {
             id, path, label: path.join('.'),
             project: at(l.project, path), effective: at(l.effective, path),
             overridden: machine !== undefined, machine,
+            ...(l.machineOnly?.includes(path[0]) ? { machineOnly: true } : {}),
             ...(path.some((k) => k.includes('.')) ? {} : { clearKey: path.join('.') }),
         });
     };

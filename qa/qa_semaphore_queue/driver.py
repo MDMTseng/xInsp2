@@ -83,7 +83,6 @@ def _def(defval) -> dict:
 def _load(c):
     c.call("open_project", {"path": str(ROOT)})       # compiles sem_queue too
     c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-    c.call("start", {"fps": 0})   # trigger-only: sem_src drives the line
 
 
 def phase1(fails: list[str]) -> None:
@@ -134,7 +133,7 @@ def phase1(fails: list[str]) -> None:
         d_fin = _def(c.call("exchange_instance", {"name": "sem_ack", "cmd": {"command": "stat"}}))
         released = int(d_fin.get("released", -1))
         max_inflight = max(max_inflight, int(d_fin.get("max_inflight", -1)), peak_live)
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
 
         processed = len(seqs)
         inversions = sum(1 for i in range(len(seqs) - 1) if seqs[i] > seqs[i + 1])
@@ -189,7 +188,7 @@ def phase2(fails: list[str]) -> None:
         # Teardown WHILE parked. If the parked acquire() isn't woken, close_project
         # hangs forever joining the producer thread; here it must return fast.
         t0 = time.time()
-        c.call("stop", timeout=20)
+        c.call("set_timer_fps", {"fps": 0}, timeout=20)
         c.call("close_project", timeout=20)
         dt = time.time() - t0
         c.close()

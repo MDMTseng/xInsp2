@@ -148,7 +148,7 @@ bool registry_row_(const std::string& n, xi::HealthRegistry::RowView& v) { retur
 Published derive_(const Snap& s, const RowLookup& row) {
     Published p;
     p.state = s.error ? "error"
-            : (s.laned && g_eng.continuous.load(std::memory_order_relaxed)) ? "running" : "ready";
+            : s.laned ? "running" : "ready";
     p.used = used_json_(s);
     p.gen = s.gen;
     p.switching = s.switching;
@@ -278,11 +278,6 @@ WorkflowRt* wf_main_rt_() {
 }
 
 std::shared_ptr<const Decl> wf_main_decl_locked_() { return g_main_decl; }
-
-std::shared_ptr<const Decl> wf_decl_locked_(const std::string& name) {
-    auto it = g_run_decls.find(name);
-    return it == g_run_decls.end() ? nullptr : it->second;
-}
 
 std::map<std::string, std::shared_ptr<const Decl>> wf_bind_decls_(bool* main_declared) {
     std::lock_guard<std::mutex> lk(g_eng.script_mu);

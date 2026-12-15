@@ -131,7 +131,13 @@ export class CoreViews implements vscode.Disposable {
             this.later('workflows', 200, () => void this.pullWorkflows());   // lanes and I/O are not in the event
         } else if (kind === 'lifecycle') {
             if (data?.event === 'project_open') this.handled.clear();
-            if (['project_open', 'project_close', 'script_swap', 'start', 'stop'].includes(data?.event)) this.refresh();
+            if (data?.event === 'dispatch_held') {
+                const accept = 'Accept As Is...';
+                void vscode.window.showWarningMessage('xInsp2: inspection is held: a configuration commit failed half way. '
+                    + 'It goes on when those instances are configured or rolled back.', accept)
+                    .then((c) => { if (c === accept) void vscode.commands.executeCommand('xinsp2.acceptPartialCommit'); });
+            }
+            if (['project_open', 'project_close', 'script_swap', 'dispatch_up', 'dispatch_held'].includes(data?.event)) this.refresh();
         } else if (kind === 'config') {
             this.panels.onConfigChanged(data?.target);
         }

@@ -118,7 +118,6 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})   # seeds probe via set_def(42)
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
-        c.call("start", {"fps": 0})       # enable the pipeline; the source drives it
         drain_verdicts(c)                 # zero the event baseline
         c.exchange_instance("cam", {"command": "start"})
 
@@ -147,7 +146,6 @@ def main() -> int:
         c.exchange_instance("cam", {"command": "stop"})
         time.sleep(0.5)
         collect(c, lambda o: False, 0.6)   # final drain of stragglers
-        c.call("stop")
 
         final = c.exchange_instance("probe", {"command": "get_status"})
         print(f"ok_verdicts={len(oks)} ng={len(ngs)} final_status={final} "

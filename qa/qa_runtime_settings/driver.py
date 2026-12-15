@@ -69,7 +69,6 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
-        c.call("start", {})        # NO fps -> should use runtime.timer_fps (8)
         time.sleep(0.5)
         r8 = rate(c, 2.0)
         print(f"runtime.timer_fps=8, bare start -> {r8:.1f}/s")
@@ -101,7 +100,7 @@ def main() -> int:
         except Exception:
             print("set_process_priority bogus -> rejected (correct)")
 
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e}")
     finally:

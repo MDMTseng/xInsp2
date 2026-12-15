@@ -67,8 +67,7 @@ the last emitted item.
   empty and the item arrives as the next trigger, as with `record_replay`.
 - **Exchange**: commands below. `next` and `seek` emit immediately.
 - **Timed**: set `fps` > 0 and send `start`. A worker emits at that rate until
-  `stop`, `fps` 0, or the end of the list when `loop` is off. Use trigger-only
-  dispatch (`start {fps:-1}`) so the inspection runs once per item.
+  `stop`, `fps` 0, or the end of the list when `loop` is off. Off after every open.
 
 ## Config (`set_def`, exchange `configure`)
 

@@ -50,7 +50,6 @@ inline bool PluginManager::create_project(const QuiesceToken& /*quiesced: proof 
     // settings must not keep routing this one (its project.json has neither).
     project_.dispatch_threads  = 1;
     project_.queue_depth       = 100;
-    project_.max_inflight      = 64;
     project_.overflow          = "drop_oldest";
     project_.result_order      = "completion";
     project_.groups.clear();
@@ -359,7 +358,6 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
     // ignored: it was removed in the ABI-v6 dispatch cleanup (note below).
     project_.dispatch_threads  = 1;
     project_.queue_depth       = 100;
-    project_.max_inflight      = 64;
     project_.overflow          = "drop_oldest";
     project_.result_order      = "completion";
     project_.groups.clear();
@@ -571,15 +569,6 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 if (n < 0)     n = 0;
                 if (n > 10000) n = 10000;
                 project_.queue_depth = n;
-            }
-            // max_inflight: ceiling on concurrent detached one-shot inspects (B1).
-            // <=0/absent keeps the default (64); sanity-capped like queue_depth.
-            if (yyjson_val* k = yyjson_obj_get(par, "max_inflight");
-                k && yyjson_is_num(k)) {
-                int n = (int)yyjson_get_num(k);
-                if (n < 1)     n = 64;      // 0/absent/negative → default, NOT unlimited
-                if (n > 10000) n = 10000;
-                project_.max_inflight = n;
             }
             if (yyjson_val* k = yyjson_obj_get(par, "overflow");
                 k && yyjson_is_str(k) && yyjson_get_str(k)) {
@@ -1001,6 +990,14 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         validate_config_against_manifest(
                             inst_name, *plugin, cfg_val,
                             pi.manifest_json, last_open_warnings_);
+                        if (!pi.machine_only.empty()) {
+                            const std::string ignored = override_::pick_keys(cfg_val, pi.machine_only);
+                            if (!override_::is_empty_object(ignored))
+                                last_open_warnings_.push_back({inst_name, *plugin,
+                                    "ignored in the project: " + ignored + " (machine_only keys are read from "
+                                    "<machine-dir>/overrides/" + inst_name + ".json only)"});
+                            cfg_val = override_::with_keys_of(cfg_val, def_to_carry(*ii.instance), pi.machine_only);
+                        }
                         set_def_quiet(*ii.instance, apply_machine_override_on_load_(inst_name, *plugin, cfg_val));
                     } else if (overrides_ && overrides_->get(inst_name)) {
                         // No project config: the project layer is the plugin's default def.

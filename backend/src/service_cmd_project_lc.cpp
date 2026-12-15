@@ -158,7 +158,7 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         // configs to the scratch first so the commit captures them.
         // Drain the dispatch pool first (same constraint as discard_working_copy
         // / open_project): the commit reads instance configs + does a filesystem
-        // mirror (add/overwrite/delete) on the scratch that continuous workers
+        // mirror (add/overwrite/delete) on the scratch that the lane workers
         // are concurrently reading/writing.
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
         std::string save_fail;
@@ -328,8 +328,12 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         // P4a: a recipe writes the PROJECT layer; the plugin gets it
                         // merged with any machine override (machine value wins).
                         OverridePlan plan;
-                        std::string perr;
-                        if (!override_plan_set_def_(iname, inst->plugin_name(), "project", def_str, plan, perr) ||
+                        std::string perr, want = def_str;
+                        if (!machine_only_unchanged_(iname, inst->plugin_name(), want, perr)) {
+                            instance_warnings.push_back(std::string(iname) + ": ignored: " + perr);
+                            want = xi::override_::with_keys_of(want, "{}", machine_only_keys_(inst->plugin_name()));
+                        }
+                        if (!override_plan_set_def_(iname, inst->plugin_name(), "project", want, plan, perr) ||
                             !override_commit_plan_(iname, plan, perr)) {
                             instance_warnings.push_back(std::string(iname) + ": " + perr);
                         } else {
@@ -364,13 +368,14 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         instance_warnings.push_back(std::string(iname) + ": set_def threw: " + e.what());
                     }
                     free(def_str);
-                    if (applied) { staged_def_superseded_(iname); config_fault_resolved_(iname); }
+                    if (applied) { staged_def_superseded_(iname); config_fault_touch_(iname); }
                     if (applied) record_loaded(iname, std::move(ibefore), snapshot_def_(iname));
                 }
             }
         }
 
         yyjson_doc_free(doc);
+        if (config_fault_()) quiesce_dispatch_for_lifecycle_op_("load_project", &srv);   // the defs may end the hold (guard's dtor)
         // Honest result (review 04 #2/#3, P0). status distinguishes:
         //   "ok"      — every param + instance applied (warnings empty)  -> ok:true
         //   "partial" — some applied, some failed (warnings non-empty)   -> ok:false
@@ -411,8 +416,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         // Quiesce like open/close_project: create_project clears the previous
         // project's instances + registry entries (adapter dtors run) — before
         // this guard, a dispatch worker mid-inspect into one of those adapters
-        // raced the teardown (the quiesce-hole kin of P0-AB-3). skip_resume:
-        // whatever stream was running belonged to the project being replaced.
+        // raced the teardown (the quiesce-hole kin of P0-AB-3).
         auto create_guard = quiesce_dispatch_for_lifecycle_op_("create_project", &srv, /*keep_frames=*/false);
         // Wave-2 #3: create_project REPLACES the project just like open/close,
         // but never cleared the project-boundary state — the old project's bus
@@ -426,8 +430,10 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         const bool created = g_eng.plugin_mgr().create_project(create_guard.token(), *folder, *pname);
         health_project_replaced_(created);   // P2a: drop the replaced project's rows (only if replaced)
         const bool unloaded = created && unload_script_for_project_switch_();   // P2b-2 #2: never run the replaced project's script
-        create_guard.skip_resume();   // fresh empty project — nothing to stream; the launch pause is still released by the guard's destructor
         if (created) {
+            config_fault_clear_();
+            set_timer_interval_(0);
+            xi::health().set_state(xi::SysState::ProjectLoaded);
             g_eng.project_folder = *folder;   // history identity of the new project
             config_begin_session_();
             config_wc_discard_();
@@ -457,16 +463,9 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // (resume if present, else seed) so edits are transactional + crash-
         // durable. Default false = legacy in-place behaviour.
         bool working_copy = xp::get_bool_field(parsed->args_json, "working_copy");
-        // O2 (round-10 red-team): the launch-pause must be HELD across open_project()'s
-        // teardown of the OLD project (it FreeLibrary's the old plugin DLLs) — releasing
-        // it early let a straggler source-emit one-shot launch (paused_==0) into an
-        // unmapped old DLL (use-after-unload). skip_resume() below only skips the
-        // continuous-resume (the new project drives its own autostart); the pause is
-        // released by the guard's destructor at scope end — an early release is no
-        // longer expressible.
         auto open_guard = quiesce_dispatch_for_lifecycle_op_("open_project", &srv, /*keep_frames=*/false);
         // Wave-2 #3: drop everything owned by the project being replaced — the
-        // stale bus sink + per-source emit-time map AND the script replay
+        // per-source emit-time map AND the script replay
         // shadows / kv channel (see reset_project_boundary_state_ for the full
         // cross-project-leak rationale) — before tearing it down + opening the
         // new one. A fresh project starts from its own file-scope defaults.
@@ -479,8 +478,8 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
         // on failure the surviving project keeps its rows (review #22).
         health_project_replaced_(opened);
         const bool unloaded = opened && unload_script_for_project_switch_();   // P2b-2 #2: never run the previous project's script
-        open_guard.skip_resume();   // skip the continuous-resume at scope end (new project autostarts); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
         if (opened) {
+            config_fault_clear_();   // every def was loaded again
             // F5: advisory single-writer stamp. If another LIVE backend already
             // owns this canonical, warn — two writers to one project clobber each
             // other when a working-copy commit mirrors over the canonical. A stale
@@ -502,11 +501,14 @@ void cmd_open_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
             std::fprintf(stderr, "[xinsp2] project opened: %s (%d instances)\n",
                          proj.name.c_str(), inst_count);
             // Apply project.json "runtime" knobs. process_priority is live now;
-            // timer_fps seeds the live timer rate (0 = trigger-only) for when
-            // continuous mode runs.
+            // timer_fps: synthetic ticks, off unless configured. A workflow that
+            // subscribes $timer without a rate gets 10 fps.
             apply_process_priority_(proj.runtime_priority);
-            if (proj.runtime_timer_fps >= 0)
-                g_eng.timer_interval_ms.store(proj.runtime_timer_fps > 0 ? std::max(1, 1000 / proj.runtime_timer_fps) : 0);
+            int tick_ms = proj.runtime_timer_fps > 0 ? std::max(1, 1000 / proj.runtime_timer_fps) : 0;
+            if (proj.runtime_timer_fps < 0)
+                for (auto& w : proj.workflows)
+                    for (auto& s : w.subscribe) if (s.source == kTimerSource) tick_ms = 100;
+            set_timer_interval_(tick_ms);
             for (auto& [k, v] : proj.instances) {
                 std::fprintf(stderr, "[xinsp2]   instance: %s (%s)\n",
                              k.c_str(), v.plugin_name.c_str());
@@ -567,34 +569,24 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         // P0-AB-3: must drain dispatch pool BEFORE close_project tears
         // down instances and FreeLibrary's plugin DLLs. (PR #33 fixed
         // the in-PluginManager teardown order; this fixes the
-        // dispatcher-still-running case the dispatcher pool hit when
-        // close_project is sent during continuous mode.)
+        // dispatcher-still-running case.)
         // Health contract: if dispatch was live, the quiesce below drains it →
         // mark `draining` before the pool teardown, `boot` after.
         const xi::SysState live = xi::health().state();
         const bool draining = live == xi::SysState::Running || live == xi::SysState::Degraded;
         if (draining) xi::health().set_state(xi::SysState::Draining);
-        // O2 (round-10 red-team): the detached-launch pause stays HELD across the teardown
-        // below. close_project() FreeLibrary's the plugin DLLs; a source-emit thread that
-        // already snapshotted the bus sink (before the quiesce's clear_sink) could otherwise
-        // launch a detached one-shot — inflight.launch would see paused_==0 — that runs
-        // concurrently with the unload and calls into an unmapped DLL (use-after-unload).
-        // skip_resume() after close_project() only skips the continuous-resume (no project
-        // to stream); the pause itself is released by the guard's destructor at scope end —
-        // the old dismiss()'s early unpause is no longer expressible.
         auto close_guard = [&] {
             try { return quiesce_dispatch_for_lifecycle_op_("close_project", &srv, /*keep_frames=*/false); }
             catch (...) { if (draining) xi::health().set_state(live); throw; }   // refused: still running
         }();
-        // Wave-2 #3: drop the bus's captured sink (it points at `srv`) BEFORE
-        // the plugin DLLs are unloaded — otherwise the stale sink can fire into
-        // a torn-down project — and clear the script replay shadows + kv, which
-        // belong to the project being closed (see reset_project_boundary_state_
-        // for the cross-project-leak rationale).
+        // Wave-2 #3: clear the script replay shadows + kv, which belong to the project
+        // being closed (see reset_project_boundary_state_ for the cross-project-leak
+        // rationale).
         auto clients_switch = reset_project_boundary_state_();
         health_instances_stopping_();
         g_eng.plugin_mgr().close_project(close_guard.token());
-        close_guard.skip_resume();   // skip the continuous-resume at scope end (no project to stream); the launch pause is released by the guard's DESTRUCTOR, never early (O2)
+        config_fault_clear_();
+        set_timer_interval_(0);
         clear_inst_state();   // instances are gone — drop host-tracked state
         // P2b-3: the script belongs to the closed project, like on open/create.
         const bool unloaded = unload_script_for_project_switch_();

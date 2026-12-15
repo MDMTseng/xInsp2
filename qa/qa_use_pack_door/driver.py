@@ -108,7 +108,6 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         subscribe(c, ["qa", "qa2", "ui/det"])
 
-        c.call("start", {"fps": 0})       # enable the pipeline; the source drives it
         c.drain_binary()                  # zero the binary baseline
         drain_verdicts(c)                 # zero the event baseline
 
@@ -138,7 +137,6 @@ def main() -> int:
             time.sleep(0.1)
 
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
         print(f"ok_verdicts={len(oks)} ng={len(ngs)} "
               f"frames_qa={len(frames['qa'])} frames_qa2={len(frames['qa2'])} "
               f"first_ok={oks[0] if oks else None} "

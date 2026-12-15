@@ -209,8 +209,7 @@ old one; a demoted controller learns it is now read-only from this event.
 (There is no `script_reloaded` event — a reload is observable via
 `compile_started` / `compile_finished` and the `@compile` status entry.)
 
-`run_started` / `run_finished` bracket every `cmd:run` and every
-inspect dispatched by continuous mode. `run_started.data` carries
+`run_started` / `run_finished` bracket every inspection. `run_started.data` carries
 `{run_id}`; `run_finished.data` carries `{run_id, ms, inspect_compute_us}`.
 
 > **Shipped (wire change).** The timing on `run_finished` is script
@@ -239,13 +238,13 @@ It fires once per run (before `run_finished`) **and** once per
 
 | `reason_code` | The frame |
 |---|---|
-| `queue_full` | did not fit: the lane's `queue_depth` / `overflow`, or the one-shot queue (`parallelism.max_inflight`) |
-| `dispatch_stopped` | was still queued at `stop` (or shutdown) |
+| `queue_full` | did not fit: the lane's `queue_depth` / `overflow`, which a lane keeps while a command holds dispatch, too |
+| `dispatch_stopped` | was still queued at shutdown |
 | `config_fault` | was queued at, or arrived after, a [partial commit](#commit_group) |
 | `project_closed` | was queued when the project was replaced or closed |
 | `workflow_not_declared` | was queued for a workflow that the newly loaded script no longer declares |
 
-A frame of a project with no script loaded yet, and one that no subscription accepts
+A frame of a project with no script loaded yet (`not_ready_lifetime`), and one that no subscription accepts
 (`unrouted_lifetime`), is not a trigger and gets no result.
 
 **Workflow tags (P2b-1).** Every `run_result` (drops included) names the
@@ -584,7 +583,6 @@ plane.
 `args: { "path": "C:/.../inspect.cpp" }`
 → `data: { "dll": "C:/.../inspect_v3.dll",
            "diagnostics": [...],
-           "resumed_continuous": true (optional),
            "script_generation": N, "def_gen": N, "wf_gen": N,
            "workflows": { "main": N, "top_insp": N },
            "unrouted_workflows": ["ghost"] (optional) }`
@@ -626,22 +624,19 @@ Hot-reload semantics: across the call, the backend (a) saves and restores the
 it on schema mismatch via a `state_dropped` event (or carrying it across via
 `state_migrated`); both events carry `"store":"kv"`, (b) replays every `cmd:set_param` value the user pushed into
 the previous DLL into the new one, and the param values saved in `project.json` (below),
-(c) if `cmd:start` was active, holds the lanes and starts their workers again after the
-new DLL is ready (rsp gets `"resumed_continuous": true`). The cl.exe rebuild gap
-is unavoidable (~3-5 s cold): frames queue meanwhile and run with the new script, the
-overflow gets drop markers. A reload that
-lands while an inspect is still in flight (e.g. a detached `cmd:run`) is safe:
-the old script DLL stays mapped (refcounted) until that inspect returns, so it
-never executes from an unloaded module.
+(c) brings dispatch up again, with the last good script when the compile failed. The cl.exe
+rebuild gap is unavoidable (~3-5 s cold): runs in progress finish first, frames queue
+meanwhile and run with the new script, the overflow gets drop markers. Before the first
+compile of a project there is no script and no queue: frames are only counted
+(`dispatch_stats.not_ready_lifetime`).
 
 ### `run`
 `args: { "frame_path": "..." (optional), "meta": { ... } (optional) }`
 → `data: { "run_id": <int>, "ms": 0 }` — the rsp is sent **before** the
-detached inspect runs, so `ms` is always `0` (kept for shape compatibility); the
+run, so `ms` is always `0` (kept for shape compatibility); the
 real timing is on `run_finished` (`inspect_compute_us`). The rsp is followed by a `run_result` event (and the `run_started`/`run_finished` brackets).
-If the run cannot be launched (in-flight limit `parallelism.max_inflight` reached,
-launches paused, shutdown, or thread creation failed) the reply is `ok:false`
-with `error: "run <id> not launched (...)"`, nothing runs, and the audit record
+If the run cannot be launched (the lane's queue is full, a partial commit holds dispatch,
+no script is loaded) the reply is `ok:false`, nothing runs, and the audit record
 says `ok:false`.
 
 > The old `vars` message + binary previews that used to follow a run are
@@ -650,24 +645,22 @@ says `ok:false`.
 > image surfacing is handled by the shipped `expose` plugin (one atomic `XEX1`
 > frame per subscribed channel — see *The `expose` plugin* below).
 
-When `frame_path` and/or `meta` are given, `cmd:run` builds a one-shot **sealed
+When `frame_path` and/or `meta` are given, `cmd:run` builds a **sealed
 pack** host-side (`frame_path` → an image under the key `"frame"`; `meta`'s
 top-level scalars → flat pack entries — `str`/`i64`/`f64`/`bool`; nested objects
 are not converted) and exposes it as this run's `xi::current_trigger()` — the
 script reads it via `t.pack()` (`f.image_blob("frame")`, `f.get_i64(...)`, …),
-exactly as if a source had emitted it as a pack, but with no source plugin and no
-continuous mode (headless single-shot). The host stamps `$origin:"inject"`
+exactly as if a source had emitted it as a pack, but with no source plugin. The host stamps `$origin:"inject"`
 on the pack, overriding any `meta.$origin`, even without a loaded plugin.
 The resulting `run_result` includes `"$origin":"inject"` in `data`.
 A plain `cmd:run` (neither arg) leaves `current_trigger()` inactive and
 omits `$origin` from `run_result`.
 
-`cmd:run` is the **deterministic single-shot** path (UI "Run", step-through). It
-is rejected while continuous mode is active (`"cannot run while continuous mode
-is active"`) and rapid runs are serialized so their `run_result`/`run_*` events
-arrive in `run_id` order. Burst/throughput parallelism is the continuous-mode dispatch
-pool's job (`parallelism.dispatch_threads` + the trigger bus / fps) — `cmd:run`
-does not fan out.
+`cmd:run` goes through the lane of `main` (legacy: the default group's lane) like any
+frame, also while sources stream. It never waits for room: a full queue refuses it. A `drop_oldest` lane may evict it
+later like any frame; its `run_id` then gets a drop marker.
+Results come in `run_id` order when that lane has one worker or `result_order:
+"arrival"`.
 
 `frame_path` is plumbed to the script as `xi::current_frame_path()`
 (see `docs/guides/write-a-script.md`). Empty / missing means the
@@ -679,33 +672,18 @@ provider the frame is simply not injected. This loads a file frame on demand
 without a custom source plugin.
 
 ### `start` / `stop`
-`start args: { "fps": int (optional) }` — when omitted, the current timer rate is
-kept (`project.json` `runtime.timer_fps`, a prior `set_timer_fps`, else 10 fps) → `data: { "started": true,
-"dispatch_threads": int }` (the int reflects the project's
-`parallelism.dispatch_threads`, default 1; included so callers can
-verify the pool size that just came up).
-On already-running: `data: { "already": true }`.
-**Continuous mode has two drivers — don't conflate them.** The real driver is
-**triggers**: image sources emit sealed packs (a source's `emit_pack`) and the
-lanes run `inspect()` per pack (a run with no source/trigger is meaningless).
-`fps > 0` additionally runs a
-**synthetic timer tick** — an *empty* trigger every `1000/fps` ms — purely so a
-**source-less** script still ticks (dev edit→run loop, the no-camera HMI demo);
-`xi::current_trigger()` is inactive for those ticks. **`fps <= 0` = trigger-only**:
-lanes spawn + sources route, **no timer** — what any source-driven project should
-use (`--autostart-fps=-1` headlessly). For *meaningful* periodic runs, write a
-source plugin that emits on a timer rather than relying on the empty tick.
+Deprecated, do nothing: `data: { "deprecated": true }`, plus one `warn` log per backend
+process. **Dispatch is always on**: it is up whenever a script is loaded (unless a
+[partial commit](#commit_group) holds it), `get_health` then says `running`. Stopping an
+inspection is the source's job, protecting equipment the output plugin's — see
+[Switches](../guides/plugin-conventions.md#switches).
 
-**Before `start`, and after `stop`**, a source's frames are not lost and not refused:
-each one runs once per subscriber (a *one-shot*), one at a time in arrival order, at most
-`parallelism.max_inflight` waiting (over it: a `queue_full` drop marker). Stop the source
-too if nothing may be inspected. `start` waits for the one-shot in progress, then moves
-the waiting ones into the lanes ahead of every new frame, so an ordered sink sees no
-older frame after a newer one. `start` is refused while a
-[partial commit](#commit_group) is unresolved; `"force": true` starts anyway.
-
-`stop args: {}` → `data: { "stopped": true }`. Runs in progress finish and are delivered
-in order; every frame still queued gets a `dispatch_stopped` drop marker.
+Runs have two drivers. The real one is **triggers**: a source emits a sealed pack and the
+lanes run the inspection per pack. The other is the **synthetic timer tick**, an *empty*
+trigger (`xi::current_trigger()` is inactive) for a script without a source. There are no
+ticks unless they are configured: `project.json` `runtime.timer_fps`, `set_timer_fps`,
+`--autostart-fps`, or a workflow that subscribes `$timer` (10 fps when no rate is set). For
+*meaningful* periodic runs write a source plugin that emits on a timer.
 
 **Commands that hold dispatch.** `set_instance_def`, `clear_override`,
 `prepare_instance` (tier-1), `commit_group`, `rollback`, `create_instance`,
@@ -716,12 +694,11 @@ let the running inspections finish and hold the lanes until they are done; the e
 `overflow` and run afterwards (after a `compile_and_load`: with the **new** script); what
 does not fit gets a `queue_full` drop marker. Timer ticks are not made during the hold. A
 producer of a full `"block"` lane waits at most 250 ms per frame during a hold (the
-command may have to join that very thread), then its frame is dropped with a marker.
-When dispatch is not started the same holds for the one-shot queue.
+command may have to join that very thread), then its frame is dropped with a marker. When
+no running inspection finishes for 50 s the command is refused and nothing changed.
 
 `set_timer_fps args: { "fps": int }` → `data: { "fps", "interval_ms" }`. Retunes the
-synthetic-tick rate **live** while continuous mode runs; `fps <= 0` = trigger-only
-(no ticks, sources drive). `set_process_priority args: { "class": "high"|"above"|
+synthetic-tick rate **live**; `fps <= 0` = no ticks (the default). `set_process_priority args: { "class": "high"|"above"|
 "normal"|"below"|"realtime" }` → sets the backend's OS process priority live (Win).
 Both mirror `project.json` `"runtime": { "timer_fps", "process_priority" }`, which
 the backend applies on `open_project`; the VS Code Project Settings UI sends these
@@ -737,63 +714,44 @@ filesystem coupling. `name` is token-guarded (no path traversal); a missing file
 `dashboard` body (a partial slurp would be invalid JSON), so a pathological or
 corrupt dashboard file can never drive an unbounded allocation.
 
-Continuous mode runs `parallelism.dispatch_threads` worker threads inside
+`parallelism.dispatch_threads` worker threads run inside
 the backend (default 1; see `docs/guides/write-a-script.md` → Parallel
 dispatch for the pool, per-instance reentrancy, watchdog, and `result_order`).
-Each tick comes from one of two sources:
-
-- Each pack a source emits (its `emit_pack`) dispatches one inspect call.
-- A wall-clock timer at the requested fps fires a fallback dispatch
-  even when no pack is queued. Scripts that read trigger images
-  must guard `xi::current_trigger().is_active()` because timer-only
-  ticks have no pack attached.
-
-A `run_result` event is emitted on each dispatch (same as for `cmd:run`); the
-old per-dispatch `vars` message is **removed**. There is no per-frame rsp; the only ack for `start`
-is the initial one.
-
-`cmd:start` **resets** the per-run dispatch counters used by
-[`dispatch_stats`](#dispatch_stats) — `dropped` and
-`queue_depth_high_watermark` go to zero. No other command does: the lanes and their
-counters survive every command that holds dispatch (a config change, a recompile). Drivers
-that snapshot `dispatch_stats` before *and* after a `cmd:start` and
-subtract will get nonsense across run boundaries. Either record only
-the AFTER snapshot, or treat the field values as scoped to the most
-recent cmd:start window. (The `*_lifetime` fields are NOT reset — use
-those for cumulative-over-uptime totals.)
+A `run_result` event is emitted on each dispatch; there is no per-frame rsp.
 
 ### `dispatch_stats`
 `args: {}` → `data: { ... }`. Snapshot of the dispatch queue's
-health since the most recent `cmd:start`:
+health. The lanes, and so their counters, live as long as the project is open: no def
+change, commit or script reload resets them. `reset_dispatch_stats` (`args: {}`) sets
+`dropped` and the high-watermarks of all lanes back; the `*_lifetime` fields never reset.
+To wait for empty queues, poll until `idle`.
 
 | Field | Meaning |
 |---|---|
 | `queue_depth_now` | current queue size at snapshot time |
 | `queue_depth_cap` | configured `project.parallelism.queue_depth` |
-| `queue_depth_high_watermark` | peak queue depth observed since last `cmd:start` |
+| `running` | inspections in progress |
+| `idle` | nothing is queued and nothing runs, in any lane |
+| `queue_depth_high_watermark` | peak queue depth observed since the last reset |
 | `overflow` | configured policy: `drop_oldest` (default) / `drop_newest` / `block` |
 | `dispatch_threads` | configured `project.parallelism.dispatch_threads` |
-| `dropped` | events dropped by the lanes since last `cmd:start` (aggregate across lanes) |
-| `dropped_lifetime` | events dropped over the whole **backend process uptime** — does NOT reset on `cmd:start` |
-| `queue_depth_high_watermark_lifetime` | peak single-lane queue depth over the whole **process uptime** — does NOT reset on `cmd:start` |
-| `malformed_cmd_rejected_lifetime` | malformed / unparseable command envelopes rejected by the dispatch shell over the whole **process uptime** — does NOT reset on `cmd:start` (see *Error handling*) |
+| `dropped` | events dropped by the lanes since the last reset (aggregate across lanes) |
+| `dropped_lifetime` | events dropped over the whole **backend process uptime** |
+| `queue_depth_high_watermark_lifetime` | peak single-lane queue depth over the whole **process uptime** |
+| `malformed_cmd_rejected_lifetime` | malformed / unparseable command envelopes rejected by the dispatch shell over the whole **process uptime** (see *Error handling*) |
 | `last_emit_age_ms` | ms since ANY source last emitted a record (monotonic); `-1` if none yet. The "is the line still getting frames" signal — a stalled camera otherwise stops the line silently |
-| `groups` | per-lane detail (≥1 while started — the synthesized `default` lane when no groups are declared; one lane per workflow with a `workflows` block): `[{ name, workflow, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; `workflow` = the workflow the lane runs (`main` for every legacy lane); the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
+| `groups` | per-lane detail (≥1 while dispatch is up — the synthesized `default` lane when no groups are declared; one lane per workflow with a `workflows` block): `[{ name, workflow, max_parallel, thread_priority, min_interval_ms, queue_now, running, high_watermark, dropped, cpu_affinity }]`; `workflow` = the workflow the lane runs (`main` for every legacy lane); the top-level `queue_depth_now` / `queue_depth_high_watermark` / `dropped` are sums over these |
 | `routing` | `groups` (no `workflows` block: legacy routing by source group, all lanes run `main`) \| `workflows` (P2b-2 subscription routing) |
-| `workflows` | per-workflow blocks (P2b-2): `[{ workflow, lanes, workers, queue_now, running, high_watermark, dropped }]` aggregated over the lanes that run it — a slow subscriber's drops are charged to it alone. Per-run like `groups` |
+| `workflows` | per-workflow blocks (P2b-2): `[{ workflow, lanes, workers, queue_now, running, high_watermark, dropped }]` aggregated over the lanes that run it — a slow subscriber's drops are charged to it alone. Reset like `groups` |
 | `unrouted_lifetime` | frames a `workflows`-block project accepted on no subscription (source not subscribed, no `tag` matched, or only subscriptions of workflows the script does not declare) and released at once — process-uptime cumulative, not a drop |
+| `not_ready_lifetime` | frames that came while no script was loaded (a source that emits as soon as the project is open), released at once — process-uptime cumulative |
 | `unrouted_workflows` | workflows the `workflows` block subscribes but the active script does not declare (not routed; `[]` otherwise) |
 | `journal` | event journal health: `{boot_id, head_seq, persisted_seq, gap_events, lost_events, write_errors, append_failures, subscribers, subscriber_drops, pack_refs, pack_ref_bytes, pack_refs_evicted, events_lost, plugin_commands_queued, plugin_subscribers}` (process cumulatives; see `subscribe_events`). `pack_refs` / `pack_ref_bytes` = attached packs held now; `events_lost` = `xi.events@1` subscriptions ended for falling behind; `plugin_subscribers` = `[{instance, id, lag, delivered}]` (`lag` `null` while replaying an older boot) |
 | `sources` | `[{ source, last_emit_age_ms }]` — per-source emit age, to spot WHICH of N cameras stalled. Scoped to the current project: the per-source list is pruned on a project/script-reload boundary (so source names from a closed project don't linger), then repopulates as the new project's sources emit |
 
 A monitor/FE applies a source-rate-appropriate staleness threshold to
 `last_emit_age_ms` (auto-alerting on a fixed threshold is the consumer's call —
-the expected frame rate is source-specific). The per-run counters (`dropped`,
-`queue_depth_high_watermark`) are reset on every `cmd:start` — sample after stop
-for the end-of-run total, do not subtract a pre-start snapshot. The `*_lifetime`
-fields are cumulative for the whole backend process, so an unattended monitor can
-answer "how much have we dropped total" across run/restart boundaries (a restart
-no longer reads as a clean line).
+the expected frame rate is source-specific).
 
 #### Crash-leak accounting (retired)
 
@@ -808,8 +766,7 @@ is a diagnosed leak). See [`internals/pack-plane.md`](../internals/pack-plane.md
 `args: {}` → `data: { ... }`. Minimal observability snapshot: monotonic
 per-frame counters plus a fixed-bucket inspect-compute histogram. Recorded once
 per completed inspection in `run_one_inspection` (covering ok, throw, and crash
-paths). **All values are cumulative over the whole backend process uptime** —
-unlike `dispatch_stats`' per-run counters, they are **NOT** reset on `cmd:start`.
+paths). **All values are cumulative over the whole backend process uptime**.
 A monitor derives throughput / windowed compute stats by diffing two snapshots
 itself (same contract as the `dispatch_stats` `*_lifetime` fields).
 
@@ -928,8 +885,8 @@ Read-only (observers may call it).
 | `legacy` | `main` driven by `XI_INSPECT_ENTRY` / `xi_inspect_entry` (a script with no workflow table, or a table without `main`) |
 | `inputs` / `outputs` | the declared I/O; types are the generic pack types `image` / `json` / `str` / `i64` / `f64` / `bool` / `bytes` / `blob` |
 | `subscriptions` | from the project `workflows` block: `[{source, tags}]` (`tags: []` = every frame). Without a block, `main` shows `[{"source":"*","tags":[]}]` (legacy: subscribed to every source) and the other workflows `[]`. A workflow not listed in a block has `[]` |
-| `lanes` | its active dispatch lanes (`[]` when not started or not routed): `[{group, max_parallel, queue_depth, overflow, result_order, queue_now, running, high_watermark, dropped}]` — one per workflow with a block; a legacy `main` has one per `parallelism.groups` lane (or the default lane). Counters are per run (reset on `start`) |
-| `state` | `error` (its latest PUBLISHED `run_result`, in `wf_seq` order, was a system failure: crash, `XI_SYS_BAD_IO`; until a later clean result — a result suppressed by `stop` changes nothing) \| `running` (its own lane is active: listed in the `workflows` block — or `main` without a block — and `start` is active) \| `ready` |
+| `lanes` | its active dispatch lanes (`[]` when dispatch is down or it is not routed): `[{group, max_parallel, queue_depth, overflow, result_order, queue_now, running, high_watermark, dropped}]` — one per workflow with a block; a legacy `main` has one per `parallelism.groups` lane (or the default lane). Counters: see [`dispatch_stats`](#dispatch_stats) |
+| `state` | `error` (its latest PUBLISHED `run_result`, in `wf_seq` order, was a system failure: crash, `XI_SYS_BAD_IO`; until a later clean result) \| `running` (its own lane is active: listed in the `workflows` block — or `main` without a block) \| `ready` |
 | `health` | propagated from the instances it used: `unknown` (not run yet — the trace is empty), `degraded` (a used instance is not `service: ok` + `lifecycle: ready`, `reason_code` = `<instance>:<reason>`; or it was removed / renamed since it was used, `reason_code` = `<instance>:dependency_missing`, until the trace is rebuilt by the next script swap or project open), `ok` |
 | `switching` | a workflow-scoped [`commit_group`](#commit_group) is holding its lane. Commands run one at a time, so a WS client sees `true` in the `workflow_state` events around the barrier rather than in this reply |
 | `calls` | how many times it ran through `xi::workflow(..).call` / `call_async` since boot. Calls take no `wf_seq` and do not move `state` |
@@ -941,7 +898,7 @@ Read-only (observers may call it).
 Changes are journaled as `workflow_state` events; script swaps as `workflow`
 events ([`subscribe_events`](#subscribe_events--unsubscribe_events)).
 **Ordering vs. replies:** like `cmd:run`, the reply comes first — the
-`workflow` / `workflow_state` events a `compile_and_load`, `start`, `stop`,
+`workflow` / `workflow_state` events a `compile_and_load`,
 `open_project`, `close_project`, `create_project`, `discard_working_copy` or
 `load_project` causes are journaled only after that command's reply was sent
 (each of these commands holds workflow reconciles across its reply and publishes
@@ -1298,7 +1255,7 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `run_result` | the `run_result` event body (above), `run_id` included |
 | `control` | the command audit record (`audit_tail`) |
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
-| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `start {dispatch_threads}`, `stop {reason?}` (`reason:"partial_commit"` when a failed commit stopped the line), `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
+| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `dispatch_up` (a script is loaded, or a hold ended), `dispatch_held {reason}` (`partial_commit`), `partial_commit_accepted {instances, principal}`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
 | `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
 | `workflow` | a script swap (or a project switch / close, which unloads the script) added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
 | `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, switching, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge, a new `wf_gen`, `switching` on / off and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled). `script_generation` too |
@@ -1377,8 +1334,8 @@ instances atomically w.r.t. inspection runs. The host quiesces dispatch + drains
 in-flight runs so no `process()` is mid-flight, commits every target in that one
 no-process window (no run ever sees a half-committed group; a script thread outside any
 run waits at its `use()` meanwhile, see
-[dispatch](../internals/dispatch.md#3c-workflow-scoped-barrier-p2b-3)), then resumes dispatch
-at the prior fps — a config switch must not stop the stream.
+[dispatch](../internals/dispatch.md#3c-workflow-scoped-barrier-p2b-3)), then resumes
+dispatch — a config switch must not stop the stream.
 `args: { "instances"?: ["a","b"], "group"?: "line1", "plugin"?: "binarize",
 "workflow"?: "top_insp", "cmd"?: { ... } }` → `data: { "status": "committed"|"partial", "results": [ { "name", "ok", "def_gen", "result" }, ... ] }`.
 Each target whose live def changed gets one config record (`op:"commit_group"`)
@@ -1399,17 +1356,24 @@ script-loaded ones.
 > field: `"committed"` (all targets committed) or `"partial"` (any target
 > faulted). The all-or-none commit **semantics** (sequential, no rollback) are unchanged.
 
-**Partial commit.** When any target failed (also a `rollback` that could not put
-the old def back) the line stays
-**stopped**: `get_health` says `project_loaded`, the journal has `stop
-{reason:"partial_commit"}`, and a sticky `@commit` status is set. No frame runs on the
-half-applied group: queued and arriving ones get `config_fault` drop markers (one-shots
-too; `cmd:run` still works, for a check). `start` is refused, naming the failed
-instances, until the group is consistent again: every failed instance got its def after
-all (`prepare_instance` + `commit_group`, `rollback` or `set_instance_def`; a
-`commit_group` with nothing newly prepared proves nothing), or every instance that did take
-the new one was set back, or they were removed. `start {"force": true}` overrides. The
-line does not restart by itself.
+**Partial commit.** When any target failed (also a `rollback` that could not put the old
+def back) dispatch is **held**: `get_health` says `project_loaded`, the journal has
+`dispatch_held {reason:"partial_commit"}`, and a sticky `@commit` status is set. No frame
+runs on the half-applied group: queued and arriving ones get `config_fault` drop markers,
+and `run` is refused, naming the instances. The hold ends
+
+- when **that group** is consistent: every target has a new def (the failed one was
+  configured after all, with `prepare_instance` + `commit_group` or `set_instance_def`), or
+  every target has the def it had before the commit (`rollback` / `set_instance_def` on
+  the ones that took the new one). A removed instance no longer counts. A `commit_group`
+  with nothing newly prepared proves nothing, and a good commit of other instances ends
+  nothing. Several held groups are tracked one by one;
+- by `accept_partial_commit` `args: {}` → `data: { "instances": "a, b", "principal": ... }`:
+  the operator takes the group as it is. Audited, with a `lifecycle`
+  `partial_commit_accepted` event that names the instances;
+- when another project is opened, or the project is closed.
+
+Dispatch then comes up by itself.
 
 **Addressing.** Targets are the deduped union of an explicit `instances[]` (which
 also covers script-side instances) plus selectors that expand against existing
@@ -1440,19 +1404,17 @@ loses no frame.
   overflow emits the usual `XI_SYS_DROPPED`); a held `block` / depth-0 lane parks
   its source, and so that source's other subscribers. Runs after the barrier carry
   the new `wf_gen`.
-- **Fallback.** The global barrier above is used when dispatch is not continuous
-  (one-shots and `cmd:run` are not separable by workflow) or when a target is not a
+- **Fallback.** The global barrier above is used when the lanes are down or when a target is not a
   live backend instance (a script instance is in no use-trace), or when it is reached by
   something no trace shows (it provides a capability, or the script has used it from a
   thread outside any run), or when the held runs
   do not finish while another run waits for the commit (the script holds a lock of its
-  own across a `use()`). One-shots left over from before `start` are waited out in
-  either case.
+  own across a `use()`).
 - **Reply** adds `"barrier": "workflow"|"global"` and `"held_workflows": ["top_insp",
   ...]` (the ones whose lane was held; `"*"` with the global barrier). `workflow_state` events carry `switching:
   true` for the held workflows during the barrier.
 - If a held run does not finish within 50 s nothing is committed and the lanes are
-  released (`ok:false`). A **partial** commit stops ALL dispatch, as above.
+  released (`ok:false`). A **partial** commit holds ALL dispatch, as above.
 
 This pairs with the **double-slot `prepare`/`commit`** a heavy-resource plugin
 implements (ABI v7 `XI_PLUGIN_STAGED`): `prepare_instance` loads the new assets
@@ -1903,7 +1865,7 @@ in full detail above. One-line purpose per entry; args follow the same
 | Command | Purpose |
 |---|---|
 | `set_process_priority` `args: { "class": "high" }` | Set the live OS process priority class: `high` \| `above` \| `normal` \| `below` \| `realtime`. Mirrors the `--priority` flag / `project.json` `runtime.process_priority`. Reply: `{ "process_priority": "<class>" }`. |
-| `set_timer_fps` `args: { "fps": N }` | Set the live synthetic-tick rate for continuous mode (`fps <= 0` = trigger-only, no ticks). Takes effect on the next timer loop while running; the UI persists it to `project.json` `runtime.timer_fps`. |
+| `set_timer_fps` `args: { "fps": N }` | Set the live synthetic-tick rate (`fps <= 0` = no ticks, the default). Takes effect at once; the UI persists it to `project.json` `runtime.timer_fps`. |
 
 #### Params (out-of-band operations)
 
@@ -1933,7 +1895,7 @@ in full detail above. One-line purpose per entry; args follow the same
 
 #### Dispatch stats
 
-`dispatch_stats` is already documented above under `start` / `stop`.
+`dispatch_stats` and `reset_dispatch_stats` are documented [above](#dispatch_stats).
 
 ---
 
@@ -1953,7 +1915,7 @@ extension, or `xinsp-fe.exe` on a line — see
 | `--watchdog=MS` | 0 (off) | per-inspect wall-clock budget: an inspect still wedged after MS ms + the grace window hard-exits the backend (`_Exit`) for the supervisor to respawn; a frame that returns late is a normal verdict |
 | `--project=DIR` | — | **headless autostart**: `open_project` this folder at boot |
 | `--script=PATH` | project.json's `script` | script to `compile_and_load` for `--project` |
-| `--autostart-fps=N` | 0 (off) | with `--project`, `start` continuous mode at N fps; **N<0 = trigger-only** (start, no timer) |
+| `--autostart-fps=N` | 0 | with `--project`, synthetic timer ticks at N fps; 0 = `project.json` `runtime.timer_fps`, N<0 = none. Dispatch is on either way |
 | `--working-copy` | off | open via a `<project>/.xinsp_work` scratch (transactional; resumes on crash respawn) — see [working-copy guide](../guides/deploy.md) |
 | `--priority=CLASS` | (unchanged) | process priority class (Win): `high`/`above`/`normal`/`below`/`realtime`. `realtime` can starve the OS — use with care |
 | `--autoload-lib` | off | also `XINSP2_AUTOLOAD_LIB=1`: autoload machine-wide lib (capability-provider) plugins at boot — see [`lib-plugin-config.md`](lib-plugin-config.md) |
@@ -2328,10 +2290,9 @@ result's `warning` says whether that worked (`the previous def is live` /
 `XI_PLUGIN_STAGED` plugin never goes live: `commit_group` leaves that instance alone until
 the next `prepare_instance`.
 
-A failure after the commit began halts dispatch like `commit_group` (`stop
-{reason:"partial_commit"}`, frames queued then are marked `config_fault`). `start` is
-refused as after a [partial commit](#commit_group), unless the previous def is live again:
-then nothing is half applied and `start` works. A partial commit from before the rollback
+A failure after the commit began holds dispatch like a [partial commit](#commit_group),
+unless the previous def is live again: then nothing is half applied and dispatch goes on.
+Keys the plugin declares [`machine_only`](c-abi.md#7-plugin-manifest--pluginjson) keep their live value. A partial commit from before the rollback
 stays unresolved when the rollback fails. Writes exactly one
 config record with `op:"rollback"` (also when the def already matches). Only
 instances can be rolled back (not `$param:` / `$script`). Mutating: control seat +

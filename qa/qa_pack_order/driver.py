@@ -89,12 +89,12 @@ def run_mode(proj: Path, port: int):
             c.compile_and_load(str(proj / "inspect.cpp"), timeout=180)
             subscribe(c, ["order"])         # gate expose to push the "order" channel
             c.drain_binary()                # drop any frames from before the window
-            c.call("start", {"fps": 120})   # push hard so the queue backs up
+            c.call("set_timer_fps", {"fps": 120})   # push hard so the queue backs up
             t_end = time.time() + COLLECT_S
             while time.time() < t_end:
                 time.sleep(0.05)
                 _harvest(c, rows)
-            try: c.call("stop")
+            try: c.call("set_timer_fps", {"fps": 0})
             except Exception: pass
             time.sleep(0.2)
             _harvest(c, rows)               # drain any in-flight frames after stop

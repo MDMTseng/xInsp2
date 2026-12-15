@@ -60,7 +60,6 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         subscribe(c, ["stereo"])              # gate the channel on so images push
 
-        c.call("start", {"fps": 0})           # trigger-only: `fire` drives it
         c.drain_binary(); _drain_events(c)    # zero both baselines
 
         # One tick at a time — a gathered pair per fire, nothing overlapping.
@@ -72,7 +71,6 @@ def main() -> int:
         while time.time() < end and (len(verdicts) < FIRES or len(frames) < FIRES):
             pump(c); time.sleep(0.1)
 
-        c.call("stop")
         pump(c)
 
         oks = [MSG_RE.search(v.get("msg", "")) for v in verdicts if v.get("code", 0) > 0]

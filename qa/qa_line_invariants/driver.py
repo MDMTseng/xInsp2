@@ -95,7 +95,6 @@ def checks(c, proj: Path, fails: list[str]) -> None:
 
     c.open_project(str(proj))
     c.compile_and_load(str(proj / "inspect.cpp"), timeout=300)
-    c.call("start", {"fps": 0})
 
     n, lost, dis = stream(lambda: None)
     print(f"baseline: {n} frames, {lost} without sink delivery or drop, {dis} out of order")
@@ -129,19 +128,17 @@ def checks(c, proj: Path, fails: list[str]) -> None:
         if dis:
             fails.append(f"{what}: {dis} sink deliveries out of order")
 
-    def restart():
-        for _ in range(4):
-            c.call("stop")
-            time.sleep(0.4)
-            c.call("start", {"fps": 0})
+    def reload():
+        for _ in range(3):
+            c.compile_and_load(str(proj / "inspect.cpp"), timeout=300)
             time.sleep(0.5)
 
-    n, lost, dis = stream(restart)
-    print(f"stop/start x4: {n} frames, {lost} without sink delivery or drop, {dis} out of order")
+    n, lost, dis = stream(reload)
+    print(f"script reload x3: {n} frames, {lost} without sink delivery or drop, {dis} out of order")
     if lost:
-        fails.append(f"stop/start x4: {lost} of {n} frames vanished (no result, no drop marker)")
+        fails.append(f"script reload x3: {lost} of {n} frames vanished (no result, no drop marker)")
     if dis:
-        fails.append(f"stop/start x4: {dis} sink deliveries out of order")
+        fails.append(f"script reload x3: {dis} sink deliveries out of order")
 
     try:
         c.call("exchange_instance", {"name": "op", "cmd": {"command": "crash"}})

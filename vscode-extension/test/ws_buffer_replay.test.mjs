@@ -126,7 +126,7 @@ test('buffer_replay captures live frames and re-emits them on exchange (replay l
 
             // Run live on the synthetic tick: the inspect feeds each frame into
             // the buffer.
-            c.send({ type: 'cmd', id: 3, name: 'start', args: { fps: 15 } });
+            c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 15 } });
             assert.equal((await rsp(c, 3)).ok, true, 'start ok');
             await sleep(700);
 
@@ -151,7 +151,7 @@ test('buffer_replay captures live frames and re-emits them on exchange (replay l
                 return replayed >= 1;
             }, { timeoutMs: 8000, pollMs: 50 });
 
-            c.send({ type: 'cmd', id: 6, name: 'stop' }); await rsp(c, 6);
+            c.send({ type: 'cmd', id: 6, name: 'set_timer_fps', args: { fps: 0 } }); await rsp(c, 6);
             assert.ok(replayed >= 1, `a replayed inspection ran (msg "replayed"); got ${replayed}`);
             console.log(`buffer_replay: captured ${def.count}, replayed ${replayed}`);
         });

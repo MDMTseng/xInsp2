@@ -64,7 +64,7 @@ test('compile + start continuous triggers multiple inspections', async () => {
         assert.equal(cr.ok, true, 'compile ok');
 
         // Start continuous at 10fps
-        c.send({ type: 'cmd', id: 2, name: 'start', args: { fps: 10 } });
+        c.send({ type: 'cmd', id: 2, name: 'set_timer_fps', args: { fps: 10 } });
         const rsp = await c.nextRsp();
         assert.equal(rsp.ok, true);
 
@@ -76,7 +76,7 @@ test('compile + start continuous triggers multiple inspections', async () => {
         assert.ok(runMsgs.length >= 2, `expected >=2 runs, got ${runMsgs.length}`);
 
         // Stop
-        c.send({ type: 'cmd', id: 3, name: 'stop' });
+        c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 0 } });
         const stopRsp = await c.nextRsp();
         assert.equal(stopRsp.ok, true);
 

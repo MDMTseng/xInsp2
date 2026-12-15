@@ -298,6 +298,25 @@ inline std::optional<std::string> remove_keys(const std::string& patch, const st
     });
 }
 
+// The top-level `keys` of `json` that are present, as an object ("{}" = none).
+inline std::string pick_keys(const std::string& json, const std::vector<std::string>& keys) {
+    return detail::with_doc([&](yyjson_mut_doc* d) -> yyjson_mut_val* {
+        auto p = detail::parse(d, json);
+        auto out = yyjson_mut_obj(d);
+        for (const auto& k : keys)
+            if (auto v = detail::get(p, k.data(), k.size())) detail::put(d, out, k.data(), k.size(), yyjson_mut_val_mut_copy(d, v));
+        return out;
+    }).value_or("{}");
+}
+
+// `json` with exactly the `keys` `from` has: the machine_only part comes from there.
+inline std::string with_keys_of(const std::string& json, const std::string& from, const std::vector<std::string>& keys) {
+    if (keys.empty()) return json;
+    auto rest = remove_keys(json, keys);
+    if (!rest) return json;
+    return merge_patch(*rest, pick_keys(from, keys)).value_or(json);
+}
+
 inline bool is_empty_object(const std::string& json) {
     yyjson_doc* d = yyjson_read(json.data(), json.size(), 0);
     bool e = d && yyjson_is_obj(yyjson_doc_get_root(d)) && yyjson_obj_size(yyjson_doc_get_root(d)) == 0;

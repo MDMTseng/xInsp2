@@ -1,7 +1,7 @@
 //
 // hmi_demo — a source-less script that synthesises a live stream for the HMI:
 // a verdict (OK/NG), a metric (fg_pct, slow sine), and an image (moving dot).
-// Run continuous (the HMI runner uses --autostart-fps) and point the HMI at it.
+// Run it on timer ticks (the HMI runner uses --autostart-fps) and point the HMI at it.
 //
 // The HMI's cards (verdict / yield / throughput / groups) read only the
 // run_result / dispatch_stats event stream, i.e. the xi::ok / xi::ng verdict

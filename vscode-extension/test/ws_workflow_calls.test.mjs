@@ -204,18 +204,15 @@ test('commit_group {workflow} holds only the workflows it touches; a used def ch
         const prepare = (name, value) => s.cmd('prepare_instance', { name, def: { value } });
         const active = async (name) => (await s.cmd('exchange_instance', { name, cmd: { command: 'get_status' } })).active;
 
-        // Not started: no lane to hold -> the global barrier, said so in the reply.
         await prepare('a', 2);
         let r = await s.cmd('commit_group', { workflow: 'w1', instances: ['a'] });
-        assert.equal(r.barrier, 'global');
-        assert.equal(r.held_workflows, '*');
+        assert.equal(r.barrier, 'workflow');   // the lanes are up from the compile on
         for (const [args, err] of [[{ workflow: 'nope' }, /unknown workflow 'nope'/], [{ workflow: 'w1' }, /used no instance yet/]]) {
             const bad = await s.raw('commit_group', args);
             assert.equal(bad.ok, false);
             assert.match(bad.error, err);
         }
 
-        await s.cmd('start', { fps: 0 });
         for (const cam of ['cam1', 'cam2']) await s.cmd('exchange_instance', { name: cam, cmd: { command: 'start' } });
         const n = (wf) => s.results.filter((x) => x.workflow === wf && x.class === 'ok').length;
         await s.until(() => n('w1') >= 2 && n('w2') >= 10, 20000, 'both workflows run');
@@ -284,7 +281,6 @@ test('commit_group {workflow} holds only the workflows it touches; a used def ch
         const g1 = await s.workflows();
         for (const w of ['w1', 'w2']) assert.ok(g1[w].wf_gen > g0[w].wf_gen, `${w} bumped`);
         for (const w of ['w3', 'helper', 'main']) assert.equal(g1[w].wf_gen, g0[w].wf_gen, `${w} unchanged`);
-        await s.cmd('stop');
         const lines = readFileSync(join(machine, 'history', 'workflows.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
         const last = lines.find((l) => l.workflow === 'w2' && l.wf_gen === g1.w2.wf_gen);
         assert.deepEqual(last.cause, { instance: 'shared', def_gen: set.def_gen });
@@ -339,9 +335,9 @@ test('a failed scoped commit stops dispatch and clears switching', { timeout: 40
         await c.nextText(); // hello
         const s = session(c);
         await open(s, dir);
-        await s.cmd('start', { fps: 0 });
         await s.cmd('exchange_instance', { name: 'cam1', cmd: { command: 'start' } });
         await s.until(() => ['w1', 'w2'].every((w) => s.results.some((r) => r.workflow === w && r.class === 'ok')), 15000, 'both run');
+        await s.cmd('subscribe_events', { kinds: ['lifecycle'] });
         await s.cmd('prepare_instance', { name: 'bad', def: { value: 2 } });
         const r = await s.raw('commit_group', { workflow: 'w1', instances: ['bad'] });
         assert.equal(r.ok, false);
@@ -354,11 +350,16 @@ test('a failed scoped commit stops dispatch and clears switching', { timeout: 40
         await s.pump(500);
         assert.equal(ran(), n0, 'nothing runs after a partial commit');
         assert.ok(s.results.slice(n).every((x) => x.reason_code === 'config_fault'), 'the frames are marked');
-        assert.equal((await s.raw('start', { fps: 0 })).ok, false, 'start is refused on a half-applied group');
+        assert.match((await s.raw('run')).error, /run refused.* bad /, 'run is refused on a half-applied group');
         const w = await s.workflows();
         assert.equal(w.w1.switching, false);
         assert.equal(w.w2.state, 'ready');
-        await s.cmd('start', { fps: 0, force: true });     // the operator insists: lanes are not left held
+        await s.cmd('commit_group', { instances: ['cam1'] });     // a good commit of something else
+        await s.cmd('set_instance_def', { name: 'cam1', def: { fps: 21 } });
+        assert.equal((await s.raw('run')).ok, false, 'an unrelated instance does not end the hold');
+        assert.equal((await s.cmd('accept_partial_commit')).instances, 'bad');
+        assert.match((await s.raw('accept_partial_commit')).error, /no partial commit/);
+        await s.until(() => ['dispatch_held', 'partial_commit_accepted'].every((n) => s.journal.some((e) => e.data.event === n)), 5000, 'lifecycle events');
         await s.until(() => s.results.slice(n).some((x) => x.workflow === 'w1' && x.class === 'ok'), 10000, 'w1 runs again');
     });
 });

@@ -213,8 +213,8 @@ def case_AS_I2() -> list[str]:
             f.append("AS-I2: backend never reached 'autostart: ready'")
             return f
         txt = read_log(log)
-        if "autostart: start 10 fps" not in txt:
-            f.append("AS-I2: log missing 'autostart: start 10 fps'")
+        if "autostart: timer 10 fps" not in txt:
+            f.append("AS-I2: log missing 'autostart: timer 10 fps'")
         # Attach a passive client and watch unsolicited run_finished events
         # accumulate. The backend emits one per continuous tick (broadcast), so
         # they land in _inbox_events without us calling run().
@@ -396,7 +396,7 @@ def case_FE_E9() -> list[str]:
             f.append("FE-E9/A: fe.json project not opened (no open_project in be_log)")
         if "autostart: compile_and_load" not in be_txt:
             f.append("FE-E9/A: fe.json script not compiled (no compile_and_load)")
-        if "autostart: start 8 fps" not in be_txt:
+        if "autostart: timer 8 fps" not in be_txt:
             f.append("FE-E9/A: fe.json autostart_fps=8 not honoured (no 'start 8 fps')")
     finally:
         safe_kill(feA, "xinsp-fe.exe")
@@ -418,7 +418,7 @@ def case_FE_E9() -> list[str]:
         be_txt = read_log(be_logB)
         if "autostart: open_project" not in be_txt:
             f.append("FE-E9/B: project (from fe.json) not opened under override run")
-        if "autostart: start" in be_txt:
+        if "autostart: timer" in be_txt:
             f.append("FE-E9/B: --autostart-fps=0 did NOT override fe.json's 8 "
                      "(continuous mode still started)")
     finally:

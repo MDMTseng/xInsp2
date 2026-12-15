@@ -62,7 +62,7 @@ function control(r) {
     const kind = rowKind(r);
     const text = edits.get(r.id) ?? valueText(value);
     const common = { 'aria-label': r.label, 'data-id': r.id };
-    if (!canWrite() || valueText(value).length > LONG) return h('span.value', {}, shown(value));
+    if (!canWrite() || valueText(value).length > LONG || (r.machineOnly && layer === 'project')) return h('span.value', {}, shown(value));
     const edit = (t) => { edits.set(r.id, t); notice = null; updateActions(); };
     if (kind === 'boolean') {
         const unset = value === undefined && !edits.has(r.id);
@@ -93,6 +93,9 @@ function settingRow(r) {
                 ? h('div.warn', {}, `The override value ${shown(r.machine)} is not live now. It applies again when the settings are saved or the project opens.`) : null,
             collision ? h('div.warn', {}, 'The project value changed after this override was written.') : null);
     }
+    if (r.machineOnly && !r.overridden)
+        note = h('div.note', {}, h('span.tag', {}, 'This machine only'),
+            h('span.other', {}, layer === 'project' ? 'Not stored in the project. Choose “This machine” to change it.' : 'Not set on this machine'));
     return h(r.overridden ? 'div.row.overridden' : 'div.row', {}, h('div.key', {}, r.label), h('div.val', {}, control(r), note));
 }
 

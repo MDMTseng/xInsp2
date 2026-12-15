@@ -196,11 +196,11 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     assert [r["cmd"] for r in lines[-2:]] == ["audit_tail", "shutdown"]
     assert lines[-1]["ok"] and lines[-1]["boot_id"] == rows[0]["boot_id"]
 
-    # #5: a refused cmd:run (in-flight cap) is an error rsp AND an ok:false audit record.
+    # #5: a refused cmd:run (queue full) is an error rsp AND an ok:false audit record.
     runcap = base / "runcap"
     runcap.mkdir()
     (runcap / "project.json").write_text(json.dumps(dict(
-        name="runcap", script="inspect.cpp", parallelism=dict(max_inflight=1))))
+        name="runcap", script="inspect.cpp", parallelism=dict(queue_depth=1))))
     (runcap / "inspect.cpp").write_text(
         "#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n#include <chrono>\n#include <thread>\n"
         "XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame;\n"
@@ -213,6 +213,9 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
             if first["ok"] or "no script" not in first.get("error", "") or time.time() > deadline:
                 break
             time.sleep(.5)
+        assert first["ok"], first
+        time.sleep(.5)                  # the worker took it: the next one fills the queue
+        first = cmd(client, "run")
         assert first["ok"], first
         second = cmd(client, "run")
         assert not second["ok"] and "not launched" in second["error"], second

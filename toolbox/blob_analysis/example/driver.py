@@ -53,10 +53,10 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 10})          # no camera: the script IS the scene
+        c.call("set_timer_fps", {"fps": 10})          # no camera: the script IS the scene
 
         runs = drain(c, 3.0)
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         print(f"run_results: {len(runs)}")
         for code, msg in runs[:2]:
             print(f"   code={code}  {msg}")

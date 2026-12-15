@@ -199,11 +199,11 @@ test('xi.control@1: plugin commands, audit principal, deadlock rule', { timeout:
         // process()) completes.
         await s.cmd('prepare_instance', { name: 'sw_a', def: { value: 4712 } });
         await s.ex('cp', { command: 'in_process', name: 'commit_group', args: { instances: ['sw_a'] } });
-        await s.cmd('start', { fps: 50 });
+        await s.cmd('set_timer_fps', { fps: 50 });
         r = await reply(10);
         assert.equal(r.rc, 1, JSON.stringify(r));
         assert.equal((await s.status()).process_call_rc, EDEADLK);
-        await s.cmd('stop');
+        await s.cmd('set_timer_fps', { fps: 0 });
 
         // A listing is in the reply itself, not only in the broadcast.
         await s.ex('cp', { command: 'submit', name: 'list_instances' });
@@ -352,7 +352,7 @@ test('remove / reload / project switch / shutdown under a storm of requests and 
     const { err, code } = await backend(async (s) => {
         const dir = project('pc-storm-', { cp: 'control_probe' }, ATTACH);
         await open(s, dir);
-        await s.cmd('start', { fps: 200 });
+        await s.cmd('set_timer_fps', { fps: 200 });
         for (let i = 0; i < 25; i++) {
             await s.cmd('create_instance', { name: 'st', plugin: 'control_probe' });
             await s.ex('st', { command: 'subscribe', kinds: '', keep: 2, delay_ms: i % 3 });
@@ -368,7 +368,7 @@ test('remove / reload / project switch / shutdown under a storm of requests and 
             await sleep(50);
             if (i === 1) await s.cmd('close_project');
             await open(s, dir);
-            await s.cmd('start', { fps: 200 });
+            await s.cmd('set_timer_fps', { fps: 200 });
         }
         const st = await s.status();
         assert.equal(st.storm_done, 0, 'a fresh instance, no reply of the old one');
@@ -402,7 +402,7 @@ test('a machine provider: works from its first set_def, across project switches,
         }
         // Queued behind a shutdown.
         c.send({ type: 'cmd', id: 2, name: 'exchange_instance', args: { name: MP, cmd: { command: 'submit_many', cmds: [
-            { name: 'shutdown' }, { name: 'open_project', args: { folder: slash(dir) } }, { name: 'start', args: { fps: 10 } }] } } });
+            { name: 'shutdown' }, { name: 'open_project', args: { folder: slash(dir) } }, { name: 'set_timer_fps', args: { fps: 10 } }] } } });
         await new Promise((r) => c.ws.once('close', r));
     }, undefined, machineProvider({ subscribe: 'lifecycle', submit: { name: 'ping' } }));
     assert.equal(code, 0);

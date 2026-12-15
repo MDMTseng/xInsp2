@@ -14,6 +14,7 @@
     { "iface": "xi.pack", "min": 1 }
   ],
   "manifest": {
+    "switch": "source",
     "params": [
       { "name": "path",    "type": "string", "default": "",    "doc": "folder or testset directory (or its testset.json); relative paths resolve against the project folder, e.g. assets/testsets/<name>" },
       { "name": "pattern", "type": "string", "default": "",    "doc": "optional glob ('*', '?', ASCII case-insensitive) on the file name, or on the relative path when it contains '/'" },

@@ -79,7 +79,6 @@ def _def(defval) -> dict:
 def _load(c):
     c.call("open_project", {"path": str(ROOT)})
     c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-    c.call("start", {"fps": 0})   # trigger-only: no synthetic timer ticks
 
 
 def phase1(fails: list[str]) -> None:
@@ -122,7 +121,7 @@ def phase1(fails: list[str]) -> None:
         hw_pipe = int(st.get("pipe", {}).get("high_watermark", -1))
         drop_rv   = int(st.get("rv",   {}).get("dropped", -1))
         drop_pipe = int(st.get("pipe", {}).get("dropped", -1))
-        c.call("stop"); c.call("close_project"); c.close()
+        c.call("set_timer_fps", {"fps": 0}); c.call("close_project"); c.close()
 
         fg_rv,   fg_pipe   = int(d_rv.get("first_gap_ms", -1)),   int(d_pipe.get("first_gap_ms", -1))
         fr_rv,   fr_pipe   = int(d_rv.get("fast_returns", -1)),   int(d_pipe.get("fast_returns", -1))
@@ -184,7 +183,7 @@ def phase2(fails: list[str]) -> None:
         # Teardown WHILE parked. If the rendezvous stop-wake is missing, close_project
         # hangs forever joining the still-parked emit thread; here it must return fast.
         t0 = time.time()
-        c.call("stop", timeout=20)
+        c.call("set_timer_fps", {"fps": 0}, timeout=20)
         c.call("close_project", timeout=20)
         dt = time.time() - t0
         c.close()

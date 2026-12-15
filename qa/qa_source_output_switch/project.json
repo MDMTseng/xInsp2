@@ -1,0 +1,8 @@
+{
+  "name": "qa_source_output_switch",
+  "script": "inspect.cpp",
+  "params": [],
+  "instances": [ { "name": "plc", "plugin": "plc_probe" }, { "name": "eager", "plugin": "eager_source" }, { "name": "cam", "plugin": "mock_camera" } ],
+  "plugins": { "plc_probe": { "path": "plc_probe", "compile": true }, "eager_source": { "path": "eager_source", "compile": true } },
+  "parallelism": { "dispatch_threads": 4, "queue_depth": 50, "overflow": "drop_oldest", "result_order": "arrival" }
+}

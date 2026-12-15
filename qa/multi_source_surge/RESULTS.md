@@ -116,6 +116,9 @@ the worker before calling inspect — see
 
 ### `dispatch_stats` reset semantics aren't documented
 
+(Since then: only `reset_dispatch_stats` resets the counters; this driver calls it before
+each sweep.)
+
 `cmd:start` zeros the drop counters and the high-watermark. If you
 record `before = dispatch_stats(); start(); ...; after =
 dispatch_stats()` and subtract, you get nonsense whenever the

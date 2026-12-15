@@ -255,11 +255,9 @@ def drive_session(c: CapturingClient) -> None:
          lambda: c.compile_and_load(str(PROJECT / "inspect.cpp"), timeout=300))
     # A frame -> run_result + run_finished events.
     _try("run", lambda: c.call("run", {"meta": {"probe": "conformance"}}))
-    # State transitions -> health_changed events (start enters running; stop leaves it).
-    _try("start", lambda: c.call("start"))
-    time.sleep(0.4)
+    _try("start", lambda: c.call("start"))   # deprecated: {"deprecated":true}
     _try("stop", lambda: c.call("stop"))
-    time.sleep(0.4)
+    _try("reset_dispatch_stats", lambda: c.call("reset_dispatch_stats"))
     # commit_group needs a real target: the script declares instance "scaler".
     _try("set_instance_def", lambda: c.set_instance_def("scaler", {"factor": 7}))
     _try("commit_group", lambda: c.call("commit_group", {"instances": ["scaler"]}))

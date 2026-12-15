@@ -1,6 +1,6 @@
 //
 // service_cmd_script.cpp — SCRIPT lifecycle command handler: cmd:compile_and_load
-// (compile-or-load the script .dll, then the run_mu+script_mu hot-swap that makes
+// (compile-or-load the script .dll, then the script_mu hot-swap that makes
 // it the active script) plus the cross-frame state carried across that swap —
 // param / instance-def replay and the persistent-kv capture / migrate / restore
 // (restore_kv_into_new_script_). Split from the former service_cmd_lifecycle.cpp
@@ -35,7 +35,7 @@
 // guarded_script_call SEH/exception guard (round-3 W2 #6 extraction: this block
 // plus its two hand-rolled catch ladders lived inline in cmd_compile_and_load_).
 // Events use the state_migrated/state_dropped names with a "store":"kv"
-// discriminator. Caller holds g_eng.run_mu + g_eng.script_mu (the swap block);
+// discriminator. Caller holds g_eng.script_mu (the swap block);
 // no-op when the new DLL has no kv channel or nothing was captured.
 static void restore_kv_into_new_script_(xi::ws::Server& srv) {
     if (!g_eng.script().set_kv || g_eng.persistent_kv_bytes.empty()) return;
@@ -145,15 +145,9 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             return;
         }
 
-        // Quiesce dispatch for the script-DLL swap via the structural guard —
-        // the same primitive every other lifecycle handler holds. Root cause
-        // (quiesce-ritual family, RT5/O2 kin): this handler used to hand-roll
-        // stop_dispatch_pool_() + a resume lambda called at each of 4 exits; a
-        // throw between stop and resume (or a 5th exit added later) left the
-        // production stream permanently stopped. The guard's DESTRUCTOR resumes
-        // continuous mode at the prior fps on EVERY exit, exceptions included.
-        // Frames that arrive during the compile queue in the lanes (or the one-shot
-        // queue) and run with the new script; what does not fit gets a drop marker.
+        // Dispatch comes up again on every exit, with the new script or the last good one.
+        // Frames that arrive during the compile queue in the lanes and run with the new
+        // script; what does not fit gets a drop marker.
         auto reload_guard = quiesce_dispatch_for_lifecycle_op_("compile_and_load", &srv);
 
         // AOT / no-toolchain bundle: a `.dll` path is loaded DIRECTLY (no cl.exe).
@@ -193,7 +187,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                 set_status_internal("@compile", "degraded: prebuilt DLL refused (out-of-tree)");
                 xi::health().set_script(xi::CompHealth::Failed, xi::kReasonCompileError,
                                         std::filesystem::path(*src).filename().string());
-                return;   // reload_guard's dtor re-arms continuous mode
+                return;   // reload_guard's dtor brings dispatch up again
             }
             res.ok = true;
             res.dll_path = canon_dll.string();
@@ -291,10 +285,6 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
 
         std::vector<std::string> param_warnings;   // saved values this script could not take
         {
-            // Wait out any in-flight detached cmd:run before swapping the script
-            // DLL (it holds g_eng.run_mu for the whole inspect and runs from the old
-            // module). Order is g_eng.run_mu -> g_eng.script_mu, matching the run path.
-            std::lock_guard<std::mutex> rl(g_eng.run_mu);
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             // Load the NEW DLL into a temporary first; only swap it in on
             // success. A failed load (bad DLL, missing export) then leaves the
@@ -326,7 +316,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                 // it. On refusal the capture is DROPPED and the PREVIOUS
                 // snapshot (bytes + schema) is kept — losing this reload's
                 // delta is strictly better than buffering an unbounded blob
-                // under run_mu + script_mu.
+                // under script_mu.
                 auto kv_oversized = [&](int64_t sz) {
                     std::fprintf(stderr,
                         "[xinsp2] kv capture DROPPED: serialized store is %lld bytes, "
@@ -522,7 +512,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             if (g_eng.script().set_instance_def) {
                 for (auto& [iname, def] : g_eng.instance_def_cache) {
                     // Replaying a cached def enters the freshly-swapped DLL's plugin
-                    // code while we hold g_eng.run_mu + g_eng.script_mu. A plugin that throws
+                    // code while we hold g_eng.script_mu. A plugin that throws
                     // (or faults, via the SEH translator) on an old/incompatible cached
                     // def must NOT terminate the backend mid-swap — log + skip it and
                     // keep replaying the rest (guarded_script_call never touches the
@@ -553,14 +543,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             srv.send_text(lm.to_json());
         }
 
-        // Install the trigger sink so a source's emit_trigger runs an inspect
-        // even when NOT continuous (single-shot) — issue/replay works without
-        // cmd:start. Needed explicitly here (not just via the guard's dtor):
-        // on the FIRST-ever compile no sink existed before the quiesce, so the
-        // guard has nothing to restore. Continuous mode (re-armed by the
-        // guard's dtor at the prior fps, trigger-only preserved) just adds the
-        // free-running timer.
-        install_trigger_sink_(&srv);
+        publish_routing_();   // the reply lists unrouted_workflows; dispatch comes up with the guard
 
         // P1-4: the swap succeeded — clear any prior degraded marker. The
         // "@compile" entry's seq/ts_ms double as a running-def generation+recency
@@ -569,7 +552,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         // Config choke point + script history (production-ready-core.md §2.3): the
         // swap above bumped script_generation; record source + DLL hashes, archive
         // the source tree once per hash, and append the `main` workflow generation.
-        // Outside run_mu/script_mu (the archive copies files).
+        // Outside script_mu (the archive copies files).
         uint64_t wf_gen = 0;
         std::map<std::string, uint64_t> wf_gens;
         const int64_t script_gen = g_eng.script_generation.load(std::memory_order_relaxed);
@@ -592,7 +575,6 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         std::string data = "{\"dll\":";
         xp::json_escape_into(data, res.dll_path);
         data += ",\"diagnostics\":" + build_diag_json();
-        if (reload_guard.was_continuous) data += ",\"resumed_continuous\":true";
         if (!param_warnings.empty()) {
             data += ",\"param_warnings\":[";
             for (size_t i = 0; i < param_warnings.size(); ++i) {
@@ -639,13 +621,11 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
 // P2b-2 review #2: a project switch (open/create/close_project) unloads the active
 // script. Without this, opening B and starting before compiling B executed A's
 // inspection logic (and A's workflow decls) against B's instances. The caller
-// holds the lifecycle quiesce guard (dispatch stopped, launches paused +
-// drained). After the switch nothing runs until B's script is compiled (a run
-// reports "no script loaded"; subscription frames count as unrouted).
+// holds the lifecycle quiesce guard. After the switch nothing runs until B's script is compiled (a run
+// reports "no script loaded"; subscription frames count as not_ready).
 bool unload_script_for_project_switch_() {
     bool had = false;
     {
-        std::lock_guard<std::mutex> rl(g_eng.run_mu);
         std::lock_guard<std::mutex> lk(g_eng.script_mu);
         had = (bool)g_eng.script().module_lifetime;
         if (had) {

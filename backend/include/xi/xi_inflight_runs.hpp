@@ -1,21 +1,12 @@
 #pragma once
 //
-// xi_inflight_runs.hpp — structural owner for detached one-shot / cmd:run inspect
-// threads.
+// xi_inflight_runs.hpp — structural owner for detached threads that call into plugins
+// (today: the $conn_closed notices of service_seat.cpp; no inspection runs on one).
 //
-// Each such thread runs an inspect against the main-local `srv` and can OUTLIVE
-// the handler that launched it (a source plugin's emit thread launches one-shots),
-// so process teardown MUST wait for them before `srv` is destroyed. A bare
-// g_run_mu acquire is not enough: it only waits for a thread that already HOLDS
-// the lock; one detached-but-not-yet-locked would slip past and then touch the
-// about-to-be-destroyed srv — that was the "shutdown-window UAF" the review rounds
-// kept hitting.
-//
-// The protocol (bump BEFORE detach, bail if shutting down, RAII-decrement when the
-// thread finishes, drain on teardown) used to be hand-copied at every launch site
-// AND in teardown, and a single missed bump/guard there WAS the UAF. Collecting it
-// in this one type makes a new launch site a single launch() call that cannot get
-// the ordering wrong.
+// Such a thread can OUTLIVE the handler that launched it, so process teardown and every
+// lifecycle op that unloads a DLL must wait for it. The protocol (bump BEFORE detach,
+// bail if shutting down, RAII-decrement when the thread finishes, drain) is collected
+// here: a new launch site is a single launch() call that cannot get the order wrong.
 //
 // Pure + portable (no Win32, no project deps), so it's unit-testable on its own —
 // see backend/tests/test_xi_core.cpp.
@@ -32,15 +23,10 @@ namespace xi {
 
 class InflightRuns {
 public:
-    // Default max concurrent in-flight detached runs (B1). One-shot inspects
-    // serialize on g_run_mu (only one runs at a time), so this bounds the BACKLOG
-    // of not-yet-run events, each pinning ImagePool refs + a meta doc. 64 keeps
-    // that backlog a small fraction of the 65536 ImagePool cap while still
-    // absorbing a reasonable burst — far below the "thread/OOM" runaway a fast
-    // source (200fps in, 50fps drain) would otherwise produce.
+    // Default max concurrent in-flight detached threads (B1).
     static constexpr int kDefaultCap = 64;
 
-    // Configure the max-in-flight ceiling (B1, project.json parallelism.max_inflight).
+    // Configure the max-in-flight ceiling (B1).
     // <= 0 means "use the default" (NOT unlimited) — an unbounded launch path is the
     // very runaway this cap exists to prevent.
     void set_cap(int c) { cap_.store(c > 0 ? c : kDefaultCap); }
@@ -54,15 +40,14 @@ public:
     // Dekker handshake with the drain: launch() bumps THEN reads the flag, while
     // begin_shutdown() sets the flag THEN drain() reads the count — so a launch
     // racing teardown is either counted by the drain or bails out.
-    // `capped` false: the caller bounds its own work (the one-shot queue's single thread).
     template <class Fn>
-    bool launch(Fn&& fn, bool* dropped_over_cap = nullptr, bool capped = true) {
+    bool launch(Fn&& fn, bool* dropped_over_cap = nullptr) {
         if (dropped_over_cap) *dropped_over_cap = false;
         // Atomically claim an in-flight slot, but only while under the cap. A plain
         // fetch_add-then-check would be a check-then-act race: N launches racing at
         // count_==cap-1 would each bump past the ceiling before any observed it. The
         // CAS loop guarantees count_ never exceeds cap_.
-        const int cap = capped ? cap_.load() : 0;
+        const int cap = cap_.load();
         int cur = count_.load();
         for (;;) {
             if (cap > 0 && cur >= cap) {          // at the ceiling → drop-newest
@@ -117,8 +102,7 @@ public:
     }
 
     // Wait for zero as long as runs keep finishing: false once `stall_ms` passed
-    // without one. For a caller that can refuse its operation on a wedged run, but
-    // must not mistake a long backlog of serialized one-shots for one.
+    // without one. For a caller that can refuse its operation on a wedged run.
     bool drain_while_progressing(int stall_ms = 50000) {
         int seen = count_.load();
         int64_t deadline = xi::mono_ms() + stall_ms;

@@ -60,7 +60,7 @@ def main():
             c.call("set_instance_def", {"name": name, "def": {"roi": roi}})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         c.exchange_instance("expose", {"command": "subscribe", "channels": ["ui/tracked"]})
-        c.call("start", {"fps": -1})
+        c.call("set_timer_fps", {"fps": -1})
         for index in range(4):
             c.exchange_instance("src", {"command": "next"})
             deadline = time.monotonic() + 10
@@ -82,7 +82,7 @@ def main():
                 assert abs(float(stats[key]) - 220) <= 1, stats
             assert abs(float(stats["fixed"]) - (220 if index == 0 else 0)) <= 1, stats
             check_overlay(c, index)
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         # A blank frame must clear the teach candidate, leaving image 0 saved.
         reply = c.exchange_instance("locator", {"command": "teach", "ref": "blank"})
         if isinstance(reply, str):

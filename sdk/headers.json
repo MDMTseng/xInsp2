@@ -30,6 +30,7 @@
     "xi_plugin_support.hpp",
     "xi_pose.hpp",
     "xi_reactive.hpp",
+    "xi_switch.hpp",
     "xi_test.hpp",
     "xi_thread.hpp"
   ],

@@ -84,7 +84,6 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
 
-        c.call("start", {"fps": 0})       # trigger-only; the source drives it
         drain_verdicts(c)                 # zero the event baseline
         c.exchange_instance("cam", {"command": "start"})
 
@@ -110,7 +109,6 @@ def main() -> int:
             time.sleep(0.1)
 
         c.exchange_instance("cam", {"command": "stop"})
-        c.call("stop")
         print(f"ng_verdicts={len(ngs)} ok={len(oks)} bad={len(bad)} "
               f"first_ng={ngs[0] if ngs else None}")
 

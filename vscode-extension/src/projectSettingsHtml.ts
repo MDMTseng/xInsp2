@@ -105,7 +105,7 @@ export function renderProjectSettingsHtml(s: SettingsState): string {
     <h2>Dispatch / Parallelism</h2>
     <div class="hint" style="margin-top:0">Per-group worker lanes. <b>No groups = legacy single pool.</b>
       Each group owns <code>max_parallel</code> threads at its OS priority (optionally pinned to cores),
-      with its own queue + rate limit + result ordering. Applies on the next open / start.</div>
+      with its own queue + rate limit + result ordering. Applies on the next open.</div>
     <div id="par-groups"></div>
     <div class="row-buttons"><button id="par-add" class="secondary">＋ Add group</button></div>
     <label class="field" style="margin-top:8px"><span>Default group</span><select id="par-default"></select></label>
@@ -113,8 +113,8 @@ export function renderProjectSettingsHtml(s: SettingsState): string {
     <div id="inst-groups" class="inst-grid"></div>
     <div class="subhead">Runtime — applies live (no restart)</div>
     <label class="field"><span>Process priority</span><select id="rt-priority">${prioOpt('')}</select></label>
-    <label class="field"><span>Timer fps</span><input id="rt-timer" type="number" min="0" max="240" value="${esc(rt.timer_fps >= 0 ? rt.timer_fps : '')}" placeholder="(default 10)"/></label>
-    <div class="hint">Timer fps = synthetic-tick rate; <b>0 = trigger-only</b> (your sources drive, no heartbeat).
+    <label class="field"><span>Timer fps</span><input id="rt-timer" type="number" min="0" max="240" value="${esc(rt.timer_fps >= 0 ? rt.timer_fps : '')}" placeholder="(default 0)"/></label>
+    <div class="hint">Timer fps = empty runs per second for a script without a source; <b>0 = none</b>.
       Process priority = the backend process vs the rest of the machine; <code>realtime</code> can starve the OS.
       Both apply <b>immediately</b> on change and save into <code>project.json</code> <code>runtime</code>.</div>
 </section>

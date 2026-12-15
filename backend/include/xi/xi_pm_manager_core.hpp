@@ -169,7 +169,7 @@ public:
     const std::string& canonical_path() const { return canonical_path_; }
     bool has_working_copy() const { return !canonical_path_.empty(); }
     // DESTRUCTIVE: the commit mirrors (add/overwrite/delete) the scratch that
-    // continuous workers read/write.
+    // the lane workers read/write.
     bool commit_working_copy(const QuiesceToken& quiesced);
     // DESTRUCTIVE: close + reopen (both destructive; token threads through).
     bool reopen_fresh_working_copy(const QuiesceToken& quiesced);
@@ -393,6 +393,7 @@ private:
         pi.autoload      = json_flag_true(mc, "autoload");
         pi.readonly_commands = parse_string_list(mc, "readonly_commands");
         pi.conn_events       = json_flag_true(mc, "conn_events");
+        pi.machine_only      = parse_string_list(mc, "machine_only");
         // item 14: per-plugin post-fault policy DEFAULT (an instance.json
         // "on_fault" overrides it). Unknown/absent → Reuse (today's behavior).
         pi.default_on_fault = parse_on_fault(extract_string(mc, "on_fault").value_or(""),

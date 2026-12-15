@@ -2,14 +2,14 @@
 // page in a REAL VS Code window against a live backend: drives the UI, asserts what
 // it shows, and saves one screenshot per state × theme × width.
 //
-//   node test/core_views_shots.mjs [outDir] [--only=empty|rich|observer|old] [--old-backend=<exe>]
+//   node test/core_views_shots.mjs [outDir] [--only=empty|rich|observer|old|stopall] [--old-backend=<exe>]
 //
 // VS Code runs under Playwright (from ui-components/node_modules) with its own user
 // data dir, so a VS Code window that is already open is not touched. Backend:
 // XINSP_BACKEND_EXE or backend/build/Release. --old-backend adds the states of a
 // backend without workflows / layers / history.
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -38,8 +38,8 @@ const freePort = () => new Promise((res) => {
 
 // ---- backend side ------------------------------------------------------------
 
-async function connect(port) {
-    const c = new Client(`ws://127.0.0.1:${port}`);
+async function connect(port, query = '') {
+    const c = new Client(`ws://127.0.0.1:${port}${query}`);
     await c.opened();
     let id = 0;
     const cmd = async (name, a = {}, must = true) => {
@@ -196,7 +196,117 @@ const dialog = (v, button) => v.win.locator('.monaco-dialog-box').getByRole('but
 
 // ---- scenarios -----------------------------------------------------------------
 
+// A staged plugin whose commit can fail.
+const HALF = `#include <xi/xi_abi.hpp>
+#include <xi/xi_json.hpp>
+#include <stdexcept>
+class Half : public xi::Plugin {
+public:
+    using xi::Plugin::Plugin;
+    bool set_def(const std::string& j) override { v_ = xi::Json::parse(j)["v"].as_int(v_); return true; }
+    std::string get_def() const override { return xi::Json::object().set("v", v_).dump(); }
+    bool prepare(const std::string& j, const std::string&) override {
+        auto d = xi::Json::parse(j); next_ = d["v"].as_int(0); fail_ = d["fail"].as_bool(false); return true;
+    }
+    void commit() override { if (fail_) throw std::runtime_error("no"); v_ = next_; }
+private:
+    int v_ = 1, next_ = 0;
+    bool fail_ = false;
+};
+XI_PLUGIN_IMPL(Half)
+XI_PLUGIN_STAGED(Half)
+`;
+
 const SCENARIOS = {
+    // Stop All, the reset button, machine_only keys, and a half-applied commit.
+    async stopall() {
+        const QA = path.join(EXT, '..', 'qa', 'qa_source_output_switch');
+        const switches = async (port) => {
+            const d = await connect(port, '/?role=observer');
+            const get = async (name) => (await d.cmd('exchange_instance', { name, cmd: { command: 'get_status' } })).data;
+            const r = { plc: (await get('plc')).enabled, cam: (await get('cam')).streaming };
+            d.close();
+            return r;
+        };
+        await scenario('stopall', { path: backendExe }, async (dir) => {
+            cpSync(QA, dir, { recursive: true, filter: (f) => !/[\\/](build|\.xi)/.test(f) });
+            const pj = JSON.parse(readFileSync(path.join(dir, 'project.json'), 'utf8'));
+            pj.instances = pj.instances.filter((i) => i.name !== 'eager');
+            pj.plugins = { plc_probe: pj.plugins.plc_probe, half: { path: 'half', compile: true } };
+            for (const n of ['s1', 's2']) {
+                pj.instances.push({ name: n, plugin: 'half' });
+                mkdirSync(path.join(dir, 'instances', n), { recursive: true });
+                writeFileSync(path.join(dir, 'instances', n, 'instance.json'), JSON.stringify({ plugin: 'half' }));
+            }
+            mkdirSync(path.join(dir, 'plugins', 'half'), { recursive: true });
+            rmSync(path.join(dir, 'plugins', 'eager_source'), { recursive: true });
+            writeFileSync(path.join(dir, 'plugins', 'half', 'half.cpp'), HALF);
+            writeFileSync(path.join(dir, 'plugins', 'half', 'plugin.json'), JSON.stringify({ name: 'half', dll: 'half.dll', factory: 'xi_plugin_create' }));
+            rmSync(path.join(dir, 'instances', 'eager'), { recursive: true });
+            writeFileSync(path.join(dir, 'project.json'), JSON.stringify(pj));
+        }, async (v, port) => {
+            await v.row('plc,').waitFor({ timeout: 180000 });
+            await sleep(6000);
+            await v.quiet();
+            await v.sash(420);
+            const d = await connect(port, '/?role=control');
+            await d.cmd('claim_control', { force: true });
+            await d.cmd('exchange_instance', { name: 'plc', cmd: { command: 'enable' } });
+            await d.cmd('exchange_instance', { name: 'cam', cmd: { command: 'start' } });
+            await sleep(1500);
+            let is = await switches(port);
+            check(is.plc === true && is.cam === true, 'output and source are on: ' + JSON.stringify(is));
+            await v.row('plc,').hover();   // the view's buttons show on hover
+            await v.win.locator('.part.sidebar').getByRole('button', { name: /Take Control/ }).first().click();
+            await dialog(v, 'Take Control');
+            await sleep(1000);
+            const stop = v.win.locator('.part.sidebar').getByRole('button', { name: /Stop All/ });
+            await v.row('plc,').hover();
+            await stop.waitFor();
+            await v.themes('stop_all_running', ['light', 'dark']);
+            await stop.click();
+            await v.win.locator('.part.statusbar', { hasText: 'outputs off: plc; sources off: cam' }).waitFor({ timeout: 8000 });
+            await v.shot('stop_all_done_dark');
+            is = await switches(port);
+            check(is.plc === false && is.cam === false, 'both are off');
+            const tally = v.win.locator('.part.statusbar .statusbar-item', { hasText: /ok \d+ · ng/ });
+            check(await tally.count() === 1, 'the tally is still there');
+            await v.row('plc,').hover();
+            await v.win.locator('.part.sidebar').getByRole('button', { name: /Reset Result Counts/ }).click();
+            await tally.waitFor({ state: 'hidden' });
+            check(true, 'the reset button clears the tally');
+
+            await v.row('plc,').hover();
+            await v.row('plc,').getByRole('button', { name: /Settings and History/ }).click();
+            const page = v.page();
+            await page.getByText('This machine only').first().waitFor();
+            check(await page.getByLabel('auto_enable', { exact: true }).count() === 0, 'auto_enable is read-only in the project layer');
+            await v.themes('machine_only_project', ['light', 'dark']);
+            await page.getByLabel('This machine', { exact: false }).first().check();
+            await page.getByLabel('auto_enable', { exact: true }).waitFor();
+            await v.themes('machine_only_machine', ['light', 'dark']);
+
+            // A commit that fails half way, by another client.
+            await d.cmd('claim_control', { force: true });
+            await d.cmd('prepare_instance', { name: 's1', def: { v: 2 } });
+            await d.cmd('prepare_instance', { name: 's2', def: { v: 2, fail: true } });
+            check((await d.cmd('commit_group', { instances: ['s1', 's2'] }, false)).ok === false, 'the commit failed');
+            const accept = v.win.getByRole('button', { name: 'Accept As Is...' });
+            await accept.waitFor();
+            await v.themes('commit_held', ['light', 'dark']);
+            await page.getByRole('button', { name: 'Take Control' }).click();
+            await dialog(v, 'Take Control');
+            await sleep(800);
+            await accept.click();
+            await v.win.locator('.monaco-dialog-box').waitFor();
+            await v.themes('commit_accept', ['light', 'dark']);
+            await dialog(v, 'Accept As Is');
+            await v.win.getByText(/accepted as is: s1, s2/).first().waitFor();
+            check((await d.cmd('get_health')).data.state === 'running', 'inspection goes on');
+            d.close();
+        });
+    },
+
     async empty() {
         await scenario('empty', { path: backendExe }, async (dir, _m, port) => {
             const d = await connect(port);
@@ -301,7 +411,6 @@ const SCENARIOS = {
             await d.cmd('exchange_instance', { name: 'link', cmd: { command: 'set_custom', token: 'retry_3' } });
             await d.cmd('exchange_instance', { name: 'link', cmd: { command: 'report', service: 3, reason: 'link_down', detail: 'No carrier on port 2' } });
             await d.cmd('run');
-            await d.cmd('start', { fps: 0 });
             await d.cmd('exchange_instance', { name: 'cam0', cmd: { command: 'start' } });
             await v.row('link, Unavailable: link_down', 'used by main').waitFor({ timeout: 10000 });
             check(await v.row('link, Unavailable', 'retry_3').count() === 1, 'custom token is shown');

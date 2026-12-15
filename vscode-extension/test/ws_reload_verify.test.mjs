@@ -85,8 +85,8 @@ test('after reload, param registry is from the NEW DLL', async () => {
 
         // List params — should have version_marker from A
         c.send({ type: 'cmd', id: 10, name: 'list_params' });
-        const rsp1 = await c.nextText(10000); // rsp
-        const inst1 = await c.nextText(10000); // instances msg
+        const rsp1 = await c.nextNonLog(10000); // rsp
+        const inst1 = await c.nextNonLog(10000); // instances msg
         const paramNames1 = (inst1.params || []).map(p => p.name);
         assert.ok(paramNames1.includes('version_marker'), 'A: has version_marker param');
 
@@ -96,8 +96,8 @@ test('after reload, param registry is from the NEW DLL', async () => {
 
         // List params — should have beta_param from B, NOT version_marker
         c.send({ type: 'cmd', id: 11, name: 'list_params' });
-        const rsp2 = await c.nextText(10000);
-        const inst2 = await c.nextText(10000);
+        const rsp2 = await c.nextNonLog(10000);
+        const inst2 = await c.nextNonLog(10000);
         const paramNames2 = (inst2.params || []).map(p => p.name);
         assert.ok(paramNames2.includes('beta_param'), 'B: has beta_param');
         assert.ok(!paramNames2.includes('version_marker'), 'B: version_marker gone');
@@ -115,7 +115,7 @@ test('after reload, set_param targets the NEW DLL param', { timeout: 120000 }, a
         // Set B's param to a custom value
         c.send({ type: 'cmd', id: 10, name: 'set_param',
                  args: { name: 'beta_param', value: 999 } });
-        const sr = await c.nextText(10000);
+        const sr = await c.nextNonLog(10000);
         assert.equal(sr.ok, true, 'set_param ok');
 
         // Run — the verdict should reflect the new value (2000+999)

@@ -35,7 +35,7 @@ struct LoadedScript {
     // alive. run_one_inspection snapshots g_script BY VALUE and runs inspect()
     // OUTSIDE g_script_mu; a concurrent compile_and_load unloads+reloads
     // g_script under that lock and must NOT FreeLibrary the module out from
-    // under the in-flight (possibly detached cmd:run / one-shot) call. The
+    // under the in-flight call. The
     // deleter performs the ImagePool owner-sweep + FreeLibrary only when the
     // LAST copy drops — i.e. once every in-flight inspect that snapshotted this
     // script has returned. The raw fn pointers below stay valid as long as a

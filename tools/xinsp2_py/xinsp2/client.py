@@ -613,8 +613,7 @@ class Client:
         """Compile an inspection script and hot-load the resulting DLL.
 
         On success returns the rsp data which the wire actually carries:
-        `{"dll": "<absolute_path>", "diagnostics": [...],
-          "resumed_continuous"?: true}`. The build log is delivered as a
+        `{"dll": "<absolute_path>", "diagnostics": [...], ...}`. The build log is delivered as a
         SEPARATE `log` text message during compile, not inside this
         return value. (Earlier versions of this docstring documented
         a `{build_log, instances, params}` shape that the backend never
@@ -872,6 +871,18 @@ class Client:
         if since_ms is not None:
             args["since_ms"] = since_ms
         return self.call("recent_errors", args)
+
+    def wait_idle(self, timeout: float = 30.0) -> dict:
+        """Wait until no lane has a frame queued or running; return the last
+        `dispatch_stats`. Stop the sources first, or it may never get there."""
+        deadline = time.monotonic() + timeout
+        while True:
+            stats = self.call("dispatch_stats")
+            if stats["idle"]:
+                return stats
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"still busy: {stats['queue_depth_now']} queued, {stats['running']} running")
+            time.sleep(0.02)
 
     def run(self, frame_path: str | None = None, timeout: float | None = None) -> RunResult:
         """Run one inspect() and return its outcome.

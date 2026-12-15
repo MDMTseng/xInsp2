@@ -83,7 +83,7 @@ def main() -> int:
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         # fps>0: the synthetic timer tick is what pumps the pull source.
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
 
         runs = drain(c, 4.0)
         got = replays(runs)
@@ -122,7 +122,7 @@ def main() -> int:
         status = c.exchange_instance("replay", {"command": "get_status"})
         if isinstance(status, str):
             status = json.loads(status)
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         print(f"phase2: extra replays after the last file={len(more)} "
               f"cursor={status.get('position')}/{status.get('total')}")
 

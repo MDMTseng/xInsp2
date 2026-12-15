@@ -103,10 +103,10 @@ test('ordered sink: use(sink).push() delivered in frame order under N>1', { time
         const comp = await c.rsp(2);
         assert.equal(comp.ok, true, 'compile_and_load ok (data: ' + JSON.stringify(comp.data) + ')');
 
-        c.send({ type: 'cmd', id: 3, name: 'start', args: { fps: 60 } });
+        c.send({ type: 'cmd', id: 3, name: 'set_timer_fps', args: { fps: 60 } });
         assert.equal((await c.rsp(3)).ok, true, 'start ok');
         await sleep(2000);
-        c.send({ type: 'cmd', id: 4, name: 'stop' });
+        c.send({ type: 'cmd', id: 4, name: 'set_timer_fps', args: { fps: 0 } });
         await c.rsp(4);
         await sleep(200);   // let the last gated flush land
 

@@ -1,0 +1,1 @@
+{ "plugin": "plc_probe", "config": { "send_ms": 5 } }

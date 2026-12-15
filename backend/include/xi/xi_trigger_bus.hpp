@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
@@ -32,6 +33,9 @@
 #include <vector>
 
 namespace xi {
+
+// cmd:run arguments: the lane worker builds the input pack from them.
+struct ManualRun { std::string frame_path, meta_json; };
 
 struct TriggerEvent {
     xi_trigger_id  id{0, 0};
@@ -60,6 +64,7 @@ struct TriggerEvent {
     // drop/consume site via TriggerBus::release_pack_(). XI_PACK_NULL marks a
     // non-payload event (e.g. a drop marker) — see is_real().
     xi_pack_handle pack = XI_PACK_NULL;
+    std::shared_ptr<const ManualRun> manual;   // set only for cmd:run
 
     // Pack-aware "is this a real trigger" predicate: true iff the event carries a
     // payload pack. Keyed on pack presence (the Record-era image/doc members that
@@ -90,7 +95,8 @@ struct TriggerEvent {
           arrival_id(o.arrival_id),
           leader_source(std::move(o.leader_source)),
           group(std::move(o.group)),
-          pack(o.pack) {
+          pack(o.pack),
+          manual(std::move(o.manual)) {
         o.pack = XI_PACK_NULL;
     }
     TriggerEvent& operator=(TriggerEvent&& o) noexcept {
@@ -102,6 +108,7 @@ struct TriggerEvent {
             leader_source  = std::move(o.leader_source);
             group          = std::move(o.group);
             pack           = o.pack;
+            manual         = std::move(o.manual);
             o.pack         = XI_PACK_NULL;
         }
         return *this;

@@ -180,7 +180,6 @@ async function run() {
     console.log('\n[step 7] Starting streaming...');
     const startRsp = await camExchange({ command: 'start' });
     console.log('[step 7] camera started:', JSON.stringify(startRsp.data));
-    await sendCmd('start', { fps: 5 });
     await sleep(2000);
     takeScreenshot('streaming_started');
 
@@ -193,7 +192,6 @@ async function run() {
 
     // --- Step 9: Stop streaming ---
     console.log('\n[step 9] Stopping streaming...');
-    await sendCmd('stop');
     const stopRsp = await camExchange({ command: 'stop' });
     console.log('[step 9] camera stopped:', JSON.stringify(stopRsp.data));
     await sleep(1000);

@@ -77,7 +77,7 @@ def main() -> int:
         assert c, "no connect"
         c.call("open_project", {"path": str(ROOT)})
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
 
         # ---- BUILD ONCE, QUERY MANY --------------------------------------
         runs = drain(c, 4.0)
@@ -124,7 +124,7 @@ def main() -> int:
         if tail and not all(cd == 1 for cd in tail):
             fails.append(f"grading did not recover after the recycle: {tail}")
 
-        c.call("stop")         # joins the lanes: every run_result is sent before its rsp
+        c.call("set_timer_fps", {"fps": 0})         # joins the lanes: every run_result is sent before its rsp
         c.call("close_project")
         # Runs keep landing between the drain above and `stop` (the stats
         # exchange, a loaded box): drop those graded leftovers, or the
@@ -135,7 +135,7 @@ def main() -> int:
         noowner = project_without_owner()
         c.call("open_project", {"path": str(noowner)})
         c.compile_and_load(str(noowner / "inspect.cpp"), timeout=300)
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
         degraded = drain(c, 3.0)
         print(f"no owner: runs={len(degraded)} sample={degraded[:1]}")
 
@@ -146,7 +146,7 @@ def main() -> int:
             fails.append("with no provider the script should report "
                          f"not-applicable (code 0), got {set(cd for cd, _ in degraded)}")
 
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e!r}")

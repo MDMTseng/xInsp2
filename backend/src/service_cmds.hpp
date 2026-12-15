@@ -85,21 +85,19 @@ void run_one_inspection(xi::ws::Server& srv,
                         const std::shared_ptr<const xi::wf::Decl>* decl = nullptr);   // its bound decl (non-main)
 
 // ---- dispatch pool lifecycle -----------------------------------------------
-// Start dispatch on a fresh lane set: the one-shot backlog moves into the lanes first,
-// in order. The caller holds the launch pause and has drained the in-flight runs.
-void start_dispatch_pool_(xi::ws::Server* srv);
-// End dispatch: runs in progress finish and are delivered in order; every queued frame
-// gets a drop marker with `reason_code` / `msg`.
-void stop_dispatch_pool_(const char* reason_code = "dispatch_stopped", const char* msg = "dropped: dispatch stopped");
-// Lifecycle hold: no worker runs, the lanes keep taking frames. resume_lanes_ binds them
-// to the active script and starts the workers again.
-void hold_dispatch_pool_();
-void resume_lanes_(xi::ws::Server* srv);
-// Run what waits in the one-shot queue (no-op while launches are paused).
-void oneshot_kick_();
-// Drop the one-shot backlog, each frame with a marker.
-void oneshot_drop_(const char* reason_code, const char* msg);
-void install_trigger_sink_(xi::ws::Server* srv);
+// Dispatch is up whenever a script is loaded and no partial commit holds it. This is the
+// one place the lanes come up: it binds them to the active script (lanes kept by a
+// lifecycle hold keep their queued frames), starts the workers and the timer, and
+// publishes the routing. If dispatch may not be up it takes what is there down.
+void dispatch_up_(xi::ws::Server* srv);
+bool dispatch_is_up_();
+// End dispatch: every queued frame gets a drop marker with `reason_code` / `msg`.
+void stop_dispatch_pool_(const char* reason_code, const char* msg);
+// Synthetic ticks every `ms`; 0 = none.
+void set_timer_interval_(int ms);
+void install_trigger_sink_();   // once, at boot
+// Turn a dequeued cmd:run event into a trigger (decode frame_path, meta -> pack).
+void build_manual_pack_(xi::TriggerEvent& ev, int64_t run_id);
 void controlled_shutdown_teardown_();
 // Project-boundary reset (Wave-2 #3, defined in service_sinks.cpp): drop the
 // bus sink + per-source emit-time map AND clear the script replay shadows
@@ -124,27 +122,14 @@ void wf_reconcile_async_();   // service_workflows.cpp (declared again below)
 
 // ---- dispatch quiesce guard (used by lifecycle-op cmd handlers) ------------
 // While it lives no inspection runs and none can start. Frames that arrive meanwhile
-// are not lost: with dispatch started they queue in the lanes (normal queue_depth and
-// overflow), else in the one-shot queue (parallelism.max_inflight).
+// are not lost: they queue in the lanes (normal queue_depth and overflow). At scope end
+// dispatch comes up again (dispatch_up_), so an op cannot forget it.
 struct DispatchPoolGuard {
-    bool            was_continuous = false;
-    xi::ws::Server* srv = nullptr;
-    bool            armed_ = true;
-    bool            paused_launches_ = false;
-    bool            held_ = false;      // the lanes are held (else the pool was stopped)
-    bool            stop_ = false;      // skip_resume(): dispatch ends with this op
-    const char*     stop_code_ = "dispatch_stopped";
-    const char*     stop_msg_  = "dropped: dispatch stopped";
+    xi::ws::Server* srv = nullptr;   // null = inert
 
     DispatchPoolGuard() = default;
     DispatchPoolGuard(DispatchPoolGuard&& o) noexcept { *this = std::move(o); }
-    DispatchPoolGuard& operator=(DispatchPoolGuard&& o) noexcept {
-        was_continuous = o.was_continuous; srv = o.srv; armed_ = o.armed_;
-        paused_launches_ = o.paused_launches_; held_ = o.held_;
-        stop_ = o.stop_; stop_code_ = o.stop_code_; stop_msg_ = o.stop_msg_;
-        o.armed_ = false;
-        return *this;
-    }
+    DispatchPoolGuard& operator=(DispatchPoolGuard&& o) noexcept { std::swap(srv, o.srv); return *this; }
     DispatchPoolGuard(const DispatchPoolGuard&) = delete;
     DispatchPoolGuard& operator=(const DispatchPoolGuard&) = delete;
     ~DispatchPoolGuard() { resume(); }
@@ -156,14 +141,6 @@ struct DispatchPoolGuard {
     const xi::QuiesceToken& token() const { return token_; }
 
     void resume();   // service_dispatch.cpp
-    // The op ends or replaces the stream (open/close/create_project) or must leave
-    // dispatch stopped (a partial commit): at the end nothing runs again, and the
-    // frames still queued are dropped, each with a marker. The launch pause is released
-    // only in resume() (the destructor), never early: releasing it before scope end let
-    // a straggler one-shot run into a just-unmapped DLL (the O2 use-after-unload class).
-    void skip_resume(const char* code = "dispatch_stopped", const char* msg = "dropped: dispatch stopped") {
-        stop_ = true; stop_code_ = code; stop_msg_ = msg;
-    }
 
 private:
     // Minted via friendship (private ctor). Lives exactly as long as the
@@ -177,20 +154,32 @@ DispatchPoolGuard quiesce_dispatch_for_lifecycle_op_(const char* op_name, xi::ws
                                                      bool keep_frames = true);
 
 // ---- partial commit (service_dispatch.cpp) -----------------------------------
-// After a commit in which a target failed, dispatch stays stopped: no frame runs on a
-// half-applied group (they are dropped with reason_code config_fault) and `start` is
-// refused. It ends when every failed instance, or every one that did take its new def,
-// has been configured again (commit_group, rollback, set_instance_def) or removed, by
-// start {force:true}, or with the project. Control thread; the flag is read by emitters.
-struct ConfigFault { std::set<std::string> failed, applied; };
-void config_fault_set_(const std::vector<std::string>& failed, const std::vector<std::string>& applied);   // adds to an earlier one
+// After a commit in which a target failed, dispatch is held: no frame runs on a
+// half-applied group (frames are dropped with reason_code config_fault, `run` is refused).
+// The hold of a group ends only when THAT group is consistent: every target configured to
+// something new, or every one back to the def it had before the commit (commit_group,
+// rollback, set_instance_def). Else by accept_partial_commit, or with the project.
+// Control thread; the flag is read by emitters.
+struct FaultGroup {
+    enum class State { Unknown, Old, New };   // Unknown: the commit failed on it
+    struct Target { std::optional<std::string> before; State state = State::Unknown; };
+    std::map<std::string, Target> targets;
+};
+struct ConfigFault { std::vector<FaultGroup> groups; std::set<std::string> touched; };
+void config_fault_add_(FaultGroup g);
 ConfigFault config_fault_get_();
 void config_fault_put_(const ConfigFault& f);   // as it was
-void config_fault_resolved_(const std::string& instance);
+// `instance` has a new live def (or is gone). Only noted: config_fault_settle_ compares.
+void config_fault_touch_(const std::string& instance);
+// Drop the groups that are consistent now. Reads defs: no lock may be held. dispatch_up_ calls it.
+void config_fault_settle_();
 void config_fault_renamed_(const std::string& from, const std::string& to);
 void config_fault_clear_();
 bool config_fault_();
-std::string config_fault_text_();   // the failed instances, for messages
+void dispatch_drop_queued_();   // what the lanes hold, with config_fault markers
+std::string config_fault_text_();   // the instances of the held groups, for messages
+void cmd_accept_partial_commit_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_reset_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 
 // set_instance_def / clear_override replaced the def that an earlier prepare_instance
 // staged: the next commit_group must not put that one live (service_cmd_dispatch.cpp).
@@ -333,7 +322,6 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
 void cmd_set_timer_fps_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_run_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_start_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
-void cmd_stop_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 void cmd_commit_group_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
@@ -383,16 +371,13 @@ xi::wf::WorkflowRt* wf_main_rt_();
 void workflows_swap_locked_(const xi::script::LoadedScript& s);
 // The names the active script declares (always includes `main`).
 std::vector<std::string> workflows_names_();
-// After the swap's history record (outside run_mu/script_mu): set generations,
+// After the swap's history record (outside script_mu): set generations,
 // reset the use-traces, journal `workflow` added/removed/changed, reconcile state.
 void workflows_after_swap_(const std::map<std::string, uint64_t>& gens, int64_t script_generation);
 // Run snapshot of `main`'s table decl (under g_eng.script_mu); null = legacy entry.
 std::shared_ptr<const xi::wf::Decl> wf_main_decl_locked_();
-// P2b-2: run snapshot of any declared TABLE workflow by name (under
-// g_eng.script_mu); null = not declared by the active script (or legacy main).
-std::shared_ptr<const xi::wf::Decl> wf_decl_locked_(const std::string& name);
-// P2b-2: the workflows whose lane is spawned (set at start / resume, cleared
-// by a stop). `state: running` = listed here while dispatching. No
+// P2b-2: the workflows whose lane is spawned (set when dispatch comes up, cleared
+// when it goes down). `state: running` = listed here while dispatching. No
 // event is published from here (the callers' reconciles run after their reply).
 void wf_set_lanes_(const std::vector<std::string>& names);
 // P2b-2 routing bind (review #5/#20): the active script's table decls by name
@@ -467,7 +452,7 @@ void wf_set_switching_(const std::set<std::string>& names);
 // under their own queue_depth/overflow) and are drained; every other lane keeps
 // running, and a run of one that reaches a target for the first time waits in
 // CommitGate (xi_wf_gate.hpp) until release(). Holds from a successful hold() to
-// release()/destruction. Dispatch must be continuous. Control thread only.
+// release()/destruction. Dispatch must be up. Control thread only.
 class WorkflowBarrier {
 public:
     enum class Hold { Ok, Failed, NeedGlobal };

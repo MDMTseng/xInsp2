@@ -87,7 +87,7 @@ def main() -> int:
         c.compile_and_load(str(ROOT / "inspect.cpp"), timeout=300)
         subscribe(c, ["part"], inst="view")
         c.drain_binary()
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
 
         # ---- WITH the provider ------------------------------------------
         live = gather(c, 4.0)
@@ -124,14 +124,14 @@ def main() -> int:
                              "— frames were not served from the cache")
 
         # ---- WITHOUT it: the same project, no provider --------------------
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         c.call("close_project")
         nocodec = project_without_codec()
         c.call("open_project", {"path": str(nocodec)})
         c.compile_and_load(str(nocodec / "inspect.cpp"), timeout=300)
         subscribe(c, ["part"], inst="view")
         c.drain_binary()
-        c.call("start", {"fps": 10})
+        c.call("set_timer_fps", {"fps": 10})
 
         after = gather(c, 4.0)
         status = (c.status() or {}).get("view") or {}
@@ -153,7 +153,7 @@ def main() -> int:
                 fails.append("expose never said it had degraded: "
                              f"{status.get('text')!r}")
 
-        c.call("stop")
+        c.call("set_timer_fps", {"fps": 0})
         c.call("close_project"); c.close()
     except Exception as e:
         fails.append(f"{e!r}")

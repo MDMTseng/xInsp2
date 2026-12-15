@@ -22,7 +22,7 @@ has no explicit non-nt skip despite its docstring.)
 | ID | Case | Pass criteria |
 |---|---|---|
 | AS-I1 | autostart happy path (`--project --script`) | be.log shows `autostart: open_project` then `compile_and_load`; WS port accepts; BE does not exit |
-| AS-I2 | `--autostart-fps=10` starts continuous mode | log shows `autostart: start 10 fps`; a passive late client sees ≥3 unsolicited `run_finished` events in 2 s (timer pump live) |
+| AS-I2 | `--autostart-fps=10` makes timer ticks | log shows `autostart: timer 10 fps`; a passive late client sees ≥3 unsolicited `run_finished` events in 2 s (timer pump live) |
 | AS-I3 | `--script` override | starting with `--script=alt_inspect.cpp` compiles THAT file, not project.json's `inspect.cpp`; log names `alt_inspect.cpp`; the `script` value pulled from expose channel `"qa"` == 2 (default stamps 1) |
 | AS-I4 | `--project` with no script (open-only) | log shows the `… open only` notice, no `compile_and_load`; **BE stays up**; late client `ping` succeeds |
 | AS-I7 | late client attach | client connecting after autostart can `version` + `ping` + `run` (a `count` value surfaces on expose channel `"qa"`) — port not monopolised |

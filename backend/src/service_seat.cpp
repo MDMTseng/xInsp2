@@ -159,7 +159,7 @@ void send_hello(xi::ws::Server& srv, xi::ws::ConnId conn, xi::ws::Seat seat) {
 // The plugin notice is delivered OFF the WS poll thread: for a non-reentrant plugin
 // exchange() is serialized against process() (CallScope), so a long run would otherwise
 // stall the poll thread — every connection's I/O and the liveness heartbeat. It runs on
-// g_eng.inflight (the same detached-worker owner the one-shot runs use), so lifecycle
+// g_eng.inflight (the detached-worker owner), so lifecycle
 // ops that unload plugin DLLs pause + drain it exactly as they do runs. When a launch
 // is refused (paused for such an op, at the in-flight cap) the ids stay queued and
 // seat_flush_pending_() — called every poll tick — retries; nothing is lost.

@@ -291,30 +291,22 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         // Field semantics:
         //   queue_depth_now             — current queue size
         //   queue_depth_cap             — configured project.json cap
-        //   queue_depth_high_watermark  — peak depth observed since
-        //                                 last cmd:start (real obs.)
-        //   dropped_oldest / dropped_newest — overflow counters since
-        //                                 last cmd:start
-        //
-        // ALL THREE COUNTERS (high_watermark, dropped_oldest,
-        // dropped_newest) are reset by cmd:start. Drivers that snapshot
-        // before AND after a start will see the AFTER values come back
-        // smaller than BEFORE — don't subtract. See docs/reference/ws-protocol.md
-        // `dispatch_stats` for the public contract.
-        //
-        // P1-8: `dropped_lifetime` and `queue_depth_high_watermark_lifetime` are the
-        // process-uptime cumulatives — they do NOT reset at cmd:start, so a monitor
-        // can answer "how much have we dropped total" / "peak depth ever" across run
-        // boundaries (the per-run counters above answer "...since this start").
+        //   queue_depth_high_watermark  — peak depth observed   } since the last
+        //   dropped                     — overflow drops         } reset_dispatch_stats
+        //   *_lifetime                  — since the backend started, never reset
+        //   idle                        — no frame queued and no run in progress in
+        //                                 any lane (poll it to wait for empty queues)
+        // Lanes, and so their counters, live as long as the project is open: a def
+        // change or a script reload resets nothing. See ws-protocol.md `dispatch_stats`.
         std::string data;
         // Snapshot the lanes under g_eng.lanes_mu so a concurrent stop can't free
         // them mid-read. A no-groups project has one synthesized default lane, so
         // the top-level totals are aggregates across all lanes (unified dispatch).
         std::vector<std::shared_ptr<GroupLane>> lanes;
         { std::lock_guard<std::mutex> lk(g_eng.lanes_mu); lanes = g_eng.lanes; }
-        size_t qsz = 0; uint64_t hw = 0, dropped = 0;
+        size_t qsz = 0; uint64_t hw = 0, dropped = 0, running = 0;
         for (auto& lp : lanes) {
-            { std::lock_guard<std::mutex> lk(lp->mu); qsz += lp->q.size(); }
+            { std::lock_guard<std::mutex> lk(lp->mu); qsz += lp->q.size(); running += lp->running.load(); }
             hw += lp->high_watermark.load();
             dropped += lp->dropped.load();
         }
@@ -324,7 +316,9 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         data += ",\"overflow\":\"" + g_eng.plugin_mgr().project().overflow + "\"";
         data += ",\"dispatch_threads\":" + std::to_string(g_eng.plugin_mgr().project().dispatch_threads);
         data += ",\"dropped\":" + std::to_string(dropped);
-        // P1-8: process-uptime cumulatives (NOT reset by cmd:start).
+        data += ",\"running\":" + std::to_string(running);
+        data += ",\"idle\":"; data += qsz == 0 && running == 0 ? "true" : "false";
+        // P1-8: process-uptime cumulatives.
         data += ",\"dropped_lifetime\":" + std::to_string(g_eng.dropped_lifetime.load());
         data += ",\"queue_depth_high_watermark_lifetime\":" + std::to_string(g_eng.high_watermark_lifetime.load());
         // Review 09 finding 2: malformed/unparseable command envelopes rejected by
@@ -402,6 +396,7 @@ void cmd_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
             }
             data += ",\"routing\":"; data += g_eng.plugin_mgr().project().has_workflows ? "\"workflows\"" : "\"groups\"";
             data += ",\"unrouted_lifetime\":" + std::to_string(g_eng.unrouted_lifetime.load());
+            data += ",\"not_ready_lifetime\":" + std::to_string(g_eng.not_ready_lifetime.load());
             data += ",\"unrouted_workflows\":[";   // subscribed but not declared by the script
             if (auto rs = g_eng.routing.load(); rs && rs->wf_mode)
                 for (size_t i = 0; i < rs->undeclared.size(); ++i) {
@@ -436,8 +431,7 @@ void cmd_metrics_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) 
         // (total/ok/error) + a fixed-bucket per-frame latency histogram, recorded
         // in run_one_inspection. Point-query snapshot over THIS existing WS channel
         // (same shape/role as dispatch_stats / image_pool_stats) — no separate
-        // telemetry server. Counters are process-uptime cumulative (NOT reset by
-        // cmd:start), so a monitor snapshots before/after and derives its own rates
+        // telemetry server. Counters are process-uptime cumulative, so a monitor snapshots before/after and derives its own rates
         // (do not subtract across a restart — same caveat as dispatch_stats).
         std::string data;
         xi::MetricsRegistry::instance().snapshot_json(data);

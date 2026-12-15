@@ -78,7 +78,7 @@ namespace xi {
 // Round-3 #7: hard cap on the SERIALIZED persistent-kv store. Every other
 // ingress edge in the tree carries a bound (the WS frame caps at 16 MiB), but
 // the kv store had NONE — a runaway script could grow it without limit, and
-// the whole serialized blob is captured under run_mu + script_mu on EVERY
+// the whole serialized blob is captured under script_mu on EVERY
 // recompile (a 2 GB store = a 2 GB copy inside the hot-reload critical
 // section). 16 MiB matches the WS frame bound: kv is cross-frame STATE, not
 // bulk storage, and nothing larger could round-trip the wire anyway.

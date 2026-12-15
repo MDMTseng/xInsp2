@@ -6,6 +6,7 @@
   "external": false,
   "has_ui": false,
   "manifest": {
+    "switch": "source",
     "inputs": [],
     "outputs": [{ "key": "frame", "type": "image" }, { "key": "seq", "type": "int" }]
   }
