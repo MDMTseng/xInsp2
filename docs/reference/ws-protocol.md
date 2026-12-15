@@ -939,8 +939,8 @@ core rows only — [health contract](../new_gen/04-health-contract.md)).
 
 ### `list_plugins`
 The reply also carries a top-level `packages` array alongside `data`. Each
-entry has `name`, `version` (empty when unspecified), `path`, `ok` and
-`errors` (array of strings), for declared packages only. Rejected packages remain visible here.
+entry has `name`, `version` (empty when unspecified), `path`, `ok`,
+`errors` (array of strings) and `plets` (the folders that `package.json` lists), for declared packages only. Rejected packages remain visible here.
 [Package discovery](packages.md) emits `error`, `warn` and `info` log messages.
 
 `args: {}` → `data:` JSON array, one entry per registered plugin:
@@ -2346,6 +2346,13 @@ def_gen}], truncated}`. A file that nobody put or referenced yet has `null` from
 - Any other client, and one that passes `offset` (a browser cannot open a path), gets `{offset,
   bytes, next_offset}`: up to `length` bytes (default 1 MiB, at most 8 MiB) in base64. Go on with
   `offset: next_offset` and the `sha256` of the first reply until `next_offset` is `null`.
+- `length: 0` gives no bytes: it only says which version there is.
+- `package: "<name>"` instead of `layer` reads a file of a loaded [package](packages.md), `name`
+  relative to its folder and the reply's `layer` `"package"`. Served are the files that
+  `package.json` lists under `plets` or `assets`, alone or in a listed folder; not those of a package
+  with an error. They are read-only and have no history: with a `sha256` the reply is that
+  content, or an error when the file has another one by now (content that was read in the last 10
+  minutes is still there, so a file can change while it is read in pieces).
 
 `put_asset` → `{name, sha256, size, media_type, layer, def_gen[, warning]}`:
 

@@ -33,10 +33,11 @@ project open. It does no downloading, dependency resolution or per-frame checks.
 - List paths relative to the package root. Each `plugins` entry names a
   directory containing `plugin.json`. Each `plets` entry names a directory
   containing [`pluginlet.json`](plet-host.md#manifest) and a prebuilt UI. The
-  backend does not read `plets`; clients load them at run time for the plugins that
+  backend only passes the `plets` list on; clients load them at run time for the plugins that
   list the plet under `pluginlets`, see [plet host API](plet-host.md). The `assets`
-  list describes files or directories for authors and tools. Unknown package keys
-  are ignored.
+  list names files or directories for clients and tools. Clients read what both lists name
+  with [`get_asset {package, name}`](ws-protocol.md#list_assets--get_asset--put_asset), and
+  nothing else of the package. Unknown package keys are ignored.
 - `contracts.produces` and `contracts.consumes` are both optional lists.
   The [contract conventions](../contracts/README.md) define identifiers
   and documentation paths.

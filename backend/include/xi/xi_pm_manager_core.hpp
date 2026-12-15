@@ -412,6 +412,7 @@ private:
         // is the scan-path twin of this reload-path source of truth).
         pi.is_lib        = json_flag_true(mc, "lib");
         pi.autoload      = json_flag_true(mc, "autoload");
+        pi.pluginlets        = parse_pluginlets(mc);
         pi.readonly_commands = parse_string_list(mc, "readonly_commands");
         pi.conn_events       = json_flag_true(mc, "conn_events");
         parse_machine_keys(mc, pi);

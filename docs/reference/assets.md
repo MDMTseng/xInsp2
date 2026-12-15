@@ -39,6 +39,9 @@ Commands: [`list_assets`, `get_asset`, `put_asset`](ws-protocol.md#list_assets--
   not hashed or recorded.
 - To go back to an older version of a name, use `put_asset {name, sha256}` without bytes.
 
+Files that a [package](packages.md) lists are read with the same `get_asset`, but they are not
+assets of the project: no version, no `put_asset`, no reference in a def.
+
 ## References in a def
 
 ```json
