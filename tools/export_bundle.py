@@ -56,6 +56,11 @@ def compile_via_backend(project: Path, port: int) -> str:
         if not c: raise RuntimeError("dev backend did not come up")
         log("opening project (compiles plugins)…")
         c.call("open_project", {"path": str(project)})          # -> plugins/<n>/build/*.dll
+        # The target has no asset history: what is not in the project folder is nowhere.
+        gone = [x["name"] for x in c.call("get_health")["components"] if x.get("reason_code") == "asset_missing"]
+        if gone:
+            why = [w["reason"] for w in c.call("open_project_warnings")["warnings"] if w["instance"] in gone]
+            raise RuntimeError(f"instances without their assets: {'; '.join(why) or gone}")
         script = json.load(open(project / "project.json")).get("script", "inspect.cpp")
         log(f"compiling script {script} (Release /O2)…")
         r = c.call("compile_and_load", {"path": str(project / script), "optimize": True}, timeout=300)
@@ -67,6 +72,7 @@ def compile_via_backend(project: Path, port: int) -> str:
         be.terminate()
         try: be.wait(5)
         except Exception: be.kill(); be.wait(5)
+        for p in machine.rglob("*"): p.chmod(0o700)   # asset blobs are read-only
         shutil.rmtree(machine, ignore_errors=True)
 
 

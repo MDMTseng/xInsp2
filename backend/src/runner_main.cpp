@@ -61,6 +61,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <xi/xi_abi.hpp>
+#include <xi/xi_assets.hpp>      // the assets defs name ($asset), and xi.asset@1
 #include <xi/xi_atomic_io.hpp>   // xi::atomic_write — temp+rename report write; no torn/missing artifact behind exit 0
 #include <xi/xi_certify.hpp>     // Part III G1: --certify-plugin child mode + verdict subprocess
 #include <xi/xi_crash_dump.hpp>  // xi::crash::install() — a crashed certify still yields a minidump
@@ -380,6 +381,16 @@ int main(int argc, char** argv) {
     // no longer installed — the data plane is the xi.pack@1 door.
     auto host_api = xi::ImagePool::make_host_api();
 
+    // The assets the defs name come from the project folder, into a store of this process.
+    // Not the machine's: a backend that runs next to us owns that one.
+    struct AssetDir {
+        fs::path dir = fs::temp_directory_path() / "xinsp2_runner_assets" / std::to_string(GetCurrentProcessId());
+        ~AssetDir() { std::error_code ec; fs::remove_all(dir, ec); }
+    } asset_dir;
+    xi::script::reap_stale_build_dirs(asset_dir.dir.parent_path());
+    xi::assets::store().open(asset_dir.dir);
+    xi::assets::install();
+
     // Restore instances (plugins + configs) from project.json.
     if (!pm.open_project(xi::QuiesceToken::assert_no_dispatch(), args.project_dir)) {
         std::fprintf(stderr, "[runner] open_project failed for %s (missing project.json?)\n",
@@ -623,6 +634,7 @@ int main(int argc, char** argv) {
     // process. Short-lived headless utility — no long-running state to flush.
     std::fflush(stderr);
     std::fflush(stdout);
+    asset_dir.~AssetDir();
     int code = !report_ok ? 2 : (crashed > 0 ? 1 : 0);
     // Skip C++ static dtors (see comment above): _Exit terminates without running
     // them, on both platforms (the Win32 ExitProcess equivalent).
