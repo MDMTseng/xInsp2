@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <string>
+#include <tuple>
 
 namespace fs = std::filesystem;
 namespace dp = xi::deploy;
@@ -51,7 +52,12 @@ static dp::Check check(bool project_only = false) {
     const auto m = dp::read(g_root, err);
     if (!m) std::fprintf(stderr, "read: %s\n", err.c_str());
     CHECK(m);
-    return dp::check(*m, project_only);
+    auto c = dp::check(*m, dp::Part::Project);
+    if (project_only) return c;
+    auto all = dp::check(*m, dp::Part::Program);
+    all.errors.insert(all.errors.end(), c.errors.begin(), c.errors.end());
+    all.tuned.insert(all.tuned.end(), c.tuned.begin(), c.tuned.end());
+    return all;
 }
 static bool one(const dp::Check& c, const std::string& word) {
     if (c.errors.size() == 1 && c.errors[0].find(word) != std::string::npos) return true;
@@ -145,6 +151,42 @@ static void working_copy() {
     CHECK(dp::code_changes(scratch, canon) == std::vector<std::string>{"project.json"});
 }
 
+// The same against the manifest: what a bundle loads may be a copy of its project, and the
+// project itself may be torn then (a commit that was cut short).
+static void copy_of_a_bundle() {
+    bundle();
+    const auto canon = g_root / "project", copy = canon / ".xinsp_work";
+    std::string err;
+    const auto m = dp::read(g_root, err);
+    const auto again = [&] {
+        std::error_code ec;
+        fs::remove_all(copy, ec);
+        fs::create_directories(copy);
+        for (const char* x : {"script.dll", "project.json", "instances", "assets"}) fs::copy(canon / x, copy / x, fs::copy_options::recursive);
+    };
+    const auto c = [&] { return dp::check(*m, dp::Part::Project, copy); };
+    again();
+    put("project/.xinsp_work/instances/cam/instance.json", "{\"plugin\":\"cam\",\"config\":{\"x\":3}}");
+    put("project/.xinsp_work/assets/new.bin", "x");
+    put("project/.xinsp_work/.vscode/x.json", "x");
+    CHECK(c().errors.empty() && c().tuned.empty());
+    put("project/project.json", "{\"na");                              // torn: not what is loaded
+    put("project/instances/cam/instance.json", "");
+    CHECK(c().errors.empty() && !check(true).errors.empty());
+    for (auto [rel, text, word] : {std::tuple{"instances/cam/instance.json", "{\"plugin\":\"other\"}", "another plugin"},
+                                   std::tuple{"instances/b/instance.json", "{\"plugin\":\"cam\"}", "instance 'b' is not part"},
+                                   std::tuple{"script.dll", "x", "script.dll was changed"}, std::tuple{"notes.txt", "x", "not part"},
+                                   std::tuple{"plugins/x/plugin.json", "{}", "not part"}, std::tuple{"project.json", "{\"name\":\"q\"}", "more than params"}}) {
+        bundle();
+        again();
+        put(std::string("project/.xinsp_work/") + rel, text);
+        CHECK(one(c(), word) && check(true).errors.empty());
+    }
+    again();
+    fs::remove_all(copy / "instances" / "cam");
+    CHECK(one(c(), "'cam' is missing"));
+}
+
 static void encoded_assets() {
     bundle();
     auto& st = xi::assets::store();
@@ -190,6 +232,7 @@ int main() {
     damage();
     tuning();
     working_copy();
+    copy_of_a_bundle();
     encoded_assets();
     std::error_code ec;
     fs::remove_all(g_root, ec);

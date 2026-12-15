@@ -31,6 +31,7 @@ commit is never cut in half. The next `ok: true` brings dispatch up again.
 
 A `timer` call runs on a thread of its own beside inspection, so the provider must be thread-safe
 (`reentrant`, as capability providers are). A command that unloads plugins waits for it: answer
-within a few seconds.
+within a few seconds. An answer counts only for the project that was open when it was asked: opening
+the project again asks again.
 
 Reference provider, for tests only: `qa/qa_production_mode/plugins/license_file`.

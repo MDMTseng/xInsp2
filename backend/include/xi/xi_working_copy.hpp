@@ -38,6 +38,17 @@ inline constexpr const char* kDiscardedDir = ".xinsp_discarded";
 // new files, and the next commit, discard or open finishes it from HERE: the working copy can
 // have later edits (from the backend or an editor) that nobody committed.
 inline constexpr const char* kCommittedDir = ".xinsp_committed";
+inline constexpr const char* kCannotFinish =
+    "an interrupted commit of this project cannot be finished (a file is in use, or the disk is full "
+    "or read-only): free it and open the project again";
+
+// What a backend before that left of a commit that was cut short: the working copy is then the
+// only complete copy of the project, until it is committed again.
+inline constexpr const char* kOldMarker = ".xinsp_commit_pending";
+inline bool only_copy(const std::filesystem::path& canon) {
+    std::error_code ec;
+    return std::filesystem::exists(canon / kOldMarker, ec) || ec;
+}
 
 // True if a project-relative path should be skipped when seeding/mirroring the
 // working copy. PRECISE on purpose: matching these names at ANY depth (the old
@@ -125,11 +136,12 @@ inline bool seed_working_copy(const std::filesystem::path& canon,
 // (e.g. a deleted instance) propagate. Excluded paths are left untouched on
 // both sides (the canonical .git stays; build/ is regenerated). Idempotent, so
 // a crash-interrupted commit can be rolled forward by re-running it.
-// Returns false if the add/overwrite copy or any prune-removal failed.
+// Returns false if the add/overwrite copy or any prune-removal failed. When it returns true
+// every file is on disk: what it was copied from may go.
 inline bool mirror_tree(const std::filesystem::path& src,
                         const std::filesystem::path& dst) {
     std::error_code ec;
-    bool ok = copy_tree_excluding(src, dst);   // adds + overwrites
+    bool ok = copy_tree_excluding(src, dst, /*durable=*/true);   // adds + overwrites
     // Prune: remove dst entries with no src counterpart.
     std::vector<std::filesystem::path> to_remove;
     for (auto it = std::filesystem::recursive_directory_iterator(
@@ -181,8 +193,11 @@ inline bool finish_commit(const std::filesystem::path& canon) {
 // Commit the working copy: the snapshot first, then the project. False before the snapshot is
 // complete = nothing happened; after it = pending, see finish_commit().
 inline bool commit_tree(const std::filesystem::path& scratch, const std::filesystem::path& canon) {
-    return finish_commit(canon) &&   // an earlier one: its snapshot is all that can heal the project
-           copy_whole_tree(scratch, canon / kCommittedDir, /*durable=*/true) && finish_commit(canon);
+    if (!finish_commit(canon) ||   // an earlier one: its snapshot is all that can heal the project
+        !copy_whole_tree(scratch, canon / kCommittedDir, /*durable=*/true) || !finish_commit(canon)) return false;
+    std::error_code ec;
+    std::filesystem::remove(canon / kOldMarker, ec);
+    return true;
 }
 
 // Throw the working copy away as a whole, so no half-deleted one can be resumed (and

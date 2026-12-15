@@ -501,6 +501,14 @@ static void test_wc_commit() {
     CHECK(finish_commit(canon) && drop_working_copy(canon));
     CHECK(read_file(canon / "project.json") == "C" && read_file(canon / "later.txt") == "C" && !fs::exists(canon / "never.txt"));
     CHECK(!fs::exists(work) && !fs::exists(canon / kCommittedDir));
+    {   // a log of the project that somebody is writing hinders no commit
+        std::ofstream log(canon / "project.json", std::ios::app);
+        CHECK(log && seed_working_copy(canon, work) && commit_tree(work, canon));
+    }
+    // What an older backend left: the working copy is the only whole one, until it is committed.
+    put(canon / kOldMarker, "");
+    CHECK(only_copy(canon) && seed_working_copy(canon, work) && commit_tree(work, canon) && !only_copy(canon));
+    CHECK(drop_working_copy(canon));
     // Half a snapshot (a crash while it was copied) is none.
     put(canon / ".xinsp_committed.part" / "project.json", "X");
     CHECK(finish_commit(canon) && read_file(canon / "project.json") == "C");

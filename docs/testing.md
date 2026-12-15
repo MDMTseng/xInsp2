@@ -725,10 +725,11 @@ Precise wording so the baselines aren't over-read:
   their entry in `deploy.json`: the open check and `verify_bundle.py` must fail although the repo has them.
 - **Production mode, end to end** — `qa/qa_production_mode/` exports a project with a package, an
   encoded template, a licence plugin, an `auto_enable` output and a plugin that stands for real equipment. It
-  verifies the bundle (same, another def, a missing frame, a script that needs the equipment), then
+  verifies the bundle (same, another def, a missing frame, a script that pushes to the equipment), then
   runs it with a bare `PATH`: damaged and added files, outputs off, tuning kept over a restart,
-  every way around the refusals (a plugin client, a working copy, `save_project`, another project), the licence
-  refused, unreachable and accepted again, and production mode on the dev box and back. Units:
+  every way around the refusals (a plugin client, a working copy, `save_project`, another project), a commit cut
+  short with a torn `project.json`, a working copy and a snapshot with other instances, the licence
+  refused, unreachable, accepted again, and an answer that comes after the project was opened again, and production mode on the dev box and back. Units:
   CTest `deploy` (manifest, damage and tuning, encoded assets).
 - **ImagePool throughput** — `backend/tests/bench_image_pool.cpp` (gated as
   `perf_image_pool`): create/release cost; its header records why buffer reuse isn't worth it.

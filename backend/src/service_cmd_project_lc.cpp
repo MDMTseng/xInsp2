@@ -207,6 +207,10 @@ void cmd_discard_working_copy_(xi::ws::Server& srv, int64_t id, const xp::Parsed
             send_rsp_err(srv, id, "no working copy active");
             return;
         }
+        if (xi::wc::only_copy(g_eng.plugin_mgr().canonical_path()))
+            return send_rsp_err(srv, id, "nothing was discarded: an older backend was interrupted while it committed this working copy, so "
+                                         "the project may be half written and the working copy is the only complete one. Commit it "
+                                         "(commit_working_copy); after that it can be discarded");
         auto _wc_discard_guard = quiesce_dispatch_for_lifecycle_op_("discard_working_copy", &srv, /*keep_frames=*/false);  // starts again at block end
         health_instances_stopping_();
         using D = xi::PluginManager::Discard;

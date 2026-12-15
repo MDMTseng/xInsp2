@@ -103,11 +103,17 @@ std::string list_(const std::vector<std::string>& v, size_t n = 5) {
     return v.size() > n ? s + "; and " + std::to_string(v.size() - n) + " more" : s;
 }
 
-// What an unfinished commit (xi::wc::kCommittedDir) would bring in besides config.
-std::vector<std::string> pending_code_(const fs::path& project) {
+// What `tree` (a working copy, an unfinished commit; nothing when it is not there) has besides
+// config that its project must not get in production mode.
+std::vector<std::string> strange_in_(const fs::path& tree, const fs::path& project, const char* what) {
     std::error_code ec;
-    const auto snapshot = project / xi::wc::kCommittedDir;
-    return fs::exists(snapshot, ec) ? xi::deploy::code_changes(snapshot, project) : std::vector<std::string>{};
+    if (!fs::exists(tree, ec)) return {};
+    auto bad = g_bundle ? xi::deploy::check(*g_bundle, xi::deploy::Part::Project, tree).errors : xi::deploy::code_changes(tree, project);
+    for (auto& b : bad) b = std::string(what) + b;
+    return bad;
+}
+std::vector<std::string> strange_commit_(const fs::path& project) {
+    return strange_in_(project / xi::wc::kCommittedDir, project, "in the unfinished commit: ");
 }
 
 // Why production mode refuses this command; "" = it does not.
@@ -136,8 +142,11 @@ std::string refusal_(const xp::ParsedCmd& cmd) {
     // Both first finish a commit that was cut short, from its snapshot.
     if ((n == "commit_working_copy" || n == "discard_working_copy") && g_eng.plugin_mgr().has_working_copy()) {
         const fs::path canon(g_eng.plugin_mgr().canonical_path());
-        auto code = pending_code_(canon);
-        if (code.empty() && n == "commit_working_copy") code = xi::deploy::code_changes(g_eng.plugin_mgr().project().folder_path, canon);
+        auto code = strange_commit_(canon);
+        if (code.empty() && n == "commit_working_copy") code = strange_in_(g_eng.plugin_mgr().project().folder_path, canon, "");
+        std::error_code ec;   // a discard opens the project as it is now: somebody may have worked on it since
+        if (code.empty() && n == "discard_working_copy" && g_bundle && !fs::exists(canon / xi::wc::kCommittedDir, ec))
+            code = xi::deploy::check(*g_bundle, xi::deploy::Part::Project).errors;
         if (n == "discard_working_copy" && code.empty() && !g_bundle) return kRefused[std::size(kRefused) - 1].instead;
         return code.empty() ? std::string()
                             : "the working copy has more than values and assets (" + list_(code) + "); commit that in dev mode";
@@ -200,9 +209,12 @@ struct License {
     int64_t since_ms = 0;
     int64_t down_ms = 0;          // mono; a stuck inspection kept dispatch up: when to try again
 } g_license;
-// A timed check runs beside the control thread; this is how its answer comes back.
+// A timed check runs beside the control thread; this is how its answer comes back. It is for
+// the session it was asked in: an open or a close since then makes it nobody's.
 std::mutex g_check_mu;
-std::optional<Answer> g_checked;                 // guarded by g_check_mu
+struct Checked { uint64_t session; Answer answer; };
+std::optional<Checked> g_checked;                // guarded by g_check_mu
+uint64_t g_session = 0;                          // control thread, as is
 bool g_checking = false;                         // control thread
 
 Answer ask_license_(const std::string& bundle, const std::string& event) {
@@ -251,6 +263,7 @@ void license_apply_(xi::ws::Server& srv, Answer a) {
 void license_reset_() {
     const bool had = g_license.asked;
     license_hold_set_(false);
+    ++g_session;
     g_license = {};
     if (had) xi::health().note_component(kKindHost, "license", xi::CompHealth::Ok, "");
 }
@@ -318,7 +331,7 @@ bool bundle_start_(const fs::path& exe_dir) {
         g_bundle_errors = {err};
     } else {
         const auto t0 = xi::mono_ms();
-        auto c = xi::deploy::check(*g_bundle, /*project_only=*/false);
+        auto c = xi::deploy::check(*g_bundle, xi::deploy::Part::Program);
         g_bundle_errors = std::move(c.errors);
         std::fprintf(stderr, "[xinsp2] bundle '%s' %s: %zu files checked in %lld ms\n", g_bundle->name.c_str(),
                      g_bundle->id.substr(0, 12).c_str(), g_bundle->files.size(), (long long)(xi::mono_ms() - t0));
@@ -361,16 +374,23 @@ bool bundle_may_open_(const std::string& folder, bool working_copy, std::string&
     g_tuned.clear();
     if (g_bundle_errors.empty()) {
         // Once per open, also after a close: the folder may have been worked on since the start.
-        auto c = xi::deploy::check(*g_bundle, /*project_only=*/true);
-        // A commit that was cut short is finished by the open (it has no code, see below); its
-        // half-written config is no damage.
+        // What is checked is what will be loaded, so an interrupted commit is finished first
+        // (its snapshot is what counts, the project's files may be torn).
         const fs::path dir(folder), scratch = dir / xi::wc::kWorkingCopyDir;
         std::error_code ec;
-        for (auto& f : pending_code_(dir)) c.errors.push_back("the unfinished commit has another " + f);
-        if (working_copy && fs::exists(scratch / "project.json", ec))
-            for (auto& f : xi::deploy::code_changes(scratch, dir)) c.errors.push_back("the working copy has another " + f);
-        g_open_errors = std::move(c.errors);
-        g_tuned = std::move(c.tuned);
+        working_copy = working_copy && fs::exists(scratch / "project.json", ec);
+        g_open_errors = strange_commit_(dir);
+        const bool whole = g_open_errors.empty() && xi::wc::finish_commit(dir);
+        if (whole) {
+            auto c = xi::deploy::check(*g_bundle, xi::deploy::Part::Project);
+            g_open_errors = std::move(c.errors);
+            g_tuned = std::move(c.tuned);
+        } else if (g_open_errors.empty() && !working_copy) {
+            err = xi::wc::kCannotFinish;
+            return false;
+        }
+        if (working_copy)
+            for (auto& f : strange_in_(scratch, dir, "in the working copy: ")) g_open_errors.push_back(f);
     }
     const auto& bad = g_bundle_errors.empty() ? g_open_errors : g_bundle_errors;
     xi::health().note_component(kKindHost, "bundle", bad.empty() ? xi::CompHealth::Ok : xi::CompHealth::Failed, bad.empty() ? "" : "bundle_mismatch");
@@ -400,17 +420,13 @@ void license_poll_(xi::ws::Server& srv) {
         try { auto guard = quiesce_dispatch_for_lifecycle_op_("license", &srv); }
         catch (const std::exception& e) { emit_error_log(srv, std::string("licence: ") + e.what()); }
     }
-    if (!g_license.asked) {
-        if (!g_checking) return;
-        std::lock_guard lk(g_check_mu);   // an answer for a project that is gone
-        if (g_checked) { g_checked.reset(); g_checking = false; }
-        return;
-    }
     if (g_checking) {
-        std::optional<Answer> a;
-        { std::lock_guard lk(g_check_mu); a.swap(g_checked); }
-        if (!a) return;
+        std::optional<Checked> got;
+        { std::lock_guard lk(g_check_mu); got.swap(g_checked); }
+        if (!got) return;
         g_checking = false;
+        if (got->session != g_session) return;
+        Answer* a = &got->answer;
         const auto again = a->given ? a->again_s : kRetryS;
         g_license.next_ms = again ? xi::mono_ms() + again * 1000 : 0;
         if (a->given) {
@@ -422,13 +438,13 @@ void license_poll_(xi::ws::Server& srv) {
         }
         return;
     }
-    if (!g_license.next_ms || xi::mono_ms() < g_license.next_ms) return;
+    if (!g_license.asked || !g_license.next_ms || xi::mono_ms() < g_license.next_ms) return;
     const std::string bundle = g_bundle ? g_bundle->id : std::string();
     // A command that unloads plugins waits for it (g_eng.inflight). Refused now: next time.
-    g_checking = g_eng.inflight.launch([bundle] {
+    g_checking = g_eng.inflight.launch([bundle, session = g_session] {
         auto a = ask_license_(bundle, "timer");
         std::lock_guard lk(g_check_mu);
-        g_checked = std::move(a);
+        g_checked = Checked{session, std::move(a)};
     });
 }
 

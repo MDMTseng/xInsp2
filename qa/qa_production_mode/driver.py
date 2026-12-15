@@ -10,7 +10,7 @@ backend commands, and a machine folder that somebody left in the project.
 Run:  python qa/qa_production_mode/driver.py      (Windows; backend + toolbox built)
 """
 from __future__ import annotations
-import base64, hashlib, json, os, shutil, stat, struct, subprocess, sys, tempfile, time, zlib
+import base64, ctypes, hashlib, json, os, shutil, stat, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -298,12 +298,53 @@ def on_target(b: Path, proj: Path, tmp: Path):
     with start("--working-copy") as be:
         be.no("inspect.cpp", "open_project", path=str(project), working_copy=True)
     rmtree(project / ".xinsp_committed"); rmtree(project / ".xinsp_work")
+    interrupted(project, start)
     return start
+
+
+def interrupted(project: Path, start):
+    """A commit that a power cut ended: the project is torn, the snapshot is whole. The bundle opens
+    with it. And what is loaded, a working copy or such a snapshot, has the instances of the bundle."""
+    work, snap, ij, pj = project / ".xinsp_work", project / ".xinsp_committed", project / "instances/size/instance.json", project / "project.json"
+    for wc in (False, True):
+        with start("--working-copy") as be:
+            be("set_instance_def", name="size", **{"def": {"min_width": 7 + wc}})
+            ctypes.windll.kernel32.CreateFileW.restype = ctypes.c_void_p
+            held = ctypes.windll.kernel32.CreateFileW(str(pj), 0x80000000, 0, None, 3, 0, None)      # it cannot be written
+            be.no("could not be written", "commit_working_copy")
+            assert snap.exists()
+            be.p.kill(); be.p.wait()
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(held))
+        whole = (snap / "project.json").read_bytes()
+        pj.write_bytes(whole[:len(whole) // 2]); ij.write_bytes(b"")
+        with start(*(["--working-copy"] if wc else [])) as be:
+            assert be("get_mode")["bundle"]["ok"], be("get_mode")
+            assert be("get_instance_def", name="size")["min_width"] == 7 + wc and be.run()["msg"].startswith("template ")
+            assert not snap.exists() and pj.read_bytes() == whole and json.loads(ij.read_text())["config"]["min_width"] == 7 + wc
+    rmtree(work)
+    with start("--working-copy") as be: be("close_project")
+    for tree in (work, snap):
+        if tree == snap: shutil.copytree(work, snap)
+        other = tree / "instances/size/instance.json"; good = other.read_bytes()
+        for f, data, word in ((tree / "instances/more/instance.json", b'{"plugin":"expose"}', "instance 'more'"),
+                              (other, good.replace(b"package_probe", b"template_probe"), "another plugin")):
+            f.parent.mkdir(exist_ok=True); f.write_bytes(data)
+            with start("--working-copy") as be: assert word in be.no("bundle_mismatch", "open_project", path=str(project), working_copy=True).args[0], word
+            if f == other: f.write_bytes(good)
+            else: rmtree(f.parent)
+    rmtree(snap); rmtree(work)
 
 
 def licence(b: Path, start):
     answer = b / "project/instances/lic/answer.json"
-    say = lambda **a: (answer.with_suffix(".tmp").write_text(json.dumps(a)), os.replace(answer.with_suffix(".tmp"), answer))
+    def say(**a):
+        tmp = answer.with_suffix(".tmp")
+        tmp.write_text(json.dumps(a))
+        for left in range(50, -1, -1):
+            try: return os.replace(tmp, answer)
+            except PermissionError:                      # the plugin is reading it
+                if not left: raise
+                time.sleep(.02)
     say(ok=True, check_again_s=1)
     with start() as be:
         assert be("get_mode")["license"]["state"] == "ok"
@@ -346,6 +387,18 @@ def licence(b: Path, start):
         assert be("get_health")["state"] == "project_loaded"
         say(ok=True, check_again_s=1)
         wait(lambda: len(pump()["run_result"]) > n, "runs again")
+    # The project is opened again while a timed check is out: its answer was for the one before.
+    say(ok=True, check_again_s=1, delay_ms=0)
+    with start() as be:
+        asked = lambda: be.c.exchange_instance("lic", {"command": "get_status"})["asked"]
+        say(ok=True, check_again_s=1, delay_ms=1500)
+        wait(lambda: asked() > 1, "a timed check")
+        say(ok=False, detail="not this one")
+        be("open_project", path=str(b / "project"))
+        for _ in range(15):
+            lic = be("get_mode")["license"]
+            assert (lic["state"], lic["detail"]) == ("refused", "not this one"), lic
+            time.sleep(.1)
     say(fault=True)
     with start() as be:                                  # at the open somebody must say yes
         assert be.host("license")["reason_code"] == "license_no_answer" and be("get_mode")["license"]["state"] == "no_answer"

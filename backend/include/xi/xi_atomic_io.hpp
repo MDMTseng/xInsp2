@@ -46,7 +46,9 @@ inline bool flush_file(const std::filesystem::path& path) {
     const DWORD attr = GetFileAttributesW(path.c_str());   // a read-only one cannot be opened for this
     const bool ro = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY);
     if (ro) SetFileAttributesW(path.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Others may have it open, a log for example: that did not hinder the write either.
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
     const bool ok = h != INVALID_HANDLE_VALUE && FlushFileBuffers(h) != 0;
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     if (ro) SetFileAttributesW(path.c_str(), attr);
