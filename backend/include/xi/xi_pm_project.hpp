@@ -872,7 +872,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 auto& pi2 = pit->second;
                 auto dll_path = std::filesystem::path(pi2.folder_path) / pi2.dll_name;
                 if (std::filesystem::exists(dll_path)) {
-                    pi2.handle = load_plugin_dll_(dll_path.string());
+                    pi2.handle = load_plugin_dll_(pi2, dll_path.string());
                     if (pi2.handle) {
                         // P0-D3: ABI compatibility check was missing
                         // on this code path. A stale plugin DLL built

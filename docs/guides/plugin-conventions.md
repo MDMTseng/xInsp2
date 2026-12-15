@@ -100,5 +100,7 @@ unchanged until Apply. See the [pluginlet model](../new_gen/37-pluginlet-model.m
 Run `python tools/xi_plugin_lint.py toolbox` or pass a single plugin
 directory. Warnings include file and line. Use `--strict` to fail on
 warnings. The scan flags legacy pack APIs, preview encoding in
-`get_preview` and interval polling in UI code. Check behaviour and
+`get_preview` and interval polling in UI code. A top-level key outside the
+schema is reported too; prefix notes with `_`. Use `tools/native_dll_lint.py` to find
+[native DLL conflicts](write-a-plugin.md#shared-native-dlls) between plugins. Check behaviour and
 declarations together during review.

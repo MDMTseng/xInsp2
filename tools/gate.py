@@ -204,6 +204,7 @@ def stage_docs(_args) -> None:
     _run([sys.executable, REPO / "tools" / "check_retired_terms.py"])
     _run([sys.executable, REPO / "tools" / "check_doc_debt.py"])
     _run([sys.executable, REPO / "tools" / "check_doc_links.py"])
+    _run([sys.executable, REPO / "tools" / "check_sdk_headers.py"])
     env = os.environ.copy()
     env["XINSP2_REQUIRE_SCHEMA_GATE"] = "1"
     _run([sys.executable, REPO / "contract" / "validate.py"], env=env)
@@ -297,6 +298,8 @@ def stage_ctest(_args) -> None:
          `qa` stage's, not ctests)."""
     _run([sys.executable, REPO / "tools" / "test_xi_plugin_lint.py"])
     _run([sys.executable, REPO / "tools" / "test_xi_batch.py"])
+    _run([sys.executable, REPO / "tools" / "test_check_sdk_headers.py"])
+    _run([sys.executable, REPO / "tools" / "test_native_dll_lint.py"])
     _run([sys.executable, REPO / "tools" / "xi_plugin_lint.py", PLUGINS])  # advisory
     _run(["ctest", "--test-dir", BACKEND_BUILD, "-C", "Release",
           "--output-on-failure", "-E", "^contract_live$"])

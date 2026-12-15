@@ -99,6 +99,8 @@ that file. (No `status.md` ↔ `architecture.md` re-statement to keep in sync.)
 | A backend WS command's args / reply / event | `reference/ws-protocol.md` |
 | A plugin DLL export or an `xi_host_api` entry | `reference/c-abi.md` |
 | What crosses the boundary (Pack / Image / typed I/O) | `reference/data-types.md` (+ `internals/typed-io.md` if it's the mechanics) |
+| A top-level `plugin.json` key | `reference/c-abi.md` §7 + `sdk/plugin.schema.json` + `kManifestKeys` in `xi_pm_parse.hpp` (a ctest keeps the last two equal) |
+| Added / removed a header in `backend/include/xi`, or its audience | `sdk/headers.json` |
 | Instance load / persist / `instance.json` | `reference/instances.md` |
 | The pack plane (container / door / `$`-key contract / ingress / XEX1) | `internals/pack-plane.md` (+ `reference/c-abi.md` §6 if the vtable changed) |
 | A data-layer / dispatch / FE-BE internal | the matching `internals/*.md` |

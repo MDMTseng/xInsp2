@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Advisory checks for packages and toolbox plugin conventions v1. No build or dependencies needed."""
 import argparse
+import difflib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool}
 SCHEMA_KEYWORDS = {
     "$schema", "$defs", "title", "description", "default", "$ref", "type",
     "oneOf", "anyOf", "enum", "const", "minimum", "minLength", "pattern",
-    "required", "properties", "additionalProperties", "items", "uniqueItems",
+    "required", "properties", "patternProperties", "additionalProperties", "items", "uniqueItems",
 }
 NATIVE = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".c", ".hh", ".inl"}
 WEB = {".js", ".mjs", ".ts", ".html", ".svelte", ".tsx", ".jsx"}
@@ -71,11 +72,15 @@ def validate(value, rule, definitions, path="$"):
             if key not in value:
                 yield f"{path}.{key}", "is required"
         properties = rule.get("properties", {})
+        patterns = rule.get("patternProperties", {})
         for key, item in value.items():
-            if key in properties:
-                yield from validate(item, properties[key], definitions, f"{path}.{key}")
-            elif rule.get("additionalProperties") is False:
-                yield f"{path}.{key}", "is not allowed"
+            rules = [properties[key]] if key in properties else []
+            rules += [sub for pattern, sub in patterns.items() if re.search(pattern, key)]
+            for sub in rules:
+                yield from validate(item, sub, definitions, f"{path}.{key}")
+            if not rules and rule.get("additionalProperties") is False:
+                near = difflib.get_close_matches(key, [k for k, v in properties.items() if v is not False], 1)
+                yield f"{path}.{key}", "is not allowed" + (f" (did you mean '{near[0]}'?)" if near else "")
     if isinstance(value, list) and rule.get("uniqueItems"):
         seen = set()
         for index, item in enumerate(value):

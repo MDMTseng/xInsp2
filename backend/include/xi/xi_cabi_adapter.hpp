@@ -11,6 +11,7 @@
 // wrapping layer.
 //
 
+#include "xi_native_deps.hpp"      // NativeDep (plugin.json "native_deps")
 #include "xi_dynlib.hpp"          // HMODULE/LoadLibrary/GetProcAddress/FreeLibrary (win32 or dlopen shim)
 
 #include "xi_abi.h"
@@ -171,6 +172,10 @@ struct PluginInfo {
         std::string json_fields;
         std::vector<std::string> provided_caps, required_caps;
         bool has_contributes = false;
+        // Load-time diagnostics only: the shared native DLLs the plugin expects,
+        // and the top-level keys the host does not know (each with its hint).
+        std::vector<NativeDep> native_deps;
+        std::vector<std::string> unknown_keys;
     } declarations;
 
     // LV2-style capability handshake (core_fix_plan.md §11/§12 Phase 3). Parsed

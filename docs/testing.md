@@ -7,8 +7,13 @@ compatibility tests retain those slots until v13.
 
 The `ctest` stage of `tools/gate.py` runs `python tools/test_xi_plugin_lint.py`,
 `python tools/test_xi_batch.py` (the batch tool's stats / confusion / compare /
-testset-loader units) and the advisory `python tools/xi_plugin_lint.py toolbox`
-scan. The batch tool's live leg is `qa/qa_batch_tool` (run by `run_qa.py`): a
+testset-loader units), `python tools/test_check_sdk_headers.py`,
+`python tools/test_native_dll_lint.py` and the advisory `python tools/xi_plugin_lint.py toolbox`
+scan. The lint test also validates every toolbox, SDK example and SDK template
+`plugin.json` against the schema. Backend CTest `plugin_load_checks` covers the
+host side (unknown-key and native DLL warnings, and schema keys equal to the
+host's list). `sdk_headers` runs `tools/check_sdk_headers.py` over
+`sdk/headers.json`. The batch tool's live leg is `qa/qa_batch_tool` (run by `run_qa.py`): a
 labeled synthetic testset through the CLI against the Release backend, plus the
 proof that injected runs never reach `record_save`. See
 [plugin conventions](guides/plugin-conventions.md) for strict mode.

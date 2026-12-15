@@ -1,14 +1,43 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "xInsp2 plugin.json conventions v1",
+  "description": "Lists every top-level key. The lint rejects any other key; the host only warns when it loads the plugin. Keys starting with '_' are free-form notes.",
   "type": "object",
   "required": ["name", "description", "dll", "factory", "has_ui", "manifest"],
+  "additionalProperties": false,
+  "patternProperties": { "^_": true },
   "properties": {
-    "name": { "$ref": "#/$defs/nonblank" },
-    "description": { "$ref": "#/$defs/nonblank" },
-    "dll": { "$ref": "#/$defs/nonblank" },
-    "factory": { "$ref": "#/$defs/nonblank" },
-    "has_ui": { "type": "boolean" },
+    "$schema": { "type": "string", "description": "Optional schema path for editor completion." },
+    "name": { "$ref": "#/$defs/nonblank", "description": "Registered plugin name, unique across all loaded plugins." },
+    "version": { "$ref": "#/$defs/nonblank", "description": "Optional release version of a loose plugin. A packaged plugin takes its version from package.json." },
+    "description": { "$ref": "#/$defs/nonblank", "description": "Shown in the instance picker." },
+    "dll": { "type": "string", "pattern": "^(?!.*\\.\\.)[^\\\\/:]*[^\\\\/:\\s][^\\\\/:]*$", "description": "Bare DLL file name. A path, '..' or a drive prefix makes the host reject the plugin." },
+    "factory": { "$ref": "#/$defs/nonblank", "description": "Exported create symbol, normally xi_plugin_create." },
+    "abi_version": { "type": "integer", "minimum": 1, "description": "Written by plugin export when it synthesizes a manifest. Informational: the load gate reads the DLL's xi_plugin_abi_version export." },
+    "build": { "enum": ["source", "cmake"], "description": "source (default): the backend compiles the plugin. cmake: the plugin owns its build and the backend loads the prebuilt DLL." },
+    "prebuilt": { "type": "boolean", "description": "Alias: true equals \"build\": \"cmake\"." },
+    "native_deps": {
+      "description": "Shared native DLLs the plugin resolves by name (ORT, OpenCV, camera SDKs). One process holds one DLL per base name, so the host warns at load when another version is already loaded, and tools/native_dll_lint.py compares plugin folders offline.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "version"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "$ref": "#/$defs/nonblank", "description": "DLL base name, with or without .dll; case does not matter." },
+          "version": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){0,3}$", "description": "File version. Leading components are enough: 1.17 accepts 1.17.x.y." }
+        }
+      }
+    },
+    "pluginlets": { "type": "array", "items": { "$ref": "#/$defs/nonblank" }, "uniqueItems": true, "description": "Pluginlets the plugin opts into. Read by the C++ build, the UI build and the clients." },
+    "reentrant": { "type": "boolean", "description": "true = process/exchange/get_def/set_def may run concurrently on one instance. Default false: the host serializes calls per instance." },
+    "thread_safe": { "type": "boolean", "description": "Alias of reentrant." },
+    "sink": { "type": "boolean", "description": "true = ordered output sink: pushes are staged and flushed in frame order after the inspect." },
+    "role": { "enum": ["sink"], "description": "Alias: \"sink\" equals \"sink\": true." },
+    "lib": { "type": "boolean", "description": "true = capability provider with no data plane." },
+    "autoload": { "type": "boolean", "description": "Lib provider eligible for one machine-level instance at service boot. The deployment must also opt in." },
+    "on_fault": { "enum": ["reuse", "reinit", "refuse"], "description": "Default policy after process() faults. instance.json can override it per instance." },
+    "has_ui": { "type": "boolean", "description": "true = the plugin ships a webview, ui/index.html unless contributes.panel names another entry." },
     "readonly_commands": {
       "description": "exchange commands an OBSERVER WS seat may send via exchange_instance: they change no shared project/instance/inspection state (editing the caller's own per-connection view state counts as read-only). Absent = control seat only.",
       "type": "array",
@@ -21,6 +50,7 @@
     },
     "json_fallback": false,
     "manifest": {
+      "description": "Inputs, outputs and tunables for tools and agents. The host passes it through, so extra keys (params, exchange, capabilities, notes) are allowed here.",
       "type": "object",
       "required": ["inputs", "outputs"],
       "properties": {
@@ -29,6 +59,7 @@
       }
     },
     "contracts": {
+      "description": "Versioned pack contracts the plugin supports.",
       "type": "object",
       "required": ["produces", "consumes"],
       "additionalProperties": false,
@@ -37,29 +68,27 @@
         "consumes": { "$ref": "#/$defs/contractList" }
       }
     },
-    "provides": { "type": "array", "items": { "$ref": "#/$defs/cap" } },
+    "provides": { "type": "array", "items": { "$ref": "#/$defs/cap" }, "description": "Capabilities the plugin registers, as name@version." },
+    "optional": { "type": "array", "items": { "$ref": "#/$defs/iface" }, "description": "Host interfaces the plugin uses when present. Never blocks the load." },
     "requires": {
+      "description": "A name@version string warns at load when the capability is missing. An {iface, min} object refuses the load when the host lacks that interface.",
       "type": "array",
       "items": {
         "oneOf": [
           { "$ref": "#/$defs/cap" },
-          {
-            "type": "object",
-            "required": ["iface"],
-            "properties": {
-              "iface": { "type": "string" },
-              "min": { "type": "integer", "minimum": 1 }
-            }
-          }
+          { "$ref": "#/$defs/iface" }
         ]
       }
     },
     "contributes": {
+      "description": "UI contribution points. Entries may carry extra renderer parameters.",
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "panel": {
           "type": "object",
           "required": ["entry"],
+          "additionalProperties": false,
           "properties": {
             "entry": { "type": "string", "minLength": 1, "default": "ui/index.html" },
             "title": { "type": "string" }
@@ -114,6 +143,15 @@
     "contractList": {
       "type": "array",
       "items": { "type": "string", "pattern": "^xi\\.[a-z][a-z0-9_.-]*/[1-9][0-9]*(?![\\s\\S])" }
+    },
+    "iface": {
+      "type": "object",
+      "required": ["iface"],
+      "additionalProperties": false,
+      "properties": {
+        "iface": { "$ref": "#/$defs/nonblank" },
+        "min": { "type": "integer", "minimum": 1 }
+      }
     },
     "cap": { "type": "string", "pattern": "^[^@ ]+@[^@ ]+$" },
     "named": {

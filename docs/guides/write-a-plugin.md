@@ -349,6 +349,52 @@ deciding "unchanged" and running stale code forever.
 
 ---
 
+## Shared native DLLs
+
+**One process can load only one DLL per base name** when the DLL is resolved by
+name, which is how a normal import (linking `foo.lib`) works. All plugins share
+the backend process. If two plugins bring different versions of
+`onnxruntime.dll`, `opencv_world4100.dll` or a camera SDK DLL, the first one
+loaded wins. The other plugin runs on the wrong version and may fail to load,
+crash, or give wrong results.
+
+Declare the shared DLLs your plugin needs in `plugin.json`, whether you bundle
+them or expect them on the machine:
+
+```json
+"native_deps": [
+  { "name": "onnxruntime", "version": "1.17" },
+  { "name": "opencv_world4100", "version": "4.10.0" }
+]
+```
+
+- `name` is the DLL base name. `.dll` is optional and case does not matter.
+- `version` is the file version shown in the DLL's Properties dialog. Leading
+  components are enough: `1.17` accepts `1.17.x.y`.
+
+Check a set of plugin folders before you deploy them together:
+
+```bash
+python tools/native_dll_lint.py <plugins dir> [<another dir> ...]
+```
+
+It compares the file version and content hash of every DLL beside a plugin DLL
+(plugin folder and `build/`) and the declared versions. It exits with 1 when one
+name has two versions or two different builds.
+
+The host runs a lighter check just before it loads a plugin DLL. It logs a
+warning when a bundled or declared DLL is already loaded from another path with a
+different version, then loads the plugin anyway. This check is Windows only for now.
+Nothing runs per frame.
+
+To resolve a conflict, pick one of these:
+
+1. Use the same DLL build in all plugins.
+2. Link the dependency statically.
+3. Give your copy its own file name and link against that name.
+4. Load your copy yourself by **absolute path** (`LoadLibraryEx`, then
+   `GetProcAddress`). Windows then treats it as a separate module.
+
 ## What a plugin looks like (Medium template, abbreviated)
 
 For new toolbox work, follow [plugin conventions v1](plugin-conventions.md).
@@ -987,15 +1033,8 @@ Yes — drop them inside the plugin folder, next to `<name>.dll`. The backend
 loads plugins with `LoadLibraryEx(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)`, so a
 plugin's own folder is searched for its dependency DLLs (the backend's app dir —
 where OpenCV/turbojpeg/IPP live — and System32 are still searched; CWD and PATH
-are not). **But** because all plugins share one process, Windows keeps a single
-module per DLL *base name* — and that bites dependencies resolved **by name**
-(a normal static import / linking `foo.lib`): two plugins needing different
-versions of the same `foo.dll` collide, first one wins, the other silently runs
-the wrong version. (A dependency you load yourself **by absolute path** keys on
-the full path and does *not* clash.) Fix: give static deps distinct file names
-(and link each plugin against its own name), static-link, or pin a shared
-version. Same-name side-by-side versioning of a static import would need process
-isolation, which xInsp2 doesn't provide.
+are not). Two plugins that ship the same DLL name can clash. See
+[Shared native DLLs](#shared-native-dlls).
 
 **My plugin won't load.** Check:
 1. Backend stderr — usually says exactly which symbol failed to

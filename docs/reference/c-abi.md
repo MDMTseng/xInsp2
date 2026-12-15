@@ -725,6 +725,13 @@ script lacks them and the host degrades as noted (canonical list:
 The offline lint uses the [SDK plugin schema](../../sdk/plugin.schema.json)
 for conventions v1. The table below describes backend loading behavior.
 
+The schema lists every top-level key and the lint rejects any other. The host
+is lenient: when it loads a plugin with an unknown top-level key it ignores the
+key and logs one warning for that plugin, with the nearest known name
+(`'reentrent' (did you mean 'reentrant'?)`). The plugin still loads. Keys that
+start with `_` are free-form notes, and `$schema` is accepted for editors. Keys
+inside `manifest` and `contributes` are not checked at load.
+
 ```json
 { "name": "my_plugin", "description": "...", "dll": "my_plugin.dll",
   "factory": "xi_plugin_create", "has_ui": false,
@@ -741,6 +748,10 @@ for conventions v1. The table below describes backend loading behavior.
 | `sink` (alias `"role": "sink"`) | **Ordered output sink.** A script feeds it with `xi::use("<this instance>").push(pack)`; the push is NOT run inline during the inspect — the host **stages** it and flushes it AFTER the inspect, inside the ordered-emit gate, so the side effect (comm → PLC, `expose` push) lands in **frame (arrival) order** even under parallel dispatch (`dispatch_threads > 1`), instead of completion order. Fire-and-forget: there is no reply. `process()` on a declared sink is rejected fail-loud (returns an empty pack + a warn-once; `docs/new_gen/17`). Before sealing, the producer stamps `"$seq"` with `xi::run_id()` (the frame's arrival id, == the run's wire `run_id`) for correlation; a dropped frame simply never arrives (no head-of-line gap). The shipped `expose` plugin uses this; see `sdk/examples/comm` for a comm/PLC example. |
 | `build` (alias `prebuilt`) | `"source"` (default) = backend compiles the plugin's `.cpp` with `cl.exe`. `"cmake"` (or `"prebuilt": true`) = the plugin owns its build (own `CMakeLists.txt`, for external libs / CUDA); the backend loads the prebuilt `<name>.dll` and `cmd:rebuild_plugins` runs its CMake. See `guides/write-a-plugin.md` (External libraries & CUDA). |
 | `abi_version` | The `XI_ABI_VERSION` compiled against — written only into a plugin.json that `cmd:export_project_plugin` **synthesizes** (`xi_plugin_export.hpp:137`; a source `plugin.json` is copied as-is). Informational: the load gate (§4) reads the DLL's `xi_plugin_abi_version()` export, not this field. |
+| `version` | Optional release version of a loose plugin ([packages](packages.md)). |
+| `pluginlets` | Names of the pluginlets the plugin opts into. Read by the C++ build, the UI build and the clients. |
+| `contracts` | `{"produces": [...], "consumes": [...]}`: versioned pack contracts, compared across plugins at scan and project open ([packages](packages.md#discovery-and-diagnostics)). |
+| `native_deps` | Array of `{"name", "version"}`: shared native DLLs the plugin resolves by name. The host warns at load when another version is already loaded. See [Shared native DLLs](../guides/write-a-plugin.md#shared-native-dlls). |
 | `lib` | `true` marks a **capability provider** with no data plane (§6.2) — nothing routes to it; consumers reach it by capability name. |
 | `autoload` | Lib-provider *eligibility* for one machine-level instance at service boot; takes effect only when the deployment opts in (`--autoload-lib` / `XINSP2_AUTOLOAD_LIB`). A project-declared instance displaces it. See `toolbox/imgcodec/plugin.json`. |
 | `readonly_commands` | Array of exchange `command` names an **observer** WS seat may send through `exchange_instance` (multi-client seats, `reference/ws-protocol.md` "Seats"). List only commands that change no shared project / instance / inspection state; a command that only edits the *caller's own per-connection view state* (e.g. `expose` `subscribe`) qualifies. Any other exchange from an observer is refused by the core with an error naming the missing flag. Absent = the plugin is control-seat only. Re-read on reload like the other flags. Every command NOT listed is bracketed by two `get_def` calls for config history (`reference/ws-protocol.md` "Config history and rollback"), so list status/polling commands here. |
