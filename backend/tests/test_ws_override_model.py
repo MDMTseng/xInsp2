@@ -596,6 +596,7 @@ def run(seed, base):
                     finally: f.close()
                     assert not rsp["ok"], f"ok, but the file could not be written: {rsp}"
                     if op == "discard": # the project was closed and opened, with what had been saved
+                        M.roll(M.proj)      # a pending commit was finished first
                         M.close(); M.load()
                     elif op == "commit":
                         for n in M.live: M.save(n)
