@@ -154,6 +154,15 @@ for CT's go). Stage 2 is items 6 and 7. In parallel, items 8–10 go to Codex
 (no core change), and items 11 and 12 go to the external plugins repo with the
 v13 port.
 
+### Reviews and first real cameras (2026-12-17)
+
+Items 1 to 10 of the production-ready core are in. Three reviews and a trial with four USB cameras then showed one pattern:
+a failure could look like a good state. Fixed since: failed plugins and undelivered outputs
+([script guide](../guides/write-a-script.md)), sources after a boot, health and heartbeat
+([health](../new_gen/04-health-contract.md)), saving and unsaved values ([deploy](../guides/deploy.md)), and the process-wide 1 ms timer,
+which stopped a USB camera as soon as a second one was sending. What to change in existing projects:
+[upgrade notes](../guides/upgrade.md). What is still open: [known issues](known-issues.md#open-after-the-first-real-camera-trial-2026-12-17).
+
 ## Known issues / open bug list
 
 [`known-issues.md`](known-issues.md) — what's still open at `cad2572` (re-verified

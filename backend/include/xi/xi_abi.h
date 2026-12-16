@@ -10,18 +10,16 @@
  * when done. Caching = addref. Passing between plugins = zero copy
  * (just pass the handle).
  *
- * Flow:
+ * Flow (ABI v12):
  *
- *   1. Backend loads plugin DLL
- *   2. Calls xi_plugin_create(host_api, name) → opaque instance
- *   3. Calls xi_plugin_process(inst, input_record, output_record)
- *      - input images are handles the backend owns
- *      - plugin reads via host->image_data(handle)
- *      - plugin creates output images via host->image_create()
- *      - plugin puts output handles in the output record
- *      - to cache an input image: host->image_addref(handle)
- *   4. Backend reads output record, takes ownership of output handles
- *   5. When done: host->image_release() on all handles
+ *   1. The backend loads the plugin DLL and calls xi_plugin_create(host_api, name).
+ *   2. Data moves in sealed, immutable packs (xi.pack@1). The plugin publishes its
+ *      pack door; process() reads an input pack and builds an output pack.
+ *   3. A source emits a pack on its own thread (emit_pack); one emit is one run.
+ *   4. Images are blobs in a pack. The pack owns them; to keep one, keep the pack.
+ *   5. Commands go through xi_plugin_exchange, the configuration through get_def / set_def.
+ *
+ * Plugins use the C++ wrapper xi_abi.hpp. Reference: docs/reference/c-abi.md.
  */
 
 #ifndef XI_ABI_H

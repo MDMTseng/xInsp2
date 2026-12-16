@@ -310,9 +310,11 @@ thumbnails, nested trees.
 
 ![Inspections ran — viewer populated](docs/screenshots/inspections_ran_viewer.png)
 
-### 9. Headless production run
+### 9. Headless run
 
-For factory deployment without VS Code, use `xinsp-runner.exe`:
+**For a production machine** export a bundle and start it in production mode: see
+[deploy](docs/guides/deploy.md). `xinsp-runner.exe` is a CI tool. It runs only scripts with the
+old frame-number entry, so it cannot run a newly created project:
 
 ```bat
 bin\xinsp-runner.exe path\to\project --frames=1000 --output=today.json
@@ -413,7 +415,7 @@ This is the same script that produced the file on the Releases page.
 | `backend/`            | The core: `xi::*` headers, WS server, ImagePool, TriggerBus |
 | `backend/src/service_main.cpp` | `xinsp-backend.exe` — full interactive server      |
 | `backend/src/fe_main.cpp`      | `xinsp-fe.exe` — thin FE supervisor (respawn, crash history) |
-| `backend/src/runner_main.cpp`  | `xinsp-runner.exe` — headless production runner    |
+| `backend/src/runner_main.cpp`  | `xinsp-runner.exe` — headless CI runner (legacy)    |
 | `fe/include/xi/`      | FE-side headers (crash report/history, respawn policy, BE health) |
 | `vscode-extension/`   | VS Code integration: TreeView, CodeLens, webviews, E2E      |
 | `toolbox/`            | Shipped plugins: `mock_camera`, `json_source`, `synced_stereo`, `blob_analysis`, `expose`, `ui_egress`, `imgcodec` (capability lib), `cache`, `record_save`, `record_replay`, `folder_source`, `data_output`, `lut_owner`, `config_swap_probe`, `controls_demo`, plus `pluginlets/` and a runnable `example/` per plugin |
@@ -484,7 +486,7 @@ This is the same script that produced the file on the Releases page.
   handshake. Constant-time compare.
 - **Headless runner.** `xinsp-runner.exe <project>` — no WS, no UI.
   Loads `project.json`, compiles the script, runs N frames, writes a
-  JSON report. The production face of xInsp2. The report carries both the
+  JSON report. A CI tool for the legacy script entry, not for production. The report carries both the
   **execution/crash log** (frame count, crash count, timing) and the
   per-frame **verdict**: each frame records its `code`, `class`
   (ok / ng / na / no_verdict / crashed), and `msg`, with a summary

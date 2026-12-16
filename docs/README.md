@@ -33,6 +33,8 @@ xInsp2 itself?** Jump to [Develop xInsp2](#develop-xinsp2-itself) below.
 | [`guides/batch-testing.md`](./guides/batch-testing.md) | Run the inspection over a labeled testset: confusion matrix, measurement Cpk, A/B compare (`tools/xi_batch.py`). |
 | [`guides/save-bundle.md`](./guides/save-bundle.md) | Save production frames with their config and run them again offline (`tools/xi_repro.py`). |
 | [`guides/extend-the-ui.md`](./guides/extend-the-ui.md) | Add a command / tree / webview to the VS Code extension. |
+| [`guides/upgrade.md`](./guides/upgrade.md) | What an existing project, script or plugin must change. |
+| [`guides/real-camera-test.md`](./guides/real-camera-test.md) | Try a camera plugin on a real machine, and leave it as it was. |
 | [`guides/deploy.md`](./guides/deploy.md) | Production: boot order, export and verify a bundle, production mode, working-copy edits. |
 
 ## Exact contracts (`reference/`)

@@ -20,17 +20,20 @@ run: the **dispatch funnel** (one emit → one inspection) and **dispatch groups
 A source plugin emits a sealed **pack** (image entries + metadata, all keyed) via
 the inherited `emit(PackOut&&, id, ts)` → the host `xi_pack_v1::emit_pack(emitter,
 id, pack, ts)` verb. The bus (`xi_trigger_bus.hpp`) builds ONE `TriggerEvent` per
-emit and hands it to the worker; the script reads it via `xi::current_trigger()`:
+emit and hands it to the worker; the script gets it as the argument of its entry:
 
 ```cpp
-auto t = xi::current_trigger();
-if (!t.is_active()) return;            // false for synthetic timer ticks
-if (auto f = t.pack()) {               // false: no pack, or a fault pack (ScriptPack)
-    auto img    = f.image_blob("cam_left");        // image entry by key
-    auto seq    = f.get_i64("seq");                // metadata = ordinary entries (nullopt on a miss)
+XI_INSPECT_ENTRY(t, frame) {
+    if (!t.is_active()) return;        // false for synthetic timer ticks
+    auto f = t.pack();
+    if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }   // none, or a fault
+    auto img = f.image_blob("cam_left");           // image entry by key
+    auto seq = f.get_i64("seq");                   // metadata = ordinary entries (nullopt on a miss)
+    auto id  = t.id_string();                      // the emit id
 }
-auto id = t.id_string();               // the emit id
 ```
+
+`xi::current_trigger()` gives the same trigger to older scripts.
 
 There is **no correlation**: a source that wants several frames inspected
 together puts them in the SAME pack (a *gathering* source — see multi-camera
