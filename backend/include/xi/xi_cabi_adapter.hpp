@@ -767,15 +767,19 @@ public:
     static bool rebuild_here() { auto f = may_rebuild_here.load(std::memory_order_acquire); return !f || f(); }
     void note_turned_away() { turned_away_.fetch_add(1, std::memory_order_relaxed); }
     uint64_t turned_away() const { return turned_away_.load(std::memory_order_relaxed); }
-    // Packs a script pushed to this instance that it did not take.
-    void note_undelivered() {
+    // Which plugin object lives here: 1, and one more after every rebuild.
+    uint64_t object() const { return object_.load(std::memory_order_acquire); }
+    // Packs a script pushed to this instance that it did not take. `object`: object() from before
+    // the delivery. The rebuild after a crash can be done before the run gets here; what the old
+    // object did not take says nothing about the new one.
+    void note_undelivered(uint64_t object) {
         undelivered_.fetch_add(1, std::memory_order_relaxed);
-        if (!not_taking_.exchange(true, std::memory_order_relaxed)) delivery_due.store(true, std::memory_order_release);
+        if (not_taking_.exchange(object, std::memory_order_relaxed) != object) delivery_due.store(true, std::memory_order_release);
     }
     // It took one, or is another object now, or is switched off. One relaxed load when all is well.
-    void forget_undelivered() { if (not_taking_.load(std::memory_order_relaxed)) not_taking_.store(false, std::memory_order_relaxed); }
+    void forget_undelivered() { if (not_taking_.load(std::memory_order_relaxed)) not_taking_.store(0, std::memory_order_relaxed); }
     // The last pack pushed to it was not taken.
-    bool not_taking() const { return not_taking_.load(std::memory_order_relaxed); }
+    bool not_taking() const { return not_taking_.load(std::memory_order_relaxed) == object(); }
     static inline std::atomic<bool> delivery_due{false};   // some instance is not_taking() since health looked last
     uint64_t undelivered() const { return undelivered_.load(std::memory_order_relaxed); }
 
@@ -877,6 +881,7 @@ public:
         }
         void* old = inst_;
         inst_ = fresh;                             // swap BEFORE destroying old
+        object_.fetch_add(1, std::memory_order_acq_rel);
         // A1/A2 (redteam doc 21): the cap funnel runs the provider handler with
         // no CallScope, so a concurrent cap handler may still be executing against
         // `old`. Take the EXCLUSIVE side of the reinit gate before destroying it —
@@ -1120,7 +1125,8 @@ private:
     std::atomic<bool>      switch_used_{false};
     std::atomic<uint64_t>  turned_away_{0};              // calls refused while it was pending
     std::atomic<uint64_t>  undelivered_{0};
-    std::atomic<bool>      not_taking_{false};
+    std::atomic<uint64_t>  object_{1};
+    std::atomic<uint64_t>  not_taking_{0};               // the object that did not take its last pack
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM

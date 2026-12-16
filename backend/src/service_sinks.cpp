@@ -197,11 +197,15 @@ private:
 // (a crashed door -> -2, on_fault policy applied; the borrowed input handle is
 // still ours, so nothing leaks). Return codes: 0 delivered; -1 no such instance;
 // -2 door crashed; -3 quarantined; -4 no xi.pack@1 door; -8 it did not take the pack.
-static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
+// `object`: which plugin object it went to, for note_undelivered_ (0 = none).
+static int use_push_pack_inline_(const char* name, xi_pack_handle pack, uint64_t& object) {
+    object = 0;
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!adapter || !adapter->has_pack_door()) return -4;
+    if (!adapter) return -4;
+    object = adapter->object();
+    if (!adapter->has_pack_door()) return -4;
     bool taken = false;
     // Wave-2 #1: the six-step ritual now lives in guarded_plugin_call (data
     // plane ⇒ quarantine-gated).
@@ -223,11 +227,11 @@ static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
 }
 
 // A pack this run pushed to `name` was not taken: named in the run's result, counted on the
-// instance. Failure path only.
-static void note_undelivered_(const char* name) {
+// instance. `object`: which plugin object did not take it (0 = the one there now). Failure path only.
+static void note_undelivered_(const char* name, uint64_t object = 0) {
     if (!g_run_ctx || !g_run_ctx->result_slot) return;   // no run to report it
     if (auto inst = xi::InstanceRegistry::instance().find(name))
-        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) a->note_undelivered();
+        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) a->note_undelivered(object ? object : a->object());
     if (std::find(g_undelivered.begin(), g_undelivered.end(), name) == g_undelivered.end())
         g_undelivered.emplace_back(name);
 }
@@ -247,7 +251,7 @@ static void warn_push_off_thread_(const char* name);
 // pack-door target runs inline. Fail-fast at call time (missing instance / no
 // door) so the script's push() gets an honest false instead of a silent
 // flush-time drop.
-static int stage_or_push_(const char* name, xi_pack_handle pack);
+static int stage_or_push_(const char* name, xi_pack_handle pack, uint64_t& object);
 int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     if (!name || pack == XI_PACK_NULL) return -1;
     // J4: push() STAGES into g_staged, which is drained ONLY on the dispatch thread
@@ -259,11 +263,12 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     // analogue of the READ guard on current_trigger()). Reject BEFORE retaining, loudly
     // + once per sink name.
     if (push_off_dispatch_thread_()) { warn_push_off_thread_(name); return -6; }
-    const int rc = stage_or_push_(name, pack);
-    if (rc < 0) note_undelivered_(name);   // a script that ignores push()'s false still reports it
+    uint64_t object = 0;
+    const int rc = stage_or_push_(name, pack, object);
+    if (rc < 0) note_undelivered_(name, object);   // a script that ignores push()'s false still reports it
     return rc;
 }
-static int stage_or_push_(const char* name, xi_pack_handle pack) {
+static int stage_or_push_(const char* name, xi_pack_handle pack, uint64_t& object) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) { wf_note_missing_(name, true); return -1; }
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
@@ -287,7 +292,7 @@ static int stage_or_push_(const char* name, xi_pack_handle pack) {
         g_staged.push_back(std::move(item));
         return 0;
     }
-    return use_push_pack_inline_(name, pack);
+    return use_push_pack_inline_(name, pack, object);
 }
 
 // Script→plugin request/reply (xi::use(name).exchange(cmd)). exchange() ENTERS
@@ -706,8 +711,9 @@ void flush_staged_emits_() {   // decl in header
         // needs no ref rebalance here because the door BORROWS the handle either
         // way. release_trigger_event_ drops our staged ref on every path.
         if (wd.slot >= 0) xi::crash::set(g_eng.wd_sink[wd.slot], sizeof g_eng.wd_sink[0], it.target.c_str());
-        if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack) < 0)
-            note_undelivered_(it.target.c_str());
+        uint64_t object = 0;
+        if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack, object) < 0)
+            note_undelivered_(it.target.c_str(), object);
         release_trigger_event_(it.rec);   // drops our staged pack ref on every path
     }
     // B4 (burr audit): hand the local's CAPACITY back to g_staged so the next
