@@ -25,7 +25,7 @@
 //       pts.key("x"); pts.int_(3); pts.key("y"); pts.int_(4);
 //       b.add_mp("pts", pts);
 //       auto pack = b.seal();                     // first-class ScriptPack
-//       if (pack) { /* hand it on */ }
+//       if (pack.valid()) { /* hand it on */ }
 //   }
 //
 // WHY A DOOR, NOT THE C++ PackBuilder DIRECTLY: a script is a separate

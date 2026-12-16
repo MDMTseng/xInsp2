@@ -26,7 +26,7 @@ qa/lib/ports.free_port):
   PHASE 2 — PER-CONNECTION WEDGE DROP + CONTROLLER CONTINUITY (multi-client seats)
     A fully-wedged OBSERVER (stops reading entirely) must be dropped within a
     bounded time (visible as `status` @connections 3 -> 2) while the healthy
-    CONTROLLER on the same channels loses nothing: every frame in order, no gaps,
+    CONTROLLER on the same channels loses nothing: no frame missing, duplicated or reordered (each reported on its own),
     the stream still flowing after the drop.
 
 Run:  python qa/qa_slow_consumer/driver.py   (Windows; backend + plugins built)
@@ -228,6 +228,23 @@ def setup_lane(ws: RawWS, fps: int) -> None:
     ws.call("set_timer_fps", {"fps": fps})
 
 
+def stream_faults(v: list[int]) -> dict[str, list[int]]:
+    """What is wrong with one channel's sequence numbers, each kind on its own."""
+    seen: set[int] = set()
+    out: dict[str, list[int]] = {"missing": [], "duplicate": [], "reordered": []}
+    top = None
+    for s in v:
+        if s in seen:
+            out["duplicate"].append(s)
+        elif top is not None and s < top:
+            out["reordered"].append(s)
+        seen.add(s)
+        top = s if top is None else max(top, s)
+    if v:
+        out["missing"] = [s for s in range(min(v), max(v)) if s not in seen]
+    return out
+
+
 def metrics_frames_total(ws: RawWS) -> int:
     data = ws.call("metrics")
     return int(data.get("frames_total", 0))
@@ -252,7 +269,7 @@ def phase1(fails: list[str]) -> None:
         # --- SLOW WINDOW: drain ~one frame per 40 ms for T seconds ---
         T = 3.0
         throttle = 0.040
-        last_seq: dict[str, int] = {}
+        seqs: dict[str, list[int]] = {"a": [], "b": []}
         order_ok = True
         recv_in_window = 0
         t_end = time.time() + T
@@ -271,12 +288,13 @@ def phase1(fails: list[str]) -> None:
                 ch, seq = fr.get("channel"), fr.get("seq")
                 if ch in ("a", "b") and isinstance(seq, int):
                     recv_in_window += 1
-                    prev = last_seq.get(ch)
-                    if prev is not None and seq <= prev:
-                        order_ok = False
-                        fails.append(f"phase1: channel {ch!r} seq not strictly "
-                                     f"increasing: {seq} after {prev}")
-                    last_seq[ch] = seq
+                    seqs[ch].append(seq)
+
+        for ch, v in seqs.items():
+            for kind, which in stream_faults(v).items():
+                if which:
+                    order_ok = False
+                    fails.append(f"phase1: channel {ch!r}: {len(which)} {kind}: {which[:10]}")
 
         # Snapshot M1 as-of the END of the slow window: the metrics value is
         # captured by the backend when it DISPATCHES the cmd (promptly, off the
@@ -382,15 +400,20 @@ def phase2(fails: list[str]) -> None:
         time.sleep(1.5)                                  # the lane keeps serving the controller
         stop.set(); th.join(timeout=5)
         for ch, v in seqs.items():
-            gaps = sum(1 for x, y in zip(v, v[1:]) if y != x + 1)
+            bad = stream_faults(v)
             print(f"phase2: controller channel {ch!r}: {len(v)} frames "
-                  f"(+{len(v) - n_at_drop[ch]} after the drop), gaps/disorder={gaps}")
+                  f"(+{len(v) - n_at_drop[ch]} after the drop), "
+                  + ", ".join(f"{k}={len(x)}" for k, x in bad.items()))
             if len(v) < 20:
                 fails.append(f"phase2: controller got only {len(v)} frames on {ch!r}")
             if len(v) - n_at_drop[ch] < 5:
                 fails.append(f"phase2: controller stream stalled after the observer drop on {ch!r}")
-            if gaps:
-                fails.append(f"phase2: controller LOST/reordered frames on {ch!r} ({gaps} gaps)")
+            for kind, which in bad.items():
+                if which:
+                    fails.append(f"phase2: controller channel {ch!r}: {len(which)} {kind}: {which[:10]}")
+        dropped = mon.call("dispatch_stats")["dropped_lifetime"]
+        if dropped:
+            fails.append(f"phase2: the lane itself dropped {dropped} frames (they count as missing above)")
         ctl.call("set_timer_fps", {"fps": 0})
         ctl.close(); mon.close(); obs.close()
     except Exception as e:

@@ -1606,9 +1606,12 @@ int main(int argc, char** argv) {
             // deadline.) Match on slot index AND deadline value so a fresh
             // inspect reusing the slot is not mistaken for the original stuck one.
             bool still_stuck = false;
+            char sink[sizeof g_eng.wd_sink[0]] = {};   // which output, when it is not the inspect
             for (int i = 0; i < WD_SLOTS; ++i) {
                 if (wd_snap[i] != 0 && g_eng.wd_deadlines[i].load() == wd_snap[i]) {
-                    still_stuck = true; break;
+                    still_stuck = true;
+                    std::memcpy(sink, g_eng.wd_sink[i], sizeof sink - 1);
+                    break;
                 }
             }
             if (!still_stuck) {
@@ -1623,12 +1626,13 @@ int main(int argc, char** argv) {
             // Health contract: an unrecoverable wedge → `fault`. Best-effort push
             // before the exit (the FE will respawn into a fresh `boot`).
             xi::health().set_state(xi::SysState::Fault);
+            const std::string who = *sink ? "delivery to output '" + std::string(sink) + "'" : "inspect";
             std::fprintf(stderr,
-                "[xinsp2] watchdog HARD trip - inspect exceeded %dms and stayed "
+                "[xinsp2] watchdog HARD trip - %s exceeded %dms and stayed "
                 "wedged past the grace; exiting for supervisor respawn (rc=0x%04X)\n",
-                g_eng.watchdog_ms.load(), WATCHDOG_EXIT_CODE);
+                who.c_str(), g_eng.watchdog_ms.load(), WATCHDOG_EXIT_CODE);
             emit_error_log(srv,
-                "watchdog HARD trip — inspect exceeded "
+                "watchdog HARD trip — " + who + " exceeded "
                 + std::to_string(g_eng.watchdog_ms.load())
                 + "ms and stayed wedged past the grace; backend exiting for respawn");
             std::fflush(stderr);

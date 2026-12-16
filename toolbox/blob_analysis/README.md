@@ -88,13 +88,15 @@ XI_INSPECT_ENTRY(t, frame) {
 
     xi::ScriptPack out = xi::use("det0").process(b.seal());
 
-    // Fail-loud: a missing/mis-typed `frame` comes back as a NORMAL sealed pack
-    // carrying $fault — check it before reading results, never a silent 0.
-    if (!out.valid() || out.is_fault()) {
-        xi::ng(1, std::string(out.fault_reason().value_or("no result")).c_str());
+    // Fail-loud: a missing/mis-typed `frame`, or a det0 that is missing or crashed, comes
+    // back as a NORMAL sealed pack carrying $fault — check it before reading results.
+    // The count is required: a missing one is not 0.
+    const auto count = out.get_i64("blob_count");
+    if (out.is_fault() || !count) {
+        xi::ng(1, std::string(out.fault_reason().value_or("no blob_count")).c_str());
         return;
     }
-    const long long n = out.get_i64("blob_count").value_or(0);
+    const long long n = *count;
     // out.get_mp("blobs") is the nested per-blob array — walk it with
     // xi::mp::Reader (see example/inspect.cpp for the ~30-line walk).
     xi::ok(1, ("blobs=" + std::to_string(n)).c_str());

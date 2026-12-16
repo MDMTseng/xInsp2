@@ -232,6 +232,7 @@ class RunOutcome:
     verdict_class: str | None = None    # JSON key `class`
     reason_code: str | None = None
     script_generation: int | None = None
+    undelivered: list[str] = field(default_factory=list)   # outputs that did not take their pack
     raw: dict = field(default_factory=dict)
 
     @classmethod
@@ -257,6 +258,7 @@ class RunOutcome:
             verdict_class=data.get("class"),
             reason_code=data.get("reason_code"),
             script_generation=data.get("script_generation"),
+            undelivered=list(data.get("undelivered") or []),
             raw=data,
         )
 

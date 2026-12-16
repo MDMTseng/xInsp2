@@ -252,7 +252,9 @@ msgpack — byte-identical in memory, on the WS wire, and on disk). Inside
 ```cpp
 void process(xi::PackIn& in, xi::PackOut& out) override {
     // Read (optional-returning — nullopt on absent key / wrong type)
-    int64_t n       = in.i64("count").value_or(0);
+    auto count = in.i64("count");                 // the result needs it: say so when it is not there
+    if (!count) { out.fault("missing_input", "count"); return; }
+    int64_t n       = *count;                     // value_or(x) only where x is a real default
     bool    ok      = in.bool_or("pass", false);
     std::string lbl(in.str("label").value_or(""));
 
@@ -365,7 +367,7 @@ XI_INSPECT_ENTRY(t, frame) {         // t = the trigger, passed in explicitly
     (void)frame;
     if (!t.is_active()) return;
     auto id = t.id_string();
-    if (auto f = t.pack()) {                 // empty if the event carries no pack
+    if (auto f = t.pack()) {                 // false: no pack, or a fault (f.fault_reason())
         auto img = f.image_blob("frame");     // key matches what the source emitted
         int64_t seq = f.get_i64("seq").value_or(-1);   // metadata = ordinary entries
         // Surface results by pushing a pack to the expose sink:

@@ -38,6 +38,7 @@
 #include <xi/xi_result.hpp>
 
 #include <cstdio>
+#include <string>
 #include <cstring>
 
 namespace {
@@ -91,7 +92,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- ONE pack, and everything correlated is already inside it ----------
     auto p = t.pack();
-    if (!p) return;
+    if (!p) { xi::ng(9, std::string(p.fault_reason().value_or("no pack")).c_str()); return; }
 
     const long long seq = (long long)p.get_i64("seq").value_or(-1);
     auto L = p.image_blob("left");

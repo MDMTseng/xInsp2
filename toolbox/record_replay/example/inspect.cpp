@@ -50,13 +50,13 @@ XI_INSPECT_ENTRY(t, frame) {
         // nothing.
         xi::ScriptPackBuilder pump;
         pump.add_i64("advance", 1);
-        xi::use("replay").process(pump.seal());
+        if (xi::use("replay").process(pump.seal()).is_fault()) { xi::ng(2, "replay did not take the tick"); return; }
         xi::result(0, "pumped replay — its emit arrives as the next trigger");
         return;
     }
 
     auto p = t.pack();
-    if (!p) { xi::ng(2, "active trigger with no pack"); return; }
+    if (!p.valid()) { xi::ng(2, "active trigger with no pack"); return; }
 
     // A corrupt / truncated / foreign file is not an exception: the source
     // emits a normal sealed pack carrying $fault, and its cursor still advances

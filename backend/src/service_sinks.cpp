@@ -161,6 +161,7 @@ void control_tick_() {
 // flush bracket g_staged.)
 // StagedEmit struct moved to service_state.hpp; g_staged DEFINED here.
 thread_local std::vector<StagedEmit> g_staged;
+thread_local std::vector<std::string> g_undelivered;
 
 // P2b-1 use-trace (production-ready-core.md §1.2): record that the running
 // workflow used this instance (its callers included, P2b-3). Steady state: a TLS
@@ -189,30 +190,43 @@ private:
 // handle is BORROWED (caller keeps its ref; run_pack_door borrows too) and crosses
 // AS-IS — no re-encode, no $seq stamping (a sealed pack is immutable, and identity
 // with a direct host-side dump is the contract; $channel/$seq ride as pack entries).
-// The ack pack the door returns is dropped (fire-and-forget, mirroring how the
-// staged Record flush drops the sink's reply). Same fault discipline as
+// The ack pack the door returns is dropped (fire-and-forget), after one look: a
+// $fault or XI_PACK_NULL ack says the target did not take the pack (-8). Same fault discipline as
 // use_process_inline_: quarantine gate, pending reinit, culprit stamp, SEH boundary
 // (a crashed door -> -2, on_fault policy applied; the borrowed input handle is
 // still ours, so nothing leaks). Return codes: 0 delivered; -1 no such instance;
-// -2 door crashed; -3 quarantined; -4 no xi.pack@1 door.
+// -2 door crashed; -3 quarantined; -4 no xi.pack@1 door; -8 it did not take the pack.
 static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter || !adapter->has_pack_door()) return -4;
+    bool taken = false;
     // Wave-2 #1: the six-step ritual now lives in guarded_plugin_call (data
-    // plane ⇒ quarantine-gated). The ack pack is dropped (fire-and-forget).
+    // plane ⇒ quarantine-gated).
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "pack door",
                                  /*gate_quarantined=*/true, [&] {
         xi_pack_handle ack = adapter->run_pack_door(pack);
-        if (ack != XI_PACK_NULL) xi::PackRegistry::instance().release(ack);
+        if (ack == XI_PACK_NULL) return;
+        taken = !xi::pack_contract::is_fault(xi::pack_v1_iface(), ack);
+        xi::PackRegistry::instance().release(ack);
     });
     if (r.kind == PluginCallResult::Kind::Quarantined) {
         if (adapter->reinit_pending()) adapter->note_turned_away();
         return -3;
     }
     if (!r.ok()) return -2;
-    return 0;
+    return taken ? 0 : -8;
+}
+
+// A pack this run pushed to `name` was not taken: named in the run's result, counted on the
+// instance. Failure path only.
+static void note_undelivered_(const char* name) {
+    if (!g_run_ctx || !g_run_ctx->result_slot) return;   // no run to report it
+    if (auto inst = xi::InstanceRegistry::instance().find(name))
+        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) a->note_undelivered();
+    if (std::find(g_undelivered.begin(), g_undelivered.end(), name) == g_undelivered.end())
+        g_undelivered.emplace_back(name);
 }
 
 // J4: reject a use(sink).push() issued off the dispatch thread. Defined below,
@@ -230,6 +244,7 @@ static void warn_push_off_thread_(const char* name);
 // pack-door target runs inline. Fail-fast at call time (missing instance / no
 // door) so the script's push() gets an honest false instead of a silent
 // flush-time drop.
+static int stage_or_push_(const char* name, xi_pack_handle pack);
 int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     if (!name || pack == XI_PACK_NULL) return -1;
     // J4: push() STAGES into g_staged, which is drained ONLY on the dispatch thread
@@ -241,6 +256,11 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     // analogue of the READ guard on current_trigger()). Reject BEFORE retaining, loudly
     // + once per sink name.
     if (push_off_dispatch_thread_()) { warn_push_off_thread_(name); return -6; }
+    const int rc = stage_or_push_(name, pack);
+    if (rc < 0) note_undelivered_(name);   // a script that ignores push()'s false still reports it
+    return rc;
+}
+static int stage_or_push_(const char* name, xi_pack_handle pack) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) { wf_note_missing_(name, true); return -1; }
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
@@ -324,11 +344,12 @@ int use_exchange_cb(const char* name, const char* cmd,
 // doctrine, not by staging — a process() call on a declared ORDERED SINK is
 // rejected at call time (-5, fail-loud). process() is the request-reply
 // surface; a staged call's reply cannot exist until the post-inspect flush,
-// so staging here would force an empty return indistinguishable from the
-// documented "door hard failure" empty — a silent semantic fork on the
-// target's declared role. The sink feed is use(sink).push(pack) (staged +
+// so staging here would be a silent semantic fork on the target's declared role. The sink feed is use(sink).push(pack) (staged +
 // flushed in frame order, use_push_pack_cb above). The script side maps -5 to
-// an empty pack + a once-per-name error log naming push().
+// a fault pack + a once-per-name error log naming push().
+//
+// Every negative code becomes a fault pack in the script (UseProxy::no_result_).
+// -7 = the instance is held: a commit failed half way, or dispatch is stopping.
 int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
     if (!name || !out) return -1;
@@ -351,7 +372,7 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter) return -4;                       // non-C-ABI instance: no door
     UseScope use(adapter);
-    if (!use) return -3;
+    if (!use) return -7;
     // U3: static misuse — checked BEFORE the fault gates (the plugin is never
     // entered, no health/quarantine state is touched).
     if (adapter->is_sink()) return -5;
@@ -370,7 +391,8 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     // counted (get_health `skipped_recovering`). Checked again by guarded_plugin_call.
     const auto recovering = [&] {
         adapter->note_turned_away();
-        *out = xi::pack_contract::propagate_fault(xi::pack_v1_iface(), in, name, xi::pack_contract::kRecovering);
+        *out = xi::pack_contract::propagate_fault(xi::pack_v1_iface(), in, name, xi::pack_contract::kRecovering,
+                                                  "it faulted and is being rebuilt");
         return 0;
     };
     if (adapter->reinit_pending() && !xi::CAbiInstanceAdapter::rebuild_here()) return recovering();
@@ -438,7 +460,8 @@ xi::crash::Context& crash_ctx() { return xi::crash::ctx(); }
 //
 // Per-worker deadlines: the parallel dispatch pool (parallelism.dispatch_threads
 // > 1) runs N inspects at once, so the watchdog tracks a SLOT per in-flight
-// inspect (each arms a free slot on entry, clears it on exit). The monitor scans
+// inspect (each arms a free slot on entry, clears it on exit). The delivery of a
+// run's staged sinks gets a budget of its own (flush_staged_emits_). The monitor scans
 // all slots. On a deadline breach the overrunning inspect gets a grace window
 // (a merely-slow frame finishes and is left alone); if the SAME inspect is
 // still overrun after the grace it is wedged, and the process is unrecoverable
@@ -458,6 +481,10 @@ int wd_arm(int64_t deadline) {   // decl in header
         if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, deadline)) return i;
     }
     return -1;
+}
+WdSlot::WdSlot(int wd_ms) {
+    // D-P1-10: monotonic clock — an NTP/DST jump would skip every deadline or hang it.
+    if (wd_ms > 0) slot = wd_arm(xi::mono_ms() + wd_ms);
 }
 void wd_disarm(int slot) { if (slot >= 0) g_eng.wd_deadlines[slot].store(0); }   // decl in header
 // CommitGate::on_park: time a run waits for someone else's commit is not its own. The
@@ -645,13 +672,18 @@ void truncate_staged_emits_(size_t keep) {   // decl in header
 // StagedEmitGuard struct moved to service_state.hpp.
 
 // Deliver every staged sink call, in call order, to its target's process() via the
-// SEH-guarded inline path. Called inside the EmitTurn gate (after wait_turn) so the
-// deliveries are serialized in frame order. Stamps the run/arrival id ($seq) onto
-// each record so a sink can correlate the packet to its frame. Fire-and-forget: the
-// reply is dropped. On return g_staged is empty so StagedEmitGuard then no-ops.
-void flush_staged_emits_(int64_t run_id) {   // decl in header
-    (void)run_id;   // THE CUT: only pack pushes are staged now; a sealed pack is
-                    // delivered AS-IS with no host-side $seq stamping (see below).
+// SEH-guarded inline path. Called inside the EmitTurn gate (after wait_turn) so an
+// ordered lane delivers in frame order. A delivery that fails goes to g_undelivered. The
+// whole flush has the watchdog budget of one inspect, counted from here: the wait for an
+// earlier frame is over. On return g_staged is empty so StagedEmitGuard then no-ops.
+void flush_staged_emits_() {   // decl in header
+    if (g_staged.empty()) return;
+    crash_set_phase("outputs");
+    struct Budget : WdSlot {
+        using WdSlot::WdSlot;
+        // Whoever gets the slot next is not delivering.
+        ~Budget() { if (slot >= 0) g_eng.wd_sink[slot][0] = 0; }
+    } wd(g_eng.watchdog_ms.load());
     // Move out first so g_staged is empty BEFORE any release: a throw mid-flush must
     // not let StagedEmitGuard re-release an item we already freed (worst case: a leak
     // of the not-yet-flushed tail under OOM, never a double-free).
@@ -667,11 +699,12 @@ void flush_staged_emits_(int64_t run_id) {   // decl in header
         // the sink; in-band IDENTITY is producer-stamped before seal ($seq =
         // xi::run_id() for the host arrival id). The envelope never backfills
         // entries.
-        // use_push_pack_inline_ owns the SEH boundary + fault policy; -1/-3/-4
-        // need no ref rebalance here because the door BORROWS the handle either
+        // use_push_pack_inline_ owns the SEH boundary + fault policy; a failure
+        // needs no ref rebalance here because the door BORROWS the handle either
         // way. release_trigger_event_ drops our staged ref on every path.
-        if (it.rec.pack != XI_PACK_NULL)
-            use_push_pack_inline_(it.target.c_str(), it.rec.pack);
+        if (wd.slot >= 0) xi::crash::set(g_eng.wd_sink[wd.slot], sizeof g_eng.wd_sink[0], it.target.c_str());
+        if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack) < 0)
+            note_undelivered_(it.target.c_str());
         release_trigger_event_(it.rec);   // drops our staged pack ref on every path
     }
     // B4 (burr audit): hand the local's CAPACITY back to g_staged so the next
@@ -684,6 +717,7 @@ void flush_staged_emits_(int64_t run_id) {   // decl in header
     // is fine; the throw-safety the move-out bought is unchanged.
     staged.clear();
     if (g_staged.empty()) g_staged.swap(staged);
+    crash_set_phase("done");
 }
 
 // CurrentTriggerInfoC struct moved to service_cmds.hpp.

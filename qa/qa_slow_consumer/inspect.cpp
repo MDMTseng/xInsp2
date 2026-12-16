@@ -50,8 +50,9 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     if (t.is_active()) return;   // drive only on the synthetic timer tick
 
-    static long long seq = 0;
-    const long long s = seq++;
+    // The arrival number: four workers run this at once, so a counter in here would race
+    // and would number the frames in the order of the workers.
+    const long long s = xi::run_id();
 
     const auto gray = make_gray(s);
     const bool pa = push_image("a", s, gray.data());

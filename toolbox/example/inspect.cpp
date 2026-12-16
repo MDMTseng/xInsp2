@@ -31,6 +31,7 @@
 #include <xi/xi_result.hpp>
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 // The recipe. All three are live-editable while the line runs — that is the
@@ -46,10 +47,10 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- 1. the frame, straight off the camera's pack ----------------------
     auto tp = t.pack();
-    if (!tp) return;                                   // nothing to judge yet
+    if (!tp) { xi::ng(9, std::string(tp.fault_reason().value_or("no pack")).c_str()); return; }
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
     auto img = tp.image_blob("frame");
-    if (!img || img->payload.empty()) { xi::ng(1, "camera pack carried no frame"); return; }
+    if (!img || img->payload.empty() || img->dt != "u8") { xi::ng(1, "camera pack carried no u8 frame"); return; }
 
     // ---- 2. RETAIN before judging ------------------------------------------
     // Cheap — the ring holds a reference to the sealed pack, it does not copy
@@ -84,9 +85,13 @@ XI_INSPECT_ENTRY(t, frame) {
     in.add_i64("min_area",  min_area);
 
     auto out = xi::use("det").process(in.seal());
-    if (!out.valid() || out.get_str("$fault")) { xi::ng(2, "blob_analysis door faulted"); return; }
-    const long long blobs = (long long)out.get_i64("blob_count").value_or(-1);
-    if (blobs < 0) { xi::ng(2, "blob_analysis returned no blob_count"); return; }
+    if (out.is_fault()) {   // missing, crashed, out of service, or it refused the input
+        xi::ng(2, std::string("blob_analysis: ").append(out.fault_reason().value_or("fault")).c_str());
+        return;
+    }
+    const auto count = out.get_i64("blob_count");
+    if (!count) { xi::ng(2, "blob_analysis returned no blob_count"); return; }
+    const long long blobs = (long long)*count;
 
     // ---- 4. JUDGE ----------------------------------------------------------
     const bool pass = blobs <= (long long)max_blobs;

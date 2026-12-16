@@ -34,6 +34,7 @@
 #include <xi/xi_result.hpp>
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 // Live-tunable from the UI. The mask on the `detail` channel repaints as you
@@ -46,7 +47,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- the input: mock_camera's frame, off the trigger pack --------------
     auto tp = t.pack();
-    if (!tp) return;
+    if (!tp) { xi::ng(9, std::string(tp.fault_reason().value_or("no pack")).c_str()); return; }
     auto img = tp.image_blob("frame");
     if (!img || img->payload.empty()) { xi::ng(1, "no frame image on the pack"); return; }
 

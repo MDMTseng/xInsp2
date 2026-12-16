@@ -249,7 +249,7 @@ inline void sink(void* user, const xi_wf_call_result* r) {
     c.has_verdict = r->has_verdict != 0;
     c.verdict = r->verdict;
     c.verdict_msg = r->verdict_msg ? r->verdict_msg : "";
-    if (c.code != XI_WF_CALL_OK && !c.pack) c.pack = fault_pack(*a.wf, c.reason);
+    if (c.code != XI_WF_CALL_OK && !c.pack.valid()) c.pack = fault_pack(*a.wf, c.reason);
 }
 // Runs on a host pool thread (or the waiting thread): make the call's token the
 // one xi::cancellation_requested() polls.

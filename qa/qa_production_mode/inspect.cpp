@@ -19,7 +19,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder ask;
     ask.add_i64("n", 1);
     auto tpl = xi::use("tpl").process(ask.seal());
-    if (!tpl.valid()) return xi::ng(9, "no answer from tpl");
+    if (tpl.is_fault()) return xi::ng(9, "no answer from tpl");
     const long long px = tpl.get_i64("w").value_or(0) * tpl.get_i64("h").value_or(0);
     const long long want = px ? tpl.get_i64("sum").value_or(0) / px + offset.get() : -1;
     if (kCallsLine) {
@@ -31,6 +31,7 @@ XI_INSPECT_ENTRY(t, frame) {
     out.add_i64("$seq", 1);
     xi::use("plc").push(out.seal());
     auto p = t.pack();
+    if (p.is_fault()) return xi::ng(9, std::string(p.fault_reason().value_or("fault")));
     auto img = p ? p.image_blob("frame") : std::nullopt;
     if (!img) return xi::ok(1, "template " + std::to_string(want));
     long long sum = 0;

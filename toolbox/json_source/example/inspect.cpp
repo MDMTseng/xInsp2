@@ -28,13 +28,13 @@ XI_INSPECT_ENTRY(t, frame) {
     // verdict" would be counted as a defect in the run tally, and it isn't one.
     if (!t.is_active()) {
         xi::ScriptPackBuilder tick;              // the tick input is ignored
-        xi::use("src").process(tick.seal());
+        if (xi::use("src").process(tick.seal()).is_fault()) { xi::ng(2, "src did not take the tick"); return; }
         xi::result(0, "pumped src — its emit arrives as the next trigger");
         return;
     }
 
     auto p = t.pack();
-    if (!p) { xi::ng(2, "no pack from src"); return; }
+    if (!p.valid()) { xi::ng(2, "no pack from src"); return; }
 
     // Scalars land as canonical entries under their JSON field names.
     const long long seq   = p.get_i64("seq").value_or(-1);

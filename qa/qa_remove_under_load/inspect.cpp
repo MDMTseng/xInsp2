@@ -12,7 +12,7 @@
 // script keeps refs in flight so the driver actually exercises that window.
 //
 // The victim call is best-effort: when the victim is absent (just removed) use()
-// returns an empty pack; when present its door may fault on the unmatched input
+// returns a fault pack; when present its door may fault on the unmatched input
 // — either way the tick verdicts ok. The driver asserts SURVIVAL + consistency,
 // not any per-frame value.
 #include <xi/xi.hpp>
@@ -24,7 +24,7 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     if (!t.is_active()) return;
     auto tp = t.pack();
-    if (tp) {
+    if (tp.valid()) {
         // Keep the victim's refs in the dispatch flow (result ignored on purpose).
         auto r = xi::use("victim").process(tp);
         (void)r;
@@ -35,5 +35,5 @@ XI_INSPECT_ENTRY(t, frame) {
     rb.inherit_origin(tp);
     rb.add_str("$channel", "rul");
     rb.add_i64("tick", 1);
-    if (auto out = rb.seal()) xi::use("expose").push(out);
+    if (auto out = rb.seal(); out.valid()) xi::use("expose").push(out);
 }

@@ -686,6 +686,7 @@ private:
     // folder, also one that does not load.
     static std::map<std::string, std::string> override_keys_on_disk_(const std::filesystem::path& instances);
     void settle_layers_locked_();
+    void warn_unordered_outputs_locked_();
     // Tell the override store which instance has which file (`extra`: one being made).
     void bind_override_keys_locked_(const InstanceInfo* extra = nullptr);
     // P2b-2 review #13: the instance rename the next save_project_locked applies

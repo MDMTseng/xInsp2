@@ -18,6 +18,14 @@ contract violations such as `missing_input` and `wrong_type`. Other
 failures can have producer-specific codes. Check `is_fault()` before
 reading data. A [report](report.md) status can mirror this signal.
 
+When `xi::use(name).process()` gets no result, the host side makes the fault: `$fault` is
+one of the `instance_*` codes ([list](../guides/write-a-script.md#what-process-returns-when-there-is-no-result)),
+`$fault_key` and `$src` are the instance name. A pack without entries is not a fault: the
+plugin ran and had nothing to return.
+
+In a script, `if (!pack)` is true for an empty pack and for a fault; `valid()` is true for a
+fault, so it is the check for code that forwards packs.
+
 `$src` identifies the immediate producer. `$prov` lists hops oldest
 first, separated by `/`. On the process path the host short-circuits
 a fault input, minting a new fault with the hop appended, preserving
@@ -26,5 +34,5 @@ and `$eof` metadata. See [pack mechanics](../internals/pack-plane.md).
 
 The **producer** stamps `$seq` (i64) before sealing a pack for a sink.
 Use `xi::run_id()` for the run's arrival identity. The host orders
-delivery and does not stamp a sealed pack. A camera's plain `seq`
+delivery (under `result_order: "arrival"`) and does not stamp a sealed pack. A camera's plain `seq`
 counter is independent. Preserve correlation on diagnostic output too.

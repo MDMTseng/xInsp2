@@ -36,7 +36,7 @@ Each side of the boundary has its own facade over the same door:
 
   ```cpp
   auto f = t.pack();                          // ScriptPack; empty if no pack
-  int64_t seq = f.get_i64("seq").value_or(0);
+  auto seq = f.get_i64("seq");                 // nullopt on a miss; *seq otherwise
   auto img = f.image_blob("frame");            // zero-copy span + dims
   ```
 

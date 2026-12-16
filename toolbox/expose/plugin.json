@@ -10,7 +10,7 @@
   "_conn_events_doc": "the host sends exchange({command:\"$conn_closed\", conn}) when a WS client disconnects, so per-connection subscriptions/controls are dropped with it.",
   "readonly_commands": ["subscribe", "unsubscribe", "control", "viewport", "controls", "subscribed", "list_channels", "get", "get_latest", "gate", "gate_stats"],
   "_readonly_doc": "exchange commands an OBSERVER seat may send: all read, or only edit the caller's own per-connection view state (subscriptions / viewport). clear and publish_diag stay control-only.",
-  "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order. process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
+  "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and delivers it after the inspect, in frame order with one worker or result_order \"arrival\". process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
   "manifest": {
     "runtime": ["count", "channels", "preview_degraded"],
     "params": [],

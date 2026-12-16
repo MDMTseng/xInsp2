@@ -32,7 +32,8 @@ and in a script:
 
 ```cpp
 xi::frame::write_acq(out, [&](xi::mp::MapBuilder& a) { a.add("exposure_us", 1200.0).add("gain", 2.0); });
-if (auto a = xi::frame::read_acq(in)) use(a->f64("exposure_us").value_or(0));
+if (auto a = xi::frame::read_acq(in))
+    if (auto us = a->f64("exposure_us")) use(*us);   // nullopt: the source did not say
 ```
 
 `mock_camera` writes the gain, size and rate of each frame. `record_replay` restores the

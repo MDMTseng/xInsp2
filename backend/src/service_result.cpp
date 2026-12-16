@@ -278,7 +278,8 @@ uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                             const std::optional<std::string>& origin,
                             xi::wf::WorkflowRt* wf,
                             uint64_t wf_gen,
-                            AttachedPack* attached) {
+                            AttachedPack* attached,
+                            const std::vector<std::string>* undelivered) {
     std::string data = "{\"code\":" + std::to_string(code) + ",\"msg\":";
     xp::json_escape_into(data, msg);
     if (run_id >= 0) data += ",\"run_id\":" + std::to_string((long long)run_id);
@@ -298,6 +299,14 @@ uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
     data += ",\"schema\":"; xp::json_escape_into(data, std::string(kRunResultSchema));
     data += ",\"class\":"; xp::json_escape_into(data, std::string(cls ? cls : outcome_class_for_code(code)));
     if (reason_code && *reason_code) { data += ",\"reason_code\":"; xp::json_escape_into(data, std::string(reason_code)); }
+    if (undelivered && !undelivered->empty()) {
+        data += ",\"undelivered\":[";
+        for (size_t i = 0; i < undelivered->size(); ++i) {
+            if (i) data += ',';
+            xp::json_escape_into(data, (*undelivered)[i]);
+        }
+        data += ']';
+    }
     // script_generation: monotonic version of the active loaded script DLL that
     // produced this result. Omitted when 0/unknown (no script loaded, or the
     // drop path where no run ran). Unchanged across a failed compile.

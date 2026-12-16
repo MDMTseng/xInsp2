@@ -25,9 +25,9 @@ emit and hands it to the worker; the script reads it via `xi::current_trigger()`
 ```cpp
 auto t = xi::current_trigger();
 if (!t.is_active()) return;            // false for synthetic timer ticks
-if (auto f = t.pack()) {               // the event's sealed pack (ScriptPack)
+if (auto f = t.pack()) {               // false: no pack, or a fault pack (ScriptPack)
     auto img    = f.image_blob("cam_left");        // image entry by key
-    int64_t seq = f.get_i64("seq").value_or(0);   // metadata = ordinary entries
+    auto seq    = f.get_i64("seq");                // metadata = ordinary entries (nullopt on a miss)
 }
 auto id = t.id_string();               // the emit id
 ```
@@ -340,16 +340,29 @@ that re-impose order without throttling compute:
 - **Ordered output sinks.** A plugin whose `plugin.json` declares `"sink": true`
   (alias `"role": "sink"`) is not called inline during inspect; the host **stages**
   each `use(name).push(pack)` and **flushes** them after the inspect, inside the
-  same arrival-order gate, so deliveries land in **frame-arrival order** under
-  `dispatch_threads > 1`. A sealed pack is immutable, so — unlike the deleted
+  same emit gate: in **frame-arrival order** under `"arrival"` (or with one worker),
+  in completion order otherwise. `open_project` warns when a project with a sink has a
+  lane with several workers and `"completion"`. A sealed pack is immutable, so — unlike the deleted
   Record path, where the host injected `"$seq"` at flush — the **producer** stamps
   `"$seq"` == the wire `run_id` before seal (`b.add_i64("$seq", xi::run_id())`, doc
   17), so the sink can still correlate its packet to the frame. Feeding a declared
-  sink via `use(name).process(pack)` is refused fail-loud (rc −5) — `push()` is the
-  sink feed, `process()` is the reply chain. The `expose` plugin is a sink (live
-  output never tears/reorders across workers). See the `sink` row in
+  sink via `use(name).process(pack)` is refused (rc −5, a fault pack
+  `instance_is_sink`) — `push()` is the
+  sink feed, `process()` is the reply chain. The `expose` plugin is a sink. See the `sink` row in
   [`../reference/c-abi.md`](../reference/c-abi.md) and the *Parallel dispatch*
   section of [`../guides/write-a-script.md`](../guides/write-a-script.md).
+
+**Delivery comes before the result.** A run waits for its turn, delivers its staged packs,
+then sends `run_result`. So the result can say what did not arrive: a target that was
+missing, crashed, was out of service, or acked with a `$fault` / null pack is named in
+`undelivered` and counted on the instance (`get_health`). The verdict code is the
+script's. Both outputs are attempted, or neither is.
+
+**A hung sink.** The flush has its own watchdog budget (the same `--watchdog` ms as an
+inspect), armed after the run got its turn, and only when something is staged. A delivery
+that does not return in time plus the 1 s grace is a hard trip like a wedged inspect; the
+log names the output. That run has no `run_result`. No lane or gate lock is held then, so
+the trip needs nothing from the stuck worker.
 
 ## 5. The pack plane on dispatch — the sole currency
 
@@ -369,8 +382,7 @@ dispatch machinery (the transitional Record dual-carry was deleted at THE CUT):
 - **Staged pack push / flush.** The §4 ordered-sink discipline is the pack
   discipline: `xi::use(sink).push(pack)` on a `"sink": true` target is staged
   (the host retains the pack onto the staged emit) and flushed after the inspect
-  inside the same arrival-order gate, so pack deliveries land in frame order under
-  parallel dispatch; a non-sink target is pushed inline. Because a sealed pack is
+  inside the same emit gate (frame order under `"arrival"`); a non-sink target is pushed inline. Because a sealed pack is
   **immutable**, the producer stamps `"$seq"` before seal (§4). `use(name).process(pack)`
   is the request-reply sibling: a `$fault` input short-circuits (the host mints
   the propagated fault pack without entering the plugin), and a sink target is

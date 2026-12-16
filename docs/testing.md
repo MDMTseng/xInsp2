@@ -649,6 +649,13 @@ Precise wording so the baselines aren't over-read:
   group only runs on its core mask), `qa_min_interval` (rate cap 20/s→10/s),
   `qa_runtime_settings` (live `set_timer_fps`/`set_process_priority` + the
   `project.json` `runtime` block applied on open).
+- **A result must not look good when something failed** — `qa/qa_result_truth/`: what
+  `process()` returns for a missing, crashed, quarantined, door-less, sink and
+  hard-failing instance (a fault pack with the reason and the name) against a door that
+  had nothing to say and an empty input; `undelivered` in `run_result` and `get_health`
+  for a sink that refused, crashed or is missing; the open-time warning for outputs in
+  completion order; a hung sink trips the watchdog, which names it, and waiting for
+  earlier frames does not.
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event
   (verdict code + message, dropped→`XI_SYS_DROPPED`, reserved-band warning).
 - **Step map transport (P1)** — `qa/qa_steps/` is the end-to-end test of the

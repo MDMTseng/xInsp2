@@ -11,6 +11,7 @@ RunOutcome = TypedDict('RunOutcome', {
     "ms": NotRequired[int],
     "source": NotRequired[str],
     "group": NotRequired[str],
+    "$origin": NotRequired[str],
     "trigger_id": NotRequired[str],
     "boot_id": NotRequired[str],
     "station_id": NotRequired[str],
@@ -18,5 +19,6 @@ RunOutcome = TypedDict('RunOutcome', {
     "schema": Required[Literal["xi.run-outcome/1"]],
     "class": NotRequired[Literal["ok", "ng", "na", "no_verdict", "crashed", "dropped"]],
     "reason_code": NotRequired[str],
+    "undelivered": NotRequired[List[str]],
     "script_generation": NotRequired[int],
 })

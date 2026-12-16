@@ -110,6 +110,7 @@ plugin from your inspection script:
 - In your `inspect.cpp`:
   ```cpp
   auto out = xi::use("det0").process(input);
+  if (out.is_fault()) return xi::ng(9, std::string(*out.fault_reason()).c_str());
   ```
 
 `xi::use` returns a proxy; `process()`, `exchange()`, `get_def()`,
@@ -336,10 +337,16 @@ deciding "unchanged" and running stale code forever.
 > *and* the cmake **Rebuild** — not just the first open. Toggle `"reentrant": true`
 > → `false` and Save/Rebuild, and the host immediately starts serializing that
 > instance again (the dispatch admission cap follows the live flag); flip a plugin
-> to `"sink": true` and its `process()` starts landing in frame order. These flags
+> to `"sink": true` and its packs are delivered after the inspect. These flags
 > are honoured **only as top-level keys** in `plugin.json` — a `"reentrant":true`
 > written inside a nested `manifest` example block or a description string is
 > ignored (it does **not** disable serialization).
+
+> **A sink must say when it failed.** The script never sees a sink's answer, but the host
+> does: when the PLC, disk or server did not take the pack, call `out.fault("link_down", ...)`
+> in `process()`. The run's `run_result` then names the instance in `undelivered`. A sink
+> that queues and sends later answers before it knows, so it reports through
+> [`xi.health@1`](#reporting-your-own-service-state--xihealth1-optional) instead.
 
 > **Closing or switching projects frees every plugin the project loaded.** That
 > includes compile:false externals resolved from `plugin_dirs` **and** plugins
@@ -560,7 +567,10 @@ The rebuild runs on the host's control thread, because your `set_def()` may load
 lines do not wait for it. A frame that comes meanwhile is not given to the instance: `process()`
 returns a fault pack with `$fault: "instance_recovering"`, `push()` returns false, a capability
 call returns `XI_CAP_EQUARANTINED`. They are counted as `skipped_recovering` in `get_health`. In a
-script, check `is_fault()` before you read a result.
+script, check `is_fault()` before you read a result. The frame that crashed gets
+`instance_crashed`, and one for a `refuse`d instance `instance_quarantined`: see
+[what `process()` returns when there is no result](write-a-script.md#what-process-returns-when-there-is-no-result).
+A pack pushed to such a sink is named in the run's `undelivered`.
 
 A `reinit` rebuild rides the same lifecycle as a plugin reload — it re-runs your
 `xi_plugin_create` + restores the last committed config, so **anything your

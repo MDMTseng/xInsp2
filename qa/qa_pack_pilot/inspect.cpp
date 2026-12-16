@@ -20,7 +20,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
 
     auto f = t.pack();
-    if (!f) return;                                  // no pack on this tick → NA
+    if (!f.valid()) return;                                  // no pack on this tick → NA
 
     int64_t seq = f.get_i64("seq").value_or(-1);
     auto    img = f.image_blob("frame");
@@ -39,5 +39,5 @@ XI_INSPECT_ENTRY(t, frame) {
     b.add_i64("w", w);
     b.add_i64("h", h);
     b.add_i64("c", c);
-    if (auto out = b.seal()) xi::use("expose").push(out);
+    if (auto out = b.seal(); out.valid()) xi::use("expose").push(out);
 }

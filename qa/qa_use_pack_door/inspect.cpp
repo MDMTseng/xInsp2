@@ -37,7 +37,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
 
     auto tp = t.pack();
-    if (!tp) return;                                 // no pack on this tick → NA
+    if (!tp.valid()) return;                                 // no pack on this tick → NA
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
 
     // ---- 1. SCRIPT-BUILD: the door input, assembled in script hands --------

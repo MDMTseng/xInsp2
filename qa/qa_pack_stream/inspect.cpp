@@ -181,7 +181,7 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     if (!t.is_active()) return;
     auto tp = t.pack();
-    if (!tp) return;                                 // no pack on this tick → NA
+    if (!tp.valid()) return;                                 // no pack on this tick → NA
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
     const auto strip = make_strip();
 
@@ -302,5 +302,5 @@ XI_INSPECT_ENTRY(t, frame) {
     rb.add_i64("s2_fault_abort", s2_ok ? 1 : 0);
     rb.add_i64("s3_timeout", s3_ok ? 1 : 0);
     rb.add_i64("s4_foreign_fault_ignored", s4_ok ? 1 : 0);
-    if (auto out = rb.seal()) xi::use("expose").push(out);
+    if (auto out = rb.seal(); out.valid()) xi::use("expose").push(out);
 }

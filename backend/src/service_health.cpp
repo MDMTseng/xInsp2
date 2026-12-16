@@ -314,11 +314,15 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
                 v.service = xi::Service::Fault; v.origin_core = true;
                 v.reason = xi::kReasonPrepareFailed; v.health = xi::CompHealth::Failed;
             }
-            uint64_t skipped = 0;
+            uint64_t skipped = 0, undelivered = 0;
             if (const auto inst = xi::InstanceRegistry::instance().find(iname))
-                if (auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get())) skipped = a->turned_away();
+                if (auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get())) {
+                    skipped = a->turned_away();
+                    undelivered = a->undelivered();
+                }
             std::string extra = ",\"crash_count\":" + std::to_string(crashes)
                               + ",\"skipped_recovering\":" + std::to_string(skipped)
+                              + ",\"undelivered\":" + std::to_string(undelivered)
                               + xi::HealthRegistry::row_extra(v)
                               + ",\"used_by\":" + wf_used_by_json_(wf_snap, iname);   // P2b-1 use-trace
             sep();

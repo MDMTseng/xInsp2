@@ -115,6 +115,12 @@ XI_INSPECT_ENTRY(t, frame) {
 
     auto r = ask(g_handle.empty());
 
+    // -- the grader itself is not: missing or crashed is a failure ----------
+    if (r.is_fault()) {
+        xi::ng(2, std::string("grader: ").append(r.fault_reason().value_or("fault")).c_str());
+        return;
+    }
+
     // -- the provider is optional -------------------------------------------
     if (r.get_i64("have_cap").value_or(0) == 0) {
         xi::result(0, "no demo.lut provider loaded — ungraded, not a defect");

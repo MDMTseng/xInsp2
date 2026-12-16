@@ -65,3 +65,6 @@ qa_cap_imgcodec_autoload
 qa_func
 qa_jpeg_preview
 qa_param_state_isolation
+#
+#     qa_result_truth: a watchdog budget of 700 ms per run and per delivery.
+qa_result_truth

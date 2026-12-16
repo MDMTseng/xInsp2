@@ -1,0 +1,1 @@
+{"name": "truth_sink", "description": "Output that takes, refuses, crashes, is slow or hangs, by command", "dll": "truth_sink.dll", "factory": "xi_plugin_create", "sink": true, "external": true, "reentrant": false}

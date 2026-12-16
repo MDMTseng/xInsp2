@@ -13,8 +13,11 @@
 //       auto& det = xi::use("det0");
 //       // Frames arrive by PUSH — read the current trigger's pack, don't pull:
 //       if (auto f = t.pack()) {
-//           auto result = det.process(f);   // drive det0's xi.pack@1 door
-//           if (auto n = result.get_i64("blob_count")) xi::ok(*n);
+//           auto r = det.process(f);        // drive det0's xi.pack@1 door
+//           auto n = r.get_i64("blob_count");   // nullopt on a fault pack too
+//           if (!n)           xi::ng(9, std::string(r.fault_reason().value_or("no blob_count")).c_str());
+//           else if (*n <= 3) xi::ok(1);
+//           else              xi::ng(1, "too many blobs");
 //       }
 //   }
 //
@@ -151,7 +154,8 @@ using UseGrabFn     = xi_image_handle (*)(const char* name, int timeout_ms);
 // crashed (SEH) or threw; -3 instance quarantined (on_fault=refuse);
 // -4 the plugin publishes no xi.pack@1 door (a Record-only plugin);
 // -5 the target is a declared ORDERED SINK (process-on-sink is a static
-// misuse — feed sinks via use(name).push(pack); U3, docs/new_gen/17).
+// misuse — feed sinks via use(name).push(pack); U3, docs/new_gen/17);
+// -7 the instance is held: a commit failed half way, or dispatch is stopping.
 using UsePackProcessFn = int (*)(const char* name, xi_pack_handle in,
                                  xi_pack_handle* out);
 // polaris2 gate P2 (expose-from-script): push a SEALED pack to a named
@@ -160,7 +164,8 @@ using UsePackProcessFn = int (*)(const char* name, xi_pack_handle in,
 // BORROWED for the call — the host retains its own ref before returning, so
 // the script's ScriptPack ref (t.pack()'s keepalive) is the only one the SDK
 // side manages. Returns: 0 staged/delivered; -1 no such instance; -2 the door
-// crashed; -3 instance quarantined; -4 instance has no xi.pack@1 door.
+// crashed; -3 instance quarantined; -4 instance has no xi.pack@1 door;
+// -8 the door answered with a fault or XI_PACK_NULL: it did not take the pack.
 using UsePushPackFn = int (*)(const char* name, xi_pack_handle pack);
 
 // Trigger callbacks (host-side wires these in via xi_script_set_trigger_callbacks)
@@ -214,9 +219,10 @@ using TriggerLeaderFn  = int32_t (*)(char* buf, int32_t buflen);
 // Trigger took it via retain() when it was built from the view). Copies are cheap
 // (a shared_ptr bump) and keep the pack + its pool buffers alive — safe to hold
 // past the dispatch and to capture BY VALUE into xi::async / xi::parallel_for,
-// exactly like an xi::Image or a TriggerSnapshot. ABSENT pack (a Record-era
-// event, or no pack plane on the host) ⇒ an empty ScriptPack: bool-false, all
-// getters std::nullopt — fail-loud in the script's hands, never a crash.
+// exactly like an xi::Image or a TriggerSnapshot. ABSENT pack (a timer tick,
+// or no pack plane on the host) ⇒ an empty ScriptPack: bool-false, all
+// getters std::nullopt — fail-loud in the script's hands, never a crash. A FAULT
+// pack is bool-false as well, but valid(), and fault_reason() says why.
 
 // A borrowed image entry read out of a pack: descriptor + a zero-copy view over
 // the pool buffer's pixels. Valid for the life of the owning ScriptPack.
@@ -245,9 +251,11 @@ public:
                 std::shared_ptr<const void> keepalive)
         : h_(h), fi_(fi), keep_(std::move(keepalive)) {}
 
-    // A pack is present iff we hold a live handle AND the host's pack vtable.
+    // valid(): there is a pack — a live handle AND the host's pack vtable. A fault pack
+    // is one, with its reason: use this to forward a pack whatever it is.
     bool valid() const { return fi_ && h_ != XI_PACK_NULL; }
-    explicit operator bool() const { return valid(); }
+    // `if (pack)`: there is one to work with, so present and NOT a fault.
+    explicit operator bool() const { return valid() && !is_fault(); }
 
     // Number of keyed entries (0 on an empty pack).
     int32_t count() const { return (valid() && fi_->count) ? fi_->count(h_) : 0; }
@@ -409,7 +417,7 @@ class ScriptTypedPack {
 public:
     explicit ScriptTypedPack(ScriptPack f) : f_(std::move(f)) {}
     bool valid() const { return f_.valid(); }
-    explicit operator bool() const { return f_.valid(); }
+    explicit operator bool() const { return bool(f_); }   // not for a fault pack
     const ScriptPack& pack() const { return f_; }
 
     template <int Slot> std::optional<int64_t> get_i64() const {
@@ -614,7 +622,7 @@ public:
             // so report the pack's source identity — the emitting instance
             // (leader) and the pack's $src stamp — instead of silently nothing.
             // Gated on a pack being present ⇒ a bare Record trigger is unchanged.
-            if (auto p = pack()) {
+            if (auto p = pack(); p.valid()) {                // a fault pack has a source too
                 if (!data_->leader.empty()) out.push_back(data_->leader);
                 if (auto s = p.src(); s && !s->empty() &&
                     (out.empty() || out.front() != *s))
@@ -704,7 +712,7 @@ public:
         if (!name) return false;
         if (data_) {
             if (data_->images.find(name) != data_->images.end()) return true;
-            if (auto p = pack()) {                       // pack path only
+            if (auto p = pack(); p.valid()) {            // pack path only
                 if (!data_->leader.empty() && data_->leader == name) return true;
                 if (auto s = p.src(); s && *s == name) return true;
             }
@@ -841,19 +849,17 @@ inline void warn_use_miss_(const xi_host_api* host, const char* name) {
     warn_once_(host, "miss/", name, [&]() -> std::string {
         std::string n = name ? name : "";
         return "xi::use(\"" + n + "\"): no such instance — process/exchange "
-               "returns empty (typo, or instance not created yet?)";
+               "fails (typo, or instance not created yet?)";
     });
 }
 
 // polaris2 Gate P2: pack-door miss — the instance EXISTS but publishes no
-// xi.pack@1 door (a Record-only plugin), so use(name).process(ScriptPack) can
-// only return an empty pack. Without the log the silent empty looks identical
-// to a real empty result.
+// xi.pack@1 door, so use(name).process(ScriptPack) can only return a fault pack.
 inline void warn_use_no_pack_door_(const xi_host_api* host, const char* name) {
     warn_once_(host, "no_pack_door/", name, [&]() -> std::string {
         std::string n = name ? name : "";
         return "xi::use(\"" + n + "\").process(pack): instance has no "
-               "xi.pack@1 door — returns an empty pack (the target plugin "
+               "xi.pack@1 door — returns a fault pack (the target plugin "
                "publishes no pack door; it cannot be driven on the data plane)";
     });
 }
@@ -861,16 +867,15 @@ inline void warn_use_no_pack_door_(const xi_host_api* host, const char* name) {
 // U3 (docs/new_gen/17): process(pack) on a DECLARED ORDERED SINK (-5).
 // process() is request-reply; a sink is fed fire-and-forget via push() (staged
 // + flushed in frame order). Rejected fail-loud instead of staged: a staged
-// call's reply cannot exist until the post-inspect flush, so it could only
-// return an empty pack indistinguishable from a door hard failure.
+// call's reply cannot exist until the post-inspect flush.
 inline void warn_use_sink_target_(const xi_host_api* host, const char* name) {
     warn_once_(host, "sink_target/", name, [&]() -> std::string {
         std::string n = name ? name : "";
         return "xi::use(\"" + n + "\").process(pack): target is a declared "
                "ordered sink — process() is request-reply and is rejected on "
-               "sinks (returns an empty pack); feed the sink with "
+               "sinks (returns a fault pack); feed the sink with "
                "xi::use(\"" + n + "\").push(pack) instead "
-               "(staged + flushed in frame order; docs/new_gen/17)";
+               "(staged, delivered after the inspect; docs/new_gen/17)";
     });
 }
 
@@ -884,10 +889,11 @@ public:
     //
     //   XI_INSPECT_ENTRY(t, frame) {
     //       auto f = t.pack();                              // pack-mode source
-    //       if (!f) return;
+    //       if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
     //       auto r = xi::use("det0").process(f);            // drive the door
-    //       int64_t blobs = r.get_i64("blob_count").value_or(-1);
-    //       if (auto fault = r.get_str("$fault")) xi::ng(1, "det0 fault");
+    //       if (!r) { xi::ng(9, std::string(r.fault_reason().value_or("no answer")).c_str()); return; }
+    //       auto blobs = r.get_i64("blob_count");           // nullopt = it did not say
+    //       if (!blobs) { xi::ng(9, "no blob_count"); return; }
     //   }
     //
     // INPUT: any live ScriptPack — the trigger's own pack (t.pack(), the
@@ -903,42 +909,27 @@ public:
     // OUTPUT: a ScriptPack that OWNS the door's result handle — the keepalive
     // releases it on the last copy, so (like t.pack()) it is safe to hold past
     // the dispatch and capture by value into xi::async / xi::parallel_for.
-    // EMPTY on: older host (no pack callback wired), no such instance (-1,
-    // once-per-name error log), door crashed (-2 — a torn result is never
-    // adopted), instance quarantined (-3), a Record-only plugin with no
-    // pack door (-4, once-per-name error log), or a DECLARED ORDERED SINK
-    // target (-5, once-per-name error log — U3, docs/new_gen/17: process()
-    // is request-reply and is rejected on sinks; feed a sink with push()).
-    // A CONTRACT failure (e.g. missing input key) is NOT empty — the door
-    // returns a normal sealed pack carrying "$fault" (fail-loud,
-    // xi_pack_proc_v1 contract), so check that.
+    //
+    // FAILS CLOSED: whatever kept the instance from answering comes back as a
+    // FAULT pack: `if (!r)` is true, is_fault() too. "$fault" is one of the instance_* reasons of
+    // xi_pack_contract.hpp, "$fault_key" and "$src" the instance name: no such
+    // instance, crashed, out of service, being rebuilt, no pack door, a declared
+    // sink (feed it with push()), a door that failed hard. Two answers without data
+    // are not faults:
+    //   * an EMPTY input gives an EMPTY pack (!valid()): nothing was asked;
+    //   * a door that ran and wrote nothing gives a valid pack WITHOUT entries.
+    // So read what the verdict needs as required: a missing value is NG, never OK.
     ScriptPack process(const ScriptPack& input) {
         auto fn    = reinterpret_cast<UsePackProcessFn>(g_use_pack_process_fn_);
         auto* host = reinterpret_cast<const xi_host_api*>(g_use_host_api_);
-        if (!fn || !host) return {};              // older host: no pack chaining
         if (!input.valid()) return {};            // absence propagates
+        const xi_pack_v1* fi = input.iface();     // process-stable host singleton, never null here
+        if (!fn || !host) return no_result_(fi, input.handle(), kNoHost_);
         xi_pack_handle out = XI_PACK_NULL;
         int rc = fn(name_.c_str(), input.handle(), &out);
-        if (rc < 0) {
-            if (rc == -1) warn_use_miss_(host, name_.c_str());
-            else if (rc == -4) warn_use_no_pack_door_(host, name_.c_str());
-            else if (rc == -5) warn_use_sink_target_(host, name_.c_str());
-            // -2 (crash) / -3 (quarantined) are logged host-side where the
-            // fault policy runs; `out` from a torn call is never trusted.
-            return {};
-        }
-        if (out == XI_PACK_NULL) return {};       // door's hard internal failure
-        // Wrap the result in an OWNING ScriptPack. Prefer the input's cached
-        // vtable (same process-stable host singleton); fall back to resolving
-        // the door — it must exist, since the host just minted `out` on it.
-        const xi_pack_v1* fi = input.iface();
-        if (!fi && host->get_interface)
-            fi = static_cast<const xi_pack_v1*>(host->get_interface("xi.pack", 1));
-        if (!fi || !fi->release) return {};       // unreachable on a sane host
-        std::shared_ptr<const void> keep(
-            static_cast<const void*>(fi),         // any non-null tag; deleter is the point
-            [fi, out](const void*) { fi->release(out); });
-        return ScriptPack(out, fi, std::move(keep));
+        // `out` from a torn call is never trusted.
+        if (rc < 0 || out == XI_PACK_NULL) return no_result_(fi, input.handle(), rc < 0 ? rc : 0);
+        return own_(fi, out);
     }
 
     std::string exchange(const std::string& cmd) {
@@ -972,7 +963,7 @@ public:
     // instance's xi.pack@1 pack door WITHOUT an intervening plugin:
     //
     //   XI_INSPECT_ENTRY(t, frame) {
-    //       if (auto f = t.pack()) xi::use("expose").push(f);
+    //       if (auto f = t.pack(); f.valid()) xi::use("expose").push(f);   // a fault goes on too
     //   }
     //
     // ZERO-COPY + AS-IS: the sealed pack handle crosses the seam untouched — no
@@ -987,9 +978,11 @@ public:
     // host-stamped semantics; the staged flush guarantees DELIVERY ORDER
     // (frame order under result_order:"arrival") independently of any entry.
     //
-    // FIRE-AND-FORGET, sink-ordered: a declared sink target is staged by the
-    // host and flushed after the inspect in frame order (the same staged-emit
-    // discipline as use(sink).process(rec)); the ack pack is dropped host-side.
+    // FIRE-AND-FORGET: a declared sink target is staged by the host and flushed
+    // after the inspect, in frame order when the lane has one worker or
+    // result_order:"arrival". The ack pack is dropped host-side. A delivery that
+    // then fails does not change the verdict: the host names the target in
+    // `undelivered` of this run's run_result.
     // A non-sink pack-door target is driven inline. Pack-out chaining (reading
     // the door's reply) is NOT this API — that is the use()->door chaining
     // surface, deliberately separate.
@@ -1000,7 +993,8 @@ public:
     //
     // Returns true iff the push was accepted (staged, or delivered inline);
     // false on an older host (no callback), an empty pack, a missing instance /
-    // missing pack door, a quarantined instance, a crashed inline door, or an
+    // missing pack door, a quarantined instance, an inline door that crashed or
+    // answered with a fault, or an
     // OFF-DISPATCH-THREAD call (-6, J4). push() STAGES into the dispatch thread's
     // frame-ordered sink queue, so it is valid ONLY on the inspect/dispatch thread;
     // calling it from a xi::async / xi::parallel_for body is a fail-loud programming
@@ -1021,6 +1015,38 @@ public:
     const std::string& name() const { return name_; }
 
 private:
+    static constexpr int kNoHost_ = -100;
+
+    static ScriptPack own_(const xi_pack_v1* fi, xi_pack_handle h) {
+        if (h == XI_PACK_NULL) return {};
+        return ScriptPack(h, fi, std::shared_ptr<const void>(
+            static_cast<const void*>(fi),         // any non-null tag; deleter is the point
+            [fi, h](const void*) { fi->release(h); }));
+    }
+
+    // The fault pack of a process() that got no result. `rc` is the host's code (see
+    // use_pack_process_cb); 0 = the door ran and returned XI_PACK_NULL.
+    ScriptPack no_result_(const xi_pack_v1* fi, xi_pack_handle in, int rc) const {
+        namespace pc = pack_contract;
+        auto* host = reinterpret_cast<const xi_host_api*>(g_use_host_api_);
+        const char *why = pc::kInstanceFailed, *detail = "its pack door failed without a reason";
+        switch (rc) {
+        case -1: why = pc::kInstanceMissing;      detail = "no instance of this name"; break;
+        case -2: why = pc::kInstanceCrashed;      detail = "process() crashed or threw"; break;
+        case -3: why = pc::kInstanceQuarantined;  detail = "out of service until its config is set again"; break;
+        case -4: why = pc::kInstanceNoPackDoor;   detail = "the plugin publishes no xi.pack@1 door"; break;
+        case -5: why = pc::kInstanceIsSink;       detail = "an output: feed it with push(), not process()"; break;
+        case -7: why = pc::kInstanceCommitFailed; detail = "a config commit failed half way, or dispatch is stopping"; break;
+        case kNoHost_: why = pc::kInstanceNoHost; detail = "this host does not wire process()"; break;
+        default: break;
+        }
+        // -2 / -3 are logged host-side, where the fault policy runs.
+        if (rc == -1) warn_use_miss_(host, name_.c_str());
+        else if (rc == -4) warn_use_no_pack_door_(host, name_.c_str());
+        else if (rc == -5) warn_use_sink_target_(host, name_.c_str());
+        return own_(fi, pc::propagate_fault(fi, in, name_.c_str(), why, detail));
+    }
+
     std::string name_;
 };
 

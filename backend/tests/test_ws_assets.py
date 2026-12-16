@@ -159,7 +159,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder b;
     b.add_i64("n", 1);
     auto out = xi::use("tp").process(b.seal());
-    if (!out.valid()) return xi::ng(9, "no answer from tp");
+    if (!out.valid() || out.is_fault()) return xi::ng(9, std::string(out.fault_reason().value_or("empty")));
     xi::ok(1, "sum=" + std::to_string(out.get_i64("sum").value_or(-1)));
 }
 """
@@ -373,14 +373,14 @@ def test_references(root):
         row = next(x for x in ok(ws, "get_health")["components"] if x.get("name") == "tp")
         assert (row["health"], row["reason_code"]) == ("failed", "asset_missing"), row
         ok(ws, "compile_and_load", path=str(there / "inspect.cpp"))
-        assert result(ws) == "no answer from tp"                             # never a result of the defaults
+        assert result(ws) == "instance_quarantined"                          # never a result of the defaults
         assert get_def(ws)["template"]["image"]["sha256"] == sha(v1)         # still its def
         ok(ws, "save_instance_config", name="tp")
         assert disk(there)["template"]["image"]["sha256"] == sha(v1)
         r = cmd(ws, "commit_group", instances=["tp"])
         assert not r["ok"], r
         ok(ws, "accept_partial_commit")
-        assert result(ws) == "no answer from tp"
+        assert result(ws) == "instance_quarantined"
         # A part of a def does not turn it on with the rest at default.
         no(ws, "not available", "set_instance_def", name="tp", **{"def": {"label": "x"}})
         put(ws, "elsewhere/b.pgm", v1)                                       # the bytes are back, under any name
@@ -510,7 +510,7 @@ def test_missing_and_renamed(root):
         ok(ws, "remove_instance", name="tp", delete_folder=True)
         ok(ws, "create_instance", name="tp", plugin="template_probe")         # its override waits
         assert row(ws, "tp") == ("failed", "asset_missing")
-        assert result(ws) == "no answer from tp"                              # not the defaults
+        assert result(ws) == "instance_quarantined"                           # not the defaults
         put(ws, "m.pgm", v2, layer="machine")                                 # the bytes are back
         ok(ws, "rename_instance", name="tp", new_name="x")                    # a new object: it loads
         assert row(ws, "x")[0] == "ok"
@@ -540,7 +540,7 @@ def test_refused(root):
         row = next(x for x in ok(ws, "get_health")["components"] if x.get("name") == "tp")
         assert (row["health"], row["reason_code"]) == ("failed", "prepare_failed"), row
         assert any("does not run" in w["reason"] for w in ok(ws, "open_project_warnings")["warnings"] if w["instance"] == "tp")
-        assert result(ws) == "no answer from tp"
+        assert result(ws) == "instance_quarantined"
         no(ws, "does not run", "exchange_instance", name="tp", cmd={"command": "get_status"})
         ok(ws, "save_instance_config", name="tp")
         assert disk(proj) == j["config"]
@@ -636,9 +636,8 @@ def test_rebuild_beside_the_line(root):
     for n, p, c in (("s", "slow", {"big": 1}), ("cam", "mock_camera", {"fps": 100})):
         (proj / "instances" / n).mkdir(parents=True)
         (proj / "instances" / n / "instance.json").write_text(json.dumps({"plugin": p, "config": c}), "utf8")
-    (proj / "inspect.cpp").write_text(SCRIPT.replace('use("tp")', 'use("s")').replace("from tp", "from s").replace('b.add_i64("n", 1);',
+    (proj / "inspect.cpp").write_text(SCRIPT.replace('use("tp")', 'use("s")').replace('b.add_i64("n", 1);',
         'static std::atomic<int> k{0}; b.add_i64("crash", ++k == 30);')
-        .replace("    xi::ok(1,", "    if (out.is_fault()) return xi::ng(2, std::string(*out.fault_reason()));\n    xi::ok(1,")
         .replace("#include <xi/xi.hpp>", "#include <xi/xi.hpp>\n#include <atomic>"), "utf8")
     with backend(machine) as ws:
         ok(ws, "open_project", path=str(proj))
@@ -662,7 +661,7 @@ def test_rebuild_beside_the_line(root):
         row = next(x for x in ok(ws, "get_health")["components"] if x.get("name") == "s")
         gap = max(b[0] - a[0] for a, b in zip(seen, seen[1:]))
         print(f"  {len(msgs)} results, {marked} with the marker, longest gap {gap * 1e3:.0f} ms")
-        assert set(msgs) == {"sum=1", "no answer from s", "instance_recovering"} and msgs.count("no answer from s") == 1, set(msgs)
+        assert set(msgs) == {"sum=1", "instance_crashed", "instance_recovering"} and msgs.count("instance_crashed") == 1, set(msgs)
         assert marked > 20 and row["skipped_recovering"] >= marked and msgs[-1] == "sum=1", (marked, row)
         assert gap < .5, gap                                                 # less than the rebuild
         assert row["health"] == "ok", row

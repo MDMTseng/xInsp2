@@ -331,13 +331,16 @@ Sinks obey the ordered-sink discipline
 ([`dispatch.md`](./dispatch.md) §4):
 
 - `xi::use(sink).push(pack)` on a `"sink": true` target is **staged**, not run
-  inline: the host retains the pack onto a staged emit and flushes it after the inspect inside the arrival-order
-  gate, so sink deliveries land in frame order under parallel dispatch. A
+  inline: the host retains the pack onto a staged emit and flushes it after the inspect inside the emit
+  gate (frame order under `result_order: "arrival"`). A
   non-sink target is pushed inline (door driven now, ack dropped).
 - `xi::use(name).process(pack)` is the request-reply path: a `$fault` input
   short-circuits via `propagate_fault` *before* instance lookup; a sink target
   is refused (rc −5, `backend/src/service_sinks.cpp:268` — request-reply and
-  ordered staging don't mix; feed sinks via `push()`).
+  ordered staging don't mix; feed sinks via `push()`). Every refusal or failure (rc < 0, or a
+  null reply) becomes a fault pack in the script: `UseProxy::no_result_` mints it with
+  `propagate_fault(.., reason, detail)`, the `instance_*` codes of `xi_pack_contract.hpp`.
+  Nothing of this is on the success path.
 
 A sealed pack is immutable, so the host cannot inject `$seq` at flush time (the
 retired Record path stamped it on delivery); a producer stamps it itself before seal:

@@ -39,6 +39,7 @@
 #include <xi/xi_result.hpp>
 
 #include <cstdio>
+#include <string>
 
 // The inspection's own threshold, so this reads like a real script and not a
 // transport demo.
@@ -49,7 +50,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
 
     auto p = t.pack();
-    if (!p) return;
+    if (!p) { xi::ng(9, std::string(p.fault_reason().value_or("no pack")).c_str()); return; }
     const long long seq = (long long)p.get_i64("seq").value_or(-1);
     auto img = p.image_blob("frame");
     if (!img || img->dt != "u8" || img->payload.empty() || seq < 0) { xi::ng(1, "no frame"); return; }

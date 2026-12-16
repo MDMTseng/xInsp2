@@ -697,7 +697,7 @@
       }
     },
     "run-outcome.schema.json": {
-      "sha256": "7e48fe6275aafd211daf8be8d9f1395f287b6fef425db63ade62a7f86d8e5bdd",
+      "sha256": "489cde73ac2e29d8493b620f94440a889253be26ea883b7f150a477992f25986",
       "shape": {
         "$id": "https://xinsp.dev/contract/schemas/run-outcome.schema.json",
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -756,6 +756,12 @@
           },
           "trigger_id": {
             "type": "string"
+          },
+          "undelivered": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [

@@ -29,6 +29,7 @@
 #include <xi/xi_result.hpp>
 
 #include <cstdio>
+#include <string>
 
 // Live-tunable from the UI: drag it and the loop re-converges on the new target.
 xi::Param<int> target{"target_mean", 110, xi::Range<int>{20, 220}};
@@ -43,7 +44,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- SENSE -------------------------------------------------------------
     auto tp = t.pack();
-    if (!tp) return;
+    if (!tp) { xi::ng(9, std::string(tp.fault_reason().value_or("no pack")).c_str()); return; }
     const long long seq  = (long long)tp.get_i64("seq").value_or(-1);
     const double    gain = tp.get_f64("gain").value_or(-1.0);
     auto img = tp.image_blob("frame");

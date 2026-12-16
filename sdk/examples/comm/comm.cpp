@@ -5,18 +5,20 @@
 // -------------------------
 // Under parallel dispatch (project.json parallelism.dispatch_threads > 1) inspects
 // finish OUT OF ORDER. A plugin that sends results to a PLC must still send them in
-// FRAME order. The host makes that automatic for an instance whose plugin.json says
+// FRAME order. The host does that for an instance whose plugin.json says
 //
 //     "sink": true
+//
+// when the lane has "result_order": "arrival" (project.json parallelism). With the
+// default, "completion", the packs come as the workers finish.
 //
 // The sink FEED is a script's
 //
 //     xi::use("comm0").push(pack)
 //
 // It is NOT run inline during the inspect. The host STAGES the sealed pack and
-// flushes it AFTER the inspect, inside the ordered-emit gate — so deliveries to
-// this plugin's xi.pack@1 door are serialized in frame (arrival) order, with no
-// new script verb and no new ABI. (Request-reply process(pack) on a declared sink
+// flushes it AFTER the inspect, inside the emit gate, with no new script verb and
+// no new ABI. (Request-reply process(pack) on a declared sink
 // is refused at the funnel: a staged call's reply cannot exist mid-inspect — push
 // is fire-and-forget, the door's reply pack is dropped.) A frame that is dropped
 // (queue overflow) simply never arrives here — no head-of-line gap to wait on.
@@ -42,10 +44,10 @@ class Comm : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
 
-    // Called by the host's staged-sink flush, in frame order. `in` is the pack
-    // the script pushed, plus the host-stamped "$seq". The reply pack is
-    // dropped by the flush (fire-and-forget) — leave `out` untouched (an
-    // untouched PackOut seals the empty absence sentinel).
+    // Called by the host's staged-sink flush. `in` is the pack the script pushed,
+    // with the "$seq" the script stamped. Leave `out` untouched when the line took
+    // it. When it did not, say so: out.fault("link_down") — the host then names this
+    // instance in `undelivered` of the run's run_result.
     void process(xi::PackIn& in, xi::PackOut& /*out*/) override {
         const long long seq = in.i64_or(xi::pack_contract::kSeq, -1);   // frame arrival id
 

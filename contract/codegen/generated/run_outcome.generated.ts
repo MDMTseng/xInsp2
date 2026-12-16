@@ -16,6 +16,8 @@ export interface RunOutcome {
   source?: string;
   /** Dispatch group name. */
   group?: string;
+  /** Trigger pack origin (xi.origin/1). Absence means live. */
+  "$origin"?: string;
   /** 128-bit trigger id as a hex string. STRING by design — an int64/int128 id must never round-trip through a JSON number. Absent on synthetic/timer and dropped frames. */
   trigger_id?: string;
   /** Backend boot/session id (UUID). Part of the xi.run-outcome/1 identity slice. */
@@ -30,6 +32,8 @@ export interface RunOutcome {
   class?: "ok" | "ng" | "na" | "no_verdict" | "crashed" | "dropped";
   /** Machine reason for a non-ok class (e.g. seh_access_violation); empty for ok. */
   reason_code?: string;
+  /** Instances that did not take a pack this run pushed to them, each once. Absent when everything was delivered. `code` is still the script's verdict: whoever acts on it must check this. */
+  undelivered?: string[];
   /** Hot-reload generation of the script that produced the verdict. */
   script_generation?: number;
   [k: string]: unknown; // additionalProperties:true (additive-only wire)

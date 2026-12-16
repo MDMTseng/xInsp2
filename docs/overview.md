@@ -88,10 +88,11 @@ script** that orchestrates them per frame. The bets:
    viewing is the shipped `expose` plugin's job — build a pack, tag `"$channel"`,
    and call `xi::use("expose").push(pack)`, see
    [`guides/write-a-script.md`](guides/write-a-script.md).)
-5. Per-run output (ordered-sink flushes, `run_result`, `run_finished`) is emitted
+5. Per-run output (sink flushes, `run_result`, `run_finished`) is emitted
    as each worker finishes by default; set `parallelism.result_order: "arrival"`
    to have each lane's emit gate keep it in frame-arrival order under parallel
-   compute.
+   compute. An output that did not take its pack is named in the `run_result`
+   (`undelivered`).
 6. The **HMI** renders the verdict; the **PLC** gets the verdict. Same
    run-result, multiple consumers.
 

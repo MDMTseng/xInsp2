@@ -73,6 +73,8 @@ XI_WORKFLOW(main, XI_IN(str, what, "\\"\\"")) {
     } else if (what == "bad_missing") { xi::ScriptPackBuilder b; b.add_i64("a", 1); say(show(xi::workflow("add").call(b.seal())));
     } else if (what == "bad_type")    { xi::ScriptPackBuilder b; b.add_i64("a", 1); b.add_f64("b", 1); auto f = xi::workflow("add").call_async(b.seal()); say(show(f.get()));
     } else if (what == "bad_out")     { say(show(xi::workflow("no_out").call()));
+    } else if (what == "fault_in")    { xi::ScriptPackBuilder b; b.fault("missed_trigger", "frame"); auto r = xi::workflow("add").call(b.seal());
+        say(r.reason + "|" + std::string(r.pack.fault_reason().value_or("lost")) + (r.pack ? "|usable" : "|stop"));
     } else if (what == "unknown")     { say(show(xi::workflow("ghost").call()));
     } else if (what == "self")        { say(std::string(*xi::workflow("self").call().pack.get_str("r")));
     } else if (what == "loop")        { say(std::string(*xi::workflow("ping").call().pack.get_str("r")));
@@ -130,6 +132,7 @@ test('call / call_async: outputs, bad I/O, recursion, cancel, caller crash', { t
         assert.equal(await msg('bad_out'), '-999006|missing_output:n|fault');
         assert.equal(await msg('unknown'), '-999101|workflow_not_declared:ghost|fault');
         // Recursion is refused at call time, direct and through a chain (one link async).
+        assert.equal(await msg('fault_in'), 'fault_input:missed_trigger|missed_trigger|stop');
         assert.equal(await msg('self'), 'call_cycle:self>self');
         assert.equal(await msg('loop'), 'call_cycle:ping>pong>ping');
         assert.match(await msg('boom'), /^-999002\|crashed: 0xC0000005\|fault$/);

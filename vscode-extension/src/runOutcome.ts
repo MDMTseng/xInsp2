@@ -67,6 +67,7 @@ export interface RunOutcome {
     verdictClass?: string;   // wire key `class`
     reason_code?: string;
     script_generation?: number;
+    undelivered: string[];   // outputs that did not take a pack of this run
     raw: Record<string, unknown>;
 }
 
@@ -102,6 +103,7 @@ export function parseRunOutcome(ev: unknown): RunOutcome {
         verdictClass: str(d['class']),
         reason_code: str(d.reason_code),
         script_generation: num(d.script_generation),
+        undelivered: Array.isArray(d.undelivered) ? d.undelivered.filter((x): x is string => typeof x === 'string') : [],
         raw: d,
     };
 }

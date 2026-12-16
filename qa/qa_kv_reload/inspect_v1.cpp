@@ -30,5 +30,5 @@ void xi_inspect_entry(int /*frame*/) {
     b.add_i64("count", next);
     b.add_i64("version", 1);
     auto pack = b.seal();
-    if (pack) xi::use("expose").push(pack);
+    if (pack.valid()) xi::use("expose").push(pack);
 }

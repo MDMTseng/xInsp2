@@ -14,7 +14,7 @@ XI_INSPECT_ENTRY(t, /*frame*/ frame) {
     if (!t.is_active()) return;                 // ignore any non-source tick
 
     auto p = t.pack();                          // source emits a pack keyed "frame"
-    if (!p) { xi::ng(2, "no pack"); return; }
+    if (!p) { xi::ng(2, std::string(p.fault_reason().value_or("no pack")).c_str()); return; }
     auto pv = p.image_blob("frame");
     if (!pv || pv->dt != "u8") { xi::ng(2, "no image"); return; }
 

@@ -58,6 +58,12 @@ def test_run_result_ok_exposes_additive_fields():
     assert o.script_generation == 4
 
 
+def test_run_result_undelivered():
+    assert RunOutcome.from_event(load("run_result.json")).undelivered == []
+    o = RunOutcome.from_event({"code": 1, "undelivered": ["plc0"]})
+    assert o.undelivered == ["plc0"] and o.is_ok     # the verdict stays the script's
+
+
 def test_run_result_crashed_code_and_class():
     o = RunOutcome.from_event(load("run_result_crashed.json"))
     assert o.code == XI_SYS_CRASHED == -999002
