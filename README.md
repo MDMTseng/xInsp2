@@ -442,7 +442,7 @@ This is the same script that produced the file on the Releases page.
   Pack (typed `std::optional` reads, zero-copy image spans, one nested
   msgpack subtree per `add_mp` entry); `xi::ScriptPackBuilder` builds
   new ones; `xi::use("det0").process(pack)` chains them through plugin doors;
-  `xi::use("expose").push(pack)` surfaces them to the UI in frame order.
+  `xi::use("expose").push(pack)` surfaces them to the UI.
 
 ### Operational
 

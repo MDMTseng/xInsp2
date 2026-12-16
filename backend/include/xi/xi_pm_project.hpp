@@ -1092,6 +1092,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             nm.c_str(), pl.c_str(), nm.c_str());
     }
     settle_layers_locked_();
+    warn_unordered_outputs_locked_();
     // P4a: an override whose instance is not in this project is KEPT (overrides
     // are machine-wide: it may belong to another recipe) and reported.
     if (overrides_) {
@@ -1107,6 +1108,32 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
         }
     }
     return true;
+}
+
+// Outputs ("sink": true) get their packs in frame order only from a lane with one worker or
+// with result_order "arrival"; the default is "completion". Nobody sees that in a short test.
+inline void PluginManager::warn_unordered_outputs_locked_() {
+    std::set<std::string> sinks;
+    for (auto& [n, ii] : project_.instances)
+        if (auto p = plugins_.find(ii.plugin_name); p != plugins_.end() && p->second.is_sink) sinks.insert(n);
+    if (sinks.empty()) return;
+    std::string lanes;
+    const auto look = [&](const std::string& lane, int workers, int depth, const std::string& order) {
+        if (workers > 1 && depth != 0 && order != "arrival") lanes += (lanes.empty() ? "" : ", ") + lane;
+    };
+    if (project_.has_workflows)
+        for (auto& w : project_.workflows)
+            look("workflow '" + w.name + "'", w.lane.max_parallel, w.lane.queue_depth, w.lane.result_order);
+    else if (!project_.groups.empty())
+        for (auto& g : project_.groups) look("group '" + g.name + "'", g.max_parallel, g.queue_depth, g.result_order);
+    else look("the default lane", project_.dispatch_threads, project_.queue_depth, project_.result_order);
+    if (lanes.empty()) return;
+    std::string names;
+    for (auto& n : sinks) names += (names.empty() ? "" : ", ") + n;
+    const std::string msg = "outputs (" + names + ") can get frames out of order: " + lanes + " has more than one worker "
+                            "and result_order \"completion\"; set result_order \"arrival\" if an output relies on frame order";
+    last_open_warnings_.push_back({"", "", msg});
+    std::fprintf(stderr, "[xinsp2] WARNING: %s\n", msg.c_str());
 }
 
 // The first set_def of a new object. When it does not take the def, because an asset of it is

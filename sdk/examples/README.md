@@ -42,7 +42,7 @@ Start with the basics, then the ones that show off a **special host behaviour**.
 | [`invert`](invert/) | Image in → image out: read an image entry by key, `blob_mint()` a headed `xi/image` output blob, invert straight into its payload, `adopt_blob()` it into the pack zero-copy. |
 | [`histogram`](histogram/) | Compute over an image (grayscale histogram + mean/stddev/peak) — scalars as typed entries, the counts[256] array as one nested msgpack entry (`xi::mp::Writer`). |
 | [`trigger_source`](trigger_source/) | A **source**: push one frame per tick into the pipeline via `new_pack()`/`emit()` on an SEH-safe `xi::spawn_worker` thread. |
-| [`comm`](comm/) | An **ordered output sink** (`"sink": true`): a comm/PLC forwarder whose door receives pushed packs in **frame order** even under parallel dispatch. See below. |
+| [`comm`](comm/) | An **ordered output sink** (`"sink": true`): a comm/PLC forwarder whose door receives pushed packs after the inspect, in **frame order** with `result_order: "arrival"`. See below. |
 
 ## Special behaviour: the ordered sink (`comm`)
 
@@ -52,11 +52,12 @@ consumer is fragile (a dropped frame leaves a gap that never fills).
 
 Mark the forwarder's plugin `"sink": true` and the host handles it: the sink feed is
 a script's `xi::use("comm0").push(pack)` — it is **staged** (not run inline
-mid-inspect) and **flushed after the inspect, inside the ordered-emit gate**, so
-deliveries to the sink's pack door land in **frame (arrival) order**. Push is
-fire-and-forget (the door's reply pack is dropped); request-reply
+mid-inspect) and **flushed after the inspect, inside the emit gate**. With
+`"result_order": "arrival"` the deliveries land in **frame (arrival) order**; with the
+default, `"completion"`, they do not. Push is fire-and-forget: the script gets no reply, but
+a door that answers with a fault has its instance named in the run's `undelivered`; request-reply
 `process(pack)` on a declared sink is refused at the funnel, since a staged call's
 reply cannot exist mid-inspect. Each delivery carries the reserved i64 entry `$seq`
 (the frame's arrival id) for correlation; a dropped frame simply never arrives — no
 gap to wait on. No new script verb, no new ABI. The shipped `expose` plugin
-(`toolbox/expose`) uses the same mechanism so live previews stay in frame order too.
+(`toolbox/expose`) uses the same mechanism.

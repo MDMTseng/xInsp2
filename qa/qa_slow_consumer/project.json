@@ -4,7 +4,8 @@
   "parallelism": {
     "dispatch_threads": 4,
     "queue_depth": 256,
-    "overflow": "drop_oldest"
+    "overflow": "drop_oldest",
+    "result_order": "arrival"
   },
   "instances": [
     { "name": "expose", "plugin": "expose" }
