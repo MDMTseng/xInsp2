@@ -223,6 +223,12 @@ test('commit_group {workflow} holds only the workflows it touches; a used def ch
         assert.deepEqual(w0.w1.used.sort(), ['a', 'shared']);
         assert.equal(w0.w3.health, 'unknown');
         await prepare('a', 10);
+        // Commit early in a w1 run: the barrier lasts as long as that run still takes (250 ms in all).
+        // Near its end, or between two runs, it is over before the next frame of w2 (25 ms). A frame
+        // for w1 is always waiting, so 60 ms after a result the next run is well under way.
+        const ran = n('w1');
+        await s.until(() => n('w1') > ran, 10000, 'the next w1 run');
+        await s.pump(60);
         const mark = s.journal.length;
         r = await s.cmd('commit_group', { workflow: 'w1', instances: ['a'] });
         assert.equal(r.status, 'committed');
@@ -246,7 +252,9 @@ test('commit_group {workflow} holds only the workflows it touches; a used def ch
         assert.ok(st('w3', true));
         assert.ok(!st('w2', true), 'w2 never switching');
         const within = (wf) => ev.filter((e) => e.kind === 'run_result' && e.data.workflow === wf && e.data.class === 'ok' && e.seq > on.seq && e.seq < off.seq);
-        assert.ok(within('w2').length >= 1, 'w2 keeps running during the barrier');
+        const at = (wf) => s.journal.filter((e) => e.kind === 'run_result' && e.data.workflow === wf && e.data.class === 'ok'
+            && Math.abs(e.ts_ms - on.ts_ms) < 400).map((e) => e.ts_ms - on.ts_ms).join(' ');
+        assert.ok(within('w2').length >= 1, `w2 keeps running during the barrier (it took ${off.ts_ms - on.ts_ms} ms; ms from its begin: w1 ${at('w1')}; w2 ${at('w2')})`);
         assert.ok(within('w1').length <= 1, 'w1: at most the run the barrier drained');
 
         // Repeat under load: w2 loses no frame.
