@@ -67,6 +67,10 @@
         "title": "xInsp2: Save Project"
       },
       {
+        "command": "xinsp2.saveValues",
+        "title": "xInsp2: Save Live Values to the Project"
+      },
+      {
         "command": "xinsp2.loadProject",
         "title": "xInsp2: Load Project"
       },
@@ -659,7 +663,7 @@
     "test:stopall": "node --experimental-strip-types --test test/stop_all.test.mjs",
     "test:stepmap": "node --experimental-strip-types --test test/step_map_sources.test.mjs test/step_map_editor.test.mjs test/step_map_model.test.mjs test/step_map_panel.test.mjs",
     "test:integration": "node --test test/ws_basic.test.mjs",
-    "test:mode": "node --experimental-strip-types --test test/mode_state.test.mjs"
+    "test:mode": "node --experimental-strip-types --test test/mode_state.test.mjs test/unsaved_state.test.mjs"
   },
   "devDependencies": {
     "@types/vscode": "^1.85.0",
