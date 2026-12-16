@@ -68,3 +68,6 @@ qa_param_state_isolation
 #
 #     qa_result_truth: a watchdog budget of 700 ms per run and per delivery.
 qa_result_truth
+#
+#     qa_timer_scope: medians of 1 ms sleeps.
+qa_timer_scope

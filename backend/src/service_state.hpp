@@ -61,6 +61,7 @@
 #include <xi/xi_trigger_bus.hpp>
 #include <xi/xi_emit_gate.hpp>
 #include <xi/xi_crash_dump.hpp>
+#include <xi/xi_wait.hpp>
 #include <xi/xi_wf_node.hpp>
 
 #include "xi_result_class.hpp"   // XI_SYS_* band + outcome_class_for_code (shared with runner_main)
@@ -189,7 +190,7 @@ struct Engine {
     std::thread timer_thread;
     bool timer_run = false;   // guarded by timer_mu
     std::mutex timer_mu;
-    std::condition_variable timer_cv;
+    xi::PreciseCv timer_cv;
     xi::InflightRuns inflight;   // detached plugin notices (service_seat.cpp), never an inspection
     std::atomic<int> watchdog_ms{0};
     std::atomic<int64_t> wd_deadlines[WD_SLOTS];

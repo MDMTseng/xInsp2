@@ -148,6 +148,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_toolchain.hpp` | C++ toolchain health + per-project override resolution. |
 | `xi_trigger_bus.hpp` | the host-side dispatch funnel for emit_pack. |
 | `xi_use.hpp` | script-side proxy to access backend-managed instances. |
+| `xi_wait.hpp` | waits that end within about a millisecond of the time asked for. |
 | `xi_wf_call.hpp` | HOST side primitives of xi::workflow(..).call / call_async (production-ready-core.md §1.2 "Two ways in" (b), P2b-3): the call chain and the bounded pool that runs async calls. |
 | `xi_wf_gate.hpp` | HOST side: the admission half of the workflow-scoped commit barrier (production-ready-core.md §1.2, P2b-3). |
 | `xi_wf_node.hpp` | one frame of the workflow call chain (P2b-3): a triggered run (parent == nullptr) or a xi::workflow(..).call made from it. |

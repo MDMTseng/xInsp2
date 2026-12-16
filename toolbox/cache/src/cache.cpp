@@ -32,6 +32,7 @@
 #include <xi/xi_abi.hpp>
 #include <xi/xi_json.hpp>
 #include <xi/xi_thread.hpp>   // xi::spawn_worker — SEH-safe replay thread
+#include <xi/xi_wait.hpp>     // xi::precise_sleep — replay at the recorded pace
 #include <xi/xi_contract.hpp>   // fail-loud required command payloads + schema skew
 
 #include "cache_keys.h"         // guard 1: command/config/output key names, once
@@ -386,7 +387,7 @@ private:
                     // Interruptible sleep so stop_replay_/clear cancels promptly.
                     for (int64_t s = 0; s < wait_us && !replay_stop_.load(); ) {
                         int64_t chunk = std::min<int64_t>(wait_us - s, 20000);
-                        std::this_thread::sleep_for(std::chrono::microseconds(chunk));
+                        xi::precise_sleep(std::chrono::microseconds(chunk));
                         s += chunk;
                     }
                     if (replay_stop_.load()) break;

@@ -1023,6 +1023,7 @@ int main(int argc, char** argv) {
                 "  --working-copy       edit a <project>/.xinsp_work scratch copy (transactional;\n"
                 "                       resumes on crash respawn). commit_working_copy to save\n"
                 "  --priority=CLASS     process priority: high|above|normal|below|realtime (Win)\n"
+                "  --timer-1ms          raise the timer resolution of the whole process to 1 ms (Win; can disturb camera SDKs)\n"
                 "  --mode=production    no compiler, no change of the script, plugin or instance set (--aot: the same).\n"
                 "                       An exported bundle (deploy.json beside bin/) is always in it\n"
                 "  --without-instance=NAME  do not create this instance (repeatable; export --verify)\n"
@@ -1051,24 +1052,23 @@ int main(int argc, char** argv) {
 
     // ---- thread/process performance knobs --------------------------------------
 #ifdef _WIN32
-    // Raise the OS timer resolution to 1ms (default ~15.6ms) so timer-tick fps,
-    // sleeps, and CV waits are tight. winmm.timeBeginPeriod via runtime-load so we
-    // don't add a link dependency. Process-wide; the paired timeEndPeriod is optional.
-    // (POSIX clock_nanosleep is already high-res, so no equivalent is needed.)
-    if (HMODULE w = LoadLibraryA("winmm.dll")) {
-        if (auto fn = (UINT(WINAPI*)(UINT))GetProcAddress(w, "timeBeginPeriod")) fn(1);
-    }
-    // Windows 11 stops honouring timeBeginPeriod a few seconds after start for a
-    // process without a visible window (this backend, always): sleeps fall back to
-    // ~15.6ms, so a 1000 fps timer ticks at ~64 Hz. Opt out explicitly. Resolved at
-    // run time; older Windows rejects the flag and does not need it.
-    {
+    // The OS timer resolution stays as it is (~15.6 ms): raising it changes every wait of
+    // the whole process, also inside vendor SDKs, and a USB camera SDK then lost all frames
+    // of one camera while another one sent. What needs a finer wait uses <xi/xi_wait.hpp>.
+    // --timer-1ms brings the old behaviour back: timeBeginPeriod(1) (resolved at run time,
+    // no link dependency), and the opt-out of Windows 11, which otherwise stops honouring
+    // it for a process without a window. Older Windows rejects the opt-out and does not
+    // need it.
+    if (xi::cli::has_flag(argc, argv, "--timer-1ms")) {
+        if (HMODULE w = LoadLibraryA("winmm.dll"))
+            if (auto fn = (UINT(WINAPI*)(UINT))GetProcAddress(w, "timeBeginPeriod")) fn(1);
         struct { ULONG version, control, state; } pt{ 1 /*CURRENT_VERSION*/,
             0x4 /*PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION*/, 0 };
         using SetInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
         if (HMODULE k = GetModuleHandleA("kernel32.dll"))
             if (auto fn = (SetInfo)GetProcAddress(k, "SetProcessInformation"))
                 fn(GetCurrentProcess(), 4 /*ProcessPowerThrottling*/, &pt, sizeof(pt));
+        std::fprintf(stderr, "[xinsp2] --timer-1ms: 1 ms timer resolution for the whole process\n");
     }
 #endif
     // --priority=<class>: bump the whole backend's process priority (for a

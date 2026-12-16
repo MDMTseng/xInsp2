@@ -1073,6 +1073,12 @@ add_executable(test_qa_race tests/test_qa_race.cpp)
 target_link_libraries(test_qa_race PRIVATE xi_core xi_fe)
 add_test(NAME qa_race COMMAND test_qa_race)
 
+# xi_wait.hpp: precise waits without a process-wide timer resolution.
+add_executable(test_wait tests/test_wait.cpp)
+target_link_libraries(test_wait PRIVATE xi_core)
+add_test(NAME wait COMMAND test_wait)
+set_tests_properties(wait PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
 # xi_switch.hpp: the source / output switches of the plugin conventions.
 add_executable(test_switch tests/test_switch.cpp)
 target_link_libraries(test_switch PRIVATE xi_core)

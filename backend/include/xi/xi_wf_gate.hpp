@@ -46,6 +46,7 @@
 #include <utility>
 #include <vector>
 
+#include "xi_wait.hpp"
 #include "xi_wf_node.hpp"
 #include "xi_workflow_table.hpp"
 
@@ -137,7 +138,7 @@ public:
         for (auto* u : utargets_)   // written by this thread only
             while (u->in.load() != 0) {
                 if (std::chrono::steady_clock::now() > until) return false;
-                std::this_thread::sleep_for(Ms(1));
+                precise_sleep(Ms(1));
             }
         return true;
     }

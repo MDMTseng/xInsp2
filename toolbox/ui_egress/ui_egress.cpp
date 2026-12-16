@@ -52,6 +52,7 @@
 #include <xi/xi_blob_head.hpp>   // blob head format: kBlobMagic / blob_payload_off / put_u32_le (plugin-safe)
 #include <xi/xi_json.hpp>
 #include <xi/xi_mp.hpp>     // parse the blob descriptor (t/w/h/c/dt)
+#include <xi/xi_wait.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -235,7 +236,7 @@ private:
             const auto period = std::chrono::milliseconds(1000 / (fps < 1 ? 1 : fps));
             {
                 std::unique_lock<std::mutex> lk(wake_mu_);
-                wake_.wait_for(lk, period, [this] { return !run_.load(std::memory_order_acquire); });
+                wake_.precise_wait_for(lk, period, [this] { return !run_.load(std::memory_order_acquire); });
             }
             if (!run_.load(std::memory_order_acquire)) break;
             // The flusher owns this thread: an exception escaping the functor is
@@ -635,7 +636,7 @@ private:
     std::thread timer_;
     std::atomic<bool> run_{false};
     std::mutex wake_mu_;
-    std::condition_variable wake_;
+    xi::PreciseCv wake_;
     std::vector<uint8_t> frame_scratch_;   // outlives encode_frame_v3 in flush_channel_
     uint64_t seq_ = 0;
 

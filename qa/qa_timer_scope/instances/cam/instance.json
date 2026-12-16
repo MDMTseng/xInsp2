@@ -1,0 +1,1 @@
+{ "plugin": "mock_camera", "isolation": "in_process", "config": { "width": 320, "height": 240, "fps": 10 } }

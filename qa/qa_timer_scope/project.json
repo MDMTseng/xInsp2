@@ -1,0 +1,5 @@
+{
+  "name": "qa_timer_scope",
+  "script": "inspect.cpp",
+  "instances": [ { "name": "cam", "plugin": "mock_camera" } ]
+}

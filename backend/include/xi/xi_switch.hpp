@@ -28,6 +28,7 @@
 
 #include "xi_json.hpp"
 #include "xi_thread.hpp"
+#include "xi_wait.hpp"
 
 namespace xi {
 
@@ -88,12 +89,12 @@ private:
             lk.unlock();
             const Wait w = frame(first);
             lk.lock();
-            cv_.wait_for(lk, w, [&] { return !on_ || quit_ || seen != starts_; });
+            cv_.precise_wait_for(lk, w, [&] { return !on_ || quit_ || seen != starts_; });
         }
     }
 
     std::mutex              mu_;
-    std::condition_variable cv_;
+    PreciseCv               cv_;
     std::atomic<bool>       on_{false};   // written under mu_
     bool                    quit_ = false, alive_ = false;
     uint64_t                starts_ = 0;

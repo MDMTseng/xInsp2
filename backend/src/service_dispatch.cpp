@@ -569,7 +569,7 @@ static void start_lane_workers_(xi::ws::Server* srv_ptr, const std::shared_ptr<G
                     do { slot = prev > now ? prev : now; }
                     while (!lane->next_allowed_us.compare_exchange_weak(prev, slot + iv, std::memory_order_acq_rel));
                     for (int64_t w = slot - xi::mono_us(); w > 0 && !lane->quit.load(std::memory_order_relaxed) && !lane->held.load(std::memory_order_relaxed); w = slot - xi::mono_us())
-                        std::this_thread::sleep_for(std::chrono::microseconds(w > 20000 ? 20000 : w));
+                        xi::precise_sleep(std::chrono::microseconds(w > 20000 ? 20000 : w));
                 }
                 // A commit failed half way while this frame was queued or taken (the lanes stay
                 // up when some other run is stuck): it must not run on the half-applied group.
@@ -610,11 +610,18 @@ static void start_timer_() {
         static const std::string kTimer = kTimerSource;
         static const std::string kNone;
         std::unique_lock<std::mutex> lk(g_eng.timer_mu);
+        std::chrono::steady_clock::time_point next{};   // of the next tick
+        int paced = 0;                                  // the interval `next` belongs to
         while (g_eng.timer_run) {
             const int iv = g_eng.timer_interval_ms.load();
             auto woken = [&] { return !g_eng.timer_run || g_eng.timer_interval_ms.load() != iv; };
-            if (iv <= 0) { g_eng.timer_cv.wait(lk, woken); continue; }
-            if (g_eng.timer_cv.wait_for(lk, std::chrono::milliseconds(iv), woken)) continue;
+            if (iv <= 0) { paced = 0; g_eng.timer_cv.wait(lk, woken); continue; }
+            // Paced by a deadline, so a late wake-up does not slow the rate down. Ticks
+            // missed while route_() waited (a full "block" lane) are not made up for.
+            const auto now = std::chrono::steady_clock::now();
+            const std::chrono::milliseconds every(iv);
+            next = std::exchange(paced, iv) == iv ? std::max(next + every, now) : now + every;
+            if (g_eng.timer_cv.precise_wait_until(lk, next, woken)) continue;
             lk.unlock();
             if (auto rs = g_eng.routing.load()) {
                 xi::TriggerEvent tick;
@@ -667,7 +674,7 @@ static bool drain_lanes_(int& stuck) {
         if (stuck == 0) return true;
         if (stuck < seen) { seen = stuck; deadline = xi::mono_ms() + 50000; }
         if (xi::mono_ms() >= deadline) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        xi::precise_sleep(std::chrono::milliseconds(1));
     }
 }
 static void unhold_lanes_(const std::vector<std::shared_ptr<GroupLane>>& lanes) {
@@ -837,7 +844,7 @@ WorkflowBarrier::Hold WorkflowBarrier::hold(std::vector<std::string>& targets, c
                 if (gate.parked() == 0) stalled = 0;
                 else if (stalled == 0) stalled = now;
                 else if (now - stalled > kStalledMs) return give_up(Hold::NeedGlobal);
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                xi::precise_sleep(std::chrono::milliseconds(1));
             }
         // The drained runs may have used more instances (from_trace), and a trace
         // that grew before the gate closed may touch more: until nothing changes. A

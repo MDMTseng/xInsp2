@@ -57,6 +57,24 @@ See the [pack contract catalogue](../contracts/README.md).
    output and route faults as failures, never successful production.
    Use `builder.inherit_origin(t.pack())` for each rebuilt pack.
 
+## Waits and timing
+
+On Windows `std::this_thread::sleep_for`, `sleep_until` and `condition_variable::wait_for`
+end on the system tick, up to ~15.6 ms late: `sleep_for(1ms)` takes ~15.6 ms and a 30 fps
+loop runs at ~21 fps. The backend leaves it that way on purpose, and a plugin must not call
+`timeBeginPeriod`: it changes the waits of the whole process, also inside the SDKs of other
+cameras.
+
+| Need | Use |
+|---|---|
+| A frame or a reply arrived | Notification: the SDK's callback, a condition variable, a blocking read. Never a timed poll |
+| A pace: frame rate, replay | `xi::SourceSwitch` (precise by itself), or `xi::precise_sleep(d)` of `<xi/xi_wait.hpp>` |
+| A pace that can be interrupted | `xi::PreciseCv`: `precise_wait_for(lock, d, pred)`, one thread at a time |
+| A timeout that only limits a wait | The ordinary functions |
+
+The precise waits are never early and typically 0.1 to 0.6 ms late. For a steady rate wait
+until a deadline that you advance by the period, not for the period.
+
 ## Switches
 
 Dispatch is always on: the core runs what the sources emit, whenever a script is loaded.

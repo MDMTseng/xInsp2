@@ -2010,12 +2010,17 @@ extension, or `xinsp-fe.exe` on a line — see
 | `--health-file=PATH` | — | mirror the top-level health state to PATH on every `health_changed` (the FE passes it so `fe_status` needn't hold the WS slot) |
 | `--heartbeat-file=PATH` | — | periodically rewrite PATH from the serve loop; the FE respawns on staleness ("bound but not serving") |
 | `--certify-plugin DIR` | — | certify mode: load DIR's plugin DLL + call its factory once in this throwaway process, exit `0` ok / `42` abi_mismatch / abnormal = crashed (used by discovery for crash isolation) |
+| `--timer-1ms` | off | Windows: raise the timer resolution of the whole process to 1 ms, as before 2026-12-17, for a plugin or script that depends on short plain sleeps. Can make a camera SDK lose frames. Behind the FE: `--be-arg=--timer-1ms` |
 | `--mode=production` | `dev` | start in [production mode](#get_mode--set_mode): load existing plugin and script DLLs, **never invoke the compiler** (plugins load the newest `build/*.dll`). `--aot` is the same. The backend of an [exported bundle](../guides/deploy.md#export-bundle) is always in it |
 | `--without-instance=NAME` | — | do not create this instance (repeatable). For test tools: the real device stays untouched. `use()` of it reports it as missing |
 
-Performance notes: on Windows the backend raises the OS timer resolution to **1 ms**
-(`timeBeginPeriod(1)`, plus the Windows 11 opt-out that keeps it in force for a process without a window) at startup so sleeps / timer-tick fps / CV waits are tight,
-and **logs a warning** if the total dispatch worker count (Σ per-group
+Performance notes: the backend does **not** change the timer resolution of its process. It
+once raised it to 1 ms, and a USB camera SDK then delivered no frame of a camera while
+another one sent. Waits that need to be finer than the ~15.6 ms system tick of Windows
+(timer ticks, `min_interval_ms`, source pacing, event delivery, drain polls) use
+`<xi/xi_wait.hpp>`; a plugin or script that paces itself should too
+([Waits and timing](../guides/plugin-conventions.md#waits-and-timing)). The backend
+**logs a warning** if the total dispatch worker count (Σ per-group
 `max_parallel`, or `dispatch_threads`) exceeds the core count (oversubscription →
 context-switch thrash). See [`internals/dispatch.md`](../internals/dispatch.md)
 for per-group `thread_priority` / `cpu_affinity`.
