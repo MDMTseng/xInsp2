@@ -190,7 +190,7 @@ test('instance lifecycle state migrates on rename and survives a no-op rename', 
         c.send({ type: 'cmd', id: 1, name: 'open_project', args: { folder: proj } });
         assert.equal((await c.nextRsp()).ok, true, 'open ok');
 
-        c.send({ type: 'cmd', id: 2, name: 'create_instance', args: { name: 'cam0', plugin: 'mock_camera' } });
+        c.send({ type: 'cmd', id: 2, name: 'create_instance', args: { name: 'cam0', plugin: 'blob_analysis' } });
         assert.equal((await c.nextRsp()).ok, true, 'create ok');
 
         const getState = async (id, nm) => {
@@ -199,6 +199,7 @@ test('instance lifecycle state migrates on rename and survives a no-op rename', 
         };
 
         // Created right after create (state recorded atomically by create_instance).
+        // A plugin with machine_only keys gets its first def at once and is `active`; this one has none.
         let r = await getState(3, 'cam0');
         assert.equal(r.ok, true, 'get_state cam0 known');
         assert.match(JSON.stringify(r.data), /"state":"created"/, 'cam0 is created');

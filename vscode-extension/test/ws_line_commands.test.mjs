@@ -16,6 +16,7 @@ import { session as wfSession, writeProject, slash, sleep } from './helpers/wf_s
 const CAM = `
 #include <xi/xi_abi.hpp>
 #include <xi/xi_json.hpp>
+#include <xi/xi_wait.hpp>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -28,7 +29,7 @@ public:
         if (cmd == "on" && !on_) {
             on_ = true;
             th_ = std::thread([this] {
-                while (on_) { auto p = new_pack(); p.i64("n", ++n_); emit(std::move(p)); std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
+                while (on_) { auto p = new_pack(); p.i64("n", ++n_); emit(std::move(p)); xi::precise_sleep(std::chrono::milliseconds(4)); }
             });
         }
         if (cmd == "off") { on_ = false; if (th_.joinable()) th_.join(); }
@@ -110,13 +111,14 @@ const SCRIPT = (msg = 'a', params = '') => `
 #include <xi/xi_use.hpp>
 #include <xi/xi_result.hpp>
 #include <xi/xi_workflow.hpp>
+#include <xi/xi_wait.hpp>
 #include <chrono>
 #include <thread>
 ${params}
 XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; }
 XI_WORKFLOW(insp) {
     auto r = xi::use("op").process(wf.in);
-    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    xi::precise_sleep(std::chrono::milliseconds(6));
     xi::use("sink").push(wf.in);
     xi::result(r.is_fault() ? -1 : 1, "${msg}");
 }
