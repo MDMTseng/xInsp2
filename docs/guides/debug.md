@@ -131,7 +131,9 @@ After a backend crash + auto-respawn:
 The host's **watchdog** is **off by default** (`watchdog_ms` = 0). Enable it with
 `--watchdog=MS`, `cmd:set_watchdog_ms`, or per-project (the extension's
 `project.json` `watchdog_ms`, pushed via `set_watchdog_ms`; the FE arms
-`--watchdog=60000` by default). It has one phase:
+`--watchdog=60000` by default). It times each inspect, and then the delivery of its
+outputs with the same budget: the log line says `delivery to output '<name>'` when a sink
+hung. It has one phase:
 overrun → 1 s grace → hard exit. A frame that returns during the grace yields a
 normal verdict; if the inspect is still wedged after the grace, the backend
 **exits** (`_Exit`) for the FE supervisor to respawn — it does not kill the

@@ -20,7 +20,7 @@
 // qa_result_order proved with the host stamp.
 //
 // Doctrine probe (doc 17 §b): use(sink).process(pack) on the declared sink is
-// REJECTED (-5 -> empty pack + once-per-name log) — process() is request-reply,
+// REJECTED (-5 -> fault pack + once-per-name log) — process() is request-reply,
 // the sink feed is push(). Each frame records the rejection in the pushed pack
 // (`probe_rejected`), asserted by the driver on every frame.
 //
@@ -35,11 +35,11 @@ void xi_inspect_entry(int frame) {
     int ms = (frame % 5 == 0) ? 45 : 4;
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 
-    // U3 doctrine probe: process(pack) on a declared ordered sink -> empty.
+    // U3 doctrine probe: process(pack) on a declared ordered sink -> fault pack.
     xi::ScriptPackBuilder pb;
     pb.add_i64("probe", 1);
     auto probe = pb.seal();
-    const bool rejected = probe.valid() && !xi::use("expose").process(probe).valid();
+    const bool rejected = probe.valid() && xi::use("expose").process(probe).fault_reason() == "instance_is_sink";
 
     xi::ScriptPackBuilder b;
     b.add_str("$channel", "order");

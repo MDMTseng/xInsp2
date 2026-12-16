@@ -69,6 +69,7 @@
 #include <xi/xi_image.hpp>
 #include <xi/xi_image_pool.hpp>
 #include <xi/xi_instance.hpp>
+#include <xi/xi_pack_contract.hpp>   // is_fault / propagate_fault
 #include <xi/xi_plugin_manager.hpp>
 #include <xi/xi_protocol.hpp>
 #include <xi/xi_script_compiler.hpp>
@@ -139,6 +140,10 @@ static int use_exchange_cb(const char* name, const char* cmd,
 static int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
     if (!name || !out) return -1;
+    if (xi::pack_contract::is_fault(xi::pack_v1_iface(), in)) {   // as in the service: poison never enters a plugin
+        *out = xi::pack_contract::propagate_fault(xi::pack_v1_iface(), in, name);
+        return 0;
+    }
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());

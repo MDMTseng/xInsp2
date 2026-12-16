@@ -193,6 +193,7 @@ struct Engine {
     xi::InflightRuns inflight;   // detached plugin notices (service_seat.cpp), never an inspection
     std::atomic<int> watchdog_ms{0};
     std::atomic<int64_t> wd_deadlines[WD_SLOTS];
+    char wd_sink[WD_SLOTS][64] = {};   // the output a slot is delivering to ("" = the inspect itself)
     std::atomic<int> watchdog_trips{0};
     std::thread watchdog_thread;
     std::atomic<bool> watchdog_run{false};
@@ -300,13 +301,27 @@ void drain_staged_emits_();
 // Drop (undelivered) every item staged after the first `keep`: a failed
 // xi::workflow call takes back what it pushed.
 void truncate_staged_emits_(size_t keep);
-void flush_staged_emits_(int64_t run_id);
+void flush_staged_emits_();
+// Targets this run pushed to without success, each once: call-time refusals and failed
+// deliveries. Cleared at the start of a run, reported in its run_result (`undelivered`).
+extern thread_local std::vector<std::string> g_undelivered;
 // RAII backstop: drains any staged-but-unflushed sink calls on scope exit.
 struct StagedEmitGuard { ~StagedEmitGuard() { drain_staged_emits_(); } };
 
 // Watchdog slot arm/disarm (definitions in service_sinks.cpp).
 int  wd_arm(int64_t deadline);
 void wd_disarm(int slot);
+// RAII (watchdog-leak family): the arm/disarm pair used to be a manual ritual at every exit,
+// and one that was forgotten leaked an ARMED slot, whose deadline overruns for good and
+// false hard-trips on a later healthy frame. disarm() is the early one, idempotent. 0 ms = off.
+struct WdSlot {
+    int slot = -1;
+    explicit WdSlot(int wd_ms);
+    WdSlot(const WdSlot&) = delete;
+    WdSlot& operator=(const WdSlot&) = delete;
+    void disarm() { wd_disarm(slot); slot = -1; }
+    ~WdSlot() { disarm(); }
+};
 void wd_on_park_(const xi::wf::CallNode& root, bool begin);
 extern thread_local const xi::TriggerEvent* g_current_trigger;
 
@@ -491,7 +506,8 @@ uint64_t emit_run_result(xi::ws::Server& srv, int code, const std::string& msg,
                      const std::optional<std::string>& origin = std::nullopt,
                      xi::wf::WorkflowRt* wf = nullptr,   // P2b-1: adds `workflow` + `prov`
                      uint64_t wf_gen = 0,
-                     AttachedPack* attached = nullptr);  // P3: xi::result_attach; its ref moves into the event
+                     AttachedPack* attached = nullptr,   // P3: xi::result_attach; its ref moves into the event
+                     const std::vector<std::string>* undelivered = nullptr);
 
 // Release every host resource a finished trigger event owns (image + doc refs).
 void release_trigger_event_(xi::TriggerEvent& ev);

@@ -168,11 +168,20 @@ inline std::string prov_append(std::string parent, std::string_view hop) {
 // one i64 in a fresh slab — no image/bin payload is carried (a poisoned
 // frame's payload is exactly what downstream must NOT consume).
 //
-// `marker`: `in` is no fault, but this hop could not run on it, for that reason
-// (kRecovering: the host is rebuilding the instance).
-inline constexpr const char* kRecovering = "instance_recovering";
+// `marker`: `in` is no fault, but this hop gave no result for it, for that reason (the
+// kInstance* codes below); "$fault_key" is then the hop and "$fault_detail" `detail`.
+inline constexpr const char* kRecovering           = "instance_recovering";    // the host is rebuilding it
+inline constexpr const char* kInstanceMissing      = "instance_missing";       // no instance of that name
+inline constexpr const char* kInstanceCrashed      = "instance_crashed";       // process() crashed or threw
+inline constexpr const char* kInstanceQuarantined  = "instance_quarantined";   // out of service
+inline constexpr const char* kInstanceNoPackDoor   = "instance_no_pack_door";  // publishes no xi.pack@1 door
+inline constexpr const char* kInstanceIsSink       = "instance_is_sink";       // an output: push(), not process()
+inline constexpr const char* kInstanceFailed       = "instance_failed";        // the door returned XI_PACK_NULL
+inline constexpr const char* kInstanceCommitFailed = "instance_commit_failed"; // held: a commit failed half way
+inline constexpr const char* kInstanceNoHost       = "instance_no_host";       // the host wires no process()
 inline xi_pack_handle propagate_fault(const xi_pack_v1* fi, xi_pack_handle in,
-                                      const char* hop, const char* marker = nullptr) {
+                                      const char* hop, const char* marker = nullptr,
+                                      const char* detail = nullptr) {
     if (!fi || !fi->builder_new || !fi->builder_add_str || !fi->builder_seal)
         return XI_PACK_NULL;
     std::string_view hop_sv(hop ? hop : "");
@@ -181,9 +190,12 @@ inline xi_pack_handle propagate_fault(const xi_pack_v1* fi, xi_pack_handle in,
     auto reason = str_entry(fi, in, kFault);
     std::string_view rsv = marker ? std::string_view(marker) : reason ? *reason : std::string_view("fault");
     fi->builder_add_str(b, kFault, rsv.data(), (int32_t)rsv.size());
-    if (auto v = str_entry(fi, in, kFaultKey))
+    if (marker) {
+        fi->builder_add_str(b, kFaultKey, hop_sv.data(), (int32_t)hop_sv.size());
+        if (detail) fi->builder_add_str(b, kFaultDetail, detail, (int32_t)std::strlen(detail));
+    } else if (auto v = str_entry(fi, in, kFaultKey))
         fi->builder_add_str(b, kFaultKey, v->data(), (int32_t)v->size());
-    if (auto v = str_entry(fi, in, kFaultDetail))
+    if (auto v = marker ? std::nullopt : str_entry(fi, in, kFaultDetail))
         fi->builder_add_str(b, kFaultDetail, v->data(), (int32_t)v->size());
     if (fi->get_i64 && fi->builder_add_i64) {
         int64_t seq = 0;

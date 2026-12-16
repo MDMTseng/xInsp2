@@ -40,6 +40,7 @@ public:
     // xi::Record process() path was deleted in the v12 ABI cut). Called every
     // time the inspection script does:
     //     auto out = xi::use("{{NAME}}").process(in_pack);
+    //     if (out.is_fault()) { xi::ng(9, "{{NAME}} gave no result"); return; }
     //
     // Image ops example — read + produce self-describing xi/image BLOBs (spec 30)
     // with the <xi/xi_cv.hpp> sugar (dt-typed cv::Mat views, zero-copy):

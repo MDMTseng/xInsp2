@@ -37,6 +37,13 @@ test('run_result ok fixture: additive fields + class', () => {
     assert.equal(o.script_generation, 4);
 });
 
+test('undelivered: the outputs that did not take the pack, [] when all did', () => {
+    assert.deepEqual(parseRunOutcome(load('run_result.json')).undelivered, []);
+    const o = parseRunOutcome({ code: 1, undelivered: ['plc0', 3] });
+    assert.deepEqual(o.undelivered, ['plc0']);
+    assert.equal(outcomeClass(o), CLASS_OK);     // the verdict stays the script's
+});
+
 test('run_result crashed fixture classifies crashed', () => {
     const o = parseRunOutcome(load('run_result_crashed.json'));
     assert.equal(o.code, XI_SYS_CRASHED);

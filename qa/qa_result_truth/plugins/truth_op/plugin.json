@@ -1,0 +1,1 @@
+{"name": "truth_op", "description": "Answers, crashes or says nothing, by its def", "dll": "truth_op.dll", "factory": "xi_plugin_create", "external": false}

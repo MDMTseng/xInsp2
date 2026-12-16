@@ -118,7 +118,7 @@ XI_WORKFLOW(insp) {
     auto r = xi::use("op").process(wf.in);
     std::this_thread::sleep_for(std::chrono::milliseconds(6));
     xi::use("sink").push(wf.in);
-    xi::result(r ? 1 : -1, "${msg}");
+    xi::result(r.is_fault() ? -1 : 1, "${msg}");
 }
 `;
 const PLUGINS = { cam: CAM, op: OP, op1: OP.replace('XI_PLUGIN_STAGED(Op)\n', ''), sink: SINK };   // op1: not staged (reinit needs that)
@@ -311,7 +311,7 @@ test('instance commands on one project', { timeout: 300000 }, async (t) => {
             await ex(s, 'op', 'arm_process');
             const results = await follow(s);
             await ex(s, 'cam', 'on'); await sleep(150); await ex(s, 'cam', 'off'); await s.pump(400);
-            assert.ok(results().some((x) => x.code === -1), 'the frame whose op crashed got an empty pack');
+            assert.ok(results().some((x) => x.code === -1), 'the frame whose op crashed got no result');
             assert.equal((await row(s, 'op')).crash_count, 4);
             // refuse
             r = await s.cmd('exchange_instance', { name: 'opr', cmd: { command: 'crash' } });

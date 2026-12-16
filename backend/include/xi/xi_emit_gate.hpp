@@ -82,8 +82,9 @@ struct EmitTurn {
 };
 
 // P1 (redteam doc 21) — the emit-half CONSISTENCY rule, one predicate so the two
-// coupled outputs can never diverge. A successful frame produces TWO outputs that
-// must be delivered together or not at all:
+// coupled outputs can never diverge. A successful frame produces TWO outputs;
+// both are attempted or neither is (a delivery that fails in the sink is named in
+// the run_result's `undelivered`):
 //   * its staged sink pushes  — PLC actuation / expose (an ordered SIDE EFFECT,
 //     gated on my_turn: on a stop-wake the StagedEmitGuard drops them), and
 //   * its run_result verdict   — which a downstream reads as "this is what the

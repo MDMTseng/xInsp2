@@ -19,7 +19,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::ScriptPackBuilder ask;
     ask.add_i64("n", 1);
     auto tpl = xi::use("tpl").process(ask.seal());
-    if (!tpl.valid()) return xi::ng(9, "no answer from tpl");
+    if (tpl.is_fault()) return xi::ng(9, "no answer from tpl");
     const long long px = tpl.get_i64("w").value_or(0) * tpl.get_i64("h").value_or(0);
     const long long want = px ? tpl.get_i64("sum").value_or(0) / px + offset.get() : -1;
     if (kCallsLine) {

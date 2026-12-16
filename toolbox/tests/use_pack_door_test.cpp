@@ -286,7 +286,13 @@ int main() {
     {
         auto in = own_pack(build_square_pack(fi), fi);
 
-        CHECK(!xi::use("no_such_instance").process(in).valid()); // -1: unknown name
+        // No result fails closed: a fault pack with the reason and the instance name.
+        auto why = [&](const char* n, const xi::ScriptPack& p) {
+            auto r = xi::use(n).process(p);
+            CHECK(r.is_fault() && r.fault_key() == n && r.src() == n && r.fault_detail());
+            return std::string(r.fault_reason().value_or(""));
+        };
+        CHECK(why("no_such_instance", in) == "instance_missing");   // -1: unknown name
         // [v12 THE CUT — the "-4: no xi.pack@1 door" edge lost its integration
         //  subject: json_source (the last Record-only plugin) converted its
         //  process-tick to a pack door, so EVERY loaded subject now has a door.
@@ -303,10 +309,11 @@ int main() {
 
         xi::ScriptPack empty;                                    // absence propagates
         CHECK(!xi::use("det0").process(empty).valid());
+        CHECK(!xi::use("no_such_instance").process(empty).valid());
 
         void* saved = g_use_pack_process_fn_;                    // older host: callback never wired
         g_use_pack_process_fn_ = nullptr;
-        CHECK(!xi::use("det0").process(in).valid());
+        CHECK(why("det0", in) == "instance_no_host");
         g_use_pack_process_fn_ = saved;
 
         // The happy path still works after all the failure probes.
@@ -314,7 +321,7 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
-    SECTION("(5b) U3 doctrine: process(pack) on a DECLARED SINK -> rejected (-5, empty)");
+    SECTION("(5b) U3 doctrine: process(pack) on a DECLARED SINK -> rejected (-5, fault)");
     {
         // A second blob instance registered AS A SINK (plugin.json "sink": true
         // == ctor is_sink) — same DLL, same door, only the declared role differs.
@@ -327,11 +334,12 @@ int main() {
 
             auto in = own_pack(build_square_pack(fi), fi);
             // The identical input that returns a VALID result pack through the
-            // non-sink instance ("det0", section 1) comes back EMPTY here: -5 is
-            // mapped like the other fail-closed edges (plus the once-per-name
-            // log pointing at push()). The door was never entered — an inline
-            // run on this input would have produced the blob_count pack.
-            CHECK(!xi::use("sinkish").process(in).valid());
+            // non-sink instance ("det0", section 1) comes back as a FAULT here (plus
+            // the once-per-name log pointing at push()). The door was never entered —
+            // an inline run on this input would have produced the blob_count pack.
+            auto r = xi::use("sinkish").process(in);
+            CHECK(r.fault_reason() == "instance_is_sink");
+            CHECK(!r.get_i64(bkeys::kBlobCount));
             // Doctrine sanity: the same target via the non-sink twin still works.
             CHECK(xi::use("det0").process(in).valid());
         }

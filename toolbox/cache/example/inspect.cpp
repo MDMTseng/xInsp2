@@ -26,9 +26,11 @@ xi::Param<int> bright_limit{"bright_limit", 128, xi::Range<int>{0, 255}};
 XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
 
+    if (!t.is_active()) { xi::result(0, "no trigger"); return; }
+
     auto p = t.pack();
     auto img = p.image_blob("frame");
-    if (!img || img->dt != "u8") { xi::result(0, "no frame in this trigger"); return; }
+    if (!img || img->dt != "u8") { xi::ng(2, "no u8 frame in this trigger"); return; }
 
     // Retain THIS pack in the ring. Cheap: the ring holds a reference to the
     // sealed pack, it does not copy pixels.

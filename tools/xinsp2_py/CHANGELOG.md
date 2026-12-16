@@ -10,6 +10,11 @@
 - A command that is silent for longer than the client's `timeout` (a long compile) no longer
   ends as `ConnectionLostError`; its own timeout counts.
 
+## Unreleased — undelivered outputs
+
+- `RunOutcome.undelivered`: the outputs that did not take a pack of this run. The verdict does
+  not change with it, so check it before you act on an OK.
+
 ## 0.3.0 — handshake auth + contract-type tie-in
 
 Additive and backward-compatible: `Client(...)` with no `token=` behaves

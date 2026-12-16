@@ -1,0 +1,1 @@
+{"name": "truth_nodoor", "description": "Publishes no xi.pack@1 door", "dll": "truth_nodoor.dll", "factory": "xi_plugin_create", "external": false}

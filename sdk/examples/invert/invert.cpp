@@ -13,6 +13,7 @@
 // Script usage:
 //   auto out = xi::use("invert0").process(pack);   // pack: image "src"
 //   auto inverted = out.image_blob("dst");
+//   if (!inverted) return xi::ng(9, std::string(out.fault_reason().value_or("no dst")).c_str());
 //
 
 #include <xi/xi_abi.hpp>

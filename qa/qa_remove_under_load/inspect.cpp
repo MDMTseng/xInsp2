@@ -12,7 +12,7 @@
 // script keeps refs in flight so the driver actually exercises that window.
 //
 // The victim call is best-effort: when the victim is absent (just removed) use()
-// returns an empty pack; when present its door may fault on the unmatched input
+// returns a fault pack; when present its door may fault on the unmatched input
 // — either way the tick verdicts ok. The driver asserts SURVIVAL + consistency,
 // not any per-frame value.
 #include <xi/xi.hpp>

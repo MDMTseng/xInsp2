@@ -45,5 +45,7 @@ XI_WORKFLOW(aux) {
     b.inherit_origin(in);
     b.add_i64("v", in.get_i64("seq").value_or(0) % 1000);
     auto out = xi::use("scale").process(b.seal());
-    xi::ok(1 + (int)out.get_i64("v").value_or(-1), "ok");
+    const auto v = out.get_i64("v");
+    if (!v) return xi::ng(901, "scale gave no result");
+    xi::ok(1 + (int)*v, "ok");
 }

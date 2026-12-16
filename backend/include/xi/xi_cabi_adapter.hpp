@@ -159,11 +159,10 @@ struct PluginInfo {
     // See docs/guides/write-a-plugin.md (External libraries & CUDA).
     bool        prebuilt = false;
     // Ordered output sink (plugin.json `"sink": true` or `"role": "sink"`). A
-    // script's xi::use(<this instance>).process(rec) is then NOT run inline during
-    // inspect — the host STAGES it and flushes after the inspect inside the ordered-
-    // emit gate, so the sink's side effect (comm → PLC, expose push, …) lands in
-    // FRAME order even under parallel dispatch. Fire-and-forget: the process()
-    // reply is dropped. See run_one_inspection / docs/reference/c-abi.md.
+    // script's xi::use(<this instance>).push(pack) is then NOT run inline during
+    // inspect — the host STAGES it and flushes after the inspect inside the emit
+    // gate: in FRAME order with one worker or result_order "arrival". Fire-and-
+    // forget: the reply is only looked at for a fault. See run_one_inspection / docs/reference/c-abi.md.
     bool        is_sink = false;
     // Multi-client WS seats (docs/reference/ws-protocol.md "Seats"). `readonly_commands`
     // (plugin.json `"readonly_commands": ["list_channels", ...]`) names the exchange
@@ -768,6 +767,9 @@ public:
     static bool rebuild_here() { auto f = may_rebuild_here.load(std::memory_order_acquire); return !f || f(); }
     void note_turned_away() { turned_away_.fetch_add(1, std::memory_order_relaxed); }
     uint64_t turned_away() const { return turned_away_.load(std::memory_order_relaxed); }
+    // Packs a script pushed to this instance that it did not take.
+    void note_undelivered() { undelivered_.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t undelivered() const { return undelivered_.load(std::memory_order_relaxed); }
 
     // H5: exactly one of several callers that see the request gets true and does the rebuild
     // with its escalation accounting: one fault, one rebuild.
@@ -1109,6 +1111,7 @@ private:
     std::atomic<int>       reinit_{kNone};               // deferred rebuild
     std::atomic<bool>      switch_used_{false};
     std::atomic<uint64_t>  turned_away_{0};              // calls refused while it was pending
+    std::atomic<uint64_t>  undelivered_{0};
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM

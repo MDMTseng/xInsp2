@@ -6,7 +6,8 @@
 // string entry from the input pack and answers with a greeting:
 //
 //   auto out = xi::use("hello0").process(pack);   // pack: str "name"
-//   out.get_str("greeting");                      // "hello <name>"
+//   if (out.is_fault()) ...                       // missing, crashed, out of service
+//   out.get_str("greeting");                      // "hello <name>"; nullopt = not there
 //
 
 #include <xi/xi_abi.hpp>

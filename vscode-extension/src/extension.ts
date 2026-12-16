@@ -1198,8 +1198,9 @@ export function activate(context: vscode.ExtensionContext) {
             updateVerdictStatus();
             const line = `[run${o.run_id != null ? ' #' + o.run_id : ''}] ${cls}`
                 + ` (code ${o.code})${o.msg ? ' — ' + o.msg : ''}`
-                + (o.source ? `  [${o.source}${o.group ? '/' + o.group : ''}]` : '');
-            if (cls === CLASS_OK) {
+                + (o.source ? `  [${o.source}${o.group ? '/' + o.group : ''}]` : '')
+                + (o.undelivered.length ? ` — NOT DELIVERED to ${o.undelivered.join(', ')}` : '');
+            if (cls === CLASS_OK && !o.undelivered.length) {
                 const now = Date.now();
                 if (now - lastOkLogMs > 1000) { lastOkLogMs = now; output.appendLine(line); }
             } else {

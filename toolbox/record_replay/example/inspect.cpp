@@ -50,7 +50,7 @@ XI_INSPECT_ENTRY(t, frame) {
         // nothing.
         xi::ScriptPackBuilder pump;
         pump.add_i64("advance", 1);
-        xi::use("replay").process(pump.seal());
+        if (xi::use("replay").process(pump.seal()).is_fault()) { xi::ng(2, "replay did not take the tick"); return; }
         xi::result(0, "pumped replay — its emit arrives as the next trigger");
         return;
     }

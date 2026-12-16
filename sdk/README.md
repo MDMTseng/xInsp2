@@ -252,7 +252,9 @@ msgpack — byte-identical in memory, on the WS wire, and on disk). Inside
 ```cpp
 void process(xi::PackIn& in, xi::PackOut& out) override {
     // Read (optional-returning — nullopt on absent key / wrong type)
-    int64_t n       = in.i64("count").value_or(0);
+    auto count = in.i64("count");                 // the result needs it: say so when it is not there
+    if (!count) { out.fault("missing_input", "count"); return; }
+    int64_t n       = *count;                     // value_or(x) only where x is a real default
     bool    ok      = in.bool_or("pass", false);
     std::string lbl(in.str("label").value_or(""));
 

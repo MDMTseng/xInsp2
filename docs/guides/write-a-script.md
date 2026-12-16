@@ -44,7 +44,9 @@ XI_INSPECT_ENTRY(t, frame) {
     auto f = t.pack();                  // the sealed pack a source emitted
     if (!f) return;                     // no pack on this event → NA, not a crash
     auto in = f.image_blob("frame");     // std::optional<ImageBlobView>
-    if (!in || in->dt != "u8" || in->channels != 3) return;
+    if (!in || in->dt != "u8" || in->channels != 3) {   // say so: a plain return is no verdict
+        xi::ng(9, "expected a u8 RGB frame"); return;
+    }
 
     // Image ops: call cv:: directly. Wrap the pack image's zero-copy pixel span
     // in a cv::Mat view (no copy); for outputs you want the next plugin to
@@ -69,9 +71,15 @@ XI_INSPECT_ENTRY(t, frame) {
     b.add_image("frame", blur);
     b.add_i64("thresh", (int)thresh);                // slider value, no recompile
     auto result = xi::use("detector0").process(b.seal());
-    if (result.is_fault()) { xi::ng(1, "detector0 fault"); return; }
-
-    int64_t blob_count = result.get_i64("blob_count").value_or(0);
+    if (result.is_fault()) {                // missing, crashed, out of service, refused the input ...
+        xi::ng(9, std::string(result.fault_reason().value_or("detector0 fault")).c_str());
+        return;
+    }
+    // The verdict needs it, so it is required. Never `value_or(0)`: "the detector did
+    // not say" would then pass as "no blobs".
+    auto count = result.get_i64("blob_count");
+    if (!count) { xi::ng(9, "detector0 gave no blob_count"); return; }
+    const int64_t blob_count = *count;
 
     // Surface per-run values/images to a UI via the `expose` sink (this
     // replaces the old VAR path). Requires an `expose` instance in project.json.
@@ -414,8 +422,46 @@ auto out = det.process(b.seal());       // drives det's xi.pack@1 door
 
 `UseProxy` exposes `process(ScriptPack)`, `push(ScriptPack)`, and
 `exchange(string)`. `process()` is the request-reply chain — it returns the
-door's reply pack; `push()` feeds an ordered **sink** fire-and-forget (see
+door's reply pack; `push()` feeds a **sink** fire-and-forget (see
 [expose](#surfacing-output--the-expose-plugin)).
+
+### What `process()` returns when there is no result
+
+`process()` fails closed: whatever kept the instance from answering comes back as a
+[fault pack](../contracts/fault.md), so `is_fault()` is true. `fault_reason()` says why,
+`fault_key()` and `src()` name the instance:
+
+| `fault_reason()` | What happened |
+|---|---|
+| `instance_missing` | no instance of that name |
+| `instance_crashed` | `process()` crashed or threw on this frame |
+| `instance_quarantined` | out of service: after a crash with `on_fault: "refuse"`, or its config was refused |
+| `instance_recovering` | it crashed and is being rebuilt (`on_fault: "reinit"`) |
+| `instance_no_pack_door` | the plugin has no `xi.pack@1` door |
+| `instance_is_sink` | it is an output: use `push()` |
+| `instance_failed` | its door returned the hard-failure null handle |
+| `instance_commit_failed` | held, because a config commit failed half way or dispatch is stopping |
+| `instance_no_host` | this host does not wire `process()` |
+
+Any other reason is the plugin's own (`missing_input`, `not_taught`, ...) or came in with the
+input: a fault pack that you pass on never enters the next plugin.
+
+Two answers carry no data and are **not** faults:
+
+- The input pack was empty (`!in.valid()`): nothing was asked, and the result is empty too
+  (`!out.valid()`).
+- The plugin ran and wrote nothing: `out.valid()`, without entries. A source whose door is
+  only a tick answers like this.
+
+`if (out)` and `out.valid()` only say that there is a pack; a fault pack is one. (Until
+2026-12-17 these failures gave an empty pack, so a script that only checks `if (!out)` must
+now check `is_fault()`.)
+
+So check `is_fault()`, and read every value the verdict depends on as **required**: `get_*`
+gives `std::nullopt` when it is missing, and a missing one is an NG. `value_or(...)` is for
+values that only go to a log or a display. `xi::workflow(..).call` follows the same rule: a
+failed call has `code != 0` and its `pack` is a fault pack; a call that worked but set no
+output gives an empty one.
 
 `xi::use` works seamlessly across script reloads: the proxy
 re-resolves to the host's current instance after each load.
@@ -525,17 +571,25 @@ XI_INSPECT_ENTRY(t, frame) {
 
 > **`expose` is an ordered output sink.** Its `plugin.json` declares
 > `"sink": true`, so under parallel dispatch (`parallelism.dispatch_threads > 1`)
-> the host **stages** each `use("expose").push(...)` and flushes it in
-> **frame-arrival order** instead of worker-completion order. The staged flush
-> guarantees delivery order; the pack's own producer-stamped `$seq` carries the
-> ordering identity. So live output never tears or reorders across workers, with no
-> extra work in your script. Any plugin you want frame-ordered the same way just
-> sets `"sink": true` — see [`../reference/c-abi.md`](../reference/c-abi.md).
+> the host **stages** each `use("expose").push(...)` and delivers it after the inspect,
+> one run at a time per worker. Frames reach a sink **in arrival order only** when the
+> lane has one worker or `"result_order": "arrival"` ([below](#parallel-dispatch-parallelismdispatch_threads));
+> the default `"completion"` delivers them as the workers finish. Opening a project with a
+> sink, several workers and `"completion"` gives a warning. The pack's own
+> producer-stamped `$seq` carries the ordering identity. Any plugin can be a sink the same
+> way — see [`../reference/c-abi.md`](../reference/c-abi.md).
 >
 > Feeding a sink is `push()`, not `process()`: calling `process()` on a declared
-> ordered sink is **rejected fail-loud** (an empty pack + a once-per-name log
-> naming the fix), because a request-reply on a staged sink could only ever return
-> an empty reply. `process()` is the reply chain; `push()` is the sink feed.
+> sink is **rejected** (a fault pack `instance_is_sink` + a once-per-name log
+> naming the fix), because a staged sink has no reply yet. `process()` is the reply
+> chain; `push()` is the sink feed.
+>
+> **Was it delivered?** `push()` returns false when the target is missing, has no pack door
+> or is held. A sink that then crashes, is out of service or answers with a fault fails after
+> your script has returned. Both show in the run's [`run_result`](../reference/ws-protocol.md):
+> `"undelivered": ["plc0"]`, and as `undelivered` on the instance in `get_health`. The verdict
+> code stays what the script set, so a consumer that acts on the verdict must look at
+> `undelivered` as well. A sink that never returns trips the [watchdog](./debug.md).
 
 > **Legacy `VAR` / `EMIT`?** They no longer surface anything. See
 > [Appendix: legacy `VAR`/`EMIT`](#appendix-legacy-varemit-compatibility) at the
@@ -573,7 +627,8 @@ per *dropped* trigger, so the stream has no gaps). Full spec + the system enum:
 ```cpp
 auto out = xi::use("det0").process(t.pack());
 xi::result_attach(out);          // travels with this run's run_result event
-xi::ok(1, "clean");
+if (out.is_fault()) xi::ng(9, "det0 gave no result");
+else                xi::ok(1, "measured");
 ```
 
 A plugin subscribed through [`xi.events@1`](../reference/c-abi.md#66-xievents1--in-process-event-subscription)
@@ -788,8 +843,9 @@ trigger's payload (`t.pack()`), and what you push to a sink. **Read** it as a
 auto f = t.pack();
 if (!f) return;                                    // operator bool == valid()
 if (f.is_fault()) { xi::ng(1, "poisoned input"); return; }  // check BEFORE reading
-int64_t n  = f.get_i64("count").value_or(0);       // typed, std::optional, nullopt on miss
-bool    ok = f.get_bool("pass").value_or(false);
+auto    n  = f.get_i64("count");                   // typed, std::optional, nullopt on miss
+if (!n) { xi::ng(9, "no count"); return; }         // the verdict needs it: a miss is not a 0
+bool    ok = f.get_bool("pass").value_or(false);   // a miss must fall on the NG side
 auto    im = f.image_blob("binary");                // std::optional<ImageBlobView>
 auto    lbl= f.get_str("label");                   // std::optional<string_view>
 
@@ -1246,7 +1302,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (auto img = f.image_blob("frame")) {         // descriptor + zero-copy pixels
         if (seq >= 0 && img->dt == "u8" && img->channels == 3) xi::ok(1);
         else                                xi::ng(1, "malformed frame");
-    }
+    } else xi::ng(1, "no frame image");
 }
 ```
 
@@ -1293,7 +1349,7 @@ XI_INSPECT_ENTRY(t, frame) {
 ```
 
 `push()` is fire-and-forget: a sink target is staged and flushed after the
-inspect in frame order (the same ordered-emit discipline every sink push gets);
+inspect (in frame order under `result_order: "arrival"` or with one worker);
 the ack is dropped. The sealed pack crosses the seam **untouched** — no
 re-encode, no host `$seq` stamping (a sealed pack is immutable) — so expose's
 XEX1-v3 dump of a pushed pack is byte-identical to a host-side dump of the same
@@ -1302,7 +1358,7 @@ pack's own `$channel`/`$seq` entries; without them it lands on channel
 `"default"` with seq 0, so stamp `$seq` yourself
 (`b.add_i64("$seq", (int64_t)xi::run_id())`) before you seal a pack you build.
 Returns `false` on an older host, an empty pack, a missing instance/door, or a
-quarantined instance.
+held instance. What fails later is in [`undelivered`](#surfacing-output--the-expose-plugin).
 
 **Chaining through a plugin's pack door.** Driving a plugin (pack in → pack
 **out**, reading the reply) is `xi::use("name").process(pack)` — the request-reply
@@ -1364,7 +1420,8 @@ Any other value warns to stderr and falls back to `drop_oldest`
   client-side by `run_id` if you care).
 - **`arrival`**: emit in frame-arrival order. A worker that finishes early
   waits its turn before emitting, so the `run_result`/`run_finished` stream
-  matches trigger order and `run_id` is monotonic on the wire. Compute still
+  matches trigger order and `run_id` is monotonic on the wire. Sinks get their
+  packs in that order too; under `completion` they do not. Compute still
   runs fully parallel; only emission is gated (a small latency cost). Use it
   when a downstream consumer assumes in-order results. See
   `qa/qa_pack_order/` (arrival vs completion under `dispatch_threads=4`).

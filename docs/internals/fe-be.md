@@ -70,7 +70,8 @@ independent budgets, each watching a different boundary:
   plugin's `process()` — so on an unattended line the inspection could silently
   stop while the FE shows healthy. The FE arms the BE's per-inspect watchdog
   (`--watchdog=N`, off in the bare BE), which times each inspect on the worker
-  itself (every run); the watchdog is **one phase**:
+  itself (every run), and the delivery of its outputs with a budget of its own; the
+  watchdog is **one phase**:
   overrun → grace window → hard `_Exit`, and the FE respawns. (The former
   cooperative soft-cancel phase — the ticket-epoch cancel the watchdog used to
   arm before exiting — was retired 2026-07-11, commit `93de38b`. Wire deltas: a

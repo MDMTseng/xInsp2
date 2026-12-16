@@ -46,6 +46,11 @@
       "description": "Derived outcome class (wire key `class`; a reserved word in TS/Py — codegen renames it verdict_class). Enum lists the CURRENT classes; a newer backend class would be an additive value, which is why the reference consumers pass an unknown class through as a literal rather than rejecting it. The enum here is descriptive of today's wire."
     },
     "reason_code": { "type": "string", "description": "Machine reason for a non-ok class (e.g. seh_access_violation); empty for ok." },
+    "undelivered": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Instances that did not take a pack this run pushed to them, each once. Absent when everything was delivered. `code` is still the script's verdict: whoever acts on it must check this."
+    },
     "script_generation": { "type": "integer", "description": "Hot-reload generation of the script that produced the verdict." }
   }
 }

@@ -33,7 +33,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) {
         xi::ScriptPackBuilder pump;
         pump.add_i64("tick", 1);              // an EMPTY pack never reaches the door
-        xi::use("src").process(pump.seal());
+        if (xi::use("src").process(pump.seal()).is_fault()) { xi::ng(2, "src did not take the tick"); return; }
         xi::result(0, "pumped src — the next item arrives as the next trigger");
         return;
     }

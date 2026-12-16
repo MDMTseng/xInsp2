@@ -150,6 +150,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     // xi::result() → result_cb → the run context's result_slot (this thread's
     // g_run_result); emission reads it below in the gate.
     g_run_result = RunResult{};
+    if (!g_undelivered.empty()) g_undelivered.clear();
     if (g_current_trigger) {
         out.rr_source = g_current_trigger->leader_source;
         out.rr_group  = g_current_trigger->group;
@@ -167,30 +168,9 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
     // single-slot scheme that had to skip N>1. No thread handle is kept — a
     // hard trip exits the process (FE respawns) rather than TerminateThread'ing
     // a worker (which would leak the per-instance lock + risk heap corruption).
-    // RAII (watchdog-leak family): the arm/disarm pair used to be a manual
-    // ritual — the lambda called at 4 exits — so any future early exit that
-    // forgot it leaked an ARMED slot, whose deadline permanently overruns and
-    // false hard-trips _Exit, killing the backend on a later healthy frame.
-    // Arm in ctor, disarm in dtor; disarm() is the deliberate mid-scope early
-    // disarm (success + catch paths disarm BEFORE their tail work so error
-    // reporting / SEH stack recovery never counts against the inspect
-    // deadline). Idempotent, so the dtor backstop after an early disarm is a
-    // no-op (wd_disarm already ignores slot < 0).
-    struct WdSlot {
-        int slot = -1;
-        explicit WdSlot(int wd_ms) {
-            if (wd_ms <= 0) return;
-            // D-P1-10: deadline must use steady_clock (monotonic) — a system_clock
-            // NTP/DST jump would skip every deadline or hang the watchdog forever.
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wd_ms);
-            slot = wd_arm(std::chrono::duration_cast<std::chrono::milliseconds>(
-                              deadline.time_since_epoch()).count());
-        }
-        WdSlot(const WdSlot&) = delete;
-        WdSlot& operator=(const WdSlot&) = delete;
-        void disarm() { wd_disarm(slot); slot = -1; }
-        ~WdSlot() { disarm(); }
-    } wd(g_eng.watchdog_ms.load());
+    // The success and catch paths disarm BEFORE their tail work, so error reporting and SEH
+    // stack recovery never count against the inspect deadline.
+    WdSlot wd(g_eng.watchdog_ms.load());
     struct NoSlot {   // the context outlives the slot, which another run may have by then
         RunContext& c;
         ~NoSlot() { c.wf_node.wd_slot = -1; }
@@ -389,19 +369,20 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
         }
     } else if (out.inspect_ok) {
         // P1 (redteam doc 21): a successful frame's staged sink pushes (PLC
-        // actuation / expose) AND its run_result verdict are ONE coupled output —
-        // delivered together or not at all. Both are gated by emit_success_outputs
-        // (inspect_ok && my_turn) so a stop-wake (my_turn false: the lane stopped
+        // actuation / expose) AND its run_result verdict are ONE coupled output:
+        // both are ATTEMPTED or neither is. A delivery can still fail in the sink; the
+        // verdict then stands and the run_result names the sink in `undelivered`. Both
+        // are gated by emit_success_outputs (inspect_ok && my_turn) so a stop-wake (my_turn false: the lane stopped
         // before this seq's turn, waking every parked seq at once) suppresses the
         // verdict EXACTLY when it drops the actuation. Emitting the verdict alone
         // would make a reported PASS imply a PLC push that the StagedEmitGuard
         // drain-dropped. The staged guard drops the sends either way; here we make
         // the verdict follow suit instead of racing to the wire on its own.
         if (xi::emit_success_outputs(out.inspect_ok, my_turn)) {
-            // Deliver this frame's staged sink calls (comm/expose/…) IN FRAME ORDER
-            // — inside the gate, before the wire result, so a sink's side effect is
-            // serialized with the run's output.
-            flush_staged_emits_(run_id);
+            // Deliver this frame's staged sink calls (comm/expose/…) inside the gate (in
+            // frame order when the lane is ordered) and BEFORE the run_result, which can
+            // then say what was not delivered. A sink that hangs trips the watchdog.
+            flush_staged_emits_();
             // One Result per run, emitted before run_finished so consumers can pair
             // them. Ordered with the rest of the stream by the gate. BREAKING: a run
             // that completed but set no xi::result now emits XI_SYS_NO_VERDICT
@@ -414,7 +395,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
                             run_id, dt_ms, out.rr_source, out.rr_group,
                             out.rr_trigger_hex, nullptr, nullptr,
                             out.rr_script_gen, out.rr_origin,
-                            out.wf, out.wf_gen, &attached);   // class derived from code (ok/ng/na/no_verdict)
+                            out.wf, out.wf_gen, &attached, &g_undelivered);   // class derived from code (ok/ng/na/no_verdict)
             wf_after_run_(out.wf, ws, false);   // P2b-1: edge-only (clears a prior error, trace growth)
             // run_finished carries the run's INSPECT COMPUTE time. `ms` is the legacy
             // integer-ms field (kept, unchanged wire value) — it is inspect compute

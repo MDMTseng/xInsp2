@@ -1,0 +1,21 @@
+{
+  "schema": "xi.project/1",
+  "name": "qa_result_truth",
+  "script": "inspect.cpp",
+  "parallelism": { "dispatch_threads": 6, "queue_depth": 100, "result_order": "arrival" },
+  "plugins": {
+    "truth_op": { "path": "truth_op", "compile": true },
+    "truth_nodoor": { "path": "truth_nodoor", "compile": true },
+    "truth_sink": { "path": "truth_sink", "compile": true }
+  },
+  "instances": [
+    { "name": "op", "plugin": "truth_op" },
+    { "name": "crash", "plugin": "truth_op" },
+    { "name": "quar", "plugin": "truth_op" },
+    { "name": "hard", "plugin": "truth_op" },
+    { "name": "quiet", "plugin": "truth_op" },
+    { "name": "nodoor", "plugin": "truth_nodoor" },
+    { "name": "out_a", "plugin": "truth_sink" },
+    { "name": "out_b", "plugin": "truth_sink" }
+  ]
+}
