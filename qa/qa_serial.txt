@@ -71,3 +71,6 @@ qa_param_state_isolation
 qa_result_truth
 qa_restart_truth
 qa_restart_edges
+#
+#     qa_timer_scope: medians of 1 ms sleeps.
+qa_timer_scope

@@ -16,7 +16,8 @@
     "xi_mp.hpp",
     "xi_mp_build.hpp",
     "xi_pack_contract.hpp",
-    "xi_seh.hpp"
+    "xi_seh.hpp",
+    "xi_wait.hpp"
   ],
   "plugin": [
     "xi_abi.hpp",

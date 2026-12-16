@@ -30,6 +30,7 @@
 #include "xi_abi.h"
 #include "xi_json.hpp"
 #include "xi_thread.hpp"
+#include "xi_wait.hpp"
 
 namespace xi {
 
@@ -207,7 +208,7 @@ private:
             lk.unlock();
             const Wait w = frame(first);
             lk.lock();
-            cv_.wait_for(lk, w, [&] { return !on_ || quit_ || seen != starts_; });
+            cv_.precise_wait_for(lk, w, [&] { return !on_ || quit_ || seen != starts_; });
         }
     }
     // Under mu_, so that the host hears the states in their order. It only stores them.
@@ -217,7 +218,7 @@ private:
     }
 
     mutable std::mutex      mu_;
-    std::condition_variable cv_;
+    PreciseCv               cv_;
     std::atomic<bool>       on_{false};   // written under mu_
     bool                    quit_ = false, alive_ = false;
     bool                    want_ = false;    // on, or it should be: waiting for the script, or ended by a fault

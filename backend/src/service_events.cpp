@@ -21,6 +21,7 @@
 #include <xi/xi_event_journal.hpp>
 #include <xi/xi_json.hpp>
 #include <xi/xi_pack_abi.hpp>
+#include <xi/xi_wait.hpp>
 #include <xi/xi_ws_server.hpp>
 
 #include "service_cmds.hpp"
@@ -32,7 +33,7 @@ struct Subscriber {
     xi::ws::ConnId conn = 0;
     std::unique_ptr<xi::journal::Cursor> cursor;
     std::mutex mu;
-    std::condition_variable cv;
+    xi::PreciseCv cv;   // precise: the delivery thread
     std::atomic<bool> stop{false};
     bool done = false;   // under mu: the delivery thread has returned
     std::thread th;
@@ -77,7 +78,7 @@ void deliver_loop_(xi::ws::Server* srv, Subscriber* s) {
     auto stopped = [&] { return s->stop.load(); };
     auto wait = [&](int ms) {
         std::unique_lock lk(s->mu);
-        return !s->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return s->stop.load(); });
+        return !s->cv.precise_wait_for(lk, std::chrono::milliseconds(ms), [&] { return s->stop.load(); });
     };
     for (;;) {
         if (stopped()) return;

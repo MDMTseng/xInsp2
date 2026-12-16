@@ -210,7 +210,8 @@ targets a later operation configured all together. `accept_partial_commit` drops
 
 **Timer ticks** exist only when configured (`runtime.timer_fps`, `set_timer_fps`,
 `--autostart-fps`, or a `$timer` subscription: 10 fps unless a rate is set); at 0 the
-thread sleeps. They are the generic source `$timer`: with a block, every workflow
+thread sleeps. Each tick is a deadline one interval after the last, waited for with
+`xi_wait.hpp`, so late wake-ups do not lower the rate. They are the generic source `$timer`: with a block, every workflow
 subscribing `$timer` gets them (none = discarded, not counted unrouted); without
 one, the default group's lane (legacy). With no block, routing is by source group
 exactly as below.

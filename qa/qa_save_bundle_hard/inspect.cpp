@@ -5,6 +5,7 @@
 #include <xi/xi_result.hpp>
 #include <xi/xi_script_pack.hpp>
 #include <xi/xi_use.hpp>
+#include <xi/xi_wait.hpp>
 #include <xi/xi_workflow.hpp>
 
 #include <algorithm>
@@ -23,8 +24,8 @@ XI_WORKFLOW(main) {
     auto img = in.image_blob("frame");
     if (!img) return xi::ng(900, "no image");
     // Read late: a change can land between the start of the run and here.
-    std::this_thread::sleep_for(std::chrono::milliseconds(4));
-    for (int i = 0; i < 1000 && wait_for >= 0 && limit != wait_for; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    xi::precise_sleep(std::chrono::milliseconds(4));
+    for (int i = 0; i < 1000 && wait_for >= 0 && limit != wait_for; ++i) xi::precise_sleep(std::chrono::milliseconds(5));
     const int lim = limit;
     const auto& p = img->payload;
     const int above = (int)std::count_if(p.data(), p.data() + p.size(), [&](uint8_t v) { return v > lim; });

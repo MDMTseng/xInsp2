@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "xi_clock.hpp"   // xi::mono_ms (monotonic deadline for drain())
+#include "xi_wait.hpp"
 
 namespace xi {
 
@@ -91,13 +92,12 @@ public:
     // Wait out the in-flight runs, capped (default ~50 s of WALL time) so a wedged
     // inspect can't hang process exit. Returns true if it drained to zero, false if
     // it hit the cap. The bound is measured against a monotonic deadline, NOT a count
-    // of sleep iterations: each 1ms sleep can cost a full scheduler quantum (~15.6ms
-    // on default-timer-resolution Windows), so counting iterations would blow the
-    // documented ~50 s bound out to ~13 min and make teardown hang ~10x too long.
+    // of sleep iterations: one sleep takes at least 1 ms, and up to ~15.6 ms on a
+    // Windows without high-resolution timers (xi_wait.hpp).
     bool drain(int cap_ms = 50000) {
         const int64_t deadline = xi::mono_ms() + cap_ms;
         while (count_.load() != 0 && xi::mono_ms() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            xi::precise_sleep(std::chrono::milliseconds(1));
         return count_.load() == 0;
     }
 
@@ -112,7 +112,7 @@ public:
             if (n < seen) deadline = xi::mono_ms() + stall_ms;
             seen = n;
             if (xi::mono_ms() >= deadline) return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            xi::precise_sleep(std::chrono::milliseconds(1));
         }
     }
 

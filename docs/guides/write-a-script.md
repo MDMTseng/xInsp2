@@ -1647,6 +1647,9 @@ the full path and sidesteps search rules entirely.
   unbounded recursion or write-past-buffer-end. The script runs
   in-process; on a hard crash the backend auto-respawns and writes a
   crash report + minidump (see [`debug.md`](./debug.md)).
+- **`sleep_for(1ms)` takes ~15.6 ms on Windows.** Timed waits end on the system tick. Use
+  `xi::precise_sleep` (`<xi/xi_wait.hpp>`) where it matters, see
+  [Waits and timing](./plugin-conventions.md#waits-and-timing).
 - **`xi::Param<T>` declared inside the entry body** — won't be
   registered. They must be at file scope.
 

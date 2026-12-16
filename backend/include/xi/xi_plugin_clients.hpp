@@ -29,6 +29,7 @@
 #include <xi/xi_event_journal.hpp>
 #include <xi/xi_image_pool.hpp>
 #include <xi/xi_json_escape.hpp>
+#include <xi/xi_wait.hpp>
 
 #include <yyjson.h>
 
@@ -116,7 +117,7 @@ struct Client {
     uint64_t gen = 0;                       // project generation the object was made in
 
     std::mutex mu;
-    std::condition_variable cv;
+    PreciseCv cv;                           // precise: th
     bool closing = false;
     bool drain = false;                     // closing, and what is journaled is still delivered
     bool in_cb = false;
@@ -698,7 +699,7 @@ private:
                 std::unique_lock lk(c.mu);
                 auto work = [&] { return c.closing || !c.replies.empty(); };
                 if (c.subs.empty()) c.cv.wait(lk, [&] { return work() || !c.subs.empty(); });
-                else if (idle) c.cv.wait_for(lk, Ms(5), work);   // polls the ring, like the WS delivery
+                else if (idle) c.cv.precise_wait_for(lk, Ms(5), work);   // polls the ring, like the WS delivery
                 if (c.closing) {
                     for (auto& [id, s] : c.subs) if (c.drain) subs.push_back(s);
                     lk.unlock();
@@ -743,7 +744,7 @@ private:
                                              std::to_string(head - from) + ",\"closing\":true}", *j);
                 return;
             }
-            if (!pump_(c, s)) std::this_thread::sleep_for(Ms(1));   // a producer is still writing one
+            if (!pump_(c, s)) precise_sleep(Ms(1));   // a producer is still writing one
         }
     }
 

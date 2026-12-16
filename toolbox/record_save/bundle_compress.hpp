@@ -16,6 +16,7 @@
 
 #include <xi/xi_json_escape.hpp>
 #include <xi/xi_thread.hpp>
+#include <xi/xi_wait.hpp>
 #include <yyjson.h>
 
 #include <atomic>
@@ -185,7 +186,7 @@ private:
             const bool busy = busy_();
             if (!busy && !saving) { paused = false; return true; }
             paused = busy;
-            std::this_thread::sleep_for(std::chrono::milliseconds(busy ? 20 : 2));
+            xi::precise_sleep(std::chrono::milliseconds(busy ? 20 : 2));
         }
     }
 
