@@ -8,6 +8,7 @@
 #include <string>
 
 xi::Param<int> probe{"probe", 1, {0, 1}};       // ask the broken instances
+xi::Param<int> rebuilt{"rebuilt", 0, {0, 1}};   // push to the output that is rebuilt after a crash
 xi::Param<int> ghost{"ghost", 0, {0, 1}};       // push to an instance that is not there
 
 XI_INSPECT_ENTRY(t, frame) {
@@ -38,6 +39,7 @@ XI_INSPECT_ENTRY(t, frame) {
     xi::use("out_a").push(in);
     xi::use("out_b").push(in);
     xi::use("out_b").push(in);
+    if (rebuilt) xi::use("out_r").push(in);
     if (ghost) xi::use("no_such").push(in);
     xi::ok(1, msg.c_str());
 }

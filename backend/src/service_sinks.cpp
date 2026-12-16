@@ -90,6 +90,7 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     xi::health().set_lifecycle(name, xi::Lifecycle::Ready);
     if (rebuilt) {
         adapter->reset_reinit_fails();
+        adapter->forget_undelivered();   // what the old object did not take
         xi::health().clear_instance_degraded(name);   // recovered → ok / running
         std::string warning;
         if (!adapter->last_restore_ok()) {
@@ -216,7 +217,9 @@ static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
         return -3;
     }
     if (!r.ok()) return -2;
-    return taken ? 0 : -8;
+    if (!taken) return -8;
+    adapter->forget_undelivered();
+    return 0;
 }
 
 // A pack this run pushed to `name` was not taken: named in the run's result, counted on the

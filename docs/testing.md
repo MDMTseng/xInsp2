@@ -657,7 +657,9 @@ Precise wording so the baselines aren't over-read:
   `process()` returns for a missing, crashed, quarantined, door-less, sink and
   hard-failing instance (a fault pack with the reason and the name) against a door that
   had nothing to say and an empty input; `undelivered` in `run_result` and `get_health`
-  for a sink that refused, crashed or is missing; the open-time warning for outputs in
+  for a sink that refused, crashed or is missing; the line `degraded` with that reason and name,
+  also in the FE's mirror file, until the sink takes a pack, is switched off, rebuilt or removed;
+  the open-time warning for outputs in
   completion order; a hung sink trips the watchdog, which names it, and waiting for
   earlier frames does not.
 - **Per-run Result** — `qa/qa_run_result/` proves the `run_result` event

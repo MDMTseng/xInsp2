@@ -294,6 +294,13 @@ public:
         auto it = project_.instances.find(name);
         return it == project_.instances.end() || keep_switch_locked_(it->second, def, &err);
     }
+    // As far as the host was told (no plugin call): somebody switched `name` off.
+    bool switched_off(const std::string& name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = project_.instances.find(name);
+        const auto* r = it == project_.instances.end() ? nullptr : recall_locked_(it->second.key(), /*make=*/false);
+        return r && std::any_of(r->sticky.begin(), r->sticky.end(), [](auto& e) { return e.second == override_::sticky_mark(); });
+    }
     // The def a new instance must have, and did not take: it does not run.
     void refuse_def(const std::string& name, const std::string& def) {
         Building lk(*this);

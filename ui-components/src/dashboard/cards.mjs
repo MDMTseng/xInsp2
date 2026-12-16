@@ -11,6 +11,10 @@ const css = `
   .hd { padding:4px 8px; font-size:11px; letter-spacing:.04em; text-transform:uppercase;
         color:var(--xi-muted,#aaa); border-bottom:1px solid var(--xi-border,#444); }
   .body { padding:8px; height:calc(100% - 24px); box-sizing:border-box; }
+  .undelivered { flex:none; max-width:100%; box-sizing:border-box; padding:2px 8px; border-radius:4px; font-weight:600;
+                 color:var(--xi-fg,#ddd); border:1px solid var(--xi-warn,#ffb454); border-left-width:5px;
+                 overflow:hidden; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:4; }
+  .undelivered[hidden] { display:none; }
 `;
 function shell(el, title) {
   el.attachShadow({ mode: "open" });
@@ -20,6 +24,9 @@ function shell(el, title) {
   return el.shadowRoot.querySelector(".body");
 }
 const titleOf = (el, fallback) => (el.config && el.config.title) || fallback;
+const locOf = (el) => langOf(el.config?.lang || el.getAttribute("lang") || globalThis.navigator?.language);
+// Outputs that did not take a pack of this run. The verdict stands, so it is said beside it.
+const undeliveredOf = (r) => (Array.isArray(r?.undelivered) ? r.undelivered : []);
 
 // Interpret a run_result code into a verdict bucket (see docs/roadmap/run-result.md):
 // >0 ok-class, 0 NA, -1..-989999 ng-class, <=-990000 framework system-fail.
@@ -37,9 +44,13 @@ class VerdictCard extends HTMLElement {
     this.body.style.cssText = "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center";
     this.big = document.createElement("div"); this.big.style.cssText = "font-weight:800;font-size:clamp(20px,7vw,72px);line-height:1";
     this.sub = document.createElement("div"); this.sub.style.cssText = "font-size:12px;color:var(--xi-muted,#aaa);max-width:96%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
-    this.body.append(this.big, this.sub); }
+    this.lost = document.createElement("div"); this.lost.className = "undelivered"; this.lost.hidden = true;
+    this.body.append(this.big, this.sub, this.lost); }
   feed(st) {
-    const r = st.result, c = classifyResult(r ? r.code : null);
+    const r = st.result, c = classifyResult(r ? r.code : null), lost = undeliveredOf(r);
+    this.lost.hidden = !lost.length;
+    this.lost.textContent = lost.length ? t(locOf(this), "card.undelivered", { names: lost.join(", ") }) : "";
+    this.lost.title = this.lost.textContent;
     this.big.textContent = c.label; this.big.style.color = c.color;
     this.sub.textContent = r && r.msg ? r.msg : "";
   }
@@ -115,27 +126,32 @@ class ThroughputCard extends CounterCard {
 class YieldCard extends CounterCard {
   recent = new Map();
   retract(id) {
-    const kind = this.recent.get(id);
+    const { kind, lost } = this.recent.get(id) || {};
+    if (lost) this.lost--;
     if (["ok", "ng", "na"].includes(kind)) this[kind]--;
     this.recent.delete(id);
     this.feed({});
   }
-  connectedCallback() { this.body = shell(this, this.config?.title || "Yield"); this.ok = 0; this.ng = 0; this.last = -1;
+  connectedCallback() { this.body = shell(this, this.config?.title || "Yield"); this.ok = 0; this.ng = 0; this.lost = 0; this.last = -1;
     this.body.style.cssText = "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px";
     this.big = document.createElement("div"); this.big.style.cssText = "font-size:clamp(18px,6vw,44px);font-weight:700";
     this.sub = document.createElement("div"); this.sub.style.cssText = "font-size:12px;color:var(--xi-muted,#aaa)";
-    this.body.append(this.big, this.sub); }
+    this.miss = document.createElement("div"); this.miss.className = "undelivered"; this.miss.hidden = true;
+    this.body.append(this.big, this.sub, this.miss); }
   feed(st) {
     const r = st.result;                          // count from run_result (inspected runs)
     if (this.live(r) && r.run_id !== this.last) { this.last = r.run_id;
-      const c = classifyResult(r.code);
-      this.recent.set(r.run_id, c.kind);
+      const c = classifyResult(r.code), lost = undeliveredOf(r).length > 0;
+      if (lost) this.lost++;
+      this.recent.set(r.run_id, { kind: c.kind, lost });
       if (this.recent.size > 512) this.recent.delete(this.recent.keys().next().value);
       if (c.kind === "ok") this.ok++; else if (c.kind === "ng") this.ng++;
       else if (c.kind === "na") this.na = (this.na || 0) + 1; }
     const n = this.ok + this.ng, pct = n ? (100 * this.ok / n) : 0;
     this.big.textContent = `${pct.toFixed(1)}%`; this.big.style.color = pct >= (this.config?.warn ?? 95) ? "var(--xi-ok,#3ad17a)" : "var(--xi-warn,#ffb454)";
     this.sub.textContent = `OK ${this.ok} / NG ${this.ng}` + (this.na ? ` · NA ${this.na}` : "");
+    this.miss.hidden = !this.lost;
+    this.miss.textContent = this.lost ? t(locOf(this), "card.undeliveredRuns", { n: this.lost }) : "";
   }
 }
 

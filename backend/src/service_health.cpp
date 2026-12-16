@@ -184,6 +184,7 @@ void health_instances_resync_(const std::string& plugin) {
         H.set_lifecycle(n, xi::Lifecycle::Starting);
         H.clear_stale_plugin_fields(n);
         H.clear_instance_degraded(n);
+        H.set_undelivered(n, false);
         if (base == InstState::Faulted) {
             health_instance_faulted_(n);
         } else {
@@ -244,6 +245,26 @@ void health_instance_faulted_(const std::string& name) {
                                   /*out=*/a ? a->refused() : g_eng.script_refused.count(name) != 0);
 }
 
+// Does every output take what is pushed to it? Adapters keep the answer (not_taking); this
+// tells health, a few times per second, so an output that fails now and then costs no more.
+// One that an operator switched off owes nothing.
+static void deliveries_check_() {
+    static bool some = false;
+    if (!xi::CAbiInstanceAdapter::delivery_due.exchange(false, std::memory_order_acq_rel) && !some) return;
+    some = false;
+    for (auto& inst : xi::InstanceRegistry::instance().list()) {
+        auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+        if (!a) continue;
+        if (a->not_taking() && g_eng.plugin_mgr().switched_off(a->name())) a->forget_undelivered();
+        const bool bad = a->not_taking();
+        some = some || bad;
+        if (!xi::health().set_undelivered(a->name(), bad) || !bad) continue;
+        const std::string msg = "it did not take a pack that was pushed to it (undelivered)";
+        std::fprintf(stderr, "[xinsp2] WARNING: instance '%s': %s\n", a->name().c_str(), msg.c_str());
+        push_recent_error(a->name(), msg);
+    }
+}
+
 // Main loop: do the sources do what they declared (xi.source@1)?
 void health_sources_tick_() {
     static int64_t last = 0;
@@ -258,6 +279,7 @@ void health_sources_tick_() {
         std::fprintf(stderr, "[xinsp2] WARNING: instance '%s': %s\n", n.c_str(), msg.c_str());
         push_recent_error(n, msg);
     }
+    deliveries_check_();
 }
 
 // The project was replaced (open / create / discard-working-copy). `ok`: the PM

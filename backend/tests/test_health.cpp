@@ -550,6 +550,37 @@ int main() {
         H.clear_instance_degraded("cam");
         H.set_core_service("cam", Service::Fault, xi::kReasonPrepareFailed, false);
         CHECK(H.state() == SysState::Running);
+
+        SECTION("an output that did not take a pack: degraded until it takes one, apart from other reasons");
+        auto reason = [&] { xi::HealthRegistry::RowView v; H.row("plc", v); return v.reason; };
+        CHECK(!H.set_undelivered("plc", false) && H.row_names().size() == 1);          // nothing to take back: no row
+        CHECK(H.set_undelivered("plc", true) && !H.set_undelivered("plc", true));
+        CHECK(H.state() == SysState::Degraded && reason() == "undelivered");
+        CHECK(H.mirror_json().find("\"last_reason\":\"undelivered\",\"component\":\"plc\"") != std::string::npos);
+        H.mark_instance_fault("plc", CompHealth::Degraded, xi::kReasonPluginFault);    // a crash says more
+        CHECK(reason() == "plugin_fault");
+        H.set_undelivered("plc", false);                                               // and a pack taken does not heal it
+        CHECK(reason() == "plugin_fault" && H.state() == SysState::Degraded);
+        H.set_undelivered("plc", true);
+        H.clear_instance_degraded("plc");
+        CHECK(reason() == "undelivered" && H.state() == SysState::Degraded);
+        H.plugin_report("plc", Service::Degraded, "link_down", "");                    // the plugin knows why
+        CHECK(reason() == "link_down");
+        H.plugin_report("plc", Service::Ok, "", "");
+        CHECK(reason() == "undelivered");
+        H.set_undelivered("plc", false);
+        CHECK(reason().empty() && H.state() == SysState::Running);
+        CHECK(comp_str(last_event(), "health") == "ok" && H.mirror_json().find("\"last_reason\":\"\"") != std::string::npos);
+        H.set_undelivered("out", true);                                                // the state is degraded anyway:
+        H.set_core_service("plc", Service::Fault, xi::kReasonPrepareFailed, false);    // a refused def is not pushed,
+        H.set_undelivered("plc", true);                                                // but what it hides is,
+        CHECK(reason() == "undelivered" && comp_str(last_event(), "reason_code") == "undelivered" && comp_str(last_event(), "name") == "plc");
+        H.set_undelivered("plc", false);                                               // and the way back
+        CHECK(reason() == "prepare_failed" && comp_str(last_event(), "reason_code") == "prepare_failed");
+        H.remove_row("out");
+        CHECK(H.state() == SysState::Running);
+        H.remove_row("plc");
+
         H.remove_row("cam");
         CHECK(row_str("removed") == "true");
         { xi::HealthRegistry::RowView v; CHECK(!H.row("cam", v)); }

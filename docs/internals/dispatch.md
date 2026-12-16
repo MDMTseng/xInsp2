@@ -358,6 +358,12 @@ missing, crashed, was out of service, or acked with a `$fault` / null pack is na
 `undelivered` and counted on the instance (`get_health`). The verdict code is the
 script's. Both outputs are attempted, or neither is.
 
+**Health.** A failed delivery also sets a flag on the target's adapter; the next accepted one
+clears it (one relaxed load when it is not set). The main loop looks at the flags every 250 ms
+(`deliveries_check_`, `service_health.cpp`) and keeps `undelivered` on the instance's health row,
+which holds the line in `degraded`. A rebuild clears the flag; a target that an operator switched
+off is skipped.
+
 **A hung sink.** The flush has its own watchdog budget (the same `--watchdog` ms as an
 inspect), armed after the run got its turn, and only when something is staged. A delivery
 that does not return in time plus the 1 s grace is a hard trip like a wedged inspect; the

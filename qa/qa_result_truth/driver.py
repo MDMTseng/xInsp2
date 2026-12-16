@@ -11,7 +11,9 @@ not delivered.
      get_health.
   3. order: a project whose outputs run in completion order on several workers is
      warned about at open, once per lane.
-  4. watchdog: waiting for an earlier frame does not count; an output that hangs trips
+  4. health: such an output makes the line `degraded` (reason `undelivered`, with its name, also
+     in the FE's mirror file) until it takes a pack again, is switched off, rebuilt or removed.
+  5. watchdog: waiting for an earlier frame does not count; an output that hangs trips
      it, and the trip names the output.
 
 Run:  python qa/qa_result_truth/driver.py   (backend built)
@@ -67,7 +69,67 @@ def mode(c, sink, m):
     c.exchange_instance(sink, {"command": "mode", "mode": m})
 
 
-def checks(c, proc, proj: Path) -> None:
+def health_checks(c, mirror: Path) -> None:
+    def top():
+        try:
+            m = json.loads(mirror.read_text(encoding="utf-8"))
+        except (OSError, ValueError):   # it is being replaced
+            m = {}
+        h = c.call("get_health")
+        bad = {x["name"]: x["reason_code"] for x in h["components"]
+               if x["kind"] == "instance" and x["health"] != "ok"}   # a workflow row repeats its instances
+        return h["state"], bad, (m.get("state"), m.get("last_reason"), m.get("component"))
+
+    def expect(what, name=None, reason="undelivered"):
+        want = ("degraded", {name: reason}, ("degraded", reason, name)) if name else ("running", {}, ("running", "", ""))
+        end = time.time() + 5
+        while (got := top()) != want and time.time() < end:
+            time.sleep(0.05)
+        check(got == want, f"health: {what}: {got}")
+
+    def stays_ok(what):   # longer than the host takes to look
+        time.sleep(0.8)
+        expect(what)
+
+    run(c)
+    expect("everything is taken")
+    mode(c, "out_b", "fault")
+    run(c)
+    expect("out_b refused", "out_b")
+    run(c)
+    expect("and again", "out_b")
+    mode(c, "out_b", "ok")
+    time.sleep(0.8)
+    expect("no pack since: nothing proves that it is well", "out_b")
+    run(c)
+    expect("it took one")
+    mode(c, "out_b", "fault")
+    run(c)
+    expect("out_b refused", "out_b")
+    c.exchange_instance("out_b", {"command": "disable"})
+    expect("switched off by the operator")
+    run(c)
+    stays_ok("off: what it refuses is no fault")
+    c.exchange_instance("out_b", {"command": "enable"})
+    run(c)
+    expect("on again, and it refuses", "out_b")
+    mode(c, "out_b", "ok")
+    run(c)
+    expect("it took one")
+    mode(c, "out_r", "crash")       # on_fault: reinit; its run pushes to it last, so nothing comes after it
+    c.set_param("rebuilt", 1)
+    r = run(c)
+    check(r.get("undelivered") == ["out_r"], f"a sink that crashed: {r.get('undelivered')}")
+    c.set_param("rebuilt", 0)
+    stays_ok("a rebuilt output starts clean")
+    mode(c, "out_b", "fault")
+    run(c)
+    expect("out_b refused", "out_b")
+    c.call("remove_instance", {"name": "out_b"})
+    expect("removed")
+
+
+def checks(c, proc, proj: Path, mirror: Path) -> None:
     def warnings():
         return [w for w in c.call("open_project_warnings")["warnings"] if "result_order" in w["reason"]]
 
@@ -121,7 +183,13 @@ def checks(c, proc, proj: Path) -> None:
     r = run(c)
     check("undelivered" not in r, f"delivered again: {r.get('undelivered')}")
 
-    # --- 4
+    # --- 4: a fresh project, without the crashes of the parts above
+    c.open_project(str(proj), timeout=300)
+    c.compile_and_load(str(proj / "inspect.cpp"), timeout=300)
+    c.set_param("probe", 0)
+    health_checks(c, mirror)
+
+    # --- 5
     mode(c, "out_a", "slow")                       # 450 ms each, in frame order: the last waits > 2 s
     ids = [c.call("run", {})["run_id"] for _ in range(6)]
     got = [result_of(c, i).get("code") for i in ids]
@@ -152,12 +220,12 @@ def main() -> int:
     logf = ROOT / f"backend_{port}.log"
     with open(logf, "w", encoding="utf-8") as log:
         proc = subprocess.Popen([str(backend_exe()), f"--port={port}", f"--machine-dir={machine}",
-                                 f"--watchdog={WD_MS}"], stdout=log, stderr=subprocess.STDOUT, cwd=str(REPO), env=env)
+                                 f"--watchdog={WD_MS}", f"--health-file={work / 'health.json'}"], stdout=log, stderr=subprocess.STDOUT, cwd=str(REPO), env=env)
         c = None
         try:
             c = connect(port)
             assert c, "no connect"
-            checks(c, proc, proj)
+            checks(c, proc, proj, work / "health.json")
         except Exception as e:  # noqa: BLE001
             fails.append(f"exception: {e!r}")
         finally:
