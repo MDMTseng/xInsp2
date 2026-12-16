@@ -907,8 +907,8 @@ A refused command replies `ok: false`, `error: "mode_refused: …"`, `data: { "c
 `create_instance`, `remove_instance`, `rename_instance` and `discard_working_copy`. In a bundle
 its own project, its own script DLL and `discard_working_copy` are allowed. Everything else works
 as in dev mode: params, defs, `prepare` / `commit`, rollback, overrides, `put_asset`, switches. A
-`commit_working_copy` is refused when the working copy has more than config, in a bundle also when it
-has other instances than the bundle.
+`commit_working_copy` is refused when the working copy has another program (code, plugins, `project.json`
+beside the params) or other instances than the project. Logs, recipes and results in it are fine.
 
 `set_mode` changes nothing that runs. It needs the control seat, and a plugin cannot send it. The mode
 is not kept over a restart; `--mode=production` starts in it. A change is in the lifecycle journal
@@ -1655,7 +1655,8 @@ later crash-resume from adopting it. The reply data then carries `"working_copy"
 - `discard_working_copy` `args: {}` → delete the scratch, re-seed from canonical,
   reopen. Refused while the project has the mark of a backend before `.xinsp_committed`
   (`.xinsp_commit_pending`: it was interrupted in a commit): the project may be half written and the
-  working copy is its only whole copy. Commit it, then it can be discarded. Reply is the project JSON (same shape as `open_project`). When a file in the scratch
+  working copy is its only whole copy. Commit it, then it can be discarded (also when the mark itself
+  cannot be deleted: then `.xinsp_commit_finished` beside it says that it is out of date). Reply is the project JSON (same shape as `open_project`). When a file in the scratch
   is in use, so that it cannot go as a whole, the reply is an error: nothing was discarded, and
   the project is open again with what had been saved in the working copy.
 

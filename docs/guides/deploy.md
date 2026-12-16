@@ -164,7 +164,7 @@ same).
 | open another project | yes | refused |
 | params, defs, commit, rollback, overrides, switches | yes | yes |
 | `put_asset` (teach a template again) | yes | yes; like every change it is in the history and the audit |
-| commit a working copy | yes | yes, unless it changes more than instances, assets and params |
+| commit a working copy | yes | yes, unless it changes the program or the instance set |
 
 VS Code hides what is refused and shows *Production* in the status bar. Saving a source file then
 compiles nothing. The HMI shows the mode beside its connection state, so nobody leaves a line in dev mode

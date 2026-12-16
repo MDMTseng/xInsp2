@@ -47,7 +47,7 @@ the folder is a damaged bundle, not "no bundle".
 | an instance more or fewer, or with another plugin; another `project` part in `project.json` | damage |
 | after the first open: other bytes in `project/instances/`, `project/assets/`, or other params in `project.json` | tuned, reported by name |
 | `fe.json`, `run.bat`, `README.txt` differ | tuned, at any time |
-| any other file that is not listed | ignored in the folders of the bundle; damage in a working copy or a snapshot |
+| any other file that is not listed | ignored: logs, recipes, results. Only a source file or CMakeLists.txt that a working copy brings is damage |
 
 An open finishes an interrupted commit first and then checks the result, so a project that a power cut
 left half written opens. The snapshot of that commit is checked before: the same instances with the same
