@@ -72,6 +72,7 @@
     "xi_fault_policy.hpp",
     "xi_health.hpp",
     "xi_health_mirror.hpp",
+    "xi_last_words.hpp",
     "xi_image_blob_mint.hpp",
     "xi_image_pool.hpp",
     "xi_inflight_runs.hpp",

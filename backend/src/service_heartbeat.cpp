@@ -2,14 +2,15 @@
 // service_heartbeat.cpp — the heartbeat file the FE supervisor polls (--heartbeat-file;
 // fe/include/xi/xi_heartbeat.hpp reads it, docs/internals/fe-be.md "Liveness detection").
 //
-// The beats come from the serving loop only, so a wedged loop stops them. The loop also runs
-// the commands. When one takes longer than a second, a helper thread writes ONCE that the
+// The beats come from the serving loop only (a turn of it, or a command that is done), so a
+// wedged loop stops them. The loop also runs the commands. When one takes longer than a second, a helper thread writes ONCE that the
 // loop is busy with it, and for how long that can be normal. It never beats: a command that
 // does not come back is past its deadline some time, and the FE then kills the process.
 //
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -30,11 +31,22 @@ struct Beat {
     int64_t plain_budget = 60000;
     std::thread helper;
 
-    void write(const std::string& tail) {   // under mu
-        if (FILE* f = std::fopen(path.c_str(), "wb")) {
-            std::fprintf(f, "%llu%s", ++counter, tail.c_str());
-            std::fclose(f);
-        }
+    int64_t beat_at = 0;
+
+    // Under mu. A reader never sees half of it. False: not written (on Windows: the FE had the
+    // file open); the caller tries again. Nothing is flushed to the disk: it is only for now.
+    bool write(const std::string& tail) {
+        const std::filesystem::path to(path), tmp(path + ".tmp");
+        FILE* f = std::fopen(tmp.string().c_str(), "wb");
+        if (!f) return false;
+        const bool ok = std::fprintf(f, "%llu%s\n", counter + 1, tail.c_str()) > 0;
+        std::error_code ec;
+        if (std::fclose(f) != 0 || !ok) return false;
+        std::filesystem::rename(tmp, to, ec);
+        if (ec) return false;
+        ++counter;
+        beat_at = xi::mono_ms();
+        return true;
     }
     void watch() {
         std::unique_lock<std::mutex> lk(mu);
@@ -42,10 +54,8 @@ struct Beat {
             cv.wait_for(lk, std::chrono::milliseconds(500));
             if (quit || command.empty()) continue;
             const int64_t ran = xi::mono_ms() - started;
-            if (!told && ran >= 1000) {
-                told = true;
-                write(" busy " + std::to_string((std::max<int64_t>)(1, budget - ran)) + " " + command + "\n");
-            }
+            if (!told && ran >= 1000)
+                told = write(" busy " + std::to_string((std::max<int64_t>)(1, budget - ran)) + " " + command);
             if (!overrun && ran > budget) {
                 overrun = true;
                 std::fprintf(stderr, "[xinsp2] ERROR: command '%s' has run for %lld ms, longer than its deadline\n",
@@ -109,5 +119,7 @@ CommandDeadline::~CommandDeadline() {
     if (b.path.empty()) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.command.clear();
-    if (b.told) b.write("");   // the 15 s window counts again
+    // After a long one the 15 s window counts again. And a client can send many short ones in
+    // one go, which run before the loop comes round: each that is done is a sign of life.
+    if (b.told || xi::mono_ms() - b.beat_at >= 1000) b.write("");
 }

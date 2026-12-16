@@ -590,7 +590,8 @@ Precise wording so the baselines aren't over-read:
   (Windows-only; skips on non-`nt`.) `qa/qa_restart_truth/` covers what comes after a
   crash or a boot: sources start again or stay stopped, missing and silent ones show in
   `fe-status.json`, a long command is waited for and a hang is not, and a script or project
-  that does not load can be repaired in place. `--compat` with `XINSP_FE_EXE` /
+  that does not load can be repaired in place. `qa/qa_restart_edges/` adds frames that no
+  workflow takes, a script that is not there, a hang that holds the log lock, and bursts of commands. `--compat` with `XINSP_FE_EXE` /
   `XINSP_BACKEND_EXE` runs an older FE or backend against the new other half.
 - **PLC comms as a plugin** (the `xinsp-comms` gateway + `xi::comms` were removed;
   see `docs/archive/comms-gateway.md`). Line-safe-on-crash is no longer brokered by

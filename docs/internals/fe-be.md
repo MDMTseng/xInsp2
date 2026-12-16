@@ -84,6 +84,10 @@ independent budgets, each watching a different boundary:
   long inspect). The arming is the *supervised-deployment* fail-safe — the bare BE
   default stays off.
 
+The thread that decides this takes no lock, logs nothing and allocates nothing: a wedged plugin may
+hold the lock of `stderr`. The log line, the `fault` health and the event are written by a second
+thread (`xi_last_words.hpp`), and the process ends after at most 3 s whether they got out or not.
+
 All three end in the same place: respawn, rate-limited by the consecutive-failure
 cap, which latches `"down"` when exhausted.
 
@@ -99,7 +103,10 @@ command has run for a second, the BE writes **once** into the heartbeat file tha
 
 The FE then waits for at most that many ms. A command that overruns its deadline is a hang, and the
 BE is killed like before. The beats themselves still come from the serving loop only; a helper thread
-(`service_heartbeat.cpp`) writes this line and never beats, so it cannot hide a hang. Deadlines:
+(`service_heartbeat.cpp`) writes this line and never beats, so it cannot hide a hang. A command
+that is done also beats (at most once per second), because a client can send many short ones that
+run in one turn of the loop. The file is replaced as a whole; a sample that the FE cannot read is
+no beat and leaves the last deadline as it is. Deadlines:
 15 min for commands that compile, 3 min for those that wait for runs, else 60 s
 (`--command-budget-ms`). `fe_status` shows `busy: {command, until_ms}`, or null.
 
@@ -108,13 +115,15 @@ writes the rest. Reader: `fe/include/xi/xi_heartbeat.hpp`.
 
 ### A boot that cannot inspect
 
-When the **script does not load** (a compile error, a missing DLL), a respawn repairs nothing. The BE
+When the **script does not load** (a compile error, a missing DLL, or a file that `--script` or
+`project.json` names and that is not there), a respawn repairs nothing. The BE
 logs `autostart: degraded - script ...` and stays up, and the FE leaves it up: `fe_status` says `state:
 "degraded"`, `reason: "ScriptNotLoaded"`, and an operator can connect and compile. When the
 **project did not open** the FE tries again, because the cause can pass (a network drive that is not
 there yet, a lock of the process before). The last try before the cap stays up as well, with
 `reason: "ProjectNotOpen"`. Neither counts towards the cap any more once the BE has been up for the
-recovery time, and neither ends the FE. As soon as the line inspects, the state is `healthy`.
+recovery time, and neither ends the FE. As soon as the line inspects, the state is `healthy`. A project that names no script and has none
+is opened and `healthy`: nobody asked for an inspection.
 
 Sources start by themselves after all this only with
 [`auto_start`](../guides/plugin-conventions.md#source-on--off). `qa/qa_restart_truth` checks it all.

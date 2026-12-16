@@ -121,6 +121,7 @@ inline constexpr const char* kReasonSourceOff     = "source_off";      // a sour
 inline constexpr const char* kReasonSourceSilent  = "source_silent";   // no frame for longer than its declared max_gap_ms → degraded
 
 inline constexpr const char* kReasonUndelivered   = "undelivered";     // an output did not take the last pack pushed to it → degraded
+inline constexpr const char* kReasonNotInspected  = "not_inspected";   // a source makes frames and no workflow takes them → degraded
 
 inline const char* sys_state_name(SysState s) {
     switch (s) {
@@ -600,23 +601,29 @@ public:
         if (token == 0 || it == tokens_.end()) return -1;
         Source& s = sources_[it->second];
         if (s.token != token || s.on != on || s.expected != expected) s.unpublished = true;
+        s.told = true;
         s.token = token; s.on = on; s.expected = expected; s.max_gap_ms = max_gap_ms;
         return 0;
     }
     // `ages`: ms since the last frame, by instance; a missing one has made none. Returns what
     // is wrong since this call, {instance, reason}. Recovers by itself: nothing is latched.
-    // Time in which the line could not run does not count: while it is not up, and while a
-    // command kept the main loop from coming here (it may have held the frames back).
-    std::vector<std::pair<std::string, std::string>> check_sources(int64_t mono, const std::map<std::string, int64_t>& ages) {
+    // Time in which the line was not up does not count. Commands do count, however busy they
+    // keep the main loop: a held lane lets a source go on after 250 ms at most. But a source
+    // that declares again (its def was set: a camera connects again) gets ONE new interval
+    // per silence, so that commands that come all the time cannot hide it.
+    // `unheard`: instances whose frames no workflow takes; also such that declare nothing.
+    std::vector<std::pair<std::string, std::string>> check_sources(int64_t mono, const std::map<std::string, int64_t>& ages,
+                                                                   const std::set<std::string>& unheard = {}) {
         std::vector<std::pair<std::string, std::string>> news;
         std::vector<std::string> evs;
         std::unique_lock<std::mutex> lk(mu_);
         const bool up = state_ == SysState::Running || state_ == SysState::Degraded;
-        if (!up || mono - src_tick_mono_ > 1000) src_quiet_from_ = mono;
-        src_tick_mono_ = mono;
+        if (!up) src_quiet_from_ = mono;
+        for (auto& n : unheard)
+            if (auto& s = sources_[n]; s.token == 0) s.on = s.expected = true;   // not declared: it is here as long as it is unheard
         for (auto it = sources_.begin(); it != sources_.end();) {
             const auto t = tokens_.find(it->second.token);
-            if (t != tokens_.end() && t->second == it->first) { ++it; continue; }
+            if (t != tokens_.end() ? t->second == it->first : it->second.token == 0 && unheard.count(it->first)) { ++it; continue; }
             Source gone = it->second;   // its object is gone, and the one after it declared nothing
             const std::string name = it->first;
             it = sources_.erase(it);
@@ -627,13 +634,22 @@ public:
             evs.push_back(event_locked_(&c));
         }
         for (auto& [name, s] : sources_) {
-            if (s.unpublished) s.changed_mono = mono;
-            const int64_t waited = mono - (std::max)(src_quiet_from_, s.changed_mono);
-            const auto a = ages.find(name);
+            if (const auto a = ages.find(name); a != ages.end() && mono - a->second > s.frame_mono) {
+                s.frame_mono = mono - a->second;
+                s.renewed = s.renewed && s.frame_mono <= s.changed_mono;
+            }
+            if (s.unpublished || (std::exchange(s.told, false) && s.reason.empty() && !s.renewed)) {
+                s.renewed = !s.unpublished;
+                s.changed_mono = mono;
+            }
+            s.told = false;
+            const int64_t from = (std::max)(src_quiet_from_, s.changed_mono);
             std::string reason;
-            if (!s.on && s.expected && (waited >= kSourceStartMs || s.reason == kReasonSourceOff)) reason = kReasonSourceOff;
-            if (s.on && s.max_gap_ms > 0 && (a == ages.end() || a->second > s.max_gap_ms) &&
-                (waited > s.max_gap_ms || s.reason == kReasonSourceSilent)) reason = kReasonSourceSilent;
+            if (!s.on) {
+                if (s.expected && mono - from >= kSourceStartMs) reason = kReasonSourceOff;
+            }
+            else if (s.max_gap_ms > 0 && mono - (std::max)(from, s.frame_mono) > s.max_gap_ms) reason = kReasonSourceSilent;
+            else if (unheard.count(name)) reason = kReasonNotInspected;
             if (reason == s.reason && !s.unpublished) continue;
             if (reason != s.reason) {
                 s.reason = reason;
@@ -740,7 +756,7 @@ public:
         tokens_.clear();
         pending_.clear();
         sources_.clear();
-        src_tick_mono_ = src_quiet_from_ = 0;
+        src_quiet_from_ = 0;
         last_reason_.clear();
         last_component_.clear();
         pub_state_ = SysState::Boot;
@@ -799,6 +815,8 @@ private:
         bool        on = false, expected = false;
         int         max_gap_ms = 0;
         int64_t     changed_mono = 0;         // when check_sources saw the last on / expected change
+        int64_t     frame_mono = 0;           // the last frame it saw
+        bool        told = false, renewed = false;   // declared since the last check; that gave it a new interval already
         std::string reason;                   // "" = ok
         int64_t     since_ms = 0;             // wall ms of the last reason change
         bool        unpublished = true;
@@ -1058,7 +1076,7 @@ private:
     std::string last_reason_;   // FE-mirror: reason that drove the last non-ok state
     std::string last_component_;   // ... and whose it was
     std::map<std::string, Source> sources_;        // declared through xi.source@1, by instance
-    int64_t  src_tick_mono_ = 0, src_quiet_from_ = 0;
+    int64_t  src_quiet_from_ = 0;
     Notifier notifier_;
     SysState pub_state_ = SysState::Boot;       // top state last projected onto health_changed
     int      window_ms_ = 50;                   // per-row publication window (plugin changes)

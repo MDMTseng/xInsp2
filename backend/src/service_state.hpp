@@ -124,6 +124,8 @@ struct WfRoute {
 struct WfSourceRoutes {
     std::vector<WfRoute> routes;
     bool                 any_filter = false;   // read `$tag` only when true
+    // Frames whose tag no subscription wants; counted only there (sources_not_inspected_).
+    std::shared_ptr<std::atomic<uint64_t>> unwanted = std::make_shared<std::atomic<uint64_t>>(0);
 };
 struct LegacyRoute {
     std::shared_ptr<GroupLane> lane;   // null when no lane is spawned
@@ -491,6 +493,7 @@ void health_open_warnings_();
 // fresh adapters, mark load failures); !ok = survivors keep their rows.
 void health_project_replaced_(bool ok);
 void health_instance_faulted_(const std::string& name);        // tell health why, and whether it runs at all
+std::set<std::string> sources_not_inspected_(const std::map<std::string, int64_t>& ages_ms);   // main loop; service_dispatch.cpp
 void health_sources_tick_();                                  // main loop
 const char* instance_fault_reason_(const std::string& name);   // of a Faulted one: its asset is missing, or its def was refused
 

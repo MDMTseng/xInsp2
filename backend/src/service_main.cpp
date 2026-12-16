@@ -52,6 +52,7 @@
 #include <cassert>
 #include <xi/xi_trigger_bus.hpp>
 #include <xi/xi_inflight_runs.hpp>   // xi::InflightRuns (detached-run lifetime owner)
+#include <xi/xi_last_words.hpp>      // xi::LastWords (the watchdog's log and exit)
 #include <xi/xi_emit_gate.hpp>       // xi::EmitGate / xi::EmitTurn (ordered-emit gate)
 #include <xi/xi_metrics.hpp>         // OQ-7a: frame counters + latency histogram (cmd:metrics)
 #include <xi/xi_script_compiler.hpp>
@@ -1577,8 +1578,37 @@ int main(int argc, char** argv) {
     //   (The former soft cooperative-cancel phase — set_global_cancel + a polled
     //   epoch-scoped cancel the script could honour — was retired; a wedged frame
     //   just runs into the hard trip now.)
+    // This thread only decides and ends the process. It logs nothing, allocates nothing and
+    // takes no lock: the wedged code may hold it (xi_last_words.hpp).
+    enum { WdOverran = 1, WdFinished, WdTrip };
+    static char wd_who[sizeof g_eng.wd_sink[0]] = {};   // written before WdTrip is told
+    auto& wd_words = xi::LastWords::start([](int what) {
+        if (what == WdOverran) {
+            std::fprintf(stderr, "[xinsp2] watchdog: inspect overran %dms — grace period before hard trip\n", g_eng.watchdog_ms.load());
+            return;
+        }
+        if (what == WdFinished) {
+            std::fprintf(stderr, "[xinsp2] watchdog: overrunning inspect finished during grace — not tripped\n");
+            return;
+        }
+        const std::string who = *wd_who ? "delivery to output '" + std::string(wd_who) + "'" : "inspect";
+        std::fprintf(stderr,
+            "[xinsp2] watchdog HARD trip - %s exceeded %dms and stayed "
+            "wedged past the grace; exiting for supervisor respawn (rc=0x%04X)\n",
+            who.c_str(), g_eng.watchdog_ms.load(), WATCHDOG_EXIT_CODE);
+        std::fflush(stderr);
+        std::fflush(stdout);
+        // Health contract: an unrecoverable wedge → `fault`. Best-effort push
+        // before the exit (the FE will respawn into a fresh `boot`).
+        xi::health().set_state(xi::SysState::Fault);
+        if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire))
+            emit_error_log(*s,
+                "watchdog HARD trip — " + who + " exceeded "
+                + std::to_string(g_eng.watchdog_ms.load())
+                + "ms and stayed wedged past the grace; backend exiting for respawn");
+    });
     g_eng.watchdog_run = true;
-    g_eng.watchdog_thread = std::thread([&srv]() {
+    g_eng.watchdog_thread = std::thread([&wd_words]() {
         auto now_ms = [] {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1602,11 +1632,8 @@ int main(int argc, char** argv) {
             if (!any_overran) continue;
 
             // Grace: a slow-but-finishing frame gets 1000 ms to return on its
-            // own before we treat it as wedged. Log the overrun so the escalation
-            // is observable.
-            std::fprintf(stderr,
-                "[xinsp2] watchdog: inspect overran %dms — grace period before hard trip\n",
-                g_eng.watchdog_ms.load());
+            // own before we treat it as wedged.
+            wd_words.tell(WdOverran);
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
             // Did every inspect that overran return during the grace? (Its slot
@@ -1614,44 +1641,31 @@ int main(int argc, char** argv) {
             // deadline.) Match on slot index AND deadline value so a fresh
             // inspect reusing the slot is not mistaken for the original stuck one.
             bool still_stuck = false;
-            char sink[sizeof g_eng.wd_sink[0]] = {};   // which output, when it is not the inspect
             for (int i = 0; i < WD_SLOTS; ++i) {
                 if (wd_snap[i] != 0 && g_eng.wd_deadlines[i].load() == wd_snap[i]) {
                     still_stuck = true;
-                    std::memcpy(sink, g_eng.wd_sink[i], sizeof sink - 1);
+                    std::memcpy(wd_who, g_eng.wd_sink[i], sizeof wd_who - 1);   // which output, when it is not the inspect
                     break;
                 }
             }
             if (!still_stuck) {
                 // Slow, not wedged: the frame finished during the grace. No trip.
-                std::fprintf(stderr,
-                    "[xinsp2] watchdog: overrunning inspect finished during grace — not tripped\n");
+                wd_words.tell(WdFinished);
                 continue;
             }
 
             // Hard trip — exit for FE respawn (see header above).
             ++g_eng.watchdog_trips;
-            // Health contract: an unrecoverable wedge → `fault`. Best-effort push
-            // before the exit (the FE will respawn into a fresh `boot`).
-            xi::health().set_state(xi::SysState::Fault);
-            const std::string who = *sink ? "delivery to output '" + std::string(sink) + "'" : "inspect";
-            std::fprintf(stderr,
-                "[xinsp2] watchdog HARD trip - %s exceeded %dms and stayed "
-                "wedged past the grace; exiting for supervisor respawn (rc=0x%04X)\n",
-                who.c_str(), g_eng.watchdog_ms.load(), WATCHDOG_EXIT_CODE);
-            emit_error_log(srv,
-                "watchdog HARD trip — " + who + " exceeded "
-                + std::to_string(g_eng.watchdog_ms.load())
-                + "ms and stayed wedged past the grace; backend exiting for respawn");
-            std::fflush(stderr);
-            std::fflush(stdout);
+            wd_words.tell(WdTrip);
+            (void)wd_words.said_within(3000);   // they may hang as well
             // H7: if a worker is mid-write_minidump, let its dump land before we
             // hard-exit (bounded — never blocks the respawn forever).
             xi::crash::await_dump(10000);
-            // _Exit: skip static destructors / atexit — a wedged worker may hold
+            // Skips static destructors / atexit / DLL detach: a wedged worker may hold
             // locks those would block on. The FE sees the exit and respawns.
-            std::_Exit(WATCHDOG_EXIT_CODE);
+            xi::end_process_now(WATCHDOG_EXIT_CODE);
         }
+        wd_words.quit();
     });
     // Stop+join the always-on watchdog on ANY exit from here down — the bind-fail
     // `return 1` just below and the debug `--hang-*` `return 0`s all sit AFTER the
@@ -1729,8 +1743,9 @@ int main(int argc, char** argv) {
             // relative to the PROJECT dir; otherwise project.json's script_path.
             // open_project ALWAYS populates script_path (falls back to
             // "<folder>/inspect.cpp"), so a script-less project resolves to a
-            // path that may not exist — treat a missing script FILE as open-only
-            // rather than firing a doomed compile.
+            // path that may not exist — that one is open-only. A script that somebody
+            // named and that is not there is a line that cannot inspect.
+            const bool script_wanted = !script.empty() || g_eng.plugin_mgr().project().script_named;
             if (!script.empty()) {
                 std::filesystem::path sp(script);
                 if (sp.is_relative()) sp = std::filesystem::path(project) / sp;
@@ -1740,6 +1755,12 @@ int main(int argc, char** argv) {
             }
             if (degraded) {
                 // Nothing to load the script into.
+            } else if (script_wanted && !std::filesystem::exists(script)) {
+                degraded = true;
+                std::fprintf(stderr, "[xinsp2] autostart: degraded - script %s is not there; "
+                             "line will NOT inspect (port stays up for an operator to load one)\n", script.c_str());
+                push_recent_error("autostart", "script not found: " + script);
+                xi::health().set_script(xi::CompHealth::Failed, xi::kReasonCompileError, std::filesystem::path(script).filename().string());
             } else if (script.empty() || !std::filesystem::exists(script)) {
                 std::fprintf(stderr,
                     "[xinsp2] autostart: no script file (%s); open only\n",

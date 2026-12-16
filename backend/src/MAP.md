@@ -100,6 +100,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_json.hpp` | RAII C++ wrapper around yyjson for plugin internals. |
 | `xi_json_escape.hpp` | the ONE JSON string-escape primitive. |
 | `xi_kv.hpp` | cross-frame script state, post-Record shape (U2 decision, docs/new_gen/16-script-state-shape.md). |
+| `xi_last_words.hpp` | what a watchdog has to say, on a thread of its own. |
 | `xi_log_sink.hpp` | indirection so a plugin/script host_api->log() can reach the backend's operator-visible log channel (WS log + recent-errors ring) without xi_core depending on the backend. |
 | `xi_machine_override.hpp` | per-machine base override of instance defs (production-ready-core.md §3.1, phase P4a). |
 | `xi_metrics.hpp` | minimal observability export (OQ-7a, core_fix_plan §21 / §27.5). |

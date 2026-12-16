@@ -38,6 +38,7 @@ export const REASON_PREPARE_FAILED = 'prepare_failed';
 export const REASON_COMPILE_ERROR = 'compile_error';
 export const REASON_WATCHDOG_TRIP = 'watchdog_trip';
 export const REASON_SOURCE_OFF = 'source_off';       // a source is off although it should be on
+export const REASON_NOT_INSPECTED = 'not_inspected'; // a source makes frames and no workflow takes them
 export const REASON_SOURCE_SILENT = 'source_silent'; // no frame for longer than its max_gap_ms
 export const REASON_UNDELIVERED = 'undelivered';     // an output did not take the last pack pushed to it
 

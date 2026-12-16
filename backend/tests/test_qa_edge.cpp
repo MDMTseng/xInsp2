@@ -382,13 +382,21 @@ int main() {
         CHECK(alive(a, "1", 0) && alive(a, "2", 1000) && alive(a, "2", 16000) && !alive(a, "2", 16001));
         xi::HeartbeatMonitor b;
         const char* busy = "3 busy 60000 set_instance_def\n";
-        CHECK(alive(b, "2", 0) && alive(b, "3 busy 60", 1000) && alive(b, busy, 2000) && b.command() == "set_instance_def");
-        CHECK(alive(b, busy, 61000));
-        CHECK(!alive(b, busy, 61001));                                        // it overran: a hang
+        CHECK(alive(b, "2", 0) && alive(b, busy, 2000) && b.command() == "set_instance_def");
+        CHECK(alive(b, busy, 62000));
+        CHECK(!alive(b, busy, 62001));                                        // it overran: a hang
         xi::HeartbeatMonitor d;                                               // it came back: the normal window counts again
         CHECK(alive(d, busy, 0) && alive(d, "4", 40000) && d.command().empty() && !alive(d, "4", 55001));
         xi::HeartbeatMonitor e;                                               // a deadline shorter than the window shortens nothing
         CHECK(alive(e, "3 busy 10 ping\n", 0) && alive(e, "3 busy 10 ping\n", 15000));
+        xi::HeartbeatMonitor g;                                               // unreadable for a while (review 7)
+        CHECK(alive(g, busy, 0) && alive(g, "", 1000) && alive(g, busy, 2000) && alive(g, "", 59000) && !alive(g, busy, 60001));
+        xi::HeartbeatMonitor i;
+        CHECK(alive(i, "7", 0) && alive(i, "", 5000) && alive(i, "7", 10000) && !alive(i, "", 15001));
+        xi::HeartbeatMonitor j;                                               // an older backend: half of "57" is no beat
+        CHECK(alive(j, "57", 0) && alive(j, "5", 9000) && alive(j, "57", 9500) && !alive(j, "57", 15001));
+        xi::HeartbeatMonitor k;                                               // the file of the process before could not go
+        CHECK(alive(k, "57\n", 0) && alive(k, "1\n", 14000) && alive(k, "1\n", 28000));
         xi::HeartbeatMonitor f;                                               // no file at all
         CHECK(alive(f, "", 0) && !alive(f, "", 15001));
     }

@@ -666,9 +666,11 @@ inline bool PluginManager::save_project_locked() {
     // the format rather than guess. Same family/naming as the run-outcome schema.
     out += "  \"schema\": \""; out += xi::project::kProjectSchema; out += "\",\n";
     out += "  \"name\": "; pm_json_escape(out, project_.name); out += ",\n";
-    out += "  \"script\": ";
-    pm_json_escape(out, std::filesystem::path(project_.script_path).filename().string());
-    out += ",\n";
+    if (std::error_code ec; project_.script_named || std::filesystem::exists(project_.script_path, ec)) {   // else it would ask for one
+        out += "  \"script\": ";
+        pm_json_escape(out, std::filesystem::path(project_.script_path).filename().string());
+        out += ",\n";
+    }
     out += "  \"parallelism\": {";
     out += "\"dispatch_threads\":" + std::to_string(project_.dispatch_threads);
     out += ",\"queue_depth\":"     + std::to_string(project_.queue_depth);

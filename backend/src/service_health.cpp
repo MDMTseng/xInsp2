@@ -273,8 +273,9 @@ void health_sources_tick_() {
     last = now;
     std::map<std::string, int64_t> ages;
     for (auto& [n, us] : xi::TriggerBus::instance().source_emit_ages_us()) ages[n] = us / 1000;
-    for (auto& [n, reason] : xi::health().check_sources(now, ages)) {
+    for (auto& [n, reason] : xi::health().check_sources(now, ages, sources_not_inspected_(ages))) {
         const std::string msg = reason == xi::kReasonSourceOff ? "the source is off although it should be on"
+                              : reason == xi::kReasonNotInspected ? "it makes frames, but no workflow of the script takes them"
                                                                : "no frame for longer than its max_gap_ms";
         std::fprintf(stderr, "[xinsp2] WARNING: instance '%s': %s\n", n.c_str(), msg.c_str());
         push_recent_error(n, msg);
