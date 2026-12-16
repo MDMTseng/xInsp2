@@ -103,6 +103,13 @@ For a direct binding use `{"card":{"type":"value","bind":{"channel":"station","k
 The HMI accepts `?theme=light`, `dark` (default) or `hc` and `?lang=zh-TW`
 or `en`. Titles remain as written.
 
+## Packs that an output did not take
+
+When a run's `run_result` names instances in [`undelivered`](ws-protocol.md), the verdict card shows
+them under the verdict (`Not delivered: plc0`), and the yield card counts such runs. Neither changes
+the verdict or the yield. While the output goes on refusing, the header pill shows it too
+(`health: degraded — instance "plc0": degraded (undelivered)`).
+
 ## Production counters
 
 Yield and throughput count terminal `run_result` events. Missing

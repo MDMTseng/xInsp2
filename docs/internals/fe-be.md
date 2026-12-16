@@ -138,7 +138,7 @@ top-level health** into a tiny file the FE already polls — the same
   `{"state","since_ms","last_reason","component","sources_off","ts_ms"}` atomically (tmp +
   rename). This is the whole projection the FE needs: the top-level state, when it was entered,
   what holds it there (the reason, e.g. `plugin_fault` / `compile_error` / `load_failed` /
-  `source_off`, and the component it belongs to; empty when nothing is wrong), and the sources that
+  `source_off` / `undelivered`, and the component it belongs to; empty when nothing is wrong), and the sources that
   are off, also when somebody switched them off. The full
   component list stays on the WS `get_health` for the UI that holds the slot.
   (`service_health.cpp` `write_health_mirror_`; `xi_health.hpp` `mirror_json`.)

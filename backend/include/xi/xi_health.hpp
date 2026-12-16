@@ -120,6 +120,8 @@ inline constexpr const char* kReasonFaultStreak   = "fault_streak";    // opt-in
 inline constexpr const char* kReasonSourceOff     = "source_off";      // a source is off although it should be on → degraded
 inline constexpr const char* kReasonSourceSilent  = "source_silent";   // no frame for longer than its declared max_gap_ms → degraded
 
+inline constexpr const char* kReasonUndelivered   = "undelivered";     // an output did not take the last pack pushed to it → degraded
+
 inline const char* sys_state_name(SysState s) {
     switch (s) {
         case SysState::Boot:          return "boot";
@@ -382,6 +384,18 @@ public:
             r.c_svc = Service::Ok; r.c_reason.clear();
         }
         changed_(lk, name);
+    }
+
+    // An output did not take the last pack pushed to it (or does again). Apart from the core
+    // slot: taking a pack again says nothing about a crash or a refused def.
+    // True if it changed.
+    bool set_undelivered(const std::string& name, bool on) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = rows_.find(name);
+        if (it == rows_.end() ? !on : it->second.undelivered == on) return false;
+        rows_[name].undelivered = on;
+        changed_(lk, name);
+        return true;
     }
 
     // Drop every core slot (legacy: project open). One row event per change.
@@ -768,6 +782,7 @@ private:
         std::string c_reason;
         bool        c_out = false;            // it does not run at all (set_core_service)
         int64_t     c_since = 0;
+        bool        undelivered = false;      // set_undelivered
         std::string custom;
         Service     eff = Service::Ok;        // effective (worst wins, tie -> core)
         bool        eff_core = true;
@@ -776,9 +791,8 @@ private:
         // publication state (coalescing)
         int64_t     pub_ms = 0;               // mono ms of the last published record (0 = never)
         uint32_t    coalesced = 0;            // changes folded since the last record
-        CompHealth  pub_h = CompHealth::Ok;   // legacy view last projected onto health_changed
+        CompHealth  pub_h = CompHealth::Ok;   // legacy view last projected onto health_changed (never a quiet_ one after ok)
         std::string pub_reason;
-        bool        pub_quiet = false;        // that view was kept off the push (quiet_)
     };
     struct Source {
         uint64_t    token = 0;
@@ -839,8 +853,10 @@ private:
     // journal, but it does not make the line `degraded` and is not pushed. Trying a def that
     // the plugin does not take must not alarm a line that goes on inspecting.
     static bool quiet_(const Row& r) {
-        return r.eff_core && !r.c_out &&
-               (r.eff_reason == kReasonPrepareFailed || r.eff_reason == kReasonLoadFailed || r.eff_reason == kReasonAssetMissing);
+        return r.eff_core && !r.c_out && refused_def_(r.eff_reason);
+    }
+    static bool refused_def_(const std::string& reason) {
+        return reason == kReasonPrepareFailed || reason == kReasonLoadFailed || reason == kReasonAssetMissing;
     }
     // Does this row hold the top state in `degraded`?
     static bool runtime_unhealthy_(const Row& r) { return r.eff != Service::Ok && !quiet_(r); }
@@ -888,6 +904,11 @@ private:
         } else {
             eff = Service::Ok; core = true;
         }
+        // It runs and its packs are lost: that is said when nothing worse is, and before a
+        // refused def that does not stop it (quiet_).
+        if (r.undelivered && (eff == Service::Ok || (core && !r.c_out && refused_def_(reason)))) {
+            eff = Service::Degraded; core = true; reason = kReasonUndelivered;
+        }
         if (!was_present || eff != r.eff || core != r.eff_core || reason != r.eff_reason)
             r.eff_since = now;
         if (r.c_svc != Service::Ok && r.c_since == 0) r.c_since = now;
@@ -921,11 +942,11 @@ private:
         r.pub_ms = mono ? mono : 1;
         r.coalesced = 0;
         const CompHealth h = legacy_health(r.eff);
-        const bool quiet = quiet_(r);
-        const bool legacy_changed = (h != r.pub_h || r.eff_reason != r.pub_reason || quiet != r.pub_quiet)
-                                    && !quiet && !r.pub_quiet;
-        r.pub_h = h; r.pub_reason = r.eff_reason; r.pub_quiet = quiet;
+        // A quiet one is pushed only where it replaces something that was.
+        const bool legacy_changed = (h != r.pub_h || r.eff_reason != r.pub_reason)
+                                    && !(quiet_(r) && r.pub_h == CompHealth::Ok);
         if (!legacy_changed && pub_state_ == state_) return {};
+        r.pub_h = h; r.pub_reason = r.eff_reason;
         Comp c{ kKindInstance, name, h, r.eff_reason, r.eff_since };
         return event_locked_(&c);
     }

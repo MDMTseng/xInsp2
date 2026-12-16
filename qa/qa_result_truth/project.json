@@ -16,6 +16,7 @@
     { "name": "quiet", "plugin": "truth_op" },
     { "name": "nodoor", "plugin": "truth_nodoor" },
     { "name": "out_a", "plugin": "truth_sink" },
-    { "name": "out_b", "plugin": "truth_sink" }
+    { "name": "out_b", "plugin": "truth_sink" },
+    { "name": "out_r", "plugin": "truth_sink" }
   ]
 }

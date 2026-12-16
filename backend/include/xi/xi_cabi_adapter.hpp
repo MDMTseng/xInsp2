@@ -768,7 +768,15 @@ public:
     void note_turned_away() { turned_away_.fetch_add(1, std::memory_order_relaxed); }
     uint64_t turned_away() const { return turned_away_.load(std::memory_order_relaxed); }
     // Packs a script pushed to this instance that it did not take.
-    void note_undelivered() { undelivered_.fetch_add(1, std::memory_order_relaxed); }
+    void note_undelivered() {
+        undelivered_.fetch_add(1, std::memory_order_relaxed);
+        if (!not_taking_.exchange(true, std::memory_order_relaxed)) delivery_due.store(true, std::memory_order_release);
+    }
+    // It took one, or is another object now, or is switched off. One relaxed load when all is well.
+    void forget_undelivered() { if (not_taking_.load(std::memory_order_relaxed)) not_taking_.store(false, std::memory_order_relaxed); }
+    // The last pack pushed to it was not taken.
+    bool not_taking() const { return not_taking_.load(std::memory_order_relaxed); }
+    static inline std::atomic<bool> delivery_due{false};   // some instance is not_taking() since health looked last
     uint64_t undelivered() const { return undelivered_.load(std::memory_order_relaxed); }
 
     // H5: exactly one of several callers that see the request gets true and does the rebuild
@@ -1112,6 +1120,7 @@ private:
     std::atomic<bool>      switch_used_{false};
     std::atomic<uint64_t>  turned_away_{0};              // calls refused while it was pending
     std::atomic<uint64_t>  undelivered_{0};
+    std::atomic<bool>      not_taking_{false};
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM

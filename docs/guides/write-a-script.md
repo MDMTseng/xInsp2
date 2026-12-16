@@ -597,8 +597,8 @@ XI_INSPECT_ENTRY(t, frame) {
 > **Was it delivered?** `push()` returns false when the target is missing, has no pack door
 > or is held. A sink that then crashes, is out of service or answers with a fault fails after
 > your script has returned. Both show in the run's [`run_result`](../reference/ws-protocol.md):
-> `"undelivered": ["plc0"]`, and as `undelivered` on the instance in `get_health`. The verdict
-> code stays what the script set, so a consumer that acts on the verdict must look at
+> `"undelivered": ["plc0"]`, and as `undelivered` on the instance in `get_health`, whose state
+> is `degraded` until the target takes a pack again. The verdict code stays what the script set, so a consumer that acts on the verdict must look at
 > `undelivered` as well. A sink that never returns trips the [watchdog](./debug.md).
 
 > **Legacy `VAR` / `EMIT`?** They no longer surface anything. See

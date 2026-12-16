@@ -86,7 +86,8 @@ core recomputes it from the health inputs it owns:
 - **any instance** carries a fault (a caught `process()` crash, a quarantine, the plugin's own
   report) or **does not run at all** (`load_failed`, or `prepare_failed` / `asset_missing` after an
   open, a reload or a reinit), or
-- a **source** does not do what it declared (`source_off`, `source_silent`).
+- a **source** does not do what it declared (`source_off`, `source_silent`), or
+- an **output** did not take the last pack that was pushed to it (`undelivered`).
 
 A def that is refused while the plugin goes on with the one it had is also `prepare_failed`, but
 does not count: an edit that fails must not alarm a line that inspects. (Until 2026-12-17 the two
@@ -151,6 +152,7 @@ held to it, every other one is `ok`.
 | *(plugin token)* | instance | a plugin's own `xi.health@1` reason (`link_down`, `session_failed`, …), `origin: plugin` |
 | `source_off` | source | it is off although it should be on (`auto_start` is set, or a fault ended its thread) → `degraded`; off because somebody stopped it, or nobody started it, is `ok` with `on: false` |
 | `source_silent` | source | it is on and made no frame for longer than its declared `max_gap_ms` → `degraded`, until the next frame |
+| `undelivered` | instance | the last pack a script pushed to it was not taken: it answered with a fault, crashed, is out of service or has no pack door → `degraded`, until it takes a pack again, is rebuilt, removed, or switched off by an operator (its def has the mark of a [sticky key](../guides/plugin-conventions.md)). Without another push nothing proves that it is well, so it stays. Looked at 4 times per second: an output that took the next pack within that time is only in `run_result`. Any worse reason of the instance, and one that the plugin reports itself, goes first |
 | `compile_error` | script | the last `compile_and_load` failed to build or load → `failed` |
 | `watchdog_trip` | *(state)* | the fatal transition to `fault` |
 
