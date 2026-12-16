@@ -754,6 +754,26 @@ typedef struct xi_health_v1 {
     int32_t  (*set_custom)(uint64_t self, const char* token);
 } xi_health_v1;
 
+/* xi.source@1 — a source says what is expected of it (docs/guides/plugin-conventions.md
+ * "Source: on / off"; xi::SourceSwitch does all of this).
+ * Resolved via host_api.get_interface("xi.source", 1); NULL on an older host.
+ * Additive host interface, no ABI bump.
+ *   self()       the token of the calling instance, as in xi.health@1.
+ *   accepting()  1 = a loaded script takes what is emitted now; 0 = a frame would only be
+ *                counted (not_ready). Cheap, any thread.
+ *   declare()    on = it makes frames now; expected = it should (somebody started it, or it is
+ *                configured to start by itself); max_gap_ms = the longest normal time between
+ *                two frames while on, 0 = none declared. Call it again when one of them
+ *                changes, from any thread. The host compares it with the clock of the frames
+ *                that arrive and shows what does not fit in its health; it never acts on it.
+ * declare() returns 0 applied, -1 stale/unknown token, -2 bad argument.
+ * Field order frozen forever; a change ships as xi_source_v2. */
+typedef struct xi_source_v1 {
+    uint64_t (*self)(void);
+    int32_t  (*accepting)(void);
+    int32_t  (*declare)(uint64_t self, int32_t on, int32_t expected, int32_t max_gap_ms);
+} xi_source_v1;
+
 /* xi.control@1 — a plugin as a control client (production-ready-core §5.1).
  * Resolved via host_api.get_interface("xi.control", 1); NULL on an older host.
  * Additive host interface, no ABI bump.
@@ -1070,6 +1090,8 @@ typedef struct xi_host_api {
     /*       (the provider-side registration door; NULL likewise).        */
     /*   get_interface("xi.health", 1)  -> const xi_health_v1* (plugin    */
     /*       service self-report; NULL when the host did not install it). */
+    /*   get_interface("xi.source", 1)  -> const xi_source_v1* (a source   */
+    /*       declares on / expected / max gap; NULL likewise).             */
     /*   get_interface("xi.control", 1) -> const xi_control_v1* (issue     */
     /*       backend commands as plugin:<instance>; NULL likewise).        */
     /*   get_interface("xi.events", 1)  -> const xi_events_v1* (in-process */

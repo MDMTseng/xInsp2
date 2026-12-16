@@ -71,7 +71,7 @@ machine (`boot`/`project_loaded`/`running`/`degraded`/`draining`/`fault`) and
 which component (if any) is unhealthy, instead of inferring liveness from the
 event stream. It surfaces as a small text **health pill** beside the connection
 badge (`● health: <state>`, colour per state; on `degraded`/`fault` it appends
-the failing component(s) + reason code). The connection badge is unchanged — it
+the failing component(s) + reason code, and `off: <names>` for sources that make no frames). The connection badge is unchanged — it
 still means *transport up/down*; the pill is the backend's own report. Degrades
 gracefully on an older backend without `get_health` (feature-detected via the
 *"unknown command"* rsp — no version-sniffing): the pill stays hidden and the HMI

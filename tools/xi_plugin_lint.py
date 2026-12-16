@@ -108,18 +108,20 @@ def lint_manifest(path, schema):
         yield line, f"{field} {msg}"
     if path.name != "plugin.json":
         return
-    # Plugin conventions "Switches": what turns an output on by itself is the machine's.
+    # Plugin conventions "Switches": what turns a switch on by itself is the machine's.
     manifest = doc.get("manifest") if isinstance(doc, dict) else None
-    auto = isinstance(manifest, dict) and manifest.get("switch") == "output" or uses_auto_enable(path.parent)
-    if auto and "auto_enable" not in (doc.get("machine_only") or []):
-        yield 1, "an output with auto_enable must declare it machine_only"
-    if auto and "switched_off" not in ((manifest if isinstance(manifest, dict) else {}).get("sticky") or []):
-        yield 1, "an output with auto_enable must name switched_off in manifest.sticky: else a reload switches it on again"
+    output = isinstance(manifest, dict) and manifest.get("switch") == "output" or mentions(path.parent, r"\bauto_enable\b|\bOutputSwitch\b")
+    source = mentions(path.parent, r"\bauto_start\b")
+    for kind, key, used in (("an output", "auto_enable", output), ("a source", "auto_start", source)):
+        if used and key not in (doc.get("machine_only") or []):
+            yield 1, f"{kind} with {key} must declare it machine_only"
+        if used and "switched_off" not in ((manifest if isinstance(manifest, dict) else {}).get("sticky") or []):
+            yield 1, f"{kind} with {key} must name switched_off in manifest.sticky: else a reload switches it on again"
 
 
-def uses_auto_enable(folder):
+def mentions(folder, pattern):
     for path in [*folder.glob("*"), *folder.glob("src/*")]:
-        if path.suffix in NATIVE and re.search(r"\bauto_enable\b|\bOutputSwitch\b", path.read_text(encoding="utf-8-sig", errors="replace")):
+        if path.suffix in NATIVE and re.search(pattern, path.read_text(encoding="utf-8-sig", errors="replace")):
             return True
     return False
 

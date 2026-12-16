@@ -7,9 +7,11 @@
   "readonly_commands": ["get_status"],
   "has_ui": true,
   "contracts": {"produces": ["xi.frame/1", "xi.fault/1"], "consumes": []},
+  "machine_only": ["auto_start"],
   "manifest": {
     "runtime": ["streaming"],
     "switch": "source",
+    "sticky": ["switched_off"],
     "inputs": [
       {"key": "command", "type": "string"},
       {"key": "value", "type": "double"}

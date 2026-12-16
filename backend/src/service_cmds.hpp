@@ -576,6 +576,18 @@ bool license_hold_();              // defined with config_fault_() in service_di
 void license_hold_set_(bool on);
 bool dispatch_hold_();             // either of the two
 std::string license_text_();
+// service_heartbeat.cpp: the file the FE watches. plain_budget_ms: what a command that neither
+// compiles nor waits for runs may take (0 = the default, 60 s).
+void heartbeat_start_(const std::string& path, int plain_budget_ms);
+void heartbeat_();        // one beat; the serving loop only
+void heartbeat_stop_();
+// Around a command on the serving loop: a long one tells the FE how long it may take.
+struct CommandDeadline {
+    explicit CommandDeadline(std::string_view name);
+    ~CommandDeadline();
+    CommandDeadline(const CommandDeadline&) = delete;
+    CommandDeadline& operator=(const CommandDeadline&) = delete;
+};
 void license_poll_(xi::ws::Server& srv);                    // every turn of the main loop, between commands
 void mode_health_components_(std::string& out, bool& first);
 void cmd_get_mode_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);

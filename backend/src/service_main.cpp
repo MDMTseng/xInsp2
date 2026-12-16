@@ -892,6 +892,7 @@ static void handle_command(xi::ws::Server& srv, std::string_view text) {
             }
             if (mode_refuses_(srv, id, *parsed)) return true;   // for everyone: a client, a plugin, the autostart
             const auto seat_before = srv.control_conn();
+            const CommandDeadline deadline(name);
             {
                 ConfigBegan began;
                 it->second(srv, id, parsed);
@@ -1681,6 +1682,7 @@ int main(int argc, char** argv) {
     // client (xi_ws_server send_frame returns false at INVALID_SOCK). The WS
     // port stays open so an operator HMI / the VS Code extension can attach
     // live. Used by xinsp-fe.exe to run a line headlessly.
+    bool not_inspecting = false;   // the autostart could not load what it was told to
     if (std::string project = xi::cli::parse_str_flag(argc, argv, "--project"); !project.empty()) {
         std::string script = xi::cli::parse_str_flag(argc, argv, "--script");
         int autostart_fps  = xi::cli::parse_autostart_fps(argc, argv);
@@ -1690,7 +1692,7 @@ int main(int argc, char** argv) {
         // the pristine project. See docs/guides/deploy.md.
         bool working_copy = xi::cli::has_flag(argc, argv, "--working-copy");
 
-        bool degraded = false;
+        bool& degraded = not_inspecting;
         // Validate the project BEFORE opening. A nonexistent / project.json-less
         // dir can't inspect, so don't let it reach "ready" and be reported
         // healthy (an operator typo would otherwise yield a green, blind line).
@@ -1745,8 +1747,8 @@ int main(int argc, char** argv) {
 
                 // Confirm the script actually loaded. A failed compile leaves the
                 // port up (operator can attach + fix) but the line CANNOT inspect,
-                // so mark degraded and withhold "ready" — the FE then treats a
-                // non-inspecting line as unhealthy instead of silently "healthy".
+                // so mark degraded and withhold "ready" — the FE then reports a
+                // line that does not inspect, and leaves the backend up for the repair.
                 if (!g_eng.script().ok()) {
                     degraded = true;
                     std::fprintf(stderr,
@@ -1776,8 +1778,7 @@ int main(int argc, char** argv) {
         // test can wait for THIS line to know the line is actually ready, not
         // merely listening. (port-up != ready.)
         // Only signal "ready" when the line can actually inspect. A degraded
-        // (compile-failed) boot deliberately withholds it — the FE then sees no
-        // health signal and drives the line safe rather than trusting port-up.
+        // (compile-failed) boot deliberately withholds it, until the script loads.
         if (!degraded) std::fprintf(stderr, "[xinsp2] autostart: ready\n");
         std::fflush(stderr);
     }
@@ -1787,16 +1788,10 @@ int main(int argc, char** argv) {
     // while the port still accepts TCP — a "bound but not serving" state a
     // connect probe can't see. The FE watches this file (--heartbeat-file) and
     // respawns on staleness. No-op when the flag is unset.
-    std::string hb_path = xi::cli::parse_str_flag(argc, argv, "--heartbeat-file");
-    uint64_t hb_counter = 0;
-    auto write_heartbeat = [&] {
-        if (hb_path.empty()) return;
-        if (FILE* f = std::fopen(hb_path.c_str(), "wb")) {
-            std::fprintf(f, "%llu", (unsigned long long)++hb_counter);
-            std::fclose(f);
-        }
-    };
-    write_heartbeat();   // initial beat so the FE sees liveness promptly
+    // A long command announces itself there (CommandDeadline), so that it is not taken for a wedge.
+    int command_budget_ms = 0;
+    try { command_budget_ms = std::stoi(xi::cli::parse_str_flag(argc, argv, "--command-budget-ms")); } catch (...) {}
+    heartbeat_start_(xi::cli::parse_str_flag(argc, argv, "--heartbeat-file"), command_budget_ms);
 
     // Debug hook (test-only): wedge the serving loop AFTER ready — port stays
     // bound + accepting but the heartbeat goes stale, so the FE detects a
@@ -1827,12 +1822,19 @@ int main(int argc, char** argv) {
         plugin_cmds_left = plugin_clients_poll_(srv, handle_command);
         control_tick_();
         license_poll_(srv);
+        health_sources_tick_();
         seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now - hb_last_ms >= 1000) { write_heartbeat(); hb_last_ms = now; }
+        if (now - hb_last_ms >= 1000) { heartbeat_(); hb_last_ms = now; }
+        if (not_inspecting && g_eng.script().ok()) {   // repaired: the FE hears it like after a good boot
+            not_inspecting = false;
+            std::fprintf(stderr, "[xinsp2] autostart: ready (repaired)\n");
+            std::fflush(stderr);
+        }
     }
 
+    heartbeat_stop_();
     g_eng.watchdog_run = false;
     if (g_eng.watchdog_thread.joinable()) g_eng.watchdog_thread.join();   // join before teardown nulls srv
     // Controlled teardown before `srv` (a main() local captured by the bus sink +

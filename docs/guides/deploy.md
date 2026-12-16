@@ -33,7 +33,7 @@ would gamble the whole line on a browser shell.
 | Process | May crash? | Recovery |
 |---|---|---|
 | **FE** | no (it's the root) | OS service restarts it — last-resort backstop |
-| **BE** | yes | FE catches → crash-history + rate-limited respawn (line-safe is the comms plugin's sidecar) |
+| **BE** | yes | FE catches → crash-history + rate-limited respawn (line-safe is the comms plugin's sidecar). A script that does not load is no reason to die: the BE [stays up for the repair](../internals/fe-be.md#a-boot-that-cannot-inspect) |
 | **HMI / kiosk** | freely | reopen the browser; inspection keeps running |
 
 > **Clean shutdown on abrupt exit.** The BE installs a console-control handler, so
@@ -113,8 +113,10 @@ exist, or the backend refuses to start (exit code 2).
 
 **First start on a machine.** The backend compares every file with `deploy.json`. If one is
 missing, changed or too many, no plugin is loaded, no project opens, and health, HMI and log say which
-file: copy the folder again. Every output is off. Somebody enables it, or sets `auto_enable` in this
-machine's override, at the machine.
+file: copy the folder again. Every output and every source is off. Somebody enables and starts them,
+or sets `auto_enable` / `auto_start` in this machine's override, at the machine. Without `auto_start` the
+line waits for an operator after every restart; the HMI and `fe_status` say which source is off. See
+[Switches](./plugin-conventions.md#switches).
 
 **Later.** What operators change (params, defs, templates) is written to `project/` and shows as "tuned
 since the export". The program itself must stay as exported, at every start.
@@ -122,7 +124,7 @@ since the export". The program itself must stay as exported, at every start.
 **The next release** is a new export. Replace `bin/`, `plugins/`, `project/`, `hmi/` and the files beside
 them, and remove `.opened`. Keep `machine/`: it has the overrides, history and audit of the machine. Two things
 to know: values tuned on the line are in the old `project/`, so bring them back to the dev project
-first; and `auto_enable` counts for one bundle only, so outputs are off again after an update. What an operator
+first; and `auto_enable` and `auto_start` count for one bundle only, so outputs and sources are off again after an update. What an operator
 switched off at this machine stays off as well, whatever the bundle.
 
 Proof: `qa/qa_export_bundle/` and `qa/qa_production_mode/` run bundles with a bare `PATH`.

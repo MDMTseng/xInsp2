@@ -53,7 +53,9 @@ public:
     }
 
     std::string get_def() const override {
-        return xi::Json::object()
+        auto d = xi::Json::object();
+        source_.write_def(d);   // auto_start, max_gap_ms, switched_off
+        return d
             .set("streaming", source_.on())
             .set("fps",     fps_.load())
             .set("ticks",   (int)ticks_.load())
@@ -64,6 +66,9 @@ public:
         auto p = xi::Json::parse(json);
         if (!p.valid()) return false;
         fps_ = p["fps"].as_int(fps_.load());
+        // Last, with the same frame function as "start": with auto_start on this machine it
+        // starts once a script is loaded.
+        source_.read_def(p, host_, name() + "-source", [this](bool first) { return frame_(first); });
         return true;
     }
 

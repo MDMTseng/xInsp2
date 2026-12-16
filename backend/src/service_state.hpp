@@ -490,6 +490,8 @@ void health_open_warnings_();
 // Project replaced (open/create/discard): ok = swapped (drop old rows, resync
 // fresh adapters, mark load failures); !ok = survivors keep their rows.
 void health_project_replaced_(bool ok);
+void health_instance_faulted_(const std::string& name);        // tell health why, and whether it runs at all
+void health_sources_tick_();                                  // main loop
 const char* instance_fault_reason_(const std::string& name);   // of a Faulted one: its asset is missing, or its def was refused
 
 // ---- per-run result --------------------------------------------------------

@@ -24,6 +24,7 @@
 //
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <xi/xi_crash_history.hpp>   // xi::json_escape
 #include <xi/xi_be_exit.hpp>
@@ -35,6 +36,8 @@ namespace xi {
 // supervisor's own variables (state, RespawnTracker.consecutive, etc.).
 struct FeStatus {
     // "starting" (spawned, not yet serving) | "healthy" (serving)
+    // | "degraded" (up and repairable, but it does not inspect: `reason` says whether the
+    //   project did not open or the script did not load; see be_health for a line that runs)
     // | "down" (backend died; recovering, or latched if the respawn cap tripped)
     // | "stopped" (FE shutting down). Driving the production line to a safe state
     // on a "down" transition is a comms plugin's own sidecar, not the FE.
@@ -67,7 +70,12 @@ struct FeStatus {
     bool        has_be_health = false;
     std::string be_state;            // boot|project_loaded|running|degraded|draining|fault
     int64_t     be_since_ms = 0;     // wall-ms the BE entered be_state
-    std::string be_last_reason;      // plugin_fault|compile_error|watchdog_trip|""
+    std::string be_last_reason;      // plugin_fault|compile_error|watchdog_trip|source_off|...|""
+    std::string be_component;        // the instance / source / script the reason is about
+    std::vector<std::string> be_sources_off;   // sources that make no frames now, for whatever reason
+    // A command that keeps the backend's serving loop busy ("" = none): why a UI gets no answer.
+    std::string busy_command;
+    int64_t     busy_until_ms = 0;   // wall ms: after that the FE takes it for a hang
 
     void set_event(const BeExitEvent& ev) { last_event = ev; has_last_event = true; }
 
@@ -75,14 +83,17 @@ struct FeStatus {
     // supervisor only re-publishes the status file on a real transition, keeping
     // the FE write lifecycle-rate too).
     bool set_be_health(const std::string& state, int64_t since_ms,
-                       const std::string& reason) {
+                       const std::string& reason, const std::string& component = {},
+                       const std::vector<std::string>& sources_off = {}) {
         if (has_be_health && be_state == state && be_since_ms == since_ms &&
-            be_last_reason == reason)
+            be_last_reason == reason && be_component == component && be_sources_off == sources_off)
             return false;
         has_be_health  = true;
         be_state       = state;
         be_since_ms    = since_ms;
         be_last_reason = reason;
+        be_component   = component;
+        be_sources_off = sources_off;
         return true;
     }
 
@@ -107,10 +118,18 @@ struct FeStatus {
             o += "\"state\":\"" + json_escape(be_state) + "\"";
             o += ",\"since_ms\":" + std::to_string(static_cast<long long>(be_since_ms));
             o += ",\"last_reason\":\"" + json_escape(be_last_reason) + "\"";
+            o += ",\"component\":\"" + json_escape(be_component) + "\"";
+            o += ",\"sources_off\":[";
+            for (size_t i = 0; i < be_sources_off.size(); ++i)
+                o += (i ? ",\"" : "\"") + json_escape(be_sources_off[i]) + "\"";
+            o += "]";
             o += "}";
         } else {
             o += ",\"be_health\":null";
         }
+        if (busy_command.empty()) o += ",\"busy\":null";
+        else o += ",\"busy\":{\"command\":\"" + json_escape(busy_command) + "\",\"until_ms\":" +
+                  std::to_string(static_cast<long long>(busy_until_ms)) + "}";
         if (has_last_event) {
             const BeExitEvent& e = last_event;
             o += ",\"last_event\":{";

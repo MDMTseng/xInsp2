@@ -1,0 +1,16 @@
+{
+  "name": "cam_probe",
+  "description": "A source that can be slow, silent, broken or crash on request",
+  "dll": "cam_probe.dll",
+  "factory": "xi_plugin_create",
+  "has_ui": false,
+  "external": false,
+  "readonly_commands": ["get_status"],
+  "machine_only": ["auto_start"],
+  "manifest": {
+    "switch": "source",
+    "sticky": ["switched_off"],
+    "inputs": [],
+    "outputs": [{ "key": "seq", "type": "int" }]
+  }
+}

@@ -980,6 +980,14 @@ public:
     static void publish_health_iface(const void* iface) {
         health_iface_slot().store(iface, std::memory_order_release);
     }
+    // xi.source@1 — published next to it by the service; uses the same tokens.
+    static std::atomic<const void*>& source_iface_slot() {
+        static std::atomic<const void*> slot{nullptr};
+        return slot;
+    }
+    static void publish_source_iface(const void* iface) {
+        source_iface_slot().store(iface, std::memory_order_release);
+    }
     using HealthForgetFn = void (*)(ImagePoolOwnerId owner);
     static std::atomic<HealthForgetFn>& health_forget_slot() {
         static std::atomic<HealthForgetFn> slot{nullptr};
@@ -1197,6 +1205,8 @@ public:
             return cap_provider_iface_slot().load(std::memory_order_acquire);
         if (std::strcmp(id, "xi.health") == 0 && version == 1)
             return health_iface_slot().load(std::memory_order_acquire);
+        if (std::strcmp(id, "xi.source") == 0 && version == 1)
+            return source_iface_slot().load(std::memory_order_acquire);
         if (std::strcmp(id, "xi.control") == 0 && version == 1)
             return control_iface_slot().load(std::memory_order_acquire);
         if (std::strcmp(id, "xi.events") == 0 && version == 1)

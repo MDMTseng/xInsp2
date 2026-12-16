@@ -25,6 +25,7 @@
 #include <xi/xi_crash_history.hpp>
 #include <xi/xi_fe_status.hpp>
 #include <xi/xi_be_health.hpp>
+#include <xi/xi_heartbeat.hpp>
 #include <xi/xi_be_exit.hpp>
 
 namespace fs = std::filesystem;
@@ -353,11 +354,43 @@ int main() {
         // BH-U3: torn / empty / no-"state" reads are rejected (valid=false), so a
         // mid-write poll just leaves the last-known health in place.
         xi::BeHealth bad;
+        CHECK(xi::parse_be_health(R"({"state":"degraded","last_reason":"source_off","component":"cam","sources_off":["cam","c2"]})", bad));
+        CHECK(bad.component == "cam" && bad.sources_off == std::vector<std::string>({"cam", "c2"}));
+        xi::FeStatus s2;
+        CHECK(s2.render().find("\"busy\":null") != std::string::npos);
+        CHECK(s2.set_be_health(bad.state, 1, bad.last_reason, bad.component, bad.sources_off));
+        CHECK(!s2.set_be_health(bad.state, 1, bad.last_reason, bad.component, bad.sources_off));
+        CHECK(s2.set_be_health(bad.state, 1, bad.last_reason, bad.component, {}));
+        s2.busy_command = "rollback"; s2.busy_until_ms = 5;
+        CHECK(s2.render().find("\"busy\":{\"command\":\"rollback\",\"until_ms\":5}") != std::string::npos);
         CHECK(!xi::parse_be_health("", bad));
         CHECK(!bad.valid);
         CHECK(!xi::parse_be_health(R"({"state":"degrad)", bad));       // truncated JSON
         CHECK(!xi::parse_be_health(R"({"since_ms":5})", bad));         // no state key
         CHECK(!xi::parse_be_health(R"({"state":""})", bad));           // empty state
+    }
+
+    // heartbeat: a command that announced itself is waited for, until its deadline
+    {
+        const auto alive = [](xi::HeartbeatMonitor& m, const char* text, int64_t at) { return m.alive(xi::parse_heartbeat(text), at, 15000); };
+        CHECK(xi::parse_heartbeat("57").counter == 57 && xi::parse_heartbeat("57").budget_ms == 0);
+        CHECK(xi::parse_heartbeat("").counter == -1 && xi::parse_heartbeat("busy").counter == -1);
+        CHECK(xi::parse_heartbeat("58 busy 600").budget_ms == 0);             // half written
+        const auto h = xi::parse_heartbeat("58 busy 60000 set_instance_def\n");
+        CHECK(h.counter == 58 && h.budget_ms == 60000 && h.command == "set_instance_def");
+        xi::HeartbeatMonitor a;                                               // an older backend, or a wedge between commands
+        CHECK(alive(a, "1", 0) && alive(a, "2", 1000) && alive(a, "2", 16000) && !alive(a, "2", 16001));
+        xi::HeartbeatMonitor b;
+        const char* busy = "3 busy 60000 set_instance_def\n";
+        CHECK(alive(b, "2", 0) && alive(b, "3 busy 60", 1000) && alive(b, busy, 2000) && b.command() == "set_instance_def");
+        CHECK(alive(b, busy, 61000));
+        CHECK(!alive(b, busy, 61001));                                        // it overran: a hang
+        xi::HeartbeatMonitor d;                                               // it came back: the normal window counts again
+        CHECK(alive(d, busy, 0) && alive(d, "4", 40000) && d.command().empty() && !alive(d, "4", 55001));
+        xi::HeartbeatMonitor e;                                               // a deadline shorter than the window shortens nothing
+        CHECK(alive(e, "3 busy 10 ping\n", 0) && alive(e, "3 busy 10 ping\n", 15000));
+        xi::HeartbeatMonitor f;                                               // no file at all
+        CHECK(alive(f, "", 0) && !alive(f, "", 15001));
     }
 
     // FS-U3: FeStatus renders be_health as null until set, then as an object; a

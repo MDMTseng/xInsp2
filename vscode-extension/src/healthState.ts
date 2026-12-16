@@ -37,6 +37,8 @@ export const REASON_PLUGIN_FAULT = 'plugin_fault';
 export const REASON_PREPARE_FAILED = 'prepare_failed';
 export const REASON_COMPILE_ERROR = 'compile_error';
 export const REASON_WATCHDOG_TRIP = 'watchdog_trip';
+export const REASON_SOURCE_OFF = 'source_off';       // a source is off although it should be on
+export const REASON_SOURCE_SILENT = 'source_silent'; // no frame for longer than its max_gap_ms
 
 // The two states that mean "a human should look": `degraded` (running but a
 // runtime fault is live) and `fault` (unrecoverable, backend exits for respawn).

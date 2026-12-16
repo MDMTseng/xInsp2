@@ -254,7 +254,7 @@ void override_apply_on_create_(const std::string& name, const std::string& plugi
     std::fprintf(stderr, "[xinsp2] WARNING: machine override for '%s' not applied on create: %s\n",
                  name.c_str(), err.c_str());
     g_eng.plugin_mgr().refuse_def(name, *eff);   // it does not run with the plugin's defaults instead
-    xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
+    health_instance_faulted_(name);
 }
 
 // clear_override {instance, keys?}: drop keys (dotted paths) — or the whole patch —

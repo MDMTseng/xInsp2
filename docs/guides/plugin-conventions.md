@@ -69,8 +69,8 @@ plugin's**. Both do it with a switch of their own, in the same way. The helper f
 
 `xi::SourceSwitch` owns the capture thread. Rules:
 
-- Off after every open. The state is not configuration: do not turn the source on in
-  `set_def`.
+- Off after every open, unless `auto_start` is set on this machine. The state is not
+  configuration: do not turn the source on in `set_def` yourself.
 - `exchange {"command":"start"}` / `{"command":"stop"}`; the status carries `streaming`.
 - `stop` replies **at once and never joins the thread**. The thread may wait inside `emit()`
   for a slot in a full `"block"` lane, and the run that would free the slot may be waiting to
@@ -78,9 +78,35 @@ plugin's**. Both do it with a switch of their own, in the same way. The helper f
   was being made may still come out after the reply.
 - `stop` ends the stream, not the queue: frames already emitted are still inspected. Poll
   `dispatch_stats` until `idle` to wait for them.
+- `auto_start` (def key) starts the source after an open, **as soon as a script is loaded**:
+  after a boot, after the FE has replaced a dead backend, after a fault reinit. It follows the
+  rules of [`auto_enable`](#output-enabled--disabled): it is
+  [`machine_only`](../reference/c-abi.md#7-plugin-manifest--pluginjson) (set it with
+  `set_instance_def {layer:"machine"}`), it takes effect at the next open, and what somebody
+  stopped stays stopped until somebody starts it, also across a restart. Without it a line
+  that restarts waits for an operator.
+- `max_gap_ms` (def key, 0 = not declared) is the longest normal time between two frames while
+  the source is on. Set it with a margin. A trigger that can pause has none.
+- The helper tells the host whether the source is on, whether it should be, and `max_gap_ms`
+  ([`xi.source@1`](../reference/c-abi.md#68-xisource1--what-a-source-declares)). `get_health`,
+  the HMI and `fe_status` then show a source that is off. One that is off although it should be
+  on (`source_off`: `auto_start` is set, or it was on and its thread ended by a fault) or that
+  is on and silent (`source_silent`) makes the line `degraded`, until it is right again.
+- `finish()` instead of `stop()` when the source itself has no more frames (the end of a list).
+
+```json
+"machine_only": ["auto_start"],
+"manifest": { "switch": "source", "sticky": ["switched_off"], "inputs": [], "outputs": [...] }
+```
 
 ```cpp
 ~Cam() override { source_.close(); }              // joins
+bool set_def(const std::string& j) override {
+    auto d = xi::Json::parse(j); ...
+    source_.read_def(d, host_, name() + "-source", [this](bool first) { return frame_(first); });   // last: it may start
+    return true;
+}
+std::string get_def() const override { auto d = xi::Json::object(); ... source_.write_def(d); return d.dump(); }
 ...
 if (command == "start") source_.start(name() + "-source", [this](bool first) { return frame_(first); });
 if (command == "stop")  source_.stop();
@@ -89,8 +115,8 @@ xi::SourceSwitch source_;                         // the last member
 ```
 
 A source without such a switch (a hardware trigger) is stopped where it is triggered. The
-templates and `mock_camera`, `synced_stereo` and `folder_source` work this way. A source that
-only emits when it is asked (a pack-door tick, `next`) needs no switch.
+templates and `mock_camera` and `synced_stereo` work this way; `folder_source`, a test input,
+has the switch without `auto_start`. A source that only emits when it is asked (a pack-door tick, `next`) needs no switch.
 
 ### Output: enabled / disabled
 
@@ -203,7 +229,7 @@ Run `python tools/xi_plugin_lint.py toolbox` or pass a single plugin
 directory. Warnings include file and line. Use `--strict` to fail on
 warnings. The scan flags legacy pack APIs, preview encoding in
 `get_preview` and interval polling in UI code. A top-level key outside the
-schema is reported too; prefix notes with `_`. A plugin with `auto_enable` in its source must
+schema is reported too; prefix notes with `_`. A plugin with `auto_enable` or `auto_start` in its source must
 list it in `machine_only`. Use `tools/native_dll_lint.py` to find
 [native DLL conflicts](write-a-plugin.md#shared-native-dlls) between plugins. Check behaviour and
 declarations together during review.

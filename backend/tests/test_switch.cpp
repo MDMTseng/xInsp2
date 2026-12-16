@@ -73,6 +73,70 @@ static void source_long_wait_and_fault() {
     CHECK(soon([&] { return m > 3; }));
 }
 
+// The host side of xi.source@1, as the switch sees it.
+namespace host {
+static std::atomic<int> accepting{0}, on{-1}, expected{-1}, gap{-1};
+static const xi_source_v1 src = {
+    [] () -> uint64_t { return 5; }, [] () -> int32_t { return accepting; },
+    [](uint64_t self, int32_t o, int32_t e, int32_t g) -> int32_t { if (self != 5) return -1; on = o; expected = e; gap = g; return 0; }};
+static const void* iface(const char* id, uint32_t v) { return std::string(id) == "xi.source" && v == 1 ? &src : nullptr; }
+static xi_host_api api() { xi_host_api h{}; h.get_interface = &iface; return h; }
+}
+static std::string def_of(const xi::SourceSwitch& s) { auto d = xi::Json::object(); s.write_def(d); return d.dump(); }
+
+static void source_auto_start() {
+    const xi_host_api api = host::api();
+    std::atomic<int> n{0};
+    auto frame = [&](bool) { ++n; return std::chrono::microseconds(1000); };
+    auto make = [&](const std::string& def, const xi_host_api* h) {
+        auto s = std::make_unique<xi::SourceSwitch>();
+        s->read_def(xi::Json::parse(def), h, "t", frame);
+        return s;
+    };
+    auto next = [&](std::unique_ptr<xi::SourceSwitch>& s) { const auto d = def_of(*s); s.reset(); n = 0; s = make(d, &api); };
+    auto runs = [&] { const int had = n; return soon([&] { return n > had; }); };
+    auto silent = [&](xi::SourceSwitch& s) { std::this_thread::sleep_for(150ms); const int had = n; std::this_thread::sleep_for(100ms); return !s.on() && n == had; };
+
+    host::accepting = 0;
+    auto s = make(R"({"max_gap_ms":40})", &api);          // off by default
+    CHECK(silent(*s) && host::on == 0 && host::expected == 0 && host::gap == 40);
+    s = make(R"({"auto_start":true})", &api);
+    CHECK(silent(*s) && n == 0);                          // no script yet ...
+    CHECK(host::on == 0 && host::expected == 1);          // ... and the host can tell
+    host::accepting = 1;
+    CHECK(runs() && s->on() && host::on == 1);
+    next(s); CHECK(runs());                               // a rebuild
+    s->stop();
+    CHECK(host::on == 0 && host::expected == 0);
+    s->read_def(xi::Json::parse(R"({"auto_start":true})"), &api, "t", frame);
+    CHECK(silent(*s));                                    // only start starts it
+    next(s); CHECK(silent(*s));                           // an operator's stop outlives the object
+    s->start("t", frame); next(s); CHECK(runs());         // and so does the start after it
+
+    host::accepting = 0;                                  // stopped while it waits for the script
+    s = make(R"({"auto_start":true})", &api);
+    s->stop(); host::accepting = 1;
+    CHECK(silent(*s));
+    s = make("{}", &api);                                 // set after the open: not in this object nor the next
+    s->read_def(xi::Json::parse(R"({"auto_start":true})"), &api, "t", frame);
+    CHECK(silent(*s) && host::expected == 1);             // but it can be seen
+    next(s); CHECK(silent(*s));
+    s->start("t", frame); s->finish();                    // the end of a list
+    CHECK(silent(*s) && host::expected == 0);
+    s = make(R"({"auto_start":true})", nullptr);          // a host that does not know the interface
+    CHECK(runs());
+    s.reset();
+    host::accepting = 0;
+    s = make(R"({"auto_start":true})", &api);
+    s.reset();                                            // destroyed while it waits
+
+    host::accepting = 1;                                  // ended by a fault: off, expected, and on in the next object
+    s = std::make_unique<xi::SourceSwitch>();
+    s->read_def(xi::Json::parse(R"({"auto_start":true})"), &api, "t", [](bool) -> std::chrono::microseconds { throw std::runtime_error("bad frame"); });
+    CHECK(soon([&] { return host::on == 0 && host::expected == 1 && !s->on(); }));
+    next(s); CHECK(runs());
+}
+
 using Out = xi::OutputSwitch<int>;
 static std::string def_of(const Out& o) { auto d = xi::Json::object(); o.write_def(d); return d.dump(); }
 static void read(Out& o, const std::string& d) { o.read_def(xi::Json::parse(d)); }
@@ -197,6 +261,7 @@ static void output_rebuild() {
 
 int main() {
     source_stop_does_not_join();
+    source_auto_start();
     source_long_wait_and_fault();
     output();
     output_age_during_flush();

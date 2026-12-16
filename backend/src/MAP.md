@@ -26,6 +26,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_dispatch.cpp` | per-group / per-workflow dispatch lanes, the immutable routing snapshot (publish_routing_), pool lifecycle, trigger sink, controlled teardown + host-tracked instance state. |
 | `service_events.cpp` | host event journal wiring (production-ready-core.md §4): the process journal, lifecycle records, cmd:subscribe_events / unsubscribe_events (one delivery thread per subscribed connection: catch-up… |
 | `service_health.cpp` | the core-owned health/state contract's service surface (adoption-map item 10 / triage Bucket E). |
+| `service_heartbeat.cpp` | the heartbeat file the FE supervisor polls (--heartbeat-file; fe/include/xi/xi_heartbeat.hpp reads it, docs/internals/fe-be.md "Liveness detection"). |
 | `service_inspect.cpp` | the single-frame inspection cycle: COMPUTE half (script invocation + SEH boundary + crash breadcrumb + watchdog) and EMISSION half (metrics + ordered-emit gate + staged flush + result/events), plus… |
 | `service_main.cpp` | xinsp-backend.exe entry point (M2 skeleton). |
 | `service_mode.cpp` | production mode: what the backend refuses in it, the exported bundle it may be running from (xi_deploy.hpp), and the two optional hooks of a bundle, the capabilities xi.asset.decode and… |

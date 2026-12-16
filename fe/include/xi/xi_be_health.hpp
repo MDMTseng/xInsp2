@@ -16,10 +16,11 @@
 // xi_fe_status.hpp.
 //
 // Wire shape (schema-free — it is a private FE↔BE channel, versioned implicitly
-// with the pair):  {"state":"running","since_ms":N,"last_reason":"","ts_ms":N}
+// with the pair):  {"state":"running","since_ms":N,"last_reason":"","component":"","sources_off":[],"ts_ms":N}
 //
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <yyjson.h>
 
@@ -30,6 +31,8 @@ struct BeHealth {
     std::string state;          // boot|project_loaded|running|degraded|draining|fault
     int64_t     since_ms = 0;   // wall-ms the current state was entered
     std::string last_reason;    // plugin_fault|compile_error|watchdog_trip|"" (clean)
+    std::string component;      // whose reason it is (an older BE does not say)
+    std::vector<std::string> sources_off;
     bool        valid = false;  // false → file missing/empty/unparseable/no "state"
 };
 
@@ -53,6 +56,11 @@ inline bool parse_be_health(const std::string& json, BeHealth& out) {
             if (yyjson_val* r = yyjson_obj_get(root, "last_reason");
                 yyjson_is_str(r) && yyjson_get_str(r))
                 out.last_reason = yyjson_get_str(r);
+            if (yyjson_val* c = yyjson_obj_get(root, "component"); yyjson_is_str(c))
+                out.component = yyjson_get_str(c);
+            size_t i, n; yyjson_val* s;
+            yyjson_arr_foreach(yyjson_obj_get(root, "sources_off"), i, n, s)
+                if (yyjson_is_str(s)) out.sources_off.emplace_back(yyjson_get_str(s));
             out.valid = true;
             ok = true;
         }
