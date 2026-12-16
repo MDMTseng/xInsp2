@@ -77,7 +77,7 @@ const std::unordered_set<std::string_view> kAllowed = {
     "commit_working_copy", "load_project", "list_plugins", "recent_errors", "status", "image_pool_stats",
     "close_project", "dispatch_stats", "metrics", "open_project_warnings", "save_instance_config", "get_plugin_ui",
     "list_assets", "get_asset", "put_asset", "get_dashboard", "toolchain_health", "get_health", "list_workflows",
-    "claim_control", "get_mode", "set_mode",
+    "claim_control", "get_mode", "set_mode", "get_unsaved", "accept_lost_values",
 };
 
 bool same_path_(const fs::path& a, const fs::path& b) {

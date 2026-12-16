@@ -36,6 +36,39 @@
     /* Observer seat: write controls stay visible but inert (their title explains why). */
     :root[data-seat="observer"] :is(xi-slider,xi-number,xi-toggle,xi-radio,xi-dropdown,xi-text,xi-button) {
       opacity:.5; cursor:not-allowed; }
+    /* Live values that are not saved: the chip, its list, and the bar for lost ones (unsaved.mjs). */
+    #unsaved { font:600 12px system-ui; padding:2px 10px; border-radius:10px; border:1px solid transparent; cursor:pointer;
+      color:#fff; background:#8a4b00; white-space:nowrap; }
+    #unsaved[data-kind="saved"] { background:#1e6a3a; cursor:default; }
+    #unsaved[hidden], #unsaved-panel[hidden], #lost[hidden], #lost [hidden] { display:none; }
+    #unsaved-panel { position:fixed; z-index:50; right:12px; top:var(--header-h,44px); width:min(440px,calc(100vw - 24px));
+      max-height:calc(100vh - var(--header-h,44px) - 12px); display:flex; flex-direction:column; color:var(--xi-fg);
+      background:var(--xi-bg); border:1px solid var(--xi-border); border-radius:8px; box-shadow:0 8px 28px #0007; }
+    #unsaved-panel h2 { font-size:14px; margin:0; padding:12px 14px 4px; }
+    #unsaved-panel ul, #lost ul { list-style:none; margin:0; padding:0 14px; overflow:auto; }
+    #unsaved-panel li:not(.note) { padding:8px 0; border-top:1px solid var(--xi-border); }
+    #unsaved-panel .note { color:var(--xi-muted); font-size:13px; padding:4px 0 8px; margin:0; }
+    :is(#unsaved-panel,#lost) .who { display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 12px; overflow-wrap:anywhere; }
+    :is(#unsaved-panel,#lost) .by { color:var(--xi-muted); font-size:12px; }
+    :is(#unsaved-panel,#lost) .change { display:flex; flex-wrap:wrap; gap:0 10px; font-variant-numeric:tabular-nums; }
+    :is(#unsaved-panel,#lost) .key { color:var(--xi-muted); overflow-wrap:anywhere; }
+    :is(#unsaved-panel,#lost) .val { overflow-wrap:anywhere; min-width:0; }
+    :is(#unsaved-panel,#lost) s { text-decoration:none; color:var(--xi-muted); }
+    #unsaved-panel footer { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:8px; padding:10px 14px;
+      border-top:1px solid var(--xi-border); }
+    #unsaved-panel footer p { flex:1 1 100%; margin:0; overflow-wrap:anywhere; max-height:8em; overflow:auto; }
+    #unsaved-panel .error { color:var(--xi-ng,#ff8f8f); font-size:13px; }
+    :is(#unsaved-panel,#lost) button { font:600 14px system-ui; min-height:36px; padding:4px 16px; border-radius:6px; cursor:pointer;
+      color:var(--xi-fg); background:transparent; border:1px solid var(--xi-border); }
+    #unsaved-panel .save { color:#fff; background:#155aa2; border-color:#155aa2; }
+    #unsaved-panel .save:disabled { opacity:.5; cursor:not-allowed; }
+    :is(#unsaved,#unsaved-panel button,#lost button):focus-visible { outline:2px solid var(--xi-accent); outline-offset:2px; }
+    #lost { flex:none; padding:8px 12px; background:var(--xi-panel); border-bottom:1px solid var(--xi-border);
+      border-left:6px solid #d98200; }
+    #lost .head { display:flex; flex-wrap:wrap; align-items:center; gap:4px 12px; }
+    #lost .buttons { display:flex; gap:8px; }
+    #lost .head span { flex:1 1 220px; color:var(--xi-muted); }
+    #lost ul { padding:6px 0 0; max-height:30vh; display:grid; grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr)); gap:6px 24px; }
     #err { color: #f88; font-size: 12px; }
     #err:empty { display:none; }
     #grid { flex:1; min-height:0; display:flex; flex-direction:column; gap:12px; padding:12px; overflow:auto; }
@@ -68,9 +101,12 @@
     <span id="err"></span>
     <span id="conn">connecting…</span>
     <span id="mode" hidden></span>
+    <button id="unsaved" type="button" aria-controls="unsaved-panel" hidden></button>
     <span id="seat" hidden></span>
     <button id="seat-take" type="button" hidden></button>
   </header>
+  <section id="lost" role="status" hidden></section>
+  <section id="unsaved-panel" aria-label="unsaved" hidden></section>
   <div id="grid"></div>
   <!-- xi-components (vendored): registers <xi-image-viewer> etc. the cards use.
        Regenerate via: cd ui-components && npm run build && copy dist → hmi/lib/. -->

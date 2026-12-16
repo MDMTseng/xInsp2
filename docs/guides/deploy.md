@@ -118,8 +118,11 @@ or sets `auto_enable` / `auto_start` in this machine's override, at the machine.
 line waits for an operator after every restart; the HMI and `fe_status` say which source is off. See
 [Switches](./plugin-conventions.md#switches).
 
-**Later.** What operators change (params, defs, templates) is written to `project/` and shows as "tuned
-since the export". The program itself must stay as exported, at every start.
+**Later.** What operators change (params, defs) runs at once but is in memory only, until somebody saves
+it: a restart, also the FE's respawn after a crash, loads the saved values again. The HMI shows how many values are
+not saved and has a **Save** button for who holds the control seat ([below](#values-that-are-not-saved)). Saved values are
+in `project/` and show as "tuned since the export". A new version of a template is written to
+`project/assets/` at once; the def that names it is saved like any other. The program itself must stay as exported, at every start.
 
 **The next release** is a new export. Replace `bin/`, `plugins/`, `project/`, `hmi/` and the files beside
 them, and remove `.opened`. Keep `machine/`: it has the overrides, history and audit of the machine. Two things
@@ -186,18 +189,36 @@ instance of it.
 
 ---
 
+## Values that are not saved
+
+`set_instance_def`, `set_param`, a recipe and a rollback change what runs, and the history, but no file of the project.
+Nothing saves by itself. So that nobody finds out after a restart:
+
+- The HMI shows **n unsaved** in the header. The list has each value as it is saved and as it runs, since when and
+  by whom. **Save** writes all of them or none, and says which instance stopped it. It works in production mode.
+  Whoever only observes sees the list and has to take control to save.
+- VS Code shows the same in the status bar; a click lists and saves them. `get_health` has the number, for a monitor.
+- When the backend starts again and a value that ran before was never saved, the HMI shows a bar with the old and
+  the new value until somebody confirms it; it is also in the log, the open warnings and the event journal. The
+  backend does not put it back: whoever knows whether it was right sets it again, or uses rollback.
+
+A machine override is saved when it is set. Commands: [`get_unsaved`, `save_project`](../reference/ws-protocol.md#get_unsaved--accept_lost_values).
+
+---
+
 ## Transactional project edits (working copy)
 
 > **Status: BE core + FE auto-resume shipped (Increments 1–2).** The VS Code
 > "Save Project / Discard" UI (Inc 3) builds on this.
 
 When a project is opened in **working-copy mode**, the backend operates on a
-scratch copy at `<project>/.xinsp_work` instead of the project itself. Every
-edit — instance configs, params, project.json, and (full copy) plugin/script
+scratch copy at `<project>/.xinsp_work` instead of the project itself. Everything that
+is **saved** — instance configs, params, project.json, and (full copy) plugin/script
 source — lands in the scratch. The canonical project on disk is **untouched
 until an explicit commit**. Because the scratch is on disk, it also survives a
-backend crash: on respawn the backend **resumes** it, so in-progress settings
-aren't lost.
+backend crash: on respawn the backend **resumes** it, so what was saved there
+isn't lost. A value that was only set live (`set_instance_def`, `set_param`) is in
+no file, also not in the scratch: save it with `save_project` / `save_instance_config`, or commit.
 
 ```
 <project>/                     <- canonical (changes only on commit)
@@ -216,7 +237,7 @@ aren't lost.
 | Action | Command | Effect |
 |---|---|---|
 | **Open** | `open_project { "path": DIR, "working_copy": true }` | If `.xinsp_work` exists → **resume** it (crash recovery / unsaved session). Else → **seed** it from the canonical project. The BE then runs entirely on the scratch. **If the seed copy fails** (disk full, a locked/permission-denied file), the open is **aborted** with an error and the partial scratch is **removed** — a torn seed that merely happens to carry `project.json` must never be accepted as authoritative, because the eventual `commit_working_copy` mirror would then **prune** the canonical files that only failed to copy in (silent data loss). Removing the partial scratch also stops a later crash-resume from adopting it. |
-| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — it writes files the workers are reading). Copies the scratch to `.xinsp_committed`, writes the canonical project from that copy — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates) — and deletes the copy once every file it wrote is on disk. If a crash, a power loss or a file in use cuts that short, the copy is still there, and the next commit, discard or `open_project` finishes the commit from it, without the edits made since. When a version of an [asset](../reference/assets.md) that a def names cannot be stored in the project, nothing is committed. |
+| **Save Project** | `commit_working_copy` | Drains the dispatch pool first (same as `discard`/`open` — it writes files the workers are reading). Saves every live def and param into the scratch; when one cannot be saved, nothing is committed. Copies the scratch to `.xinsp_committed`, writes the canonical project from that copy — adds, overwrites, **and deletes** files removed in the scratch (so e.g. a deleted instance propagates) — and deletes the copy once every file it wrote is on disk. If a crash, a power loss or a file in use cuts that short, the copy is still there, and the next commit, discard or `open_project` finishes the commit from it, without the edits made since. When a version of an [asset](../reference/assets.md) that a def names cannot be stored in the project, nothing is committed. |
 | **Discard changes** | `discard_working_copy` | Delete the scratch, re-seed from the canonical project, reopen. Throws away uncommitted edits. A commit that was cut short is not uncommitted: it is finished first, and when that is not possible nothing is discarded. The scratch goes as a whole or not at all: when a file in it is in use, the command fails and nothing is discarded. After an update of a backend that was interrupted in a commit (`.xinsp_commit_pending`) it is refused until the working copy is committed: that is the only whole copy then. |
 
 `open_project`'s response carries `"working_copy": true`, `"canonical_path"`, and
@@ -239,9 +260,9 @@ xinsp-backend --port=7823 --project=C:\line\proj --working-copy
 ```
 
 On a crash, the FE supervisor respawns the backend with the **same** flags; the
-`.xinsp_work` scratch still exists, so the backend resumes the last in-progress
-settings rather than reverting to the pristine project — settings survive the
-crash. The FE forwards `--working-copy` (CLI or `fe.json` `"working_copy": true`)
+`.xinsp_work` scratch still exists, so the backend resumes what was last saved in it
+rather than reverting to the pristine project. Values that were only live are lost, and
+[reported](#values-that-are-not-saved). The FE forwards `--working-copy` (CLI or `fe.json` `"working_copy": true`)
 to every backend it spawns, including respawns. Proven by
 `qa/qa_working_copy/driver_fe.py` (FE seeds the scratch, an edit is saved,
 the backend is hard-killed, the FE respawns it and the backend resumes the

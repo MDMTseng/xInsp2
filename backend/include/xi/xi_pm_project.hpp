@@ -207,6 +207,13 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
         last_open_error_ = xi::wc::kCannotFinish;
         return false;
     }
+    // The same for a save: of the project, and of its working copy.
+    const auto scratch_dir = std::filesystem::path(folder_arg) / kWorkingCopyDir;
+    if (!saveset::finish_save(folder_arg) || (working_copy && !saveset::finish_save(scratch_dir))) {
+        last_open_error_ = "an interrupted save of this project cannot be finished (a file is in use, or the disk is full "
+                           "or read-only): free it and open the project again";
+        return false;
+    }
 
     // Working-copy mode: operate on a scratch copy at <project>/.xinsp_work
     // so edits never touch the canonical project until an explicit commit
@@ -430,6 +437,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 const char* nm = nullptr; const char* pl = nullptr;
                 if (yyjson_val* nv = yyjson_obj_get(it, "name");   nv && yyjson_is_str(nv)) nm = yyjson_get_str(nv);
                 if (yyjson_val* pv = yyjson_obj_get(it, "plugin"); pv && yyjson_is_str(pv)) pl = yyjson_get_str(pv);
+                if (yyjson_obj_get(it, "def")) continue;   // the saved def of one that the script declares
                 if (nm && *nm) proj_declared_instances.emplace_back(nm, pl ? pl : "");
             }
         }

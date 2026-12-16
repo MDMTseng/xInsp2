@@ -138,7 +138,9 @@ cd ../WebTunnelHub
   when another connection holds the seat, then with `force:true`; a free seat is claimed
   plainly) and the chip follows the backend's `control_changed` events. While
   observing, write controls (`xi-slider`, `xi-number`, …) are dimmed and inert with a
-  read-only tooltip. State model: `ui-components/src/seat-model.mjs`. (A browser connecting **directly** can't read the 503
+  read-only tooltip. **Unsaved values:** an amber chip (**n unsaved**) opens the list of live values that are not
+  saved, old → new, with a **Save** button (control seat only, also in production mode); a bar under the header shows the
+  values that a restart has lost, until somebody confirms them (`unsaved.mjs`, [`get_unsaved`](../docs/reference/ws-protocol.md#get_unsaved--accept_lost_values)). State model: `ui-components/src/seat-model.mjs`. (A browser connecting **directly** can't read the 503
   HTTP status, a platform limit, so that path shows a generic retry.)
 - **Browser ESM runtime errors are invisible to `node --check`.** A stale
   call-site after a rename (`buildGrid()` → `buildLayout()`) threw a *ReferenceError*

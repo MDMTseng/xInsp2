@@ -204,6 +204,8 @@ Out-of-band notifications that don't fit the above.
 ```
 
 `hello` is sent to the connecting client only; `mode` is as in [`get_mode`](#get_mode--set_mode).
+`unsaved_changed` (its `data` is the reply of [`get_unsaved`](#get_unsaved--accept_lost_values)) is
+broadcast when the set of live values that are not saved changed.
 `mode_changed` is broadcast when [`set_mode`](#get_mode--set_mode) changed it. `control_changed` is broadcast
 whenever the control seat changes hands: `controller` is the new holder's `conn`
 (`0` = the seat is now free because the controller disconnected) and `previous` the
@@ -843,6 +845,7 @@ is the low-latency accelerator between pulls. Full model + rationale:
 ```json
 { "schema": "xi.health/1", "state": "degraded", "since_ms": 1751430000123,
   "boot_id": "9f3c…", "station_id": "line3-cell2",
+  "unsaved": { "count": 2, "since_ms": 1751429998000, "lost": 0 },
   "components": [
     { "kind": "script",   "name": "inspect.cpp", "health": "ok",       "reason_code": "",             "since_ms": 1751429990000 },
     { "kind": "instance", "name": "cam0",        "health": "degraded", "reason_code": "plugin_fault", "since_ms": 1751430000123, "crash_count": 3,
@@ -857,6 +860,7 @@ is the low-latency accelerator between pulls. Full model + rationale:
 | `state` | top-level machine: `boot` → `project_loaded` → `running` ⇄ `degraded` / `draining` / `fault`. `degraded` = running, but the script failed, an instance has a fault or does not run, or a source is off or silent although it should not be |
 | `since_ms` | wall-clock ms when the current `state` was entered (age = `now − since_ms`) |
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
+| `unsaved` | how many live values are not saved, since when (`null` = none), and how many unsaved ones the last open has lost: [`get_unsaved`](#get_unsaved--accept_lost_values) has the list. No fault: it changes neither `state` nor a component |
 | `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` \| `host`: `bundle` (an [exported bundle](../contracts/deploy.md)) and `license` (a project with a [licence check](../contracts/license-check.md) in production mode), both with a `detail` text |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
 | `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` (a def was refused; at an open or a rebuild the instance then does not run) \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| `source_off` / `source_silent` (a source, see below) \| `bundle_mismatch` (files of the bundle are not as exported) \| `license_refused` / `license_no_answer` \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
@@ -883,6 +887,43 @@ unless declared). A quarantined instance is re-enabled through the existing
 config-commit surface — `set_instance_def` / `commit_group`. See the plugin
 authoring guide (`docs/guides/write-a-plugin.md`) and
 `docs/new_gen/04-health-contract.md`.
+
+### `get_unsaved` / `accept_lost_values`
+A value set live (`set_instance_def`, `set_param`, a recipe, `commit_group`, `rollback`, an exchange
+command) runs at once and is in the [history](#config-history-and-rollback), but a restart loads what is on
+disk. `get_unsaved` `args: {}` says what differs:
+
+```json
+{ "count": 2, "since_ms": 1751429998000, "lost": 1,
+  "working_copy": false, "save_command": "save_project",
+  "items": [
+    { "target": "det0", "kind": "instance", "name": "det0", "plugin": "blob_analysis", "where": "memory",
+      "since_ms": 1751429998000, "def_gen": 41, "principal": "anna",
+      "changes": [ { "key": "threshold", "saved": 120, "live": 135 } ] },
+    { "target": "$param:min_area", "kind": "param", "name": "min_area", "where": "memory",
+      "since_ms": 1751430000000, "def_gen": 42, "principal": "anna",
+      "changes": [ { "key": "value", "saved": 40, "live": 55 } ] } ],
+  "lost_values": [
+    { "target": "cam0", "kind": "instance", "name": "cam0", "plugin": "my_cam", "ts": 1751420000000,
+      "def_gen": 33, "principal": "anna", "changes": [ { "key": "gain", "was": 3, "now": 1 } ] } ] }
+```
+
+| Field | Meaning |
+|---|---|
+| `where` | `memory`: a restart loses it. `working_copy`: saved there, so a restart keeps it, but the project does not have it yet (`commit_working_copy`) and a discard drops it |
+| `since_ms` | when the target stopped being as saved. Setting it once more does not move it |
+| `save_command` | what saves all of it: `save_project`, or `commit_working_copy` when there is a working copy. Both without args |
+| `changes` | at most 8 (`more`: how many are not listed); a nested key is `a.b`. A side that does not have the key is absent. A value over 200 characters is `{"$bytes": n}` |
+| `items`, `lost_values` | at most 50 each; `count` and `lost` are exact |
+| `lost_values` | what the history had as last live value, never saved, when the backend ended or the project was closed, and what was loaded instead. Reported at `open_project` (params and instances of the script at the next `compile_and_load`), also as an `open_project_warnings` entry, a recent error and a `values_lost` journal event. Nothing is put back: set the value again, or `rollback` to `def_gen` |
+
+A value that is set back to the saved one is not unsaved. A [machine override](#machine-base-overrides)
+is on disk as soon as it is set, so it never is. Keys in the plugin's `manifest.runtime` do not
+count. What is not seen: a plugin that changes its own def without a command. The core saves nothing by itself.
+
+`accept_lost_values` `args: { "target"? }` takes the lost values (or one) off the list, for every
+client; setting the target again does that too. The reply is that of `get_unsaved`. After the next open they are
+not reported again. `get_unsaved` is observer-readable.
 
 ### `get_mode` / `set_mode`
 In **production mode** the backend runs what is loaded and changes no program: no compiler, no
@@ -1323,7 +1364,7 @@ backend process is a new `boot_id` and its `seq` restarts at 1.
 | `run_result` | the `run_result` event body (above), `run_id` included |
 | `control` | the command audit record (`audit_tail`) |
 | `config` | the config change record ([Config history](#config-history-and-rollback)) |
-| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `dispatch_up` (a script is loaded, or a hold ended), `dispatch_held {reason}` (`partial_commit`, `license_refused`, `license_no_answer`), `mode_changed {mode, principal}`, `partial_commit_accepted {instances, principal}`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
+| `lifecycle` | `{"event": ...}`: `boot_boundary {prev_boot_id, prev_last_seq}` (always seq 1 of a boot), `project_open {folder[, created]}`, `project_close {folder}`, `script_swap {script_generation, def_gen}`, `dispatch_up` (a script is loaded, or a hold ended), `dispatch_held {reason}` (`partial_commit`, `license_refused`, `license_no_answer`), `mode_changed {mode, principal}`, `values_lost {target, def_gen, principal, changes}` (an unsaved live value of the session before is not there any more), `partial_commit_accepted {instances, principal}`, `shutdown`, `journal_gap {from, to}`, `audit_truncated {segment, reason, before_seq, before_boot_id}` |
 | `instance_state` | one instance state row after a change: `{name, lifecycle, service, origin, reason_code, detail, custom, since_ms, health, coalesced[, removed:true]}` (fields as on [`get_health`](#get_health)); `coalesced` counts the plugin-reported changes folded into this record by the per-row publication window (at most one record per row per ~50 ms for `xi.health@1` changes; the final state is always published — [health contract](../new_gen/04-health-contract.md)); `removed:true` is the final record of an instance that went away (remove, rename, project close/open) |
 | `workflow` | a script swap (or a project switch / close, which unloads the script) added, removed or changed (I/O signature) a workflow: `{workflow, change: "added"\|"removed"\|"changed", legacy, inputs, outputs, wf_gen, script_generation}` |
 | `workflow_state` | a workflow's derived state moved: `{workflow, state, health, reason_code, switching, wf_gen, used}` (fields as on [`list_workflows`](#list_workflows)); published on start/stop, script swap, the first run that grows its use-trace, an error edge, a new `wf_gen`, `switching` on / off and any `instance_state` change of an instance it uses (coalesced: only real changes are journaled). `script_generation` too |
@@ -1507,9 +1548,26 @@ for the full model, [`c-abi.md`](./c-abi.md) §1 for the ABI, and
 ### `save_project` / `load_project` / `open_project`
 `args: { "path": "project.json" }` → `ok: true`
 
+**What `save_project` saves.** `path` is optional. Without it, or when it is the folder or the
+`project.json` of the open project, the open project is saved: the current def of every plugin
+instance in its `instance.json` (the same as `save_instance_config` for each: the project layer only), and
+the params and the defs of the script's own instances in `project.json`. With a working copy all of
+that goes into the working copy. Without a loaded script the saved script values stay as they are.
+Reply `data`: `{ "saved": <targets>, "working_copy": <bool> }`.
+
+It is all or nothing. When the def of an instance cannot be read or a file cannot be written, the
+reply is `ok: false`, `error: "nothing was saved: 'det0': <why>"`, `data: { "failed": [ { "instance",
+"reason" } ] }` (an empty `instance` is the project itself), and every file is as it was. The new texts
+are first written to `<project>/.xinsp_saving.json`; when the process dies in between, the next
+`open_project` finishes the save from that file, except for files that somebody changed since.
+
+Any other `path` is a **recipe**, a file for `load_project`: the same values, with the defs of the plugin
+instances in it too (`instances: [{ name, plugin, def }]`). It saves nothing in the project, so the values stay
+[unsaved](#get_unsaved--accept_lost_values) there.
+
 **Project-file schema + full-document save.** `project.json` carries a top-level
 `"schema"` identity — currently `"xi.project/1"` (same family/naming as the
-run-outcome `"xi.run-outcome/1"`) — written on every save. It is a
+run-outcome `"xi.run-outcome/1"`) — written on every save that writes the file. It is a
 `<family>/<major>` string; the major is bumped only on a breaking format change,
 and within a major readers stay forgiving (unknown keys tolerated, missing keys
 defaulted).
@@ -1648,7 +1706,8 @@ copy, or the eventual commit's mirror would prune the canonical files that merel
 failed to copy in (silent data loss). Removing the partial scratch also keeps a
 later crash-resume from adopting it. The reply data then carries `"working_copy": true`,
 `"canonical_path"`, and `"working_dir"`. Two paired commands:
-- `commit_working_copy` `args: {}` → mirror the scratch back onto the canonical
+- `commit_working_copy` `args: {}` → save every live value into the scratch like `save_project` (when that
+  fails, nothing is committed), then mirror the scratch back onto the canonical
   project (add + overwrite + delete-removed). Reply `{ "committed": true, "canonical": "<dir>" }`.
   The whole working copy is first copied to `<project>/.xinsp_committed`, then the project is
   written from that copy, then the copy goes. So a commit is done as a whole, or, when it was cut
@@ -1830,7 +1889,7 @@ and holds one of two seats:
   connections, e.g. `expose` — see above).
 - **Observer allow-list.** Core commands an observer may run: `ping`, `version`,
   `machine_info`, `claim_control`, `status`, `metrics`, `dispatch_stats`, `image_pool_stats`,
-  `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`, `get_mode`,
+  `recent_errors`, `crash_reports`, `open_project_warnings`, `get_health`, `get_unsaved`, `get_mode`,
   `list_workflows`, `toolchain_health`, `list_params`, `list_instances`, `list_plugins`,
   `get_instance_def`, `get_state`, `get_plugin_ui`, `list_assets`, `get_asset`,
   `get_dashboard`, `subscribe_events`,
@@ -2244,8 +2303,8 @@ create/remove/rename without a working copy, `open_project` /
 `discard_working_copy` for an instance whose `instance.json` matches the
 canonical project (a resumed working-copy scratch with unsaved edits is
 `false`). A new index line with `persisted:true` is appended for exactly the
-heads a save wrote: `save_instance_config` (without a working copy), `save_project`
-(its params and script instances), and `commit_working_copy` (the instances it
+heads a save wrote: `save_instance_config` and `save_project` (without a working copy),
+and `commit_working_copy` (the instances and script values it
 saves, targets saved into the scratch since the last commit, and the removals it
 mirrors). Unsaved heads of other targets and other projects are untouched.
 

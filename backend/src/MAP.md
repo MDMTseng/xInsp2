@@ -35,6 +35,7 @@ First sentence of each file's top comment (its responsibility).
 | `service_seat.cpp` | multi-client WS seat POLICY (the transport, xi::ws::Server, only tracks WHICH connection holds the Control seat; this TU decides what each seat may do). |
 | `service_sinks.cpp` | the script host_api callback surface: ordered output sinks (stage/drain/flush), trigger-loop state, trigger-access script callbacks, image-pool owner thunks, watchdog-slot arm/disarm, and… |
 | `service_toolchain.cpp` | C++ toolchain resolution + per-project override, script external-dep parsing, project DLL search path, and the instance crash-breadcrumb helpers. |
+| `service_unsaved.cpp` | which live values are not saved (cmd:get_unsaved, the event unsaved_changed, the `unsaved` block of get_health), and which unsaved values of the session before were lost when the project was opened… |
 | `service_wf_call.cpp` | xi::workflow("name").call / call_async (P2b-3, production-ready-core.md §1.2 "Two ways in" (b)): run a declared workflow from inside another one and hand its reply to the caller. |
 | `service_workflows.cpp` | script workflows, P2b-1 (production-ready-core.md §1.2, §1.3): the declared table of the active script, list_workflows, the `workflow` and `workflow_state` journal kinds, use-trace health propagation… |
 | `stb_impl.cpp` | Single translation unit that instantiates stb_image_write + stb_image. |
@@ -132,6 +133,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_quiesce_token.hpp` | compile-enforced "dispatch is quiesced" capability. |
 | `xi_reactive.hpp` | xi::Derived<Out>: a demand-gated, dedup-memoized derivation cell for SDK-side plugin code. |
 | `xi_result.hpp` | let an inspection script publish the ONE per-run result: a signed status code + a human message. |
+| `xi_save_set.hpp` | write several project files so that all of them change, or none. |
 | `xi_script.hpp` | public ABI between xInsp2 backend and dynamically loaded user scripts. |
 | `xi_script_compiler.hpp` | thin wrapper around MSVC cl.exe that compiles a user C++ file into a DLL linked against the xInsp2 core headers. |
 | `xi_script_loader.hpp` | LoadLibrary the compiled user script and hold resolved function pointers for the entry and thunks. |
@@ -164,6 +166,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 
 | Command | Handler | Defined in |
 | --- | --- | --- |
+| `accept_lost_values` | `cmd_accept_lost_values_` | `backend/src/service_unsaved.cpp` |
 | `accept_partial_commit` | `cmd_accept_partial_commit_` | `backend/src/service_cmd_dispatch.cpp` |
 | `audit_tail` | `cmd_audit_tail_` | `backend/src/service_events.cpp` |
 | `claim_control` | `cmd_claim_control_` | `backend/src/service_seat.cpp` |
@@ -189,6 +192,7 @@ Parsed from `g_cmd_table` in `backend/src/service_main.cpp`.
 | `get_mode` | `cmd_get_mode_` | `backend/src/service_mode.cpp` |
 | `get_plugin_ui` | `cmd_get_plugin_ui_` | `backend/src/service_cmd_plugin.cpp` |
 | `get_state` | `cmd_get_state_` | `backend/src/service_cmd_observability.cpp` |
+| `get_unsaved` | `cmd_get_unsaved_` | `backend/src/service_unsaved.cpp` |
 | `history` | `cmd_history_` | `backend/src/service_main.cpp` |
 | `image_pool_stats` | `cmd_image_pool_stats_` | `backend/src/service_cmd_observability.cpp` |
 | `list_assets` | `cmd_list_assets_` | `backend/src/service_assets.cpp` |

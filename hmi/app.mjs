@@ -4,6 +4,7 @@ import { exposeSink, projectCards, appendedCards, CARDS, XiClient,
          getNode, addSibling, setCard, setWeights, removePane,
          wrapInTabs, addTab, removeTab, renameTab, setActive,
          SeatModel, xiT, langOf, readAsset } from "./lib/xi-components.esm.js";
+import { Unsaved } from "./unsaved.mjs";
 
 const qs = new URLSearchParams(location.search);
 // Default to a same-origin /ws (served by serve.mjs's proxy) so one HTTP tunnel
@@ -488,7 +489,9 @@ function renderSeat() {
   if (btn) { btn.hidden = !v.button; btn.textContent = v.buttonText; }
   applyWriteTitles(seat.readOnly ? v.tooltip : "");
   for (const el of cards) if ("readOnly" in el) el.readOnly = seat.readOnly;
+  unsaved.render();
 }
+const unsaved = new Unsaved(client, { lang: SEAT_LANG, readOnly: () => seat.readOnly });
 // Cards mount after the seat is known (and on tab switches): keep their titles current.
 new MutationObserver(() => { if (seat.readOnly) renderSeat(); }).observe(document.getElementById("grid"), { childList: true, subtree: true });
 // A write control must not fire while observing (the backend would refuse it anyway).

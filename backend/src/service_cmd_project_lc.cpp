@@ -88,68 +88,124 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
         names.emplace_back(k, persisted);
     }
     config_drop_gone_(principal, op);   // first: a renamed one has its old name back, and goes on there
+    unsaved_project_(op);
     for (auto& [n, persisted] : names) {
         ConfigExtra extra; extra.persisted = persisted;
-        apply_config_change_(principal, n, op, std::nullopt, snapshot_def_(n), extra);
+        const auto before = config_head_(config_project_(), n);   // of the last session
+        const auto def = snapshot_def_(n);
+        apply_config_change_(principal, n, op, std::nullopt, def, extra);
+        unsaved_loaded_(n, def, persisted);
+        unsaved_lost_(before, def);
     }
     config_sync_providers_(principal);
     assets_project_loaded_(principal, op);
 }
 
+// What the loaded script reports: its params, its own instances with their defs. "" = no script
+// is loaded, or it has no such list: nobody knows the live values, so the saved ones must stay.
+static void script_values_(std::string& params, std::string& instances) {
+    std::lock_guard<std::mutex> lk(g_eng.script_mu);
+    if (!g_eng.script().ok()) return;
+    std::vector<char> buf(64 * 1024);
+    // Over 64 KiB a list says -needed: grow and ask again (no -1 error return here).
+    auto list = [&](auto fn, std::string& out) {
+        if (!fn) return;
+        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false, [&](char* b, int len) { return fn(b, len); });
+        if (n > 0) out.assign(buf.data(), (size_t)n);
+    };
+    list(g_eng.script().list_params, params);
+    list(g_eng.script().list_instances, instances);
+}
+
+// Save everything that is live into the project folder the backend runs on (the working copy,
+// when there is one): every instance.json, and the script's values in project.json. All of it or
+// nothing; `err` then says which instance stopped it. `saved`: the targets that were written.
+static bool save_live_values_(std::set<std::string>& saved, std::string& err, std::string& data, bool commit = false) {
+    std::string params, instances;
+    script_values_(params, instances);
+    std::vector<xi::PluginManager::SaveFailure> failed;
+    auto& pm = g_eng.plugin_mgr();
+    if (!pm.save_values(params, instances, failed, commit)) {
+        data = "{\"failed\":[";
+        for (auto& f : failed) {
+            data += (data.back() == '[' ? "{\"instance\":" : ",{\"instance\":");
+            xp::json_escape_into(data, f.instance);
+            data += ",\"reason\":";
+            xp::json_escape_into(data, f.why);
+            data += "}";
+            err += (err.empty() ? "" : "; ") + (f.instance.empty() ? "" : "'" + f.instance + "': ") + f.why;
+        }
+        data += "]}";
+        return false;
+    }
+    assets_note_change_();   // the files may name other versions now
+    for (auto& [n, _] : pm.project().instances) saved.insert(n);
+    if (pm.project_damaged()) return true;   // its script values were not written
+    for (auto& [n, _] : parse_params_(params)) saved.insert("$param:" + n);
+    for (auto& n : script_instances_()) saved.insert(n);
+    unsaved_saved_();
+    return true;
+}
+
+// Is `path` (the folder or its project.json) the open project, or its working copy?
+static bool is_open_project_(const std::filesystem::path& path) {
+    auto& pm = g_eng.plugin_mgr();
+    std::error_code ec, e2;
+    for (const std::string& root : {pm.project().folder_path, pm.canonical_path()}) {
+        if (root.empty()) continue;
+        if (std::filesystem::equivalent(path, root, ec) && !ec) return true;
+        if (std::filesystem::equivalent(path, std::filesystem::path(root) / "project.json", e2) && !e2) return true;
+    }
+    return false;
+}
+
+// save_project {path?}: the open project (no path, its folder, its project.json), or a recipe:
+// another file that gets every value, for load_project.
 void cmd_save_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         auto path = xp::get_string_field(parsed->args_json, "path");
-        if (!path) { send_rsp_err(srv, id, "missing path"); return; }
-        std::string params_json, inst_json;
-        {
-            std::lock_guard<std::mutex> lk(g_eng.script_mu);
-            if (g_eng.script().ok()) {
-                std::vector<char> buf(64 * 1024);
-                // Wave-2 #4: these two copies LACKED the grow-retry half of the
-                // buffer protocol entirely — a params/instances list over 64 KiB
-                // returned -needed, the result was silently dropped, and
-                // save_project wrote a project.json WITHOUT them (silent data
-                // loss on save). The shared helper supplies the retry. No -1
-                // error return here.
-                if (g_eng.script().list_params) {
-                    int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
-                        [&](char* b, int len) { return g_eng.script().list_params(b, len); });
-                    if (n > 0) params_json.assign(buf.data(), (size_t)n);
-                }
-                if (g_eng.script().list_instances) {
-                    int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
-                        [&](char* b, int len) { return g_eng.script().list_instances(b, len); });
-                    if (n > 0) inst_json.assign(buf.data(), (size_t)n);
-                }
-            }
-        }
-        // Read–modify–write: load the existing document (if any) and overwrite
-        // ONLY the keys this command owns (params/instances) + stamp schema,
-        // preserving every other top-level key verbatim. The prior code rebuilt
-        // project.json from just these two keys and silently dropped the rest
-        // (runtime / parallelism / groups / plugin_dirs / plugins, and the
-        // extension-owned params / auto_respawn / watchdog_ms) — data loss on a
-        // normal save. write_text is atomic (temp + rename).
-        std::string existing = xi::project::read_text(*path);
-        std::string content = xi::project::merge_project_json(existing, params_json, inst_json);
-        if (xi::project::write_text(*path, content)) {
-            assets_note_change_();
-            // The params and script instances just written are persisted.
-            std::vector<std::string> saved;
-            {
-                std::lock_guard<std::mutex> lk(g_eng.script_mu);
-                for (auto& [k, v] : g_eng.param_cache) saved.push_back("$param:" + k);
-            }
-            if (yyjson_doc* d = yyjson_read(inst_json.data(), inst_json.size(), 0)) {
-                size_t i, n; yyjson_val* it;
-                if (yyjson_is_arr(yyjson_doc_get_root(d))) yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, it)
-                    if (auto nm = yyjson_get_str(yyjson_obj_get(it, "name"))) saved.push_back(nm);
-                yyjson_doc_free(d);
-            }
+        auto& pm = g_eng.plugin_mgr();
+        if (!path && pm.project().folder_path.empty()) { send_rsp_err(srv, id, "save_project: no project is open and no path is given"); return; }
+        if (!path || is_open_project_(*path)) {
+            std::set<std::string> saved;
+            std::string err, data;
+            if (!save_live_values_(saved, err, data)) { send_rsp_err(srv, id, "nothing was saved: " + err, data); return; }
             // With a working copy the write lands in scratch: persisted at commit.
-            if (!g_eng.plugin_mgr().has_working_copy())
-                config_mark_persisted_(std::set<std::string>(saved.begin(), saved.end()));
-            else
-                for (auto& t : saved) config_wc_note_saved_(t);
+            if (!pm.has_working_copy()) config_mark_persisted_(saved);
+            else for (auto& t : saved) config_wc_note_saved_(t);
+            data = "{\"saved\":" + std::to_string(saved.size()) + ",\"working_copy\":" + (pm.has_working_copy() ? "true" : "false") + "}";
+            send_rsp_ok(srv, id, data);
+            return;
+        }
+        // Read-modify-write: only the keys this command owns (params / instances / schema) change,
+        // every other one stays as it is (xi_project.hpp).
+        std::string params, script, plugins = "[";
+        script_values_(params, script);
+        for (auto& [n, ii] : pm.project().instances) {
+            std::string def;
+            if (!ii.instance || !xi::get_def_quiet(*ii.instance, def)) {
+                send_rsp_err(srv, id, "nothing was saved: the current def of '" + n + "' cannot be read");
+                return;
+            }
+            // The project layer: what belongs to this machine is in no recipe.
+            def = xi::override_::without_keys(machine_overrides_().project_layer(n, ii.plugin_name, def), machine_only_keys_(ii.plugin_name));
+            if (auto* p = pm.find_plugin(ii.plugin_name)) def = xi::override_::without_keys(def, p->runtime);
+            plugins += plugins.size() > 1 ? ",{\"name\":" : "{\"name\":";
+            xp::json_escape_into(plugins, n);
+            plugins += ",\"plugin\":";
+            xp::json_escape_into(plugins, ii.plugin_name);
+            plugins += ",\"def\":" + def + "}";
+        }
+        plugins += "]";
+        const std::string existing = xi::project::read_text(*path);
+        if (script.empty()) script = xi::project::script_instances(existing, pm.project().instances);
+        if (xi::project::write_text(*path, xi::project::merge_project_json(existing, params, xi::project::join_arrays(plugins, script)))) {
+            assets_note_change_();
+            if (pm.project().folder_path.empty()) {   // a script without a project: this file is its only place
+                std::set<std::string> saved;
+                for (auto& [n, _] : parse_params_(params)) saved.insert("$param:" + n);
+                for (auto& n : script_instances_()) saved.insert(n);
+                config_mark_persisted_(saved);
+            }
             send_rsp_ok(srv, id);
         } else {
             send_rsp_err(srv, id, "failed to write " + *path);
@@ -167,25 +223,20 @@ void cmd_commit_working_copy_(xi::ws::Server& srv, int64_t id, const xp::ParsedC
         if (!g_eng.plugin_mgr().has_working_copy())
             return send_rsp_err(srv, id, "no working copy active (open with working_copy:true)");
         auto _wc_commit_guard = quiesce_dispatch_for_lifecycle_op_("commit_working_copy", &srv);  // resumes at block end
-        std::string save_fail;
+        std::string save_fail, fail_data;
         std::set<std::string> saved;
-        for (auto& [iname, _] : g_eng.plugin_mgr().project().instances) {
-            if (!g_eng.plugin_mgr().save_instance(iname)) save_fail = iname;
-            else saved.insert(iname);
-        }
+        // An instance whose config cannot be written: the scratch is itself stale, so nothing is committed.
+        if (!save_live_values_(saved, save_fail, fail_data, /*commit=*/true))
+            return send_rsp_err(srv, id, "nothing was committed: " + save_fail, fail_data);
         const std::string lacking = assets_complete_();
         if (!lacking.empty()) {
             // Committed, the project would name bytes that only this machine has, or nobody.
             send_rsp_err(srv, id, "nothing was committed: the project would not have every asset its defs name: " + lacking);
-        } else if (!save_fail.empty()) {
-            // An instance config couldn't reach disk (disk full / read-only) — the
-            // scratch we're about to commit is itself stale, so don't claim success.
-            send_rsp_err(srv, id, "failed to persist instance '" + save_fail +
-                         "' before commit (disk full / read-only?)");
         } else if (g_eng.plugin_mgr().commit_working_copy(_wc_commit_guard.token())) {
             // Review #7/#17: exactly what this commit wrote — the instances saved
             // above, targets saved into scratch earlier, and the removals mirrored.
             config_wc_commit_(std::move(saved));
+            unsaved_committed_();
             send_rsp_ok(srv, id, "{\"committed\":true,\"canonical\":" +
                         ([]{ std::string s; xp::json_escape_into(s, g_eng.plugin_mgr().canonical_path()); return s; }()) + "}");
         } else {
@@ -315,6 +366,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         int rc = g_eng.script().set_param(pn.c_str(), vbuf);
                         if (rc == 0) {
                             g_eng.param_cache[pn] = vbuf;
+                            g_eng.saved_param_types.erase(pn);   // the recipe's value now, not the project's
                             applied = true;
                         }
                         else {
@@ -521,6 +573,7 @@ void cmd_create_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
             xi::health().set_state(xi::SysState::ProjectLoaded);
             g_eng.project_folder = *folder;   // history identity of the new project
             config_begin_session_();
+            unsaved_project_("create_project");
             config_wc_discard_();
             journal_lifecycle_("project_open", xi::Json::object().set("folder", *folder).set("created", true).dump());
             send_rsp_ok(srv, id, g_eng.plugin_mgr().to_json());
@@ -689,6 +742,7 @@ void cmd_close_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
         const std::string closed_folder = std::move(g_eng.project_folder);
         g_eng.project_folder.clear();
         config_begin_session_();
+        unsaved_project_("close_project");
         journal_lifecycle_("project_close", xi::Json::object().set("folder", closed_folder).dump());
         wf_project_closed_();   // P2b-1: the instances are gone; reset the use-traces
         send_rsp_ok(srv, id, "{\"closed\":true}");

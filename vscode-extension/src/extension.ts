@@ -30,6 +30,7 @@ import { parseHealth, mergeHealthEvent, enteredProblem, failingComponents,
          STATE_RUNNING, STATE_DEGRADED, STATE_FAULT,
          type HealthSnapshot } from './healthState';
 import { DEV, modeStatus, parseMode, skipReason, type ModeState } from './modeState';
+import { listText, newLost, parseUnsaved, unsavedStatus, type UnsavedState } from './unsavedState';
 // The plugin↔its-own-UI webview envelope, shared byte-for-byte with the browser
 // shim (ui-components/src/vscode-shim.mjs) so both sides build the same shape.
 import { statusEnvelope, isExchange } from '../../ui-components/src/exchange-envelope.mjs';
@@ -1092,6 +1093,7 @@ export function activate(context: vscode.ExtensionContext) {
     client.on('close', () => {
         output.appendLine('[xinsp2] disconnected');
         applyMode(DEV);
+        applyUnsaved(undefined);
         stepMap?.onConnection(false);   // before setCurrentProject(undefined): keeps the map, stale
         setCtx('connected', false);
         setCtx('hasProject', false);
@@ -1169,6 +1171,7 @@ export function activate(context: vscode.ExtensionContext) {
             myConn = typeof msg.data?.conn === 'number' ? msg.data.conn : -1;
             haveControl = msg.data?.role === 'control';
             refreshMode();
+            refreshUnsaved();
             if (!haveControl && myConn >= 0) claimControl();   // older backends send no conn/role → nothing to claim
         } else if (msg.type === 'event' && msg.name === 'control_changed') {
             const nowControl = msg.data?.controller === myConn;
@@ -1178,6 +1181,8 @@ export function activate(context: vscode.ExtensionContext) {
             haveControl = nowControl;
             coreViews.setReadOnly(!nowControl);
             if (nowControl) void adoptOpenProject();
+        } else if (msg.type === 'event' && msg.name === 'unsaved_changed') {
+            applyUnsaved(parseUnsaved(msg.data));
         } else if (msg.type === 'event' && msg.name === 'mode_changed') {
             refreshMode();
         } else if (msg.type === 'event' && msg.name === 'journal') {
@@ -1405,6 +1410,45 @@ export function activate(context: vscode.ExtensionContext) {
             if (!r.ok) { vscode.window.showErrorMessage(`xInsp2: ${r.error}`); return; }
             applyMode(parseMode(r.data));
             vscode.window.setStatusBarMessage(to === 'dev' ? 'xInsp2: dev mode' : 'xInsp2: production mode, as in an exported bundle', 5000);
+        })
+    );
+
+    // --- Live values that are not saved ---
+    const unsavedItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+    unsavedItem.command = 'xinsp2.saveValues';
+    unsavedItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    context.subscriptions.push(unsavedItem);
+    let unsaved: UnsavedState | undefined;
+    let toldLost = new Set<string>();
+    function applyUnsaved(s: UnsavedState | undefined): void {
+        unsaved = s;
+        const v = unsavedStatus(s);
+        if (v) { unsavedItem.text = v.text; unsavedItem.tooltip = v.tooltip; unsavedItem.show(); }
+        else unsavedItem.hide();
+        const lost = newLost(s, toldLost);
+        toldLost = new Set((s?.lost ?? []).map((l) => l.target));
+        if (!lost.length) return;
+        const head = 'xInsp2: values that were not saved were lost at the restart of the backend. The saved ones run now.';
+        output.appendLine(`[xinsp2] ${head}\n${listText(lost)}`);
+        void vscode.window.showWarningMessage(`${head} ${listText(lost, lost.length, 3).split('\n').join('; ')}`, 'OK, seen').then((a) => {
+            if (a) sendCmd('accept_lost_values', {}).catch(() => {});
+        });
+    }
+    // An older backend does not know the command.
+    function refreshUnsaved(): void {
+        sendCmd('get_unsaved').then((r: any) => applyUnsaved(r?.ok ? parseUnsaved(r.data) : undefined)).catch(() => {});
+    }
+    context.subscriptions.push(
+        vscode.commands.registerCommand('xinsp2.saveValues', async () => {
+            if (!client?.connected) { vscode.window.showWarningMessage('xInsp2: not connected'); return; }
+            if (!unsaved?.count) { vscode.window.showInformationMessage('xInsp2: every live value is saved.'); return; }
+            const commit = unsaved.saveCommand === 'commit_working_copy';
+            const go = await vscode.window.showInformationMessage(`Save ${unsaved.count} live value${unsaved.count === 1 ? '' : 's'} to the project?`,
+                { modal: true, detail: listText(unsaved.items, unsaved.count) + (commit ? '\n\nThis commits the whole working copy.' : '') }, 'Save');
+            if (go !== 'Save') return;
+            const r = await sendCmd(unsaved?.saveCommand ?? 'save_project', {}).catch((e: any) => ({ ok: false, error: e.message } as any));
+            if (r.ok) vscode.window.setStatusBarMessage('xInsp2: saved', 4000);
+            else vscode.window.showErrorMessage(`xInsp2: not saved: ${r.error}`);
         })
     );
 

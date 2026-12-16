@@ -306,6 +306,7 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
         out += ",\"since_ms\":" + std::to_string(since);
         out += ",\"boot_id\":";    xi::health_json_str(out, g_eng.boot_id);
         out += ",\"station_id\":"; xi::health_json_str(out, g_eng.station_id);
+        out += ",\"unsaved\":" + unsaved_summary_();   // get_unsaved has the list
         out += ",\"components\":[";
         bool first = true;
         auto sep = [&]() { if (!first) out += ","; first = false; };

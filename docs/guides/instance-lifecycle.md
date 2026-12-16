@@ -106,7 +106,8 @@ auto out  = det.process(t.pack());     // ScriptPack in → ScriptPack out (the 
 ## 4. Tune and persist
 
 - Open an instance's panel with the **⚙ (Open Instance UI)** inline icon. Edits
-  call `set_def(json)` live — no recompile.
+  call `set_def(json)` live — no recompile. They are not saved by that: the status bar (and the
+  HMI) shows **n unsaved** until they are, and a restart of the backend loads the saved values again.
 - The row shows the instance's state: a problem comes first (`Unavailable:
   link_down`), then the plugin, its custom state and the workflows that use it.
   Hover for the lifecycle, the reason and its detail. **Workflows** below lists
@@ -119,8 +120,11 @@ auto out  = det.process(t.pack());     // ScriptPack in → ScriptPack out (the 
   the override, the others in the project.
 - **Warnings** lists what the last open reported, including overrides that clash
   with a changed project value, fit another plugin, or have no instance.
-- **Save Project** (or `save_project`) walks every instance: `get_def()` →
-  atomic write back to its `instance.json` (crash-safe via `xi_atomic_io.hpp`).
+- **Save Live Values to the Project** (click **n unsaved**, or the command `save_project` without a path) saves every
+  instance: `get_def()` → its `instance.json`, and the script's params → `project.json`. All files or none: when one
+  instance cannot be saved, the answer names it and the project is as it was. With a
+  [working copy](./deploy.md#transactional-project-edits-working-copy) it is `commit_working_copy`, which saves the same first.
+  **Save Project** asks for a file: the `project.json` of the open project does the same, any other file becomes a recipe for **Load Project**.
 - Next **Open Project** scans `instances/`, and for each reads `instance.json`,
   looks up the plugin, builds the adapter via `xi_plugin_create`, and applies
   `config` through `set_def`. A bad instance records an `OpenWarning` and is
