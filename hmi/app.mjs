@@ -86,6 +86,12 @@ function failingText(components) {
     .map((c) => `${c.kind} "${c.name}": ${c.health}${c.reason_code ? " (" + c.reason_code + ")" : ""}`)
     .join(", ");
 }
+// Sources that make no frames because nobody started them, or somebody stopped them. No
+// fault, but the operator must see why nothing is inspected.
+function offText(components) {
+  const off = (components || []).filter((c) => c && c.kind === "source" && c.on === false && c.health === "ok");
+  return off.length ? "off: " + off.map((c) => c.name).join(", ") : "";
+}
 // Apply a parsed health object ({state, components?, component?}). An event carries
 // only the changed `component`, so overlay it onto the last full snapshot's list.
 function setHealth(h) {
@@ -98,9 +104,9 @@ function setHealth(h) {
     if (i >= 0) components[i] = c; else components.push(c);
   }
   lastHealth = { state: h.state || "boot", components };
-  const bad = failingText(components);
+  const bad = [failingText(components), offText(components)].filter(Boolean).join(" · ");
   pill.textContent = `● health: ${lastHealth.state}` + (bad ? ` — ${bad}` : "");
-  pill.style.background = STATE_COLORS[lastHealth.state] || "#4a4a4a";
+  pill.style.background = (bad && ["running", "project_loaded"].includes(lastHealth.state) && STATE_COLORS.degraded) || STATE_COLORS[lastHealth.state] || "#4a4a4a";
   pill.style.display = "";
   dlog(`health: ${lastHealth.state}${bad ? " — " + bad : ""}`);
 }

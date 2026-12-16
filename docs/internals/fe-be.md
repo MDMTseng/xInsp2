@@ -61,10 +61,11 @@ A backend can fail without crashing — it can hang. The FE catches that with th
 independent budgets, each watching a different boundary:
 
 - **Boot hang** (`--boot-timeout-ms`, default 60 s): the BE bound its port but never
-  reached `autostart: ready`. Respawn.
+  reached `autostart: ready` (or [`degraded`](#a-boot-that-cannot-inspect)). Respawn.
 - **Serving-loop wedge** (`--heartbeat-stale-ms`, default 15 s): the BE writes a
   monotonic heartbeat from its serving loop; if it stalls while the port still
-  accepts TCP, a synchronous WS handler has wedged `srv.poll()`. Respawn.
+  accepts TCP, a synchronous WS handler has wedged `srv.poll()`. Respawn, unless the BE said
+  that it [works on a command](#a-command-that-takes-long).
 - **Dispatch-worker wedge** (`--watchdog-ms`, default 60 s): the serving-loop
   heartbeat keeps advancing even when a dispatch **worker** is deadlocked inside a
   plugin's `process()` — so on an unattended line the inspection could silently
@@ -85,6 +86,38 @@ independent budgets, each watching a different boundary:
 All three end in the same place: respawn, rate-limited by the consecutive-failure
 cap, which latches `"down"` when exhausted.
 
+### A command that takes long
+
+Commands run on the serving loop. Some may take longer than the heartbeat window and be fine: a
+def change waits up to 50 s for the runs to end, a camera reconnects, a compiler runs. So after a
+command has run for a second, the BE writes **once** into the heartbeat file that it is busy:
+
+```
+1234 busy 59000 set_instance_def
+```
+
+The FE then waits for at most that many ms. A command that overruns its deadline is a hang, and the
+BE is killed like before. The beats themselves still come from the serving loop only; a helper thread
+(`service_heartbeat.cpp`) writes this line and never beats, so it cannot hide a hang. Deadlines:
+15 min for commands that compile, 3 min for those that wait for runs, else 60 s
+(`--command-budget-ms`). `fe_status` shows `busy: {command, until_ms}`, or null.
+
+An older FE reads the first number, so it sees one more beat and keeps its 15 s; an older BE never
+writes the rest. Reader: `fe/include/xi/xi_heartbeat.hpp`.
+
+### A boot that cannot inspect
+
+When the **script does not load** (a compile error, a missing DLL), a respawn repairs nothing. The BE
+logs `autostart: degraded - script ...` and stays up, and the FE leaves it up: `fe_status` says `state:
+"degraded"`, `reason: "ScriptNotLoaded"`, and an operator can connect and compile. When the
+**project did not open** the FE tries again, because the cause can pass (a network drive that is not
+there yet, a lock of the process before). The last try before the cap stays up as well, with
+`reason: "ProjectNotOpen"`. Neither counts towards the cap any more once the BE has been up for the
+recovery time, and neither ends the FE. As soon as the line inspects, the state is `healthy`.
+
+Sources start by themselves after all this only with
+[`auto_start`](../guides/plugin-conventions.md#source-on--off). `qa/qa_restart_truth` checks it all.
+
 ## BE canonical health, mirrored to the FE (without a WS client)
 
 The core-owned health/state contract (`get_health` + `health_changed`, schema
@@ -101,19 +134,20 @@ top-level health** into a tiny file the FE already polls — the same
 - **BE side** (`--health-file=PATH`, passed by the FE): on **every**
   `health_changed` — and only then, a lifecycle/fault-rate write, **never per
   frame** — the health registry's notifier writes
-  `{"state","since_ms","last_reason","ts_ms"}` atomically (tmp + rename). This is
-  the whole projection the FE needs: the top-level state, when it was entered, and
-  the reason that drove the last non-ok state (`plugin_fault` / `compile_error` /
-  `watchdog_trip`, cleared on a clean return to running/loaded/boot). The full
+  `{"state","since_ms","last_reason","component","sources_off","ts_ms"}` atomically (tmp +
+  rename). This is the whole projection the FE needs: the top-level state, when it was entered,
+  what holds it there (the reason, e.g. `plugin_fault` / `compile_error` / `load_failed` /
+  `source_off`, and the component it belongs to; empty when nothing is wrong), and the sources that
+  are off, also when somebody switched them off. The full
   component list stays on the WS `get_health` for the UI that holds the slot.
   (`service_health.cpp` `write_health_mirror_`; `xi_health.hpp` `mirror_json`.)
 - **FE side**: each liveness probe, when the port is up, the FE reads that small
   file (`xi_be_health.hpp` `parse_be_health`) and republishes `fe-status.json`
   **only when the mirrored state changes** — so the FE write stays lifecycle-rate
   too. `fe_status` then carries a `be_health` object
-  (`{state, since_ms, last_reason}`, or `null` before the first read) **alongside**
+  (`{state, since_ms, last_reason, component, sources_off}`, or `null` before the first read) **alongside**
   the FE's own process-level fields (`state`, `backend_pid`, respawn budget, last
-  death). The FE's `state` (`starting`/`healthy`/`down`/`stopped`) is process
+  death). The FE's `state` (`starting`/`healthy`/`degraded`/`down`/`stopped`) is process
   liveness; `be_health.state` is the BE's own view of itself
   (`running`/`degraded`/`fault`/…). On a BE death the FE drops `be_health` (a gone
   process is not "running"); the respawned BE rewrites `boot`→`running` and the

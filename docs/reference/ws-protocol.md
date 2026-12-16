@@ -318,7 +318,8 @@ outcome). `data.state` is the new top-level state; `data.since_ms` is when that
 state was entered; `data.component` (present only when a component changed)
 carries `{kind, name, health, reason_code}`. Instance changes push it only when the
 derived `health`/`reason_code` moves (not for lifecycle-only or `custom` changes,
-and not for `prepare_failed`/`load_failed`); every instance row change is also an
+and not for a refused def while the plugin runs on with the one it had); a `source` component
+also has `on`, `expected` and `max_gap_ms`. Every instance row change is also an
 `instance_state` journal event. It is a low-latency **accelerator** —
 `cmd:get_health` is the delivery guarantee (re-pull on connect). Additive:
 existing clients ignore the unknown event. Full model:
@@ -850,18 +851,18 @@ is the low-latency accelerator between pulls. Full model + rationale:
 
 | Field | Meaning |
 |---|---|
-| `state` | top-level machine: `boot` → `project_loaded` → `running` ⇄ `degraded` / `draining` / `fault`. `degraded` = running but a runtime fault is live |
+| `state` | top-level machine: `boot` → `project_loaded` → `running` ⇄ `degraded` / `draining` / `fault`. `degraded` = running, but the script failed, an instance has a fault or does not run, or a source is off or silent although it should not be |
 | `since_ms` | wall-clock ms when the current `state` was entered (age = `now − since_ms`) |
 | `boot_id` / `station_id` | the run-outcome identity slice (same values stamped on every `run_result`) |
 | `components[].kind` | `script` \| `instance` \| `group` \| `source` \| `workflow` \| `host`: `bundle` (an [exported bundle](../contracts/deploy.md)) and `license` (a project with a [licence check](../contracts/license-check.md) in production mode), both with a `detail` text |
 | `components[].health` | `ok` \| `degraded` (ran then faulted, still in service — the quarantine seed) \| `failed` (could not be brought into service, or `on_fault=refuse` pulled it out) |
-| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` (a def was refused; at an open or a rebuild the instance then does not run) \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| `bundle_mismatch` (files of the bundle are not as exported) \| `license_refused` / `license_no_answer` \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
+| `components[].reason_code` | `plugin_fault` (caught crash, kept in service) \| `quarantined` (`on_fault=refuse` pulled it out) \| `prepare_failed` (a def was refused; at an open or a rebuild the instance then does not run) \| `load_failed` \| `asset_missing` (its def names an [asset](assets.md) that is not there) \| `fault_streak` (opt-in inferred outage) \| `compile_error` \| `watchdog_trip` (top-level `fault`) \| `source_off` / `source_silent` (a source, see below) \| `bundle_mismatch` (files of the bundle are not as exported) \| `license_refused` / `license_no_answer` \| a plugin's own token (`origin: plugin`, e.g. `link_down`) \| `""` when `ok` |
 | `components[].since_ms` | when this component health was entered (`0` = not tracked / born state) |
 | instance extras | `crash_count` — process()-crash count (also on `get_state`); `skipped_recovering` — calls of frames that came while the instance was being rebuilt after a fault ([`on_fault: "reinit"`](../guides/write-a-plugin.md#after-a-caught-crash--on_fault-policy-optional)) and were not given to it; the instance state row (P2a): `lifecycle` (`starting` \| `warming` \| `ready` \| `stopping`, core only), `service` (`ok` \| `degraded` \| `fault` \| `unavailable`, the worse of the plugin's [`xi.health@1`](c-abi.md#64-xihealth1--plugin-service-self-report) report and the core fill-in; ties go to core), `origin` (`plugin` \| `core`: who holds `service`), `custom` (plugin's free token), `detail` (the plugin's text when `origin` is `plugin`). `health` is derived from `service` (`fault`/`unavailable` → `failed`) and `reason_code`/`since_ms` describe `service`. Instances that failed to load (skipped at open, lost in a reload) are listed with `service: fault`, `reason_code: load_failed`. Every row change is an [`instance_state`](#subscribe_events--unsubscribe_events) journal event |
 | instance `used_by` | the workflows whose runtime use-trace contains this instance (P2b-1; more than one = shared). Empty until a workflow has run and `use()`d it |
 | workflow rows (P2b-1) | one per declared workflow: `state` (`ready` \| `running` \| `error`), `service_health` (`ok` \| `degraded` \| `unknown`), `wf_gen`, `used`; `health` is the projection (`error` → `failed`, `degraded` → `degraded`), `reason_code` names the worst used instance (`<instance>:<reason>`, `<instance>:dependency_missing` for a removed/renamed one). `used_by` and these rows come from ONE workflow snapshot and derive against the instance rows of the same reply. See [`list_workflows`](#list_workflows) |
 | group extras | `queue_now` / `running` / `dropped` — as on `dispatch_stats` |
-| source extras | `last_emit_age_ms` — the existing emit-age signal; sources are always `ok` (core does **not** invent a staleness threshold — alerting is the consumer's call, same as `dispatch_stats`) |
+| source extras | `last_emit_age_ms` — the existing emit-age signal, absent before the first frame. A source that [declares itself](c-abi.md#68-xisource1--what-a-source-declares) is always listed, with `on`, `expected` and `max_gap_ms`, and is `degraded` with `source_off` (off although it should be on: `auto_start` is set, or a fault ended it) or `source_silent` (on, and no frame for longer than its `max_gap_ms`); both clear by themselves. An `ok` source with `on: false` was stopped, or nobody started it. For any other source the core does **not** invent a staleness threshold |
 
 Instance base health is derived from the `get_state` machine at query time (so it
 cannot drift); the caught-crash `degraded` / `quarantined` overlay is core-owned.
@@ -2005,7 +2006,8 @@ extension, or `xinsp-fe.exe` on a line — see
 | `--autoload-lib` | off | also `XINSP2_AUTOLOAD_LIB=1`: autoload machine-wide lib (capability-provider) plugins at boot — see [`lib-plugin-config.md`](lib-plugin-config.md) |
 | `--lib-config PATH` | — | also `XINSP2_LIB_CONFIG`: JSON object `plugin name → def` applied to each autoloaded lib provider before it serves |
 | `--health-file=PATH` | — | mirror the top-level health state to PATH on every `health_changed` (the FE passes it so `fe_status` needn't hold the WS slot) |
-| `--heartbeat-file=PATH` | — | periodically rewrite PATH from the serve loop; the FE respawns on staleness ("bound but not serving") |
+| `--heartbeat-file=PATH` | — | periodically rewrite PATH from the serve loop; the FE respawns on staleness ("bound but not serving"). A long command writes its deadline there once, see [`fe-be.md`](../internals/fe-be.md#a-command-that-takes-long) |
+| `--command-budget-ms=N` | 60000 | that deadline for a command that neither compiles (15 min) nor waits for runs (3 min, or N if longer) |
 | `--certify-plugin DIR` | — | certify mode: load DIR's plugin DLL + call its factory once in this throwaway process, exit `0` ok / `42` abi_mismatch / abnormal = crashed (used by discovery for crash isolation) |
 | `--mode=production` | `dev` | start in [production mode](#get_mode--set_mode): load existing plugin and script DLLs, **never invoke the compiler** (plugins load the newest `build/*.dll`). `--aot` is the same. The backend of an [exported bundle](../guides/deploy.md#export-bundle) is always in it |
 | `--without-instance=NAME` | — | do not create this instance (repeatable). For test tools: the real device stays untouched. `use()` of it reports it as missing |
@@ -2302,7 +2304,7 @@ tuning). Layout:
   script sends the command, its run does not wait for a disk: the control thread is woken and
   writes the file at once, in a few ms when it is idle, else after the command it works on (a
   compile or a project open takes seconds). A backend that dies before that does not know of it
-  after the restart, and `auto_enable` turns the output on again. Where that may not be, switch
+  after the restart, and `auto_enable` (or a source's `auto_start`) turns it on again. Where that may not be, switch
   it off with `exchange_instance`, or leave `auto_enable` out.
 - **Taking a key out** (`null` in a machine-layer def, `clear_override` of a key the project does
   not have, `rollback` to a def without it) sets it back to the plugin's default. The plugin gets

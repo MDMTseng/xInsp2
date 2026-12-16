@@ -531,6 +531,25 @@ int main() {
         H.set_core_service("cam", Service::Fault, xi::kReasonPrepareFailed);
         CHECK(H.state() == SysState::Running);
         CHECK(row_str("service") == "fault");
+        SECTION("an instance that does not run at all does, whatever the order");
+        H.set_core_service("cam", Service::Fault, xi::kReasonPrepareFailed, true);
+        CHECK(H.state() == SysState::Degraded);
+        H.set_core_service("cam", Service::Fault, xi::kReasonPrepareFailed);          // told again without saying it
+        CHECK(H.state() == SysState::Degraded);
+        CHECK(comp_str(last_event(), "reason_code") == "prepare_failed");
+        { std::string st, why; int64_t since; H.mirror_snapshot(st, since, why); CHECK(st == "degraded" && why == "prepare_failed"); }
+        CHECK(H.mirror_json().find("\"component\":\"cam\"") != std::string::npos);
+        H.clear_instance_degraded("cam");
+        CHECK(H.state() == SysState::Running);
+        CHECK(comp_str(last_event(), "health") == "ok");                              // a client takes it off its list
+        H.set_core_service("cam", Service::Fault, xi::kReasonLoadFailed, true);
+        H.set_state(SysState::ProjectLoaded);
+        H.set_state(SysState::Running);                                               // the order at a boot
+        CHECK(H.state() == SysState::Degraded);
+        { std::string st, why; int64_t since; H.mirror_snapshot(st, since, why); CHECK(why == "load_failed"); }
+        H.clear_instance_degraded("cam");
+        H.set_core_service("cam", Service::Fault, xi::kReasonPrepareFailed, false);
+        CHECK(H.state() == SysState::Running);
         H.remove_row("cam");
         CHECK(row_str("removed") == "true");
         { xi::HealthRegistry::RowView v; CHECK(!H.row("cam", v)); }
@@ -539,6 +558,76 @@ int main() {
         H.set_core_service("ghost", Service::Ok, "");
         CHECK(H.row_names().empty());
         H.set_row_notifier(nullptr);
+    }
+
+    // ---------------------------------------------------------------------
+    // xi.source@1: what a source declared against the frames that arrive.
+    {
+        H.reset_for_test();
+        H.set_state(SysState::ProjectLoaded);
+        H.bind_token(7, "cam");
+        CHECK(H.token_source(8, true, true, 0) == -1);
+        CHECK(H.token_source(7, true, true, -1) == -2);
+        std::map<std::string, int64_t> ages;
+        int64_t now = xi::mono_ms();
+        auto tick = [&](int64_t ms) {   // in steps of a main loop that is not held up
+            std::vector<std::pair<std::string, std::string>> news;
+            for (; ms > 0; ms -= 250) { now += 250; for (auto& n : H.check_sources(now, ages)) news.push_back(n); }
+            return news;
+        };
+        auto why = [&] { return H.source_snapshot().at("cam").reason; };
+
+        SECTION("source: off although it should be on");
+        CHECK(H.token_source(7, false, true, 500) == 0);
+        CHECK(tick(10000).empty());                       // no script yet: nothing to expect
+        H.set_state(SysState::Running);
+        CHECK(tick(2500).empty() && H.state() == SysState::Running);   // it has a moment to start
+        auto news = tick(1000);
+        CHECK(news.size() == 1 && news[0].second == "source_off");
+        CHECK(H.state() == SysState::Degraded);
+        CHECK(H.mirror_json().find("\"sources_off\":[\"cam\"]") != std::string::npos);
+
+        SECTION("source: on -> ok; an operator's stop is ok too, but visible");
+        H.token_source(7, true, true, 500);
+        ages["cam"] = 10;
+        CHECK(tick(1000).empty() && H.state() == SysState::Running);
+        H.token_source(7, false, false, 500);
+        CHECK(tick(10000).empty() && H.state() == SysState::Running);
+        CHECK(H.mirror_json().find("\"sources_off\":[\"cam\"]") != std::string::npos);
+        CHECK(H.source_snapshot().at("cam").extra.find("\"on\":false") != std::string::npos);
+
+        SECTION("source: silent longer than it declared, and back by itself");
+        H.token_source(7, true, true, 500);
+        ages["cam"] = 60000;                              // before the stop: not its fault
+        CHECK(tick(500).empty());
+        CHECK(tick(500).size() == 1 && why() == "source_silent" && H.state() == SysState::Degraded);
+        ages.erase("cam");                                // a script reload forgets the ages
+        CHECK(tick(500).empty() && why() == "source_silent");
+        ages["cam"] = 20;
+        CHECK(tick(250).empty() && why().empty() && H.state() == SysState::Running);
+
+        SECTION("source: a command that held the loop (and the lanes) is no silence");
+        ages["cam"] = 20000;
+        now += 20000;
+        CHECK(H.check_sources(now, ages).empty() && why().empty());
+        ages["cam"] = 20;
+        CHECK(tick(1000).empty());
+        ages["cam"] = 900;
+        now += 5000;                                      // held again, and this time nothing comes after it
+        CHECK(H.check_sources(now, ages).empty());
+        CHECK(tick(1000).size() == 1);
+        now += 5000;                                      // one that is silent stays silent through a command
+        CHECK(H.check_sources(now, ages).empty() && why() == "source_silent");
+
+        SECTION("source: its object is gone");
+        H.forget_token(7);
+        CHECK(tick(250).empty() && H.source_snapshot().empty() && H.state() == SysState::Running);
+        H.bind_token(9, "cam");                           // the next object, before and after the old one goes
+        H.token_source(9, false, true, 0);
+        H.forget_token(7);
+        CHECK(tick(250).empty() && H.source_snapshot().size() == 1);
+        H.remove_row("cam");
+        CHECK(tick(250).empty() && H.source_snapshot().empty());
     }
 
     // ---------------------------------------------------------------------

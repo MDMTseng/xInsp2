@@ -633,7 +633,7 @@ void cmd_rename_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
                 g_eng.plugin_mgr().get_instance_state(*new_name, base, e);
                 xi::health().set_lifecycle(*new_name, xi::Lifecycle::Starting);
                 if (base != InstState::Faulted) xi::health().set_lifecycle(*new_name, xi::Lifecycle::Ready);
-                else xi::health().set_core_service(*new_name, xi::Service::Fault, instance_fault_reason_(*new_name));
+                else health_instance_faulted_(*new_name);
             }
             // Two entries, one new workflow generation: the old name has no def from here
             // on, the new one has it.

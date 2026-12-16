@@ -46,10 +46,7 @@ public:
     std::string exchange(const std::string& cmd) override {
         auto p = xi::Json::parse(cmd);
         auto command = p["command"].as_string();
-        if      (command == "start") source_.start(name() + "-source", [this](bool) {
-            emit_one_();
-            return std::chrono::milliseconds(1000 / std::max(fps_.load(), 1));
-        });
+        if      (command == "start") source_.start(name() + "-source", [this](bool) { return frame_(); });
         else if (command == "stop")  source_.stop();
         else if (command == "fire") {                 // deterministic headless drive
             int n = p["n"].as_int(1); if (n < 1) n = 1; if (n > 10000) n = 10000;
@@ -65,7 +62,9 @@ public:
     }
 
     std::string get_def() const override {
-        return xi::Json::object()
+        auto d = xi::Json::object();
+        source_.write_def(d);   // auto_start, max_gap_ms, switched_off
+        return d
             .set("running", source_.on())
             .set("streaming", source_.on())
             .set("fps", fps_.load())
@@ -88,10 +87,16 @@ public:
             return false;
         }
         fps_ = p["fps"].as_int(fps_.load());
+        source_.read_def(p, host_, name() + "-source", [this](bool) { return frame_(); });   // last: it may start
         return true;
     }
 
 private:
+    std::chrono::microseconds frame_() {
+        emit_one_();
+        return std::chrono::milliseconds(1000 / std::max(fps_.load(), 1));
+    }
+
     std::atomic<int>  ticks_{0};
     // Written from the control thread (exchange/set_def), read by the source
     // thread — atomic for the same reason mock_camera's config fields are.

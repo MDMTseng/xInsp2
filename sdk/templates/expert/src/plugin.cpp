@@ -43,7 +43,9 @@ public:
 
     std::string get_def() const override {
         std::lock_guard<std::mutex> lk(mu_);
-        return xi::Json::object()
+        auto d = xi::Json::object();
+        source_.write_def(d);   // auto_start, max_gap_ms, switched_off
+        return d
             .set("interval_ms", interval_ms_)
             .set("width",       width_)
             .set("height",      height_)
@@ -58,6 +60,9 @@ public:
         interval_ms_ = clamp_(p["interval_ms"].as_int(interval_ms_), 1, 10000);
         width_       = clamp_(p["width"].as_int(width_),             1, 8192);
         height_      = clamp_(p["height"].as_int(height_),           1, 8192);
+        // Last, with the same frame function as "start": with auto_start on this machine it
+        // starts once a script is loaded.
+        source_.read_def(p, host_, name() + "-source", [this](bool) { return frame_(); });
         return true;
     }
 

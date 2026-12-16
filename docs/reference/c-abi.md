@@ -238,7 +238,7 @@ carved `get_interface` interfaces, not new struct fields (§6).
 | Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
 | Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 field remains for binary compatibility. |
-| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4), `xi.control` @1 (plugin-issued backend commands, §6.5) and `xi.events` @1 (event subscription, §6.6), `xi.asset` @1 (project assets, §6.7); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
+| Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4), `xi.control` @1 (plugin-issued backend commands, §6.5) and `xi.events` @1 (event subscription, §6.6), `xi.asset` @1 (project assets, §6.7), `xi.source` @1 (what a source declares, §6.8); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
 `xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
@@ -908,6 +908,32 @@ typedef struct xi_asset_v1 {
 
 C++ helper: `xi::AssetClient`, `xi::Asset` and `xi::AssetRef` in `xi_asset.hpp`
 ([how to use it](assets.md#in-a-plugin)). `toolbox/template_probe` is the verification plugin.
+
+### 6.8 `xi.source@1` — what a source declares
+
+A source says whether it is on, whether it should be, and how long it can normally be silent.
+The host compares that with the frames that arrive and shows what does not fit as the `source`
+component of [`get_health`](ws-protocol.md#get_health). It never starts, stops or restarts
+anything. Additive host interface (no ABI bump); NULL on an older host or in the headless runner.
+[`xi::SourceSwitch`](../guides/plugin-conventions.md#source-on--off) does all of this.
+
+```c
+/* get_interface("xi.source", 1) */
+typedef struct xi_source_v1 {
+    uint64_t (*self)(void);        /* the token of xi.health@1 */
+    int32_t  (*accepting)(void);   /* 1 = a loaded script takes what is emitted now */
+    int32_t  (*declare)(uint64_t self, int32_t on, int32_t expected, int32_t max_gap_ms);
+} xi_source_v1;
+```
+
+- **`self()`** as in [§6.4](#64-xihealth1--plugin-service-self-report).
+- **`accepting()`** is cheap and can be called from any thread. While it is 0 an emitted frame is
+  only counted (`not_ready_lifetime`), so a source that starts by itself waits for it.
+- **`declare()`** stores the three values; call it again when one changes, from any thread.
+  `expected` without `on` for 3 s of a running line is `source_off`; `on` without a frame for
+  longer than `max_gap_ms` (0 = not declared) is `source_silent`. The main loop checks this
+  four times per second. Time in which the line was not up, or a command held it, does not count.
+- **Return codes**: `0` stored, `-1` stale/unknown token, `-2` `max_gap_ms` < 0.
 
 ### 6.3 Optional script-DLL exports (polaris2)
 

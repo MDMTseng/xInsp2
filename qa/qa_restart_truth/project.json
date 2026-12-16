@@ -1,0 +1,7 @@
+{
+  "name": "qa_restart_truth",
+  "script": "inspect.cpp",
+  "params": [],
+  "instances": [ { "name": "cam", "plugin": "cam_probe" } ],
+  "plugins": { "cam_probe": { "path": "cam_probe", "compile": true } }
+}

@@ -740,7 +740,7 @@ private:
         std::string why;
         std::optional<Pick> p;
         if (fps > 0.0) p = pick_next_(why);
-        if (!p) { source_.stop(); return {}; }   // end of list (loop off) or no list
+        if (!p) { source_.finish(); return {}; }   // end of list (loop off) or no list
         emit_pick_(*p);
         next_t_ += std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
         const auto now = clock::now();

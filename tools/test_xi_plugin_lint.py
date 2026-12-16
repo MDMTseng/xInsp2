@@ -47,6 +47,16 @@ class PluginLintTest(unittest.TestCase):
         (self.plugin / "probe.cpp").write_text('auto on = def["auto_enable"];', encoding="utf8")
         self.assertIn("machine_only", self.check(1, "--strict"))
 
+    def test_auto_start_is_machine_only(self):
+        self.doc["manifest"]["switch"] = "source"
+        self.check(0, "--strict")                       # a source without it
+        (self.plugin / "probe.cpp").write_text("source_.read_def(p, ...);  // auto_start", encoding="utf8")
+        self.assertIn("machine_only", self.check(1, "--strict"))
+        self.doc["machine_only"] = ["auto_start"]
+        self.assertIn("switched_off", self.check(1, "--strict"))
+        self.doc["manifest"]["sticky"] = ["switched_off"]
+        self.check(0, "--strict")
+
     def test_package(self):
         self.package(extra=True)
         self.check(0, "--strict")

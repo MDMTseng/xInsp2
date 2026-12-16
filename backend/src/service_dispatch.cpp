@@ -1335,7 +1335,7 @@ void set_inst_state(const std::string& name, InstState s,
     // (or asset_missing), Active -> ready (and the core slot clears below).
     if (s == InstState::Faulted) {
         xi::health().set_lifecycle(name, xi::Lifecycle::Starting);
-        xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
+        health_instance_faulted_(name);
     } else {
         xi::health().set_lifecycle(name, s == InstState::Active ? xi::Lifecycle::Ready
                                                                  : xi::Lifecycle::Starting);

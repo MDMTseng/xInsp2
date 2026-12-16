@@ -113,6 +113,11 @@ int32_t health_set_custom_(uint64_t self, const char* token) {
     return xi::health().token_set_custom(self, token);
 }
 const xi_health_v1 g_health_v1 = { &health_self_, &health_report_, &health_set_custom_ };
+int32_t source_accepting_() { const auto rs = g_eng.routing.load(); return rs && rs->has_lanes; }
+int32_t source_declare_(uint64_t self, int32_t on, int32_t expected, int32_t max_gap_ms) {
+    return xi::health().token_source(self, on != 0, expected != 0, max_gap_ms);
+}
+const xi_source_v1 g_source_v1 = { &health_self_, &source_accepting_, &source_declare_ };
 void health_forget_(xi::ImagePoolOwnerId owner) { xi::health().forget_token((uint64_t)owner); }
 void health_bind_(xi::ImagePoolOwnerId owner, const char* name) {
     xi::health().bind_token((uint64_t)owner, name ? name : "");
@@ -132,6 +137,7 @@ void install_health_notifier_(const std::string& health_file) {
     xi::ImagePool::publish_health_forget(&health_forget_);
     xi::ImagePool::publish_health_bind(&health_bind_);
     xi::ImagePool::publish_health_iface(&g_health_v1);
+    xi::ImagePool::publish_source_iface(&g_source_v1);
     g_health_mirror_path = health_file;
     xi::health().set_notifier([](const std::string& event_json) {
         fanout_().post(event_json);
@@ -179,7 +185,7 @@ void health_instances_resync_(const std::string& plugin) {
         H.clear_stale_plugin_fields(n);
         H.clear_instance_degraded(n);
         if (base == InstState::Faulted) {
-            H.set_core_service(n, xi::Service::Fault, instance_fault_reason_(n));
+            health_instance_faulted_(n);
         } else {
             H.set_lifecycle(n, xi::Lifecycle::Ready);
         }
@@ -189,7 +195,7 @@ void health_instances_resync_(const std::string& plugin) {
         xi::Lifecycle lc;
         if (live.count(n) || !H.lifecycle_of(n, lc) || lc != xi::Lifecycle::Stopping) continue;
         H.set_lifecycle(n, xi::Lifecycle::Starting);
-        H.set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed);
+        H.set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed, /*out=*/true);
     }
 }
 
@@ -216,7 +222,7 @@ static std::set<std::string> open_load_failures_() {
 void health_open_warnings_() {
     for (auto& n : open_load_failures_()) {
         xi::health().set_lifecycle(n, xi::Lifecycle::Starting);
-        xi::health().set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed);
+        xi::health().set_core_service(n, xi::Service::Fault, xi::kReasonLoadFailed, /*out=*/true);
     }
 }
 
@@ -226,6 +232,32 @@ const char* instance_fault_reason_(const std::string& name) {
     if (!a) return g_eng.script_refused.count(name) ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed;
     return a->refused() ? (a->asset_error().empty() ? xi::kReasonPrepareFailed : xi::kReasonAssetMissing)
                         : a->unconfirmed().empty() ? xi::kReasonPrepareFailed : xi::kReasonAssetMissing;
+}
+
+// `name` is Faulted. Either it does not run at all (its def was refused when it was made, or
+// its asset is missing: the host turns every call away), or the plugin goes on with the def it
+// had and only the new one was refused.
+void health_instance_faulted_(const std::string& name) {
+    const auto inst = xi::InstanceRegistry::instance().find(name);
+    const auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get());
+    xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name),
+                                  /*out=*/a ? a->refused() : g_eng.script_refused.count(name) != 0);
+}
+
+// Main loop: do the sources do what they declared (xi.source@1)?
+void health_sources_tick_() {
+    static int64_t last = 0;
+    const int64_t now = xi::mono_ms();
+    if (now - last < 250) return;
+    last = now;
+    std::map<std::string, int64_t> ages;
+    for (auto& [n, us] : xi::TriggerBus::instance().source_emit_ages_us()) ages[n] = us / 1000;
+    for (auto& [n, reason] : xi::health().check_sources(now, ages)) {
+        const std::string msg = reason == xi::kReasonSourceOff ? "the source is off although it should be on"
+                                                               : "no frame for longer than its max_gap_ms";
+        std::fprintf(stderr, "[xinsp2] WARNING: instance '%s': %s\n", n.c_str(), msg.c_str());
+        push_recent_error(n, msg);
+    }
 }
 
 // The project was replaced (open / create / discard-working-copy). `ok`: the PM
@@ -358,17 +390,23 @@ void cmd_get_health_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parse
         }
 
         // --- sources: liveness = the EXISTING TriggerBus emit-age tracking (no
-        //     second staleness tracker). Always ok — core does not invent a
-        //     staleness threshold (rate is source-specific; alerting is the
-        //     consumer's call, same stance as dispatch_stats).
+        //     second staleness tracker). The core invents no threshold (the rate is
+        //     source-specific): only a source that declared one (xi.source@1) can be other
+        //     than ok. A declared source is listed also when it has made no frame yet.
         {
-            auto ages = xi::TriggerBus::instance().source_emit_ages_us();
-            for (auto& [sname, age_us] : ages) {
-                std::string extra = ",\"last_emit_age_ms\":" + std::to_string(age_us / 1000);
+            auto declared = H.source_snapshot();
+            auto row = [&](const std::string& sname, const std::string& extra) {
+                const auto d = declared.find(sname);
                 sep();
-                xi::HealthRegistry::append_component(out, xi::kKindSource, sname,
-                                                     xi::CompHealth::Ok, "", 0, extra);
-            }
+                if (d == declared.end())
+                    return xi::HealthRegistry::append_component(out, xi::kKindSource, sname, xi::CompHealth::Ok, "", 0, extra);
+                xi::HealthRegistry::append_component(out, xi::kKindSource, sname, d->second.health, d->second.reason,
+                                                     d->second.since_ms, d->second.extra + extra);
+                declared.erase(d);
+            };
+            for (auto& [sname, age_us] : xi::TriggerBus::instance().source_emit_ages_us())
+                row(sname, ",\"last_emit_age_ms\":" + std::to_string(age_us / 1000));
+            while (!declared.empty()) { const std::string n = declared.begin()->first; row(n, ""); }
         }
 
         // --- workflows (P2b-1, production-ready-core.md §1.2): state + propagated

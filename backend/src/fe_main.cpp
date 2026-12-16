@@ -23,6 +23,7 @@
 #include <xi/xi_crash_report.hpp>     // xi::enrich_from_crash_report (unit-tested)
 #include <xi/xi_crash_history.hpp>    // xi::CrashHistory (structured BE-death JSONL)
 #include <xi/xi_fe_status.hpp>        // xi::FeStatus (live status snapshot -> JSON file)
+#include <xi/xi_heartbeat.hpp>        // xi::HeartbeatMonitor (is the serving loop alive)
 #include <xi/xi_be_health.hpp>        // xi::BeHealth + parse_be_health (BE health mirror read)
 #include <xi/xi_respawn_policy.hpp>   // xi::RespawnTracker + PluginFaultTracker (unit-tested)
 #include <xi/xi_sha256.hpp>          // xi::sha256::sha256_file (quarantine cache key)
@@ -35,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -300,19 +302,9 @@ static bool log_contains(const std::string& path, const char* needle) {
     return ss.str().find(needle) != std::string::npos;
 }
 
-// Read the backend's heartbeat counter; -1 if the file is missing/unparseable
-// (treated as "no advance" by the staleness check).
-static long long read_heartbeat(const std::string& path) {
-    std::ifstream f(path);
-    if (!f) return -1;
-    long long v = -1;
-    f >> v;
-    return f ? v : -1;
-}
-
-// Slurp the BE health-mirror file (tiny JSON). Empty on missing/unreadable — the
-// caller then leaves the last-known BE health in place for this poll.
-static std::string read_health_mirror(const std::string& path) {
+// Slurp a small file of the backend (health mirror, heartbeat). Empty on
+// missing/unreadable — the caller then keeps what it knew for this poll.
+static std::string read_small_file(const std::string& path) {
     if (path.empty()) return {};
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
@@ -424,6 +416,129 @@ static int count_plugin_folders_with_dll(const FeConfig& c,
     return (int)found.size();
 }
 
+// ---- one backend process, as both supervisors below watch it -------------------
+static bool port_open(int port);
+static void publish_status(const FeConfig& c, xi::FeStatus& st);
+// The status file could not be replaced (on Windows: a reader had it open). poll_backend
+// writes it again; else a reader would see the state before until the next transition.
+static bool status_lost = false;
+
+struct Watch {
+    int     probe_fails = 0;
+    bool    healthy_announced = false;
+    // Boot-readiness gate: until the BE reaches "autostart: ready", port-up only means
+    // "bound", not "serving". No project -> nothing to wait for.
+    bool    ready_seen = false;
+    // It came up, but the script (or the project) did not load: it stays, for a repair.
+    bool    not_inspecting = false;
+    int64_t spawn_ms = steady_ms();
+    int64_t healthy_since = 0;   // when this instance first served
+    xi::HeartbeatMonitor beat;
+};
+
+// The files of the process before must not speak for the next one.
+static void forget_backend_files(const FeConfig& c) {
+    std::error_code ec;
+    if (!c.heartbeat_file.empty()) fs::remove(c.heartbeat_file, ec);
+    if (!c.health_file.empty())    fs::remove(c.health_file, ec);
+}
+
+// One poll of a live process. A value: kill it and respawn, for that reason.
+static std::optional<xi::BeExitReason> poll_backend(const FeConfig& c, Watch& w, xi::FeStatus& st,
+                                                    xi::RespawnTracker& resp) {
+    if (status_lost) publish_status(c, st);
+    const bool port = port_open(c.port);
+
+    // Boot gate: the BE binds its port then open/compiles synchronously for seconds before
+    // serving. A connect probe can't tell "booting" from "serving" (both accept TCP). Wait
+    // for the readiness marker; alive but never there in time is a boot hang.
+    if (!w.ready_seen) {
+        if (port && log_contains(c.be_log, "autostart: ready")) {
+            w.ready_seen = true;   // fall through to healthy handling
+        } else if (log_contains(c.be_log, "autostart: degraded")) {
+            // It serves, but it cannot inspect. A respawn does not repair a script; an
+            // operator does, and needs the backend up for it. A project that did not open
+            // may only be late (a network drive, a lock of the process before): that is
+            // tried again, but the last try stays up too, so nobody is ever locked out.
+            const bool script = log_contains(c.be_log, "autostart: degraded - script");
+            if (!script && resp.consecutive + 1 < c.respawn_max) {
+                std::fprintf(stderr, "[xinsp-fe] the backend could not open the project; trying again with a new one\n");
+                return xi::BeExitReason::BootTimeout;
+            }
+            w.ready_seen = w.not_inspecting = true;
+            st.state = "degraded";
+            st.reason = script ? "ScriptNotLoaded" : "ProjectNotOpen";
+            std::fprintf(stderr, "[xinsp-fe] backend up but NOT INSPECTING (%s); it stays up for a repair\n", st.reason.c_str());
+            publish_status(c, st);
+        } else if (c.boot_timeout_ms > 0 && steady_ms() - w.spawn_ms > c.boot_timeout_ms) {
+            std::fprintf(stderr, "[xinsp-fe] backend did not reach 'autostart: ready' "
+                         "within %d ms (boot hang); killing for respawn\n", c.boot_timeout_ms);
+            return xi::BeExitReason::BootTimeout;
+        } else {
+            return std::nullopt;   // still booting: don't declare healthy or count fails
+        }
+    }
+
+    // Serve-time wedge: the heartbeat must keep advancing while serving. If it stalls the
+    // serving loop is wedged (a connect probe can't see this), unless it has said that it
+    // works on a command, and until when.
+    if (c.heartbeat_stale_ms > 0) {
+        const bool alive = w.beat.alive(xi::parse_heartbeat(read_small_file(c.heartbeat_file)), steady_ms(), c.heartbeat_stale_ms);
+        const std::string& command = w.beat.command();
+        if (!alive) {
+            if (command.empty())
+                std::fprintf(stderr, "[xinsp-fe] backend heartbeat stale for >%d ms (serving loop wedged); killing for respawn\n",
+                             c.heartbeat_stale_ms);
+            else
+                std::fprintf(stderr, "[xinsp-fe] backend command '%s' overran its deadline (serving loop wedged); killing for respawn\n",
+                             command.c_str());
+            return xi::BeExitReason::PortUnresponsive;
+        }
+        if (command != st.busy_command) {
+            st.busy_command = command;
+            st.busy_until_ms = now_ms() + w.beat.budget_ms();
+            publish_status(c, st);
+        }
+    }
+
+    // Mirror the BE's canonical health into fe_status. The BE writes its top-level state to
+    // health_file on each health_changed (a lifecycle-rate write); we republish only when it
+    // actually changes. No WS client: the control seat stays free for the HMI/extension.
+    xi::BeHealth bh;
+    if (xi::parse_be_health(read_small_file(c.health_file), bh) &&
+        st.set_be_health(bh.state, bh.since_ms, bh.last_reason, bh.component, bh.sources_off))
+        publish_status(c, st);
+
+    if (port) {
+        w.probe_fails = 0;
+        if (w.not_inspecting && (c.health_file.empty() ? log_contains(c.be_log, "autostart: ready")
+                                                       : bh.valid && (bh.state == "running" || bh.state == "degraded"))) {
+            std::fprintf(stderr, "[xinsp-fe] repaired: the backend inspects now\n");
+            w.not_inspecting = false;
+        }
+        // Announce liveness once per backend instance so a healthy line has a positive
+        // "inspector up" signal in the log, not just silence.
+        if (!w.healthy_announced && !w.not_inspecting) {
+            w.healthy_announced = true;
+            std::fprintf(stderr, "[xinsp-fe] backend healthy (port %d up)\n", c.port);
+            if (st.state != "healthy") {
+                st.state = "healthy"; st.reason.clear();
+                publish_status(c, st);
+            }
+        }
+        // Recovery: once this instance has served continuously for respawn_reset_ms,
+        // forget prior failures.
+        if (w.healthy_since == 0) w.healthy_since = steady_ms();
+        resp.note_healthy(steady_ms() - w.healthy_since, c.respawn_reset_ms);
+    } else if (w.beat.command().empty() && ++w.probe_fails >= c.probe_fail_max) {
+        // (While it works on a command nobody accepts: the listen queue may be full.)
+        std::fprintf(stderr, "[xinsp-fe] backend unresponsive (%d failed probes); "
+                     "killing for respawn\n", w.probe_fails);
+        return xi::BeExitReason::PortUnresponsive;
+    }
+    return std::nullopt;
+}
+
 #ifdef _WIN32
 // ----------------------------------------------------------------------------
 // Win32 supervisor
@@ -437,6 +552,7 @@ static std::atomic<bool> g_stop{false};   // set by console-ctrl handler
 // atomically replaces; MoveFileEx is the Windows equivalent).
 static void publish_status(const FeConfig& c, xi::FeStatus& st) {
     if (c.status_file.empty()) return;
+    status_lost = true;   // until it is there
     st.ts_ms = now_ms();
     std::string json = st.render();
     std::string tmp  = c.status_file + ".tmp";
@@ -450,7 +566,9 @@ static void publish_status(const FeConfig& c, xi::FeStatus& st) {
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::error_code ec;
         fs::rename(tmp, c.status_file, ec);   // best-effort fallback
+        if (ec) return;
     }
+    status_lost = false;
 }
 
 static BOOL WINAPI ctrl_handler(DWORD type) {
@@ -660,6 +778,7 @@ static int run_supervisor(const FeConfig& c) {
     int  rc = 0;
 
     while (!g_stop.load()) {
+        forget_backend_files(c);
         Spawned sp = spawn_backend(c, job);
         if (!sp.ok) {
             // A spawn failure isn't necessarily permanent — an AV scan holding the
@@ -694,17 +813,8 @@ static int run_supervisor(const FeConfig& c) {
         publish_status(c, st);
 
         // ---- monitor this instance ----
-        int   probe_fails = 0;
-        bool  healthy_announced = false;
-        // Boot-readiness gate: until the BE reaches "autostart: ready", port-up
-        // only means "bound", not "serving". No project -> nothing to wait for.
-        bool    ready_seen = c.project.empty();
-        int64_t spawn_ms   = steady_ms();
-        // Serve-time heartbeat tracking (this instance).
-        long long hb_last_val = -2;
-        int64_t   hb_last_change_ms = 0;
-        bool      hb_armed = false;
-        int64_t   healthy_since = 0;   // when this instance first went healthy
+        Watch watch;
+        watch.ready_seen = c.project.empty();
         DWORD exit_code = 0;
         bool  kill_confirmed = true;   // normal WAIT_OBJECT_0 exit is already dead
         xi::BeExitReason death_reason = xi::BeExitReason::BackendExit;
@@ -717,90 +827,8 @@ static int run_supervisor(const FeConfig& c) {
             }
             if (g_stop.load()) break;
 
-            bool port = port_open(c.port);
-
-            // Boot gate: the BE binds its port then open/compiles synchronously
-            // for seconds before serving. A connect probe can't tell "booting"
-            // from "serving" (both accept TCP). Wait for the readiness marker;
-            // if the BE is alive but never reaches it in time, that's a boot
-            // hang — go safe + respawn rather than reporting a false "healthy".
-            if (!ready_seen) {
-                if (port && log_contains(c.be_log, "autostart: ready")) {
-                    ready_seen = true;   // fall through to healthy handling
-                } else if (log_contains(c.be_log, "autostart: degraded")) {
-                    // The BE opened + bound its port but its script failed to
-                    // compile/load — it's listening but cannot inspect. Don't
-                    // wait out the boot timeout; treat it as a failed boot now.
-                    std::fprintf(stderr, "[xinsp-fe] backend reported autostart degraded "
-                                 "(script did not load); killing for respawn\n");
-                    death_reason = xi::BeExitReason::BootTimeout;
-                    kill_confirmed = force_kill_be(sp.pi.hProcess, &exit_code);
-                    break;
-                } else if (c.boot_timeout_ms > 0 && steady_ms() - spawn_ms > c.boot_timeout_ms) {
-                    std::fprintf(stderr, "[xinsp-fe] backend did not reach 'autostart: ready' "
-                                 "within %d ms (boot hang); killing for respawn\n",
-                                 c.boot_timeout_ms);
-                    death_reason = xi::BeExitReason::BootTimeout;
-                    kill_confirmed = force_kill_be(sp.pi.hProcess, &exit_code);
-                    break;
-                } else {
-                    continue;   // still booting — don't declare healthy or count fails
-                }
-            }
-
-            // Ready (or no gate) — normal liveness handling.
-            if (port) {
-                probe_fails = 0;
-                // Announce liveness once per backend instance so a healthy line
-                // has a positive "inspector up" signal in the log, not just
-                // silence. (Without this a never-crashed start logged nothing.)
-                if (!healthy_announced) {
-                    healthy_announced = true;
-                    std::fprintf(stderr, "[xinsp-fe] backend healthy (port %d up)\n", c.port);
-                    // First healthy of a fresh (never-safe) start: reflect it too.
-                    if (st.state != "healthy") {
-                        st.state = "healthy"; st.reason.clear();
-                        publish_status(c, st);
-                    }
-                }
-                // Recovery: once this instance has been healthy continuously for
-                // respawn_reset_ms, forget prior failures (the line recovered).
-                if (healthy_since == 0) healthy_since = steady_ms();
-                resp.note_healthy(steady_ms() - healthy_since, c.respawn_reset_ms);
-                // Serve-time wedge: the heartbeat counter must keep advancing
-                // while serving. If it stalls while the port still accepts, the
-                // serving loop is wedged (a connect probe can't see this).
-                if (c.heartbeat_stale_ms > 0) {
-                    long long hb = read_heartbeat(c.heartbeat_file);
-                    int64_t now = steady_ms();
-                    if (!hb_armed) { hb_armed = true; hb_last_val = hb; hb_last_change_ms = now; }
-                    else if (hb != hb_last_val) { hb_last_val = hb; hb_last_change_ms = now; }
-                    else if (now - hb_last_change_ms > c.heartbeat_stale_ms) {
-                        std::fprintf(stderr, "[xinsp-fe] backend heartbeat stale for >%d ms "
-                                     "(serving loop wedged); killing for respawn\n",
-                                     c.heartbeat_stale_ms);
-                        death_reason = xi::BeExitReason::PortUnresponsive;
-                        kill_confirmed = force_kill_be(sp.pi.hProcess, &exit_code);
-                        break;
-                    }
-                }
-                // Mirror the BE's canonical health into fe_status. The BE writes
-                // its top-level state to health_file on each health_changed (a
-                // lifecycle-rate write); we read that small file and republish the
-                // status ONLY when it actually changes, so the FE write stays
-                // lifecycle-rate too. This does NOT open a WS client — the single
-                // client slot stays free for the HMI/extension.
-                {
-                    xi::BeHealth bh;
-                    if (xi::parse_be_health(read_health_mirror(c.health_file), bh)) {
-                        if (st.set_be_health(bh.state, bh.since_ms, bh.last_reason))
-                            publish_status(c, st);
-                    }
-                }
-            } else if (++probe_fails >= c.probe_fail_max) {
-                std::fprintf(stderr, "[xinsp-fe] backend unresponsive (%d failed probes); "
-                             "killing for respawn\n", probe_fails);
-                death_reason = xi::BeExitReason::PortUnresponsive;
+            if (const auto kill = poll_backend(c, watch, st, resp)) {
+                death_reason = *kill;
                 kill_confirmed = force_kill_be(sp.pi.hProcess, &exit_code);
                 break;
             }
@@ -908,7 +936,7 @@ static int run_supervisor(const FeConfig& c) {
         // The dead BE's last health mirror is now stale — a gone process is not
         // "running". Drop it; the respawned BE rewrites boot->running and the next
         // healthy poll re-reads it. (fe_status.state="down" is the live truth here.)
-        st.has_be_health = false; st.be_state.clear(); st.be_last_reason.clear();
+        st.has_be_health = false; st.be_state.clear(); st.be_last_reason.clear(); st.busy_command.clear();
         // Preserve the "PluginQuarantined:<id>" reason set above so the status
         // channel tells the operator the line is recovering by disabling a plugin,
         // not just that the BE died.
@@ -978,6 +1006,7 @@ static void posix_stop_handler(int) { g_stop.store(true); }
 // failed status write must never take the supervisor down.
 static void publish_status(const FeConfig& c, xi::FeStatus& st) {
     if (c.status_file.empty()) return;
+    status_lost = true;   // until it is there
     st.ts_ms = now_ms();
     std::string json = st.render();
     std::string tmp  = c.status_file + ".tmp";
@@ -989,6 +1018,7 @@ static void publish_status(const FeConfig& c, xi::FeStatus& st) {
     }
     std::error_code ec;
     fs::rename(tmp, c.status_file, ec);
+    status_lost = (bool)ec;
 }
 
 // Shallow "is the WS port accepting?" probe — the POSIX twin of the Win32
@@ -1181,6 +1211,7 @@ static int run_supervisor(const FeConfig& c) {
     pid_t live_pid = -1;   // for shutdown killpg
 
     while (!g_stop.load()) {
+        forget_backend_files(c);
         Spawned sp = spawn_backend(c);
         if (!sp.ok) {
             xi::BeExitEvent ev; ev.reason = xi::BeExitReason::BackendExit;
@@ -1210,14 +1241,8 @@ static int run_supervisor(const FeConfig& c) {
         publish_status(c, st);
 
         // ---- monitor this instance ----
-        int   probe_fails = 0;
-        bool  healthy_announced = false;
-        bool    ready_seen = c.project.empty();
-        int64_t spawn_ms   = steady_ms();
-        long long hb_last_val = -2;
-        int64_t   hb_last_change_ms = 0;
-        bool      hb_armed = false;
-        int64_t   healthy_since = 0;
+        Watch watch;
+        watch.ready_seen = c.project.empty();
         int   exit_code = 0;
         bool  kill_confirmed = true;
         xi::BeExitReason death_reason = xi::BeExitReason::BackendExit;
@@ -1228,66 +1253,8 @@ static int run_supervisor(const FeConfig& c) {
             }
             if (g_stop.load()) break;
 
-            bool port = port_open(c.port);
-
-            if (!ready_seen) {
-                if (port && log_contains(c.be_log, "autostart: ready")) {
-                    ready_seen = true;
-                } else if (log_contains(c.be_log, "autostart: degraded")) {
-                    std::fprintf(stderr, "[xinsp-fe] backend reported autostart degraded "
-                                 "(script did not load); killing for respawn\n");
-                    death_reason = xi::BeExitReason::BootTimeout;
-                    kill_confirmed = force_kill_be(sp.pid, &exit_code);
-                    break;
-                } else if (c.boot_timeout_ms > 0 && steady_ms() - spawn_ms > c.boot_timeout_ms) {
-                    std::fprintf(stderr, "[xinsp-fe] backend did not reach 'autostart: ready' "
-                                 "within %d ms (boot hang); killing for respawn\n",
-                                 c.boot_timeout_ms);
-                    death_reason = xi::BeExitReason::BootTimeout;
-                    kill_confirmed = force_kill_be(sp.pid, &exit_code);
-                    break;
-                } else {
-                    continue;
-                }
-            }
-
-            if (port) {
-                probe_fails = 0;
-                if (!healthy_announced) {
-                    healthy_announced = true;
-                    std::fprintf(stderr, "[xinsp-fe] backend healthy (port %d up)\n", c.port);
-                    if (st.state != "healthy") {
-                        st.state = "healthy"; st.reason.clear();
-                        publish_status(c, st);
-                    }
-                }
-                if (healthy_since == 0) healthy_since = steady_ms();
-                resp.note_healthy(steady_ms() - healthy_since, c.respawn_reset_ms);
-                if (c.heartbeat_stale_ms > 0) {
-                    long long hb = read_heartbeat(c.heartbeat_file);
-                    int64_t now = steady_ms();
-                    if (!hb_armed) { hb_armed = true; hb_last_val = hb; hb_last_change_ms = now; }
-                    else if (hb != hb_last_val) { hb_last_val = hb; hb_last_change_ms = now; }
-                    else if (now - hb_last_change_ms > c.heartbeat_stale_ms) {
-                        std::fprintf(stderr, "[xinsp-fe] backend heartbeat stale for >%d ms "
-                                     "(serving loop wedged); killing for respawn\n",
-                                     c.heartbeat_stale_ms);
-                        death_reason = xi::BeExitReason::PortUnresponsive;
-                        kill_confirmed = force_kill_be(sp.pid, &exit_code);
-                        break;
-                    }
-                }
-                {
-                    xi::BeHealth bh;
-                    if (xi::parse_be_health(read_health_mirror(c.health_file), bh)) {
-                        if (st.set_be_health(bh.state, bh.since_ms, bh.last_reason))
-                            publish_status(c, st);
-                    }
-                }
-            } else if (++probe_fails >= c.probe_fail_max) {
-                std::fprintf(stderr, "[xinsp-fe] backend unresponsive (%d failed probes); "
-                             "killing for respawn\n", probe_fails);
-                death_reason = xi::BeExitReason::PortUnresponsive;
+            if (const auto kill = poll_backend(c, watch, st, resp)) {
+                death_reason = *kill;
                 kill_confirmed = force_kill_be(sp.pid, &exit_code);
                 break;
             }
@@ -1329,7 +1296,7 @@ static int run_supervisor(const FeConfig& c) {
         bool cap_hit = resp.note_death(c.respawn_max);
         history.record(ev, resp.consecutive, cap_hit);
         st.state = "down";
-        st.has_be_health = false; st.be_state.clear(); st.be_last_reason.clear();
+        st.has_be_health = false; st.be_state.clear(); st.be_last_reason.clear(); st.busy_command.clear();
         if (!quarantined_this_death) st.reason = xi::to_string(death_reason);
         st.consecutive = resp.consecutive; st.backend_pid = 0;
         st.set_event(ev); publish_status(c, st);

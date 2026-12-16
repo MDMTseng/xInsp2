@@ -98,7 +98,9 @@ public:
     std::string get_def() const override {
         auto tags = xi::Json::array();
         { std::lock_guard<std::mutex> lk(tags_mu_); for (auto& t : tags_) tags.push(t); }
-        return xi::Json::object()
+        auto d = xi::Json::object();
+        source_.write_def(d);   // auto_start, max_gap_ms, switched_off
+        return d
             .set("tags", tags)
             .set(keys::kWidth, w_.load())
             .set(keys::kHeight, h_.load())
@@ -142,6 +144,7 @@ public:
             std::lock_guard<std::mutex> lk(tags_mu_);
             tags_ = std::move(v);
         }
+        source_.read_def(p, host_, name() + "-source", [this](bool first) { return frame_(first); });   // last: it may start
         return true;
     }
 

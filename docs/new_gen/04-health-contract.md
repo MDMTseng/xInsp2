@@ -47,7 +47,7 @@ One process-wide state, owned by core:
 | `boot` | Process is up; no project loaded. The initial state. |
 | `project_loaded` | A project is open (instances constructed); dispatch is **not** running. |
 | `running` | Continuous dispatch is live and every component is healthy. |
-| `degraded` | Running, but at least one component has a **runtime** fault (a caught plugin crash, or a failed script). Frames still flow. |
+| `degraded` | Running, but something the line needs is not right: a failed script, a caught plugin crash, an instance that does not run, a source that is off or silent although it should not be. |
 | `draining` | A stop / lifecycle op is quiescing the dispatch pool (joining workers, draining queues). Transient. |
 | `fault` | An unrecoverable condition (watchdog hard trip). The backend exits for the FE to respawn — the only exit from `fault` is a fresh process, which starts again at `boot`. |
 
@@ -80,13 +80,20 @@ implementation flags deviations rather than trusting memory.
 ### `running ⇄ degraded` is derived, and never touches the per-frame path
 
 `degraded` is not set by a command. While the state is `running` or `degraded`,
-core recomputes it from two **runtime** health inputs it owns:
+core recomputes it from the health inputs it owns:
 
 - the **script** component is `failed`, or
-- **any instance** carries a runtime fault (a caught `process()` crash).
+- **any instance** carries a fault (a caught `process()` crash, a quarantine, the plugin's own
+  report) or **does not run at all** (`load_failed`, or `prepare_failed` / `asset_missing` after an
+  open, a reload or a reinit), or
+- a **source** does not do what it declared (`source_off`, `source_silent`).
 
-Both inputs are updated only on rare events — a compile/load outcome, or the SEH
-fault boundary catching a plugin crash. **A per-frame verdict never touches
+A def that is refused while the plugin goes on with the one it had is also `prepare_failed`, but
+does not count: an edit that fails must not alarm a line that inspects. (Until 2026-12-17 the two
+were not told apart, and a line whose camera was missing after a boot said `running`.)
+
+The inputs are updated only on rare events — a compile/load outcome, the SEH
+fault boundary catching a plugin crash — and the sources four times per second in the main loop. **A per-frame verdict never touches
 health.** The hot path records a verdict and returns; only a *fault* (the caught
 exception path, off the common path) marks a component degraded. Health updates
 are an atomic state word plus a mutex-guarded map touched on lifecycle/fault
@@ -126,10 +133,10 @@ per instance (the old runtime-fault overlay became the row's core slot). Everyth
 its existing owner when `get_health` is answered, so it cannot drift.
 
 Instance `health` is derived from the row's effective `service` (below):
-`ok` → `ok`, `degraded` → `degraded`, `fault`/`unavailable` → `failed`. Sources report their `last_emit_age_ms` and are
-always `ok` — **core does not invent a staleness threshold** (the expected rate
-is source-specific; alerting is the consumer's call, unchanged from
-`dispatch_stats`).
+`ok` → `ok`, `degraded` → `degraded`, `fault`/`unavailable` → `failed`. Sources report their `last_emit_age_ms`.
+**Core does not invent a staleness threshold** (the expected rate is source-specific): a source
+that declares one ([`xi.source@1`](../reference/c-abi.md#68-xisource1--what-a-source-declares)) is
+held to it, every other one is `ok`.
 
 ### Reason codes
 
@@ -142,6 +149,8 @@ is source-specific; alerting is the consumer's call, unchanged from
 | `asset_missing` | instance | the configured def names an [asset](../reference/assets.md) that is not there, so the instance does not run → `failed`. Or the plugin runs a def whose asset cannot be kept: a recovery would go back to the def before it |
 | `fault_streak` | instance | opt-in: N consecutive fault-pack replies → `degraded` |
 | *(plugin token)* | instance | a plugin's own `xi.health@1` reason (`link_down`, `session_failed`, …), `origin: plugin` |
+| `source_off` | source | it is off although it should be on (`auto_start` is set, or a fault ended its thread) → `degraded`; off because somebody stopped it, or nobody started it, is `ok` with `on: false` |
+| `source_silent` | source | it is on and made no frame for longer than its declared `max_gap_ms` → `degraded`, until the next frame |
 | `compile_error` | script | the last `compile_and_load` failed to build or load → `failed` |
 | `watchdog_trip` | *(state)* | the fatal transition to `fault` |
 
@@ -202,10 +211,9 @@ carries the current state, and — when a component changed — the component:
 
 A pure state transition (e.g. `start` → `running`) carries no `component`. The
 event is a **low-latency accelerator**; `get_health` is the delivery guarantee
-(a client re-pulls it on connect, exactly like `status`). Prepare-time instance
-`failed` states are not pushed as `health_changed` (they surface in the next
-`get_health` and already have `status` + `get_state`); the event stream is
-reserved for state-machine transitions and runtime faults, keeping it low-noise.
+(a client re-pulls it on connect, exactly like `status`). A refused def is not pushed while
+the plugin runs on with the one it had (it surfaces in the next `get_health` and already has
+`status` + `get_state`); the event stream is for what concerns the line, keeping it low-noise.
 
 ## Instance state rows (P2a)
 

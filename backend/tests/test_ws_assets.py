@@ -800,6 +800,8 @@ def test_toolbox_recovers(root):
             for c in ("start", "load", "step", "next", "play", "tick", "enable"): cmd(ws, "exchange_instance", name=p, cmd={"command": c})
         time.sleep(1)                                                     # the sources run the script now
         used = {p: get_def(ws, p) for p in infos}
+        for p, i in infos.items():                                        # who switched what: not a def's business
+            for k in i.get("manifest", {}).get("sticky", []): used[p].pop(k, None)
         for p in infos: ok(ws, "save_instance_config", name=p)
     print("  moved by use: " + ", ".join(f"{p}: {sorted(k for k in used[p] if used[p][k] != fresh[p].get(k))}" for p in infos if used[p] != fresh[p]))
     for p in infos:

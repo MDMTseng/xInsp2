@@ -6,9 +6,11 @@
   "external": false,
   "readonly_commands": ["get_status"],
   "has_ui": false,
+  "machine_only": ["auto_start"],
   "manifest": {
     "runtime": ["running", "streaming", "ticks"],
     "switch": "source",
+    "sticky": ["switched_off"],
     "inputs": [],
     "outputs": [
       {"key": "left", "type": "image"},

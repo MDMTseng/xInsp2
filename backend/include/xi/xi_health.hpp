@@ -37,7 +37,9 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <tuple>
 #include <string>
 #include <thread>
 #include <vector>
@@ -115,6 +117,8 @@ inline constexpr const char* kReasonWatchdogTrip  = "watchdog_trip";   // fatal 
 inline constexpr const char* kReasonQuarantined   = "quarantined";     // on_fault=refuse pulled it from service → unavailable (item 14)
 inline constexpr const char* kReasonLoadFailed    = "load_failed";     // instance could not be (re)created → fault
 inline constexpr const char* kReasonFaultStreak   = "fault_streak";    // opt-in N consecutive fault packs → degraded
+inline constexpr const char* kReasonSourceOff     = "source_off";      // a source is off although it should be on → degraded
+inline constexpr const char* kReasonSourceSilent  = "source_silent";   // no frame for longer than its declared max_gap_ms → degraded
 
 inline const char* sys_state_name(SysState s) {
     switch (s) {
@@ -309,13 +313,20 @@ public:
     // re-commit / successful reinit / fresh adapter): a later crash or a failed
     // recovery attempt (prepare_failed) never downgrades it, because the adapter
     // stays gated (review #12).
-    void set_core_service(const std::string& name, Service s, const std::string& reason) {
+    // `out`: the instance does not run at all. It only matters for the prepare-time reasons
+    // (load_time_): a def that was refused while the plugin goes on with the one before it
+    // is the editor's problem and leaves the line `running`; an instance that is not there
+    // is the line's problem and makes it `degraded`. Left out: as it was told for this reason.
+    void set_core_service(const std::string& name, Service s, const std::string& reason,
+                          std::optional<bool> out_now = std::nullopt) {
         std::unique_lock<std::mutex> lk(mu_);
         Row& r = rows_[name];
-        if (r.c_svc == s && r.c_reason == reason) { prune_if_default_(name); return; }
+        const bool out = s != Service::Ok && out_now.value_or(r.c_svc == s && r.c_reason == reason && r.c_out);
+        if (r.c_svc == s && r.c_reason == reason && r.c_out == out) { prune_if_default_(name); return; }
         if (s != Service::Ok && r.c_reason == kReasonQuarantined &&
             service_rank(s) <= service_rank(r.c_svc)) { prune_if_default_(name); return; }
         r.c_svc = s;
+        r.c_out = out;
         r.c_reason = (s == Service::Ok) ? std::string() : reason;
         changed_(lk, name);
     }
@@ -328,7 +339,7 @@ public:
         if (r.c_svc != Service::Ok && service_rank(r.c_svc) >= service_rank(s)) {
             prune_if_default_(name); return;
         }
-        r.c_svc = s; r.c_reason = reason;
+        r.c_svc = s; r.c_reason = reason; r.c_out = false;
         changed_(lk, name);
     }
 
@@ -564,6 +575,78 @@ public:
         return 0;
     }
 
+    // --- sources (xi.source@1) ----------------------------------------------
+    // A source declares what is expected of it; that is only stored here. check_sources()
+    // (the main loop, a few times per second) compares it with the age of the last frame.
+    static constexpr int kSourceStartMs = 3000;   // time to come up after the line did
+    int32_t token_source(uint64_t token, bool on, bool expected, int32_t max_gap_ms) {
+        if (max_gap_ms < 0) return -2;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tokens_.find(token);
+        if (token == 0 || it == tokens_.end()) return -1;
+        Source& s = sources_[it->second];
+        if (s.token != token || s.on != on || s.expected != expected) s.unpublished = true;
+        s.token = token; s.on = on; s.expected = expected; s.max_gap_ms = max_gap_ms;
+        return 0;
+    }
+    // `ages`: ms since the last frame, by instance; a missing one has made none. Returns what
+    // is wrong since this call, {instance, reason}. Recovers by itself: nothing is latched.
+    // Time in which the line could not run does not count: while it is not up, and while a
+    // command kept the main loop from coming here (it may have held the frames back).
+    std::vector<std::pair<std::string, std::string>> check_sources(int64_t mono, const std::map<std::string, int64_t>& ages) {
+        std::vector<std::pair<std::string, std::string>> news;
+        std::vector<std::string> evs;
+        std::unique_lock<std::mutex> lk(mu_);
+        const bool up = state_ == SysState::Running || state_ == SysState::Degraded;
+        if (!up || mono - src_tick_mono_ > 1000) src_quiet_from_ = mono;
+        src_tick_mono_ = mono;
+        for (auto it = sources_.begin(); it != sources_.end();) {
+            const auto t = tokens_.find(it->second.token);
+            if (t != tokens_.end() && t->second == it->first) { ++it; continue; }
+            Source gone = it->second;   // its object is gone, and the one after it declared nothing
+            const std::string name = it->first;
+            it = sources_.erase(it);
+            recompute_locked_();
+            gone.reason.clear();
+            gone.on = gone.expected = true;   // a client drops what it showed of it
+            const Comp c = source_comp_(name, gone);
+            evs.push_back(event_locked_(&c));
+        }
+        for (auto& [name, s] : sources_) {
+            if (s.unpublished) s.changed_mono = mono;
+            const int64_t waited = mono - (std::max)(src_quiet_from_, s.changed_mono);
+            const auto a = ages.find(name);
+            std::string reason;
+            if (!s.on && s.expected && (waited >= kSourceStartMs || s.reason == kReasonSourceOff)) reason = kReasonSourceOff;
+            if (s.on && s.max_gap_ms > 0 && (a == ages.end() || a->second > s.max_gap_ms) &&
+                (waited > s.max_gap_ms || s.reason == kReasonSourceSilent)) reason = kReasonSourceSilent;
+            if (reason == s.reason && !s.unpublished) continue;
+            if (reason != s.reason) {
+                s.reason = reason;
+                s.since_ms = xi::wall_ms();
+                if (!reason.empty()) news.emplace_back(name, reason);
+            }
+            s.unpublished = false;
+            recompute_locked_();
+            const Comp c = source_comp_(name, s);
+            evs.push_back(event_locked_(&c));
+        }
+        Notifier n = notifier_;
+        lk.unlock();
+        if (n) for (auto& e : evs) n(e);
+        return news;
+    }
+    struct SourceView { CompHealth health; std::string reason; int64_t since_ms; std::string extra; };
+    std::map<std::string, SourceView> source_snapshot() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::map<std::string, SourceView> out;
+        for (auto& [n, s] : sources_) {
+            const Comp c = source_comp_(n, s);
+            out[n] = SourceView{ c.health, c.reason, c.since_ms, c.extra };
+        }
+        return out;
+    }
+
     // --- snapshot helpers ----------------------------------------------------
 
     // The top-level state + its since-ms, atomically. Used by get_health.
@@ -592,6 +675,11 @@ public:
         health_json_str(o, sys_state_name(state_));
         o += ",\"since_ms\":" + std::to_string(state_since_ms_);
         o += ",\"last_reason\":"; health_json_str(o, last_reason_);
+        o += ",\"component\":"; health_json_str(o, last_component_);
+        o += ",\"sources_off\":[";
+        bool first = true;
+        for (auto& [n, s] : sources_) if (!s.on) { if (!first) o += ","; first = false; health_json_str(o, n); }
+        o += "]";
         o += ",\"ts_ms\":" + std::to_string(xi::wall_ms());
         o += "}";
         return o;
@@ -637,7 +725,10 @@ public:
         rows_.clear();
         tokens_.clear();
         pending_.clear();
+        sources_.clear();
+        src_tick_mono_ = src_quiet_from_ = 0;
         last_reason_.clear();
+        last_component_.clear();
         pub_state_ = SysState::Boot;
     }
 
@@ -662,6 +753,11 @@ public:
 private:
     HealthRegistry() : state_since_ms_(xi::wall_ms()) {}
 
+    struct Comp {
+        const char* kind; std::string name; CompHealth health;
+        std::string reason; int64_t since_ms;
+        std::string extra;   // `,"k":v` members of the event's component
+    };
     struct Row {
         bool        present = false;          // false = created by a coalesced no-op lookup
         Lifecycle   lc = Lifecycle::Starting;
@@ -670,6 +766,7 @@ private:
         uint64_t    p_token = 0;              // token that last wrote the plugin fields (0 = direct)
         Service     c_svc = Service::Ok;      // core slot
         std::string c_reason;
+        bool        c_out = false;            // it does not run at all (set_core_service)
         int64_t     c_since = 0;
         std::string custom;
         Service     eff = Service::Ok;        // effective (worst wins, tie -> core)
@@ -681,6 +778,16 @@ private:
         uint32_t    coalesced = 0;            // changes folded since the last record
         CompHealth  pub_h = CompHealth::Ok;   // legacy view last projected onto health_changed
         std::string pub_reason;
+        bool        pub_quiet = false;        // that view was kept off the push (quiet_)
+    };
+    struct Source {
+        uint64_t    token = 0;
+        bool        on = false, expected = false;
+        int         max_gap_ms = 0;
+        int64_t     changed_mono = 0;         // when check_sources saw the last on / expected change
+        std::string reason;                   // "" = ok
+        int64_t     since_ms = 0;             // wall ms of the last reason change
+        bool        unpublished = true;
     };
 
 public:
@@ -728,13 +835,22 @@ private:
         if (it != rows_.end() && !it->second.present) rows_.erase(it);
     }
 
-    // Does this row hold the top state in `degraded`? Prepare/load failures happen
-    // outside running and never drove the flip (unchanged from the overlay era).
-    static bool runtime_unhealthy_(const Row& r) {
-        if (r.eff == Service::Ok) return false;
-        if (r.eff_core && (r.eff_reason == kReasonPrepareFailed || r.eff_reason == kReasonLoadFailed || r.eff_reason == kReasonAssetMissing))
-            return false;
-        return true;
+    // A refused def whose plugin still runs with another one: it is in get_health and in the
+    // journal, but it does not make the line `degraded` and is not pushed. Trying a def that
+    // the plugin does not take must not alarm a line that goes on inspecting.
+    static bool quiet_(const Row& r) {
+        return r.eff_core && !r.c_out &&
+               (r.eff_reason == kReasonPrepareFailed || r.eff_reason == kReasonLoadFailed || r.eff_reason == kReasonAssetMissing);
+    }
+    // Does this row hold the top state in `degraded`?
+    static bool runtime_unhealthy_(const Row& r) { return r.eff != Service::Ok && !quiet_(r); }
+
+    static Comp source_comp_(const std::string& name, const Source& s) {
+        return Comp{ kKindSource, name, s.reason.empty() ? CompHealth::Ok : CompHealth::Degraded, s.reason, s.since_ms, source_extra_(s) };
+    }
+    static std::string source_extra_(const Source& s) {
+        return std::string(",\"on\":") + (s.on ? "true" : "false") + ",\"expected\":" + (s.expected ? "true" : "false")
+             + ",\"max_gap_ms\":" + std::to_string(s.max_gap_ms);
     }
 
     std::string row_json_(const std::string& name, const Row& r, bool removed) const {
@@ -804,15 +920,11 @@ private:
         if (row_notifier_) row_notifier_(row_json_(name, r, false));
         r.pub_ms = mono ? mono : 1;
         r.coalesced = 0;
-        // Prepare/load failures stay off the push (unchanged contract: they
-        // surface in get_health and in the instance_state journal record).
-        auto load_time = [](const std::string& rc) {
-            return rc == kReasonPrepareFailed || rc == kReasonLoadFailed || rc == kReasonAssetMissing;
-        };
         const CompHealth h = legacy_health(r.eff);
-        const bool legacy_changed = (h != r.pub_h || r.eff_reason != r.pub_reason)
-                                    && !load_time(r.eff_reason) && !load_time(r.pub_reason);
-        r.pub_h = h; r.pub_reason = r.eff_reason;
+        const bool quiet = quiet_(r);
+        const bool legacy_changed = (h != r.pub_h || r.eff_reason != r.pub_reason || quiet != r.pub_quiet)
+                                    && !quiet && !r.pub_quiet;
+        r.pub_h = h; r.pub_reason = r.eff_reason; r.pub_quiet = quiet;
         if (!legacy_changed && pub_state_ == state_) return {};
         Comp c{ kKindInstance, name, h, r.eff_reason, r.eff_since };
         return event_locked_(&c);
@@ -849,20 +961,21 @@ private:
                 flush_cv_.wait_for(lk, std::chrono::milliseconds(std::max<int64_t>(1, next - mono)));
         }
     }
-    struct Comp {
-        const char* kind; std::string name; CompHealth health;
-        std::string reason; int64_t since_ms;
-    };
 
-    // While running/degraded, the top-level state tracks whether any runtime
-    // health input is unhealthy: the script failed, or any instance carries a
-    // runtime fault. (Prepare-time instance failures happen outside running and
-    // do not drive this flip — see the design doc.) Called under mu_.
+    // While running/degraded, the top-level state tracks whether anything that the line
+    // needs is unhealthy: the script failed, an instance has a fault or does not run, a
+    // source is silent or off although it should be on. Called under mu_.
+    // What holds the state in `degraded`: {reason, component name}; reason "" = nothing.
+    std::pair<std::string, std::string> culprit_() const {
+        auto named = [](const std::string& reason, const std::string& n) { return std::pair(reason.empty() ? std::string("fault") : reason, n); };
+        if (script_present_ && script_health_ != CompHealth::Ok) return named(script_reason_, script_name_);
+        for (auto& [n, r] : rows_) if (runtime_unhealthy_(r)) return named(r.eff_reason, n);
+        for (auto& [n, s] : sources_) if (!s.reason.empty()) return named(s.reason, n);
+        return {};
+    }
     void recompute_locked_() {
         if (state_ != SysState::Running && state_ != SysState::Degraded) return;
-        bool unhealthy = (script_present_ && script_health_ != CompHealth::Ok);
-        for (auto& [n, r] : rows_) if (!unhealthy && runtime_unhealthy_(r)) unhealthy = true;
-        SysState want = unhealthy ? SysState::Degraded : SysState::Running;
+        SysState want = culprit_().first.empty() ? SysState::Running : SysState::Degraded;
         if (want != state_) {
             state_ = want;
             state_since_ms_ = xi::wall_ms();
@@ -886,11 +999,11 @@ private:
         // change with a reason (the runtime-fault / compile-fail paths) is what the
         // FE wants to see; the fatal `fault` state carries watchdog_trip even with
         // no component; a clean return to running/loaded/boot clears it.
-        if (comp && !comp->reason.empty())              last_reason_ = comp->reason;
-        else if (state_ == SysState::Fault)             last_reason_ = kReasonWatchdogTrip;
-        else if (state_ == SysState::Running ||
-                 state_ == SysState::ProjectLoaded ||
-                 state_ == SysState::Boot)              last_reason_.clear();
+        // Without a component, or when the one that changed is fine again: one that is still
+        // bad (a script that did not load, in project_loaded), else nothing.
+        if (comp && !comp->reason.empty())              { last_reason_ = comp->reason; last_component_ = comp->name; }
+        else if (state_ == SysState::Fault)             { last_reason_ = kReasonWatchdogTrip; last_component_.clear(); }
+        else if (state_ != SysState::Draining)          std::tie(last_reason_, last_component_) = culprit_();
         std::string ev = "{\"type\":\"event\",\"name\":\"health_changed\",\"data\":{";
         ev += "\"schema\":";     health_json_str(ev, kHealthSchema);
         ev += ",\"state\":";     health_json_str(ev, sys_state_name(state_));
@@ -900,6 +1013,7 @@ private:
             ev += ",\"name\":";                health_json_str(ev, comp->name);
             ev += ",\"health\":";              health_json_str(ev, comp_health_name(comp->health));
             ev += ",\"reason_code\":";         health_json_str(ev, comp->reason);
+            ev += comp->extra;
             ev += "}";
         }
         ev += ",\"ts_ms\":" + std::to_string(xi::wall_ms());
@@ -921,6 +1035,9 @@ private:
     std::map<uint64_t, std::string> tokens_;       // xi.health@1 token -> bound name
     RowNotifier   row_notifier_;
     std::string last_reason_;   // FE-mirror: reason that drove the last non-ok state
+    std::string last_component_;   // ... and whose it was
+    std::map<std::string, Source> sources_;        // declared through xi.source@1, by instance
+    int64_t  src_tick_mono_ = 0, src_quiet_from_ = 0;
     Notifier notifier_;
     SysState pub_state_ = SysState::Boot;       // top state last projected onto health_changed
     int      window_ms_ = 50;                   // per-row publication window (plugin changes)

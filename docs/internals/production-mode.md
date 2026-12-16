@@ -24,7 +24,7 @@ each open will load: it checks the snapshot of an interrupted commit, finishes t
 `project/` and the working copy, if one is opened. Never the torn files before. The [contract](../contracts/deploy.md) has the rules. Files are hashed in parallel;
 100 MB take a fraction of a second.
 
-**Outputs are off.** An export takes no machine folder with it, so no `auto_enable` either. The
+**Outputs and sources are off.** An export takes no machine folder with it, so no `auto_enable` or `auto_start` either. The
 override of a `machine_only` key is stored per project id, which in a bundle includes the bundle's
 id: the next release over an old `machine/` folder starts with its outputs off, and
 `open_project_warnings` says that an `auto_enable` of another project was ignored. The marks of what an operator switched off

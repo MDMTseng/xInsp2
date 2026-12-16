@@ -586,7 +586,11 @@ Precise wording so the baselines aren't over-read:
   `xi_crash_history.hpp`, incl. negative cases) and `qa/qa_recover/` (a live FE +
   backend that crashes then heals: crash-history records + the FE **status
   channel**, `xi_fe_status.hpp` → `fe-status.json`, returning to `healthy`).
-  (Windows-only; skips on non-`nt`.)
+  (Windows-only; skips on non-`nt`.) `qa/qa_restart_truth/` covers what comes after a
+  crash or a boot: sources start again or stay stopped, missing and silent ones show in
+  `fe-status.json`, a long command is waited for and a hang is not, and a script or project
+  that does not load can be repaired in place. `--compat` with `XINSP_FE_EXE` /
+  `XINSP_BACKEND_EXE` runs an older FE or backend against the new other half.
 - **PLC comms as a plugin** (the `xinsp-comms` gateway + `xi::comms` were removed;
   see `docs/archive/comms-gateway.md`). Line-safe-on-crash is no longer brokered by
   the core or the FE: a comms plugin spawns its **own sidecar process** that holds
