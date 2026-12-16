@@ -1162,6 +1162,7 @@ add_executable(xinsp_backend
     src/service_cmd_override.cpp
     src/service_assets.cpp
     src/service_mode.cpp
+    src/service_unsaved.cpp
     src/service_cmd_observability.cpp
     src/service_events.cpp
     src/service_plugin_clients.cpp
@@ -1465,6 +1466,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_config_history.py
                 $<TARGET_FILE:xinsp_backend>)
     set_tests_properties(ws_config_history PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    add_test(NAME ws_unsaved
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_unsaved.py
+                $<TARGET_FILE:xinsp_backend>)
+    set_tests_properties(ws_unsaved PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME ws_assets
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_assets.py
                 $<TARGET_FILE:xinsp_backend>)

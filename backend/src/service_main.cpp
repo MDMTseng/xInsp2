@@ -454,7 +454,8 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
     }
     const bool script_wide = target.rfind("$param:", 0) == 0 || rec.plugin.empty() || provider;
     const uint64_t gen = rec.ok ? rec.def_gen : 0;
-    auto record = [rec = std::move(rec), res = std::move(res)](const std::map<std::string, uint64_t>& wf_gens) mutable {
+    const bool note = rec.ok && !extra.keep_hash, persisted = extra.persisted;
+    auto record = [rec = std::move(rec), res = std::move(res), note, persisted](const std::map<std::string, uint64_t>& wf_gens) mutable {
         if (rec.ok && rec.wf_gens.empty()) rec.wf_gens = wf_gens;
         if (res) rec.history_error = config_history.write(*res);
         if (res && !rec.history_error.empty())
@@ -462,6 +463,7 @@ uint64_t apply_config_change_(const std::string& principal, const std::string& t
                          "history entry was NOT written: %s\n", rec.op.c_str(), rec.target.c_str(),
                          (unsigned long long)rec.def_gen, rec.history_error.c_str());
         if (auto* j = journal_()) j->append(xi::journal::kConfig, rec.line());
+        if (note) unsaved_note_(rec.target, rec.plugin, rec.op, rec.principal, rec.new_def, rec.def_gen, persisted);
     };
     if (extra.batch) {
         if (used) extra.batch->causes.push_back({target, gen, script_wide});
@@ -585,6 +587,7 @@ void config_sync_script_(const std::string& principal) {
         extra.plugin = std::string();
         extra.persisted = !h || saved.count(t);   // the script's own value, or the saved one
         std::string err;
+        if (h && !known) unsaved_lost_(h, def);
         apply_config_change_(principal, t, "compile_and_load",
                              known && !h->hash.empty() ? config_history.def_of(*h, err) : std::nullopt, std::move(def), extra);
     }
@@ -659,6 +662,7 @@ uint64_t config_record_script_(const std::string& principal, int64_t script_gene
     if (s.source_hash.empty()) def.set_null("source_hash"); else def.set("source_hash", s.source_hash);
     if (s.dll_hash.empty()) def.set_null("dll_hash"); else def.set("dll_hash", s.dll_hash);
     config_sync_script_(principal);   // after the marks of the new generations: these entries are theirs
+    unsaved_script_();
     return apply_config_change_(principal, "$script", "compile_and_load", std::move(old_def), def.dump(), extra);
 }
 
@@ -830,6 +834,8 @@ static const std::unordered_map<std::string_view, HandlerFn> g_cmd_table = {
     {"list_workflows", cmd_list_workflows_},   // P2b-1 (service_workflows.cpp)
     {"claim_control", cmd_claim_control_},
     {"get_mode", cmd_get_mode_},   // service_mode.cpp
+    {"get_unsaved", cmd_get_unsaved_},   // service_unsaved.cpp
+    {"accept_lost_values", cmd_accept_lost_values_},
     {"set_mode", cmd_set_mode_},
 };
 
@@ -1338,6 +1344,7 @@ int main(int argc, char** argv) {
     // P4a: machine base overrides live in <machine-dir>/overrides (created on first write).
     g_machine_overrides.set_dir(machine_dir / "overrides");
     g_eng.plugin_mgr().set_machine_overrides(&g_machine_overrides);
+    unsaved_install_();
     try {
         config_history.open(machine_dir / "history", g_eng.boot_id);
         config_history_open = true;
@@ -1822,6 +1829,7 @@ int main(int argc, char** argv) {
         // xi.control@1: plugin commands run here, serialized with client commands.
         plugin_cmds_left = plugin_clients_poll_(srv, handle_command);
         control_tick_();
+        unsaved_tick_(srv);
         license_poll_(srv);
         seat_flush_pending_();   // retry plugin connection-close notices a lifecycle pause deferred
         int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(

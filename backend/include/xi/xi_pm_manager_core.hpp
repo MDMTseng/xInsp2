@@ -46,6 +46,7 @@
 #include "xi_plugin_export.hpp" // export_project_plugin_impl (deploy packaging, extracted leaf)
 #include "xi_cmake_build.hpp"  // xi::cmake_build:: host-side cmake invocation (extracted leaf)
 #include "xi_working_copy.hpp" // xi::wc:: transactional scratch fs mechanics (extracted leaf)
+#include "xi_save_set.hpp"     // several files, all or none
 #include "xi_project_model.hpp" // ProjectInfo / InstanceInfo / CompileEnv / OpenWarning (data model)
 #include "xi_script_compiler.hpp"
 #include "xi_trigger_bus.hpp"
@@ -191,6 +192,18 @@ public:
                                   const std::string& plugin_name,
                                   std::string* err = nullptr);
     bool save_instance(const std::string& instance_name);
+    // Save every instance.json and the script values of project.json, or nothing (xi_save_set.hpp).
+    // `params_json` / `script_json`: the lists the script reports; "" = no script runs, the saved
+    // ones stay. An empty `instance` in a failure is the project itself. `commit`: a damaged
+    // project.json does not stop it, but stays as it is (the script's values are then not saved).
+    struct SaveFailure { std::string instance, why; };
+    bool save_values(const std::string& params_json, const std::string& script_json, std::vector<SaveFailure>& failed,
+                     bool commit = false);
+    bool project_damaged() const { return project_json_malformed_; }
+    // An instance.json was written; `config` is the def in it, without the
+    // plugin's runtime keys. Called under mu_: no way back in here.
+    std::function<void(const std::string& name, const std::string& config)> on_saved;
+    void add_open_warning(OpenWarning w) { std::lock_guard<std::mutex> lk(mu_); last_open_warnings_.push_back(std::move(w)); }
     std::string saved_layer(const std::string& name);
     bool rollback_done(const std::string& name, const std::string& project);
     // DESTRUCTIVE: destroys a DLL-backed runtime adapter (finding 5).
@@ -794,6 +807,7 @@ private:
 
     bool save_project_locked();
     bool save_instance_json(const InstanceInfo& ii);
+    bool instance_text_(const InstanceInfo& ii, std::string& out, std::string& config, std::string& layer, std::string& why);
     static bool write_override_key_(const std::filesystem::path& folder, const std::string& key);
 };
 

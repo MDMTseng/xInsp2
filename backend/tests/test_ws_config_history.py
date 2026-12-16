@@ -496,8 +496,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         return [e for e in rows if e["def_gen"] == top][-1]
 
     # Persistence negatives (#7, #17): a working-copy commit of proj flips exactly what
-    # it wrote (saved instances + the mirrored removal), not proj's unsaved param, not
-    # proj2's unsaved instance.
+    # it wrote (saved instances and params + the mirrored removal), not proj2's unsaved instance.
     with backend(machine) as ws:
         ok(ws, "open_project", folder=str(proj), working_copy=True)
         ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
@@ -508,7 +507,7 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         ok(ws, "commit_working_copy")
         assert head("/proj", "wc2")["persisted"] is True
         assert head("/proj", "wc")["persisted"] is True          # removal committed
-        assert head("/proj", "$param:thr")["persisted"] is False  # not written by the commit
+        assert head("/proj", "$param:thr")["persisted"] is True    # a commit saves every live value
         assert head("/proj", "$script")["persisted"] is False
         assert head("/proj2", "t1")["persisted"] is False         # another project
 

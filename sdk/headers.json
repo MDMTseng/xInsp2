@@ -101,6 +101,7 @@
     "xi_project_model.hpp",
     "xi_protocol.hpp",
     "xi_quiesce_token.hpp",
+    "xi_save_set.hpp",
     "xi_script_compiler.hpp",
     "xi_script_loader.hpp",
     "xi_sha256.hpp",

@@ -302,6 +302,20 @@ void config_wc_note_saved_(const std::string& target);
 // commit_working_copy succeeded: persist `saved` + noted targets + removals.
 void config_wc_commit_(std::set<std::string> saved);
 void config_wc_discard_();
+// ---- live values that are not saved (service_unsaved.cpp) ----------------------
+void unsaved_install_();                        // at startup: hear what the plugin manager saves
+void unsaved_project_(const char* op);          // another project (or none) is open; before the next two
+void unsaved_loaded_(const std::string& name, const std::optional<std::string>& def, bool same_file);   // same_file: as in the project itself
+void unsaved_note_(const std::string& target, const std::string& plugin, const std::string& op, const std::string& principal,
+                   const std::optional<std::string>& def, uint64_t gen, bool persisted);   // apply_config_change_ only
+void unsaved_script_();                         // a script was swapped in
+void unsaved_saved_();                          // project.json has the live script values
+void unsaved_committed_();                      // the project has what the working copy has
+void unsaved_lost_(const std::optional<xi::config::Entry>& before, const std::optional<std::string>& now);
+std::string unsaved_summary_();                 // of get_health
+void unsaved_tick_(xi::ws::Server& srv);        // every turn of the main loop: the event
+void cmd_get_unsaved_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
+void cmd_accept_lost_values_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed);
 // The stored def of `target` at `gen` in the open project (hash-verified);
 // `plugin` receives the entry's plugin name.
 std::optional<std::string> config_def_at_(const std::string& target, uint64_t gen, std::string& err,

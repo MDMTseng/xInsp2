@@ -14,6 +14,7 @@
 //
 #include "xi_pm_manager_core.hpp"
 #include "xi_project.hpp"   // kProjectSchema — the project-file schema identity
+#include "xi_save_set.hpp"
 
 #include <cctype>
 #include <cstdio>
@@ -734,6 +735,11 @@ inline bool PluginManager::save_project_locked() {
         out += ", \"plugin\": ";   pm_json_escape(out, v.plugin_name);
         out += "}";
     }
+    // The saved defs of the instances the script declares are in this list too.
+    if (const std::string kept = project::script_instances(saveset::read(pj).value_or(""), project_.instances); kept.size() > 2) {
+        if (i) out += ",";
+        out += "\n    " + kept.substr(1, kept.size() - 2);
+    }
     out += "\n  ]";
     // Round-trip the declarative plugin model (a save must not drop it).
     if (!project_.plugin_dirs.empty()) {
@@ -773,9 +779,11 @@ inline bool PluginManager::save_project_locked() {
 }
 
 
-inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
-    auto path = std::filesystem::path(ii.folder_path) / "instance.json";
-    std::string out = "{\n";
+// What instance.json of `ii` gets now. `config` is the def in it (the project layer)
+// without what the plugin reports about the running object. Nothing is written.
+inline bool PluginManager::instance_text_(const InstanceInfo& ii, std::string& out, std::string& config,
+                                          std::string& layer, std::string& why) {
+    out = "{\n";
     out += "  \"plugin\": "; pm_json_escape(out, ii.plugin_name); out += ",\n";
     // Preserve the per-instance concurrency cap across saves (else a UI save
     // would silently drop a hand-set max_concurrency).
@@ -787,7 +795,7 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         out += "  \"group\": "; pm_json_escape(out, ii.group); out += ",\n";
     }
     if (!ii.override_key.empty()) { out += "  \"override_key\": "; pm_json_escape(out, ii.override_key); out += ",\n"; }
-    const std::string layer = (overrides_ ? overrides_->layer_of(ii.name) : std::nullopt).value_or(ii.layer);
+    layer = (overrides_ ? overrides_->layer_of(ii.name) : std::nullopt).value_or(ii.layer);
     if (!layer.empty()) { out += "  \"machine_layer\": "; pm_json_escape(out, layer); out += ",\n"; }
     // item 14: round-trip a per-instance on_fault OVERRIDE — only when it differs
     // from the plugin default (so a save doesn't drop a user's override, nor bake
@@ -810,12 +818,16 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
     // P4a: instance.json holds the PROJECT layer only — machine-override keys are
     // restored to their project values, never baked in.
     {
-        if (ii.instance && !get_def_quiet(*ii.instance, def)) return false;   // keep the file: the def is unknown
+        if (ii.instance && !get_def_quiet(*ii.instance, def)) {   // keep the file: the def is unknown
+            why = "its current def cannot be read";
+            return false;
+        }
         if (overrides_ && ii.instance) {
             std::string oerr;
             auto o = overrides_->get(ii.name, &oerr);
             // It was applied and cannot be read now: which values are the machine's is unknown.
             if (!oerr.empty() && overrides_->project(ii.name)) {
+                why = oerr;
                 std::fprintf(stderr, "[xinsp2] '%s' not saved: %s\n", ii.name.c_str(), oerr.c_str());
                 return false;
             }
@@ -826,6 +838,15 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         out += def;
     }
     out += "\n}\n";
+    if (auto pit = plugins_.find(ii.plugin_name); pit != plugins_.end()) def = override_::without_keys(def, pit->second.runtime);
+    config = std::move(def);
+    return true;
+}
+
+inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
+    auto path = std::filesystem::path(ii.folder_path) / "instance.json";
+    std::string out, config, layer, why;
+    if (!instance_text_(ii, out, config, layer, why)) return false;
     // D-P1-5: surface atomic_write failures so the user knows their
     // edit didn't reach disk.
     if (!xi::atomic_write(path, out)) {
@@ -837,6 +858,50 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
     }
     ii.layer = layer;
     settle_layers_locked_();
+    if (on_saved) on_saved(ii.name, config);
+    return true;
+}
+
+inline bool PluginManager::save_values(const std::string& params_json, const std::string& script_json,
+                                       std::vector<SaveFailure>& failed, bool commit) {
+    namespace fs = std::filesystem;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (project_.folder_path.empty()) { failed.push_back({"", "no project is open"}); return false; }
+    const fs::path root = project_.folder_path;
+    if (project_json_malformed_ && !commit) {
+        failed.push_back({"", "project.json is damaged: repair it and open the project again"});
+        return false;
+    }
+    struct Saved { const InstanceInfo* ii; std::string config, layer; };
+    std::vector<saveset::File> files;
+    std::vector<Saved> saved;
+    std::string list = "[";
+    for (auto& [name, ii] : project_.instances) {   // every text first: one that has none stops the save
+        Saved s{&ii, {}, {}};
+        std::string text, why;
+        if (!instance_text_(ii, text, s.config, s.layer, why)) { failed.push_back({name, why}); continue; }
+        const auto rel = (fs::path(ii.folder_path) / "instance.json").lexically_relative(root).generic_u8string();
+        files.push_back({std::string(rel.begin(), rel.end()), std::move(text)});
+        saved.push_back(std::move(s));
+        list += (list.size() > 1 ? ",{\"name\":" : "{\"name\":");
+        pm_json_escape(list, name);
+        list += ",\"plugin\":"; pm_json_escape(list, ii.plugin_name); list += "}";
+    }
+    if (!failed.empty()) return false;
+    list += "]";
+    const std::string old = saveset::read(root / "project.json").value_or("");
+    const std::string script = script_json.empty() ? project::script_instances(old, project_.instances) : script_json;
+    if (!project_json_malformed_ && !project::has_script_values(old, params_json, script_json, project_.instances))
+        files.push_back({"project.json", project::merge_project_json(old, params_json, project::join_arrays(list, script))});
+    if (std::string file; !saveset::write_all(root, files, file)) {
+        std::string who;
+        for (size_t i = 0; i < saved.size(); ++i) if (files[i].path == file) who = saved[i].ii->name;
+        failed.push_back({who, file + " could not be written (in use, read-only, or the disk is full)"});
+        return false;
+    }
+    for (auto& s : saved) s.ii->layer = s.layer;
+    settle_layers_locked_();
+    if (on_saved) for (auto& s : saved) on_saved(s.ii->name, s.config);
     return true;
 }
 
