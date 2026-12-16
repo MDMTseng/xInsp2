@@ -1228,6 +1228,7 @@ static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::strin
     }
     if (n == 0) {
         if (count_unrouted) ++g_eng.unrouted_lifetime;
+        if (it != rs.wf_by_source.end()) it->second.unwanted->fetch_add(1, std::memory_order_relaxed);
         return;   // guard releases
     }
     guard.dismiss();
@@ -1239,6 +1240,48 @@ static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::strin
         g.dismiss();
         (void)enqueue_into_lane_(r.lane, std::move(e));
     });
+}
+
+// Which sources make frames that no workflow takes? Either the active script declares none that
+// subscribes to the source, or the tags of the subscriptions fit none of its frames. The second
+// cannot be told from one frame (two lights, one workflow for one of them): it takes many
+// unwanted frames in a row, and 3 s, in which the lanes of the source took nothing at all.
+std::set<std::string> sources_not_inspected_(const std::map<std::string, int64_t>& ages_ms) {
+    constexpr uint64_t kInARow = 20;
+    constexpr int64_t kFor = 3000;
+    struct Seen { std::shared_ptr<std::atomic<uint64_t>> counter; uint64_t unwanted = 0, taken = 0; int64_t since = 0; };
+    static std::map<std::string, Seen> seen;   // control thread
+    static std::set<std::string> before;
+    static std::shared_ptr<const RoutingSnap> last;
+    static int64_t routed_since = 0;
+    std::set<std::string> out;
+    const int64_t now = xi::mono_ms();
+    const auto rs = g_eng.routing.load();
+    if (rs != last) { last = rs; routed_since = now; }
+    if (!rs || !rs->has_lanes || !rs->wf_mode) { seen.clear(); before.clear(); return out; }
+    for (auto& [name, age] : ages_ms) {
+        if (name.empty() || name == kTimerSource || !xi::InstanceRegistry::instance().find(name)) continue;
+        const auto it = rs->wf_by_source.find(name);
+        if (it == rs->wf_by_source.end()) {   // only for frames that came under this routing
+            if (age < now - routed_since || before.count(name)) out.insert(name);
+            continue;
+        }
+        if (!it->second.any_filter) continue;
+        uint64_t taken = 0;
+        bool busy = false;
+        for (auto& r : it->second.routes) {
+            if (!r.lane) continue;
+            std::lock_guard<std::mutex> lk(r.lane->mu);
+            taken += r.lane->taken_count;
+            busy = busy || !r.lane->q.empty() || r.lane->running.load() > 0;
+        }
+        const uint64_t unwanted = it->second.unwanted->load(std::memory_order_relaxed);
+        Seen& s = seen[name];
+        if (busy || s.counter != it->second.unwanted || taken != s.taken) s = {it->second.unwanted, unwanted, taken, now};
+        else if (unwanted - s.unwanted >= kInARow && now - s.since >= kFor) out.insert(name);
+    }
+    before = out;
+    return out;
 }
 
 // The bus sink, for the whole life of the process: it touches only host objects (the

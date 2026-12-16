@@ -167,7 +167,8 @@ try:
     except Exception:  # noqa: BLE001
         pass
     after_death(old)
-    check(BUDGET / 1000 - 1 < time.time() - t0 < BUDGET / 1000 + 25 and deaths() == n + 1, f"one that overruns its deadline is killed ({time.time() - t0:.0f} s)")
+    took = json.loads((TMP / "crash-history.jsonl").read_text("utf-8").splitlines()[-1])["ts_ms"] / 1000 - t0
+    check(BUDGET / 1000 - 1 < took < BUDGET / 1000 + 8 and deaths() == n + 1, f"one that overruns its deadline is killed ({took:.0f} s)")
     until("running", runs); inspects("and the line inspects again")
 
     print("[open] the source cannot be opened after a crash")

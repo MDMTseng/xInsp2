@@ -62,7 +62,7 @@ qa_cap_imgcodec_autoload
 #     qa_param_state_isolation: observed failing in a full --jobs=2 run, but NOT
 #       reproduced when run 3-way concurrent by hand, so the mechanism is
 #       unconfirmed. Listed rather than argued about.
-#     qa_restart_truth: asserts on a 3 s heartbeat window and on frames per second.
+#     qa_restart_truth, qa_restart_edges: assert on a 3 s heartbeat window and on frames per second.
 qa_func
 qa_jpeg_preview
 qa_param_state_isolation
@@ -70,3 +70,4 @@ qa_param_state_isolation
 #     qa_result_truth: a watchdog budget of 700 ms per run and per delivery.
 qa_result_truth
 qa_restart_truth
+qa_restart_edges

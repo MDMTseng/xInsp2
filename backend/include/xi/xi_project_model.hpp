@@ -65,6 +65,7 @@ struct ProjectInfo {
     std::string name;
     std::string folder_path;
     std::string script_path;
+    bool        script_named = true;   // false: project.json names none, script_path is only the default
     std::unordered_map<std::string, InstanceInfo> instances;
 
     // Declarative plugin model (project.json). `plugin_dirs` = portable search

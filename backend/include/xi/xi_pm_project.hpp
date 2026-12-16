@@ -321,6 +321,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
         std::fprintf(stderr, "[xinsp2] %s\n", last_open_error_.c_str());
         return false;
     }
+    project_.script_named = script_opt.has_value();
     if (script_opt) project_.script_path = (std::filesystem::path(folder) / *script_opt).string();
     else            project_.script_path = (std::filesystem::path(folder) / "inspect.cpp").string();
 

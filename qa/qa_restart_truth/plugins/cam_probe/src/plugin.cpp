@@ -3,6 +3,7 @@
 #include <xi/xi_switch.hpp>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 class CamProbe : public xi::Plugin {
@@ -30,11 +31,21 @@ public:
         else if (c == "sleep") std::this_thread::sleep_for(std::chrono::milliseconds(d["ms"].as_int()));
         return xi::Json::object().set("streaming", source_.on()).set("frames", (int)n_.load()).dump();
     }
-    void process(xi::PackIn&, xi::PackOut&) override { *(volatile int*)nullptr = 1; }
+    void process(xi::PackIn& in, xi::PackOut&) override {
+        if (in.has("hang")) {   // for good, and with the lock that every log line of the backend needs
+#ifdef _WIN32
+            _lock_file(stderr);
+#else
+            flockfile(stderr);
+#endif
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        *(volatile int*)nullptr = 1;
+    }
 
 private:
     std::chrono::microseconds frame_() {
-        if (!mute_) { auto p = new_pack(); p.i64("seq", n_++); emit(std::move(p)); }
+        if (!mute_) { auto p = new_pack(); p.i64("seq", n_++); p.str("$tag", "A"); emit(std::move(p)); }
         return std::chrono::milliseconds(50);
     }
     bool refuse_ = false;

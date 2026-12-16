@@ -932,7 +932,11 @@ typedef struct xi_source_v1 {
 - **`declare()`** stores the three values; call it again when one changes, from any thread.
   `expected` without `on` for 3 s of a running line is `source_off`; `on` without a frame for
   longer than `max_gap_ms` (0 = not declared) is `source_silent`. The main loop checks this
-  four times per second. Time in which the line was not up, or a command held it, does not count.
+  four times per second. Time in which the line was not up does not count. Each `declare()` starts
+  one new interval, at most one until the next frame: a def change may reconnect a camera.
+- A source that makes frames which no workflow takes is `not_inspected`, whether it declares
+  anything or not: no declared workflow subscribes to it, or no tag filter lets a frame through
+  (20 frames and 3 s without one).
 - **Return codes**: `0` stored, `-1` stale/unknown token, `-2` `max_gap_ms` < 0.
 
 ### 6.3 Optional script-DLL exports (polaris2)

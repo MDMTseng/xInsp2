@@ -86,7 +86,7 @@ core recomputes it from the health inputs it owns:
 - **any instance** carries a fault (a caught `process()` crash, a quarantine, the plugin's own
   report) or **does not run at all** (`load_failed`, or `prepare_failed` / `asset_missing` after an
   open, a reload or a reinit), or
-- a **source** does not do what it declared (`source_off`, `source_silent`).
+- a **source** does not do what it declared (`source_off`, `source_silent`), or makes frames that nothing inspects (`not_inspected`).
 
 A def that is refused while the plugin goes on with the one it had is also `prepare_failed`, but
 does not count: an edit that fails must not alarm a line that inspects. (Until 2026-12-17 the two
@@ -151,6 +151,7 @@ held to it, every other one is `ok`.
 | *(plugin token)* | instance | a plugin's own `xi.health@1` reason (`link_down`, `session_failed`, …), `origin: plugin` |
 | `source_off` | source | it is off although it should be on (`auto_start` is set, or a fault ended its thread) → `degraded`; off because somebody stopped it, or nobody started it, is `ok` with `on: false` |
 | `source_silent` | source | it is on and made no frame for longer than its declared `max_gap_ms` → `degraded`, until the next frame |
+| `not_inspected` | source | it makes frames and no workflow takes them → `degraded` |
 | `compile_error` | script | the last `compile_and_load` failed to build or load → `failed` |
 | `watchdog_trip` | *(state)* | the fatal transition to `fault` |
 

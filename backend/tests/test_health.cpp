@@ -606,18 +606,41 @@ int main() {
         ages["cam"] = 20;
         CHECK(tick(250).empty() && why().empty() && H.state() == SysState::Running);
 
-        SECTION("source: a command that held the loop (and the lanes) is no silence");
-        ages["cam"] = 20000;
-        now += 20000;
-        CHECK(H.check_sources(now, ages).empty() && why().empty());
+        SECTION("source: commands that keep the loop busy hide nothing (review 9)");
         ages["cam"] = 20;
-        CHECK(tick(1000).empty());
-        ages["cam"] = 900;
-        now += 5000;                                      // held again, and this time nothing comes after it
+        CHECK(tick(250).empty());
+        {
+            bool told = false;
+            for (int i = 0; i < 5; ++i) {                  // one 1.2 s command after the other
+                now += 1200; ages["cam"] += 1200;
+                told = told || !H.check_sources(now, ages).empty();
+            }
+            CHECK(told && why() == "source_silent");
+        }
+        ages["cam"] = 20;
+        CHECK(tick(250).empty() && why().empty());
+        now += 20000;                                      // the frames came all the time
+        CHECK(H.check_sources(now, ages).empty() && why().empty());
+
+        SECTION("source: its def is set (a camera connects again): one new interval, not more");
+        now += 300; ages["cam"] = 16000;
+        H.token_source(7, true, true, 500);
         CHECK(H.check_sources(now, ages).empty());
-        CHECK(tick(1000).size() == 1);
-        now += 5000;                                      // one that is silent stays silent through a command
-        CHECK(H.check_sources(now, ages).empty() && why() == "source_silent");
+        { bool told = false;
+          for (int i = 0; i < 5; ++i) { now += 300; ages["cam"] += 300; H.token_source(7, true, true, 500); told = told || !H.check_sources(now, ages).empty(); }
+          CHECK(told); }
+        CHECK(why() == "source_silent");
+        H.token_source(7, true, true, 500);
+        CHECK(tick(250).empty() && why() == "source_silent");   // only a frame says that it is right again
+
+        SECTION("source: it makes frames and nothing inspects them (review 2)");
+        ages["cam"] = 20;
+        CHECK(tick(250).empty() && H.state() == SysState::Running);
+        { auto n = H.check_sources(now += 250, ages, {"cam", "plain"});   // one that declared itself, and one that did not
+          CHECK(n.size() == 2 && n[0].second == "not_inspected" && H.state() == SysState::Degraded);
+          CHECK(H.source_snapshot().size() == 2 && H.source_snapshot().at("plain").reason == "not_inspected"); }
+        CHECK(H.check_sources(now += 250, ages, {"cam", "plain"}).empty());
+        CHECK(tick(250).empty() && H.state() == SysState::Running && H.source_snapshot().size() == 1);
 
         SECTION("source: its object is gone");
         H.forget_token(7);
