@@ -39,6 +39,7 @@
 //                       <xi/xi_instance.hpp> explicitly.
 //
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -78,6 +79,20 @@ public:
         return set_def(def);
     }
     virtual void commit() {}
+};
+
+// An instance whose saved def could not be given to it: it must not run with the defaults in the
+// source instead. `def` is what it would have.
+struct OutOfService {
+    std::atomic<bool> on{false};
+    std::mutex        mu;       // the two below
+    std::string       def, why;
+    void set(std::string d, std::string w) {
+        std::lock_guard<std::mutex> g(mu);
+        def = std::move(d); why = std::move(w);
+        on.store(true, std::memory_order_release);
+    }
+    std::string text(std::string OutOfService::* what) { std::lock_guard<std::mutex> g(mu); return this->*what; }
 };
 
 // Global registry — script declarations populate this at load time.
@@ -128,9 +143,18 @@ public:
         entries_.clear();
     }
 
+    // One per name, for as long as the script is loaded.
+    std::shared_ptr<OutOfService> out_of_service(const std::string& name) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto& p = out_[name];
+        if (!p) p = std::make_shared<OutOfService>();
+        return p;
+    }
+
 private:
     std::mutex mu_;
     std::unordered_map<std::string, std::shared_ptr<InstanceBase>> entries_;
+    std::unordered_map<std::string, std::shared_ptr<OutOfService>> out_;
 };
 
 // Plugin factory hook — the service plugin loader calls these to construct
@@ -153,7 +177,7 @@ class Instance {
     static_assert(std::is_base_of_v<InstanceBase, T>,
                   "xi::Instance<T> requires T : xi::InstanceBase");
 public:
-    explicit Instance(std::string name) {
+    explicit Instance(std::string name) : out_(InstanceRegistry::instance().out_of_service(name)) {
         // Reuse an existing instance under this name if present, otherwise
         // ask the factory to build one.
         if (auto existing = InstanceRegistry::instance().find(name)) {
@@ -173,18 +197,22 @@ public:
 
     // Deref throws instead of UB-on-null when the handle didn't bind (name
     // already bound to a different type, or creation failed). `if (inst)` /
-    // the bool conversion still lets callers test without throwing.
+    // the bool conversion still lets callers test without throwing. The same while the instance
+    // is out of service: the host could not give it its saved def.
     T*       operator->()       { return checked_(); }
     const T* operator->() const { return checked_(); }
     T&       operator*()        { return *checked_(); }
     const T& operator*() const  { return *checked_(); }
 
-    explicit operator bool() const { return static_cast<bool>(ptr_); }
+    explicit operator bool() const { return ptr_ && !out(); }
 
-    std::shared_ptr<T> handle() const { return ptr_; }
+    std::shared_ptr<T> handle() const { return out() ? nullptr : ptr_; }
 
 private:
+    bool out() const { return out_->on.load(std::memory_order_acquire); }
     T* checked_() const {
+        if (out())
+            throw std::runtime_error("instance '" + ptr_->name() + "' does not run: " + out_->text(&OutOfService::why) + "; set its def");
         if (!ptr_)
             throw std::runtime_error(
                 "xi::Instance<T> '" + name_ + "' is unbound — the name is "
@@ -193,6 +221,7 @@ private:
     }
 
     std::shared_ptr<T> ptr_;
+    std::shared_ptr<OutOfService> out_;
     std::string        name_;  // kept only for the unbound-handle error message
 };
 

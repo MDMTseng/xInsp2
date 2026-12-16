@@ -108,7 +108,8 @@ std::string list_(const std::vector<std::string>& v, size_t n = 5) {
 std::vector<std::string> strange_in_(const fs::path& tree, const fs::path& project, const char* what) {
     std::error_code ec;
     if (!fs::exists(tree, ec)) return {};
-    auto bad = g_bundle ? xi::deploy::check(*g_bundle, xi::deploy::Part::Project, tree).errors : xi::deploy::code_changes(tree, project);
+    auto bad = g_bundle ? xi::deploy::check(*g_bundle, xi::deploy::Part::Project, tree).errors
+                        : xi::deploy::code_changes(tree, project, tree.filename() == xi::wc::kCommittedDir);
     for (auto& b : bad) b = std::string(what) + b;
     return bad;
 }

@@ -322,7 +322,16 @@ def interrupted(project: Path, start):
             assert be("get_instance_def", name="size")["min_width"] == 7 + wc and be.run()["msg"].startswith("template ")
             assert not snap.exists() and pj.read_bytes() == whole and json.loads(ij.read_text())["config"]["min_width"] == 7 + wc
     rmtree(work)
-    with start("--working-copy") as be: be("close_project")
+    (project / "line.log").write_text("one\n"); (project / "recipes").mkdir(); (project / "recipes/a.json").write_text("{}")
+    with start("--working-copy") as be:                  # logs and recipes beside a project are normal
+        with open(work / "line.log", "a") as f: f.write("two\n")
+        (work / "recipes/b.json").write_text("{}"); (work / "result.csv").write_text("1")
+        be("commit_working_copy"); be("discard_working_copy")
+        assert (project / "line.log").read_text() == "one\ntwo\n" and (project / "recipes/b.json").exists()
+        (work / "more.dll").write_text("x")
+        be.no("more.dll", "commit_working_copy")
+        (work / "more.dll").unlink()
+        be("close_project")
     for tree in (work, snap):
         if tree == snap: shutil.copytree(work, snap)
         other = tree / "instances/size/instance.json"; good = other.read_bytes()

@@ -45,9 +45,23 @@ inline constexpr const char* kCannotFinish =
 // What a backend before that left of a commit that was cut short: the working copy is then the
 // only complete copy of the project, until it is committed again.
 inline constexpr const char* kOldMarker = ".xinsp_commit_pending";
+// A mark that could not be removed counts no more once this file is there and not older.
+inline constexpr const char* kOldMarkerDone = ".xinsp_commit_finished";
 inline bool only_copy(const std::filesystem::path& canon) {
-    std::error_code ec;
-    return std::filesystem::exists(canon / kOldMarker, ec) || ec;
+    std::error_code ec, e2, e3;
+    if (!std::filesystem::exists(canon / kOldMarker, ec) && !ec) return false;
+    const auto done = std::filesystem::last_write_time(canon / kOldMarkerDone, e2), mark = std::filesystem::last_write_time(canon / kOldMarker, e3);
+    return e2 || e3 || done < mark;
+}
+// The project was committed: the mark of an older backend is out of date.
+inline void drop_old_marker(const std::filesystem::path& canon) {
+    std::error_code ec, e2;
+    std::filesystem::permissions(canon / kOldMarker, std::filesystem::perms::owner_write, std::filesystem::perm_options::add, ec);
+    std::filesystem::remove(canon / kOldMarker, ec);
+    if (!ec) { std::filesystem::remove(canon / kOldMarkerDone, ec); return; }
+    const bool noted = xi::atomic_write(canon / kOldMarkerDone, std::string_view());
+    std::fprintf(stderr, "[xinsp2] WARNING: %s cannot be removed (%s). The project is committed and complete; %s\n", (canon / kOldMarker).string().c_str(),
+                 ec.message().c_str(), noted ? "the file counts no more" : "remove it by hand, or the working copy cannot be discarded");
 }
 
 // True if a project-relative path should be skipped when seeding/mirroring the
@@ -195,8 +209,7 @@ inline bool finish_commit(const std::filesystem::path& canon) {
 inline bool commit_tree(const std::filesystem::path& scratch, const std::filesystem::path& canon) {
     if (!finish_commit(canon) ||   // an earlier one: its snapshot is all that can heal the project
         !copy_whole_tree(scratch, canon / kCommittedDir, /*durable=*/true) || !finish_commit(canon)) return false;
-    std::error_code ec;
-    std::filesystem::remove(canon / kOldMarker, ec);
+    drop_old_marker(canon);
     return true;
 }
 

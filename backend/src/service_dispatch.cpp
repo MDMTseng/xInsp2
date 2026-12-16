@@ -1332,10 +1332,10 @@ void set_inst_state(const std::string& name, InstState s,
                            const std::string& err) {
     g_eng.plugin_mgr().set_instance_state(name, s, err);
     // P2a row: Created -> starting, Faulted -> starting + core fault/prepare_failed,
-    // Active -> ready (and the core slot clears below).
+    // (or asset_missing), Active -> ready (and the core slot clears below).
     if (s == InstState::Faulted) {
         xi::health().set_lifecycle(name, xi::Lifecycle::Starting);
-        xi::health().set_core_service(name, xi::Service::Fault, xi::kReasonPrepareFailed);
+        xi::health().set_core_service(name, xi::Service::Fault, instance_fault_reason_(name));
     } else {
         xi::health().set_lifecycle(name, s == InstState::Active ? xi::Lifecycle::Ready
                                                                  : xi::Lifecycle::Starting);

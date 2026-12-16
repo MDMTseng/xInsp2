@@ -54,6 +54,9 @@ struct InstanceInfo {
     // instance.json "override_key": the name this instance had when it was created, if a
     // rename changed it since. Its machine override stays under it. "" = its name.
     std::string          override_key;
+    // instance.json "machine_layer": the machine layer it was saved with, when a rollback moved
+    // both layers (override_::KeptLayers). As it is on disk.
+    mutable std::string  layer;
     const std::string&   key() const { return override_key.empty() ? name : override_key; }
     std::shared_ptr<InstanceBase> instance;
 };

@@ -137,7 +137,24 @@ static void working_copy() {
     again();
     put("project/.xinsp_work/instances/cam/instance.json", "{\"plugin\":\"cam\",\"config\":{\"x\":3}}");
     put("project/.xinsp_work/assets/new.bin", "x");
+    for (const char* f : {"recipes/a.json", "line.log", "result.csv"}) put(std::string("project/.xinsp_work/") + f, "new");   // data beside it
+    put("project/line.log", "old");
+    put("project/old.csv", "gone in the copy");
     CHECK(dp::code_changes(scratch, canon).empty());
+    for (const char* f : {"more.cpp", "lib/CMakeLists.txt", "plugins/p/model.bin"}) {
+        again();
+        put(std::string("project/.xinsp_work/") + f, "x");
+        CHECK(dp::code_changes(scratch, canon).size() == 1);
+    }
+    for (auto [rel, text] : {std::pair{"instances/b/instance.json", "{\"plugin\":\"cam\"}"}, std::pair{"instances/cam/instance.json", "{\"plugin\":\"b\"}"}}) {
+        again();
+        put(std::string("project/.xinsp_work/") + rel, text);
+        CHECK(dp::code_changes(scratch, canon).size() == 1 && dp::code_changes(scratch, canon, /*unfinished=*/true).empty());
+    }
+    again();
+    fs::remove_all(scratch / "instances" / "cam");
+    CHECK(dp::code_changes(scratch, canon).size() == 1);
+    again();
     put("project/.xinsp_work/script.dll", "script2");
     CHECK(dp::code_changes(scratch, canon) == std::vector<std::string>{"script.dll"});
     again();
@@ -169,13 +186,20 @@ static void copy_of_a_bundle() {
     put("project/.xinsp_work/instances/cam/instance.json", "{\"plugin\":\"cam\",\"config\":{\"x\":3}}");
     put("project/.xinsp_work/assets/new.bin", "x");
     put("project/.xinsp_work/.vscode/x.json", "x");
+    put("project/old.cpp", "x");
+    put("project/.xinsp_work/old.cpp", "x");
+    put("project/plugins/p/run.log", "x");
+    put("project/.xinsp_work/plugins/p/run.log", "xy");
+    put("project/recipe.json", "{}");                                  // also there, and grown since
+    put("project/.xinsp_work/recipe.json", "{\"a\":1}");
+    put("project/.xinsp_work/logs/line.log", "x");
     CHECK(c().errors.empty() && c().tuned.empty());
     put("project/project.json", "{\"na");                              // torn: not what is loaded
     put("project/instances/cam/instance.json", "");
     CHECK(c().errors.empty() && !check(true).errors.empty());
     for (auto [rel, text, word] : {std::tuple{"instances/cam/instance.json", "{\"plugin\":\"other\"}", "another plugin"},
                                    std::tuple{"instances/b/instance.json", "{\"plugin\":\"cam\"}", "instance 'b' is not part"},
-                                   std::tuple{"script.dll", "x", "script.dll was changed"}, std::tuple{"notes.txt", "x", "not part"},
+                                   std::tuple{"script.dll", "x", "script.dll was changed"}, std::tuple{"x.dll", "x", "not part"}, std::tuple{"x.cpp", "x", "not part"},
                                    std::tuple{"plugins/x/plugin.json", "{}", "not part"}, std::tuple{"project.json", "{\"name\":\"q\"}", "more than params"}}) {
         bundle();
         again();

@@ -907,8 +907,8 @@ A refused command replies `ok: false`, `error: "mode_refused: …"`, `data: { "c
 `create_instance`, `remove_instance`, `rename_instance` and `discard_working_copy`. In a bundle
 its own project, its own script DLL and `discard_working_copy` are allowed. Everything else works
 as in dev mode: params, defs, `prepare` / `commit`, rollback, overrides, `put_asset`, switches. A
-`commit_working_copy` is refused when the working copy has more than config, in a bundle also when it
-has other instances than the bundle.
+`commit_working_copy` is refused when the working copy has another program (code, plugins, `project.json`
+beside the params) or other instances than the project. Logs, recipes and results in it are fine.
 
 `set_mode` changes nothing that runs. It needs the control seat, and a plugin cannot send it. The mode
 is not kept over a restart; `--mode=production` starts in it. A change is in the lifecycle journal
@@ -1423,7 +1423,9 @@ script-loaded ones.
 **What counts as committed.** After `commit()` the host reads the def back. A target failed when its
 def is unchanged and not the prepared one; when its def names an [asset](assets.md) that cannot be
 kept (the plugin runs it, a recovery goes to the def before it); or when an instance that was out of
-service reports the plugin's defaults instead of what was prepared: it stays out of service.
+service still reports the plugin's default for a key for which something else was prepared: it stays
+out of service. (Keys that are [no configuration](c-abi.md#7-plugin-manifest--pluginjson), such as
+counters, do not count.)
 
 **Partial commit.** When any target failed (also a `rollback` that could not put the old
 def back) dispatch is **held**: `get_health` says `project_loaded`, the journal has
@@ -1655,7 +1657,8 @@ later crash-resume from adopting it. The reply data then carries `"working_copy"
 - `discard_working_copy` `args: {}` → delete the scratch, re-seed from canonical,
   reopen. Refused while the project has the mark of a backend before `.xinsp_committed`
   (`.xinsp_commit_pending`: it was interrupted in a commit): the project may be half written and the
-  working copy is its only whole copy. Commit it, then it can be discarded. Reply is the project JSON (same shape as `open_project`). When a file in the scratch
+  working copy is its only whole copy. Commit it, then it can be discarded (also when the mark itself
+  cannot be deleted: then `.xinsp_commit_finished` beside it says that it is out of date). Reply is the project JSON (same shape as `open_project`). When a file in the scratch
   is in use, so that it cannot go as a whole, the reply is an error: nothing was discarded, and
   the project is open again with what had been saved in the working copy.
 
@@ -2272,7 +2275,7 @@ tuning). Layout:
 
 | Path | Content |
 |---|---|
-| `<machine-dir>/overrides/<instance>.json` (the name the instance was created with) | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}, "before_rollback": {"<project folder>": {"patch", "project", "becomes"}}}` (the last one only while a [rollback](#rollback) is not saved) |
+| `<machine-dir>/overrides/<instance>.json` (the name the instance was created with) | `{"schema":"xi.machine-override/1", "instance", "plugin", "patch": {RFC 7386 merge patch}, "base": {project-layer def the patch was last written against}, "by_project": {"<project folder>": {the plugin's machine_only keys}}, "layers": {"<project folder>": {"now", "others": [{"id", "patch", "project"}]}}}` (the last one only while a [rollback](#rollback) can be undone by a restart or a discard) |
 
 - **Keyed by instance name, machine-wide, on purpose**: one calibration spans
   recipes and projects. It applies only when `plugin` matches the instance's
@@ -2443,11 +2446,14 @@ reply and the record say `layer:"both"` (else `"project"`). Both layers are live
 project layer is written by the next save, like any other project edit. The override file is
 written before the def is applied and put back when a later step fails.
 
-Until that save the override file also has the machine layer from before the rollback
-(`before_rollback`). A backend that ends before it, at any point, or a `discard_working_copy`,
-leaves the project as it was on disk, and the next open then takes the old machine layer too:
-the two layers are always both from before the rollback or both from after it. An override set or
-cleared after the rollback holds either way. A file that cannot be read or written refuses the rollback: unreadable is
+The two layers are always both from before a rollback or both from after it. A rollback gives the
+machine layer an id, and a save writes it into `instance.json` (`machine_layer`) with the project
+layer. While an `instance.json` of the project or of its working copy has another one, the override
+file keeps that layer too (`layers`), and an open takes the layer that its `instance.json` names. So
+a backend that ends before the save, at any point, has both old layers after the restart, and so has
+a `discard_working_copy` before a commit that succeeded, also when the working copy was saved, or the
+instance removed in it. An override set or cleared after the rollback holds either way. Is the project
+layer the one on disk already, then the rollback itself writes the id, and nothing is left to save. A file that cannot be read or written refuses the rollback: unreadable is
 not "no override".
 
 **Both layers or none.** The rollback succeeds only when the def was read back and moved.

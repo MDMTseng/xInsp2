@@ -36,6 +36,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -495,8 +497,9 @@ inline std::string all_marked(const std::vector<std::string>& sticky) {
 // plugin's default (`defaults`) although another value was asked for says no: what a new object
 // reports proves nothing. Any other value is the plugin's way of writing what it got. `told`:
 // the plugin said that it took the def, so a key that it does not report is no sign against it.
+// `not_config`: sticky and runtime keys (a counter in the def). They say nothing either way.
 inline bool shows(const std::string& want, const std::string& have, const std::string& defaults,
-                  const std::vector<std::string>& sticky, bool told) {
+                  const std::vector<std::string>& not_config, bool told) {
     if (is_empty_object(have)) return is_empty_object(defaults);   // a plugin that never reports: nobody can say
     const auto doc = [](const std::string& t) { return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(t.data(), t.size(), 0), yyjson_doc_free); };
     const auto w = doc(want), h = doc(have), d = doc(defaults);
@@ -505,7 +508,7 @@ inline bool shows(const std::string& want, const std::string& have, const std::s
     size_t i, n; yyjson_val *k, *v;
     yyjson_obj_foreach(yyjson_doc_get_root(w.get()), i, n, k, v) {
         const std::string name(yyjson_get_str(k), yyjson_get_len(k));
-        if (yyjson_is_null(v) || std::find(sticky.begin(), sticky.end(), name) != sticky.end()) continue;
+        if (yyjson_is_null(v) || std::find(not_config.begin(), not_config.end(), name) != not_config.end()) continue;
         asked = true;
         auto now = yyjson_obj_getn(yyjson_doc_get_root(h.get()), name.data(), name.size());
         auto was = yyjson_obj_getn(d ? yyjson_doc_get_root(d.get()) : nullptr, name.data(), name.size());
@@ -555,13 +558,19 @@ inline std::map<std::string, std::string> assign_keys(const std::map<std::string
 
 // ---- the on-disk store ---------------------------------------------------
 
-// The machine layer as it was before a rollback that moved both layers. The override file is
-// written at once, the project layer only when the project is saved: until then a restart (or a
-// discard) has the project from before, and must get the machine layer that belongs to it.
-struct BeforeRollback {
+// A rollback moves both layers. The machine layer is in the override file at once, the project
+// layer in the project on disk with the next save, and in a working copy that is not the project
+// yet: until a commit a discard goes back. So the two say who belongs together: instance.json has
+// the id of its machine layer, and the override file keeps the others while one of them may come
+// back (Store::settle).
+struct Layer {
+    std::string id;        // "" = from before the first rollback
     std::string patch;     // without the machine_only keys: those are not rolled back
-    std::string project;   // the def in instance.json then
-    std::string becomes;   // the project layer the rollback made: once instance.json has it, the rollback holds
+    std::string project;   // the project layer it was made with
+};
+struct KeptLayers {
+    std::string now;            // of the patch of the override
+    std::vector<Layer> others;  // the oldest first
 };
 
 struct Override {
@@ -571,13 +580,13 @@ struct Override {
     std::map<std::string, std::string> by_project;   // project id -> its machine_only keys
     std::string unplaced = "{}";          // machine_only keys in the shared patch: no project set them
     std::vector<std::string> ignored;     // machine_only keys set elsewhere and not in this project
-    std::map<std::string, BeforeRollback> unsaved;   // project id -> a rollback it does not have on disk yet
+    std::map<std::string, KeptLayers> layers;   // project id -> a rollback that it does not have on disk for good
 };
 
 class Store {
 public:
     // `dir` = <machine-dir>/overrides (created on first write).
-    void set_dir(std::filesystem::path dir) { std::lock_guard lk(mu_); dir_ = std::move(dir); }
+    void set_dir(std::filesystem::path dir) { std::lock_guard lk(mu_); dir_ = std::move(dir); rolled_.reset(); }
     bool enabled() const { std::lock_guard lk(mu_); return !dir_.empty(); }
 
     // The override file of each instance that does not have the one of its own name.
@@ -590,6 +599,7 @@ public:
     void set_project_folder(const std::string& folder, const std::string& release = {}) {
         std::lock_guard lk(mu_);
         project_id_ = override_::project_id(folder) + (release.empty() ? "" : "#" + release);
+        rolled_.reset();
     }
     // `sticky`: those of them that are no configuration.
     void set_machine_only(const std::string& plugin, const std::vector<std::string>& keys, const std::vector<std::string>& sticky = {}) {
@@ -621,17 +631,13 @@ public:
         if (dir_.empty()) { err = "machine overrides unavailable"; return false; }
         if (!valid_name(name)) { err = "invalid instance name"; return false; }
         auto by_project = o.by_project;
-        auto keys = machine_only_keys_(o.plugin);
+        const auto keys = kept_apart_(o);
         const std::string patch = without_keys(o.patch, of_(sticky_, o.plugin));
-        if (auto it = by_project.find(project_id_); it != by_project.end()) {
-            const auto had = key_names(it->second);
-            keys.insert(keys.end(), had.begin(), had.end());
-        }
         if (!project_id_.empty()) by_project[project_id_] = pick_keys(patch, keys);
         for (auto it = by_project.begin(); it != by_project.end();)
             it = is_empty_object(it->second) ? by_project.erase(it) : std::next(it);
         const std::string shared = overlay(project_id_.empty() ? patch : without_keys(patch, keys), o.unplaced);
-        if (by_project.empty() && o.unsaved.empty() && is_empty_object(shared)) return remove_(name, err);
+        if (by_project.empty() && o.layers.empty() && is_empty_object(shared)) return remove_(name, err);
         std::string text;
         {
             yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
@@ -649,16 +655,21 @@ public:
                 for (auto& [id, v] : by_project) detail::put(d, bp, id.data(), id.size(), detail::parse(d, v));
                 yyjson_mut_obj_add_val(d, root, "by_project", bp);
             }
-            if (!o.unsaved.empty()) {
-                auto un = yyjson_mut_obj(d);
-                for (auto& [id, b] : o.unsaved) {
-                    auto v = yyjson_mut_obj(d);
-                    yyjson_mut_obj_add_val(d, v, "patch", detail::parse(d, b.patch));
-                    yyjson_mut_obj_add_val(d, v, "project", detail::parse(d, b.project));
-                    yyjson_mut_obj_add_val(d, v, "becomes", detail::parse(d, b.becomes));
-                    detail::put(d, un, id.data(), id.size(), v);
+            if (!o.layers.empty()) {
+                auto all = yyjson_mut_obj(d);
+                for (auto& [id, l] : o.layers) {
+                    auto v = yyjson_mut_obj(d), others = yyjson_mut_arr(d);
+                    yyjson_mut_obj_add_strncpy(d, v, "now", l.now.data(), l.now.size());
+                    for (auto& b : l.others) {
+                        auto e = yyjson_mut_arr_add_obj(d, others);
+                        yyjson_mut_obj_add_strncpy(d, e, "id", b.id.data(), b.id.size());
+                        yyjson_mut_obj_add_val(d, e, "patch", detail::parse(d, b.patch));
+                        yyjson_mut_obj_add_val(d, e, "project", detail::parse(d, b.project));
+                    }
+                    yyjson_mut_obj_add_val(d, v, "others", others);
+                    detail::put(d, all, id.data(), id.size(), v);
                 }
-                yyjson_mut_obj_add_val(d, root, "before_rollback", un);
+                yyjson_mut_obj_add_val(d, root, "layers", all);
             }
             size_t n = 0;
             char* s = yyjson_mut_write(d, YYJSON_WRITE_PRETTY, &n);
@@ -671,7 +682,10 @@ public:
         const auto path = path_(name);
         const auto before = bytes_(path);
         if (!xi::atomic_write(path, text)) { err = "write failed: " + u8_(path); return false; }
-        if (bytes_(path) == text) return true;
+        if (bytes_(path) == text) {
+            if (rolled_) { if (o.layers.count(project_id_)) rolled_->insert(key_(name)); else rolled_->erase(key_(name)); }
+            return true;
+        }
         // Not what was written, or not readable: the caller goes on as if nothing had been.
         err = "read-back check failed: " + u8_(path);
         std::error_code ec;
@@ -689,6 +703,7 @@ public:
         std::error_code ec;
         std::filesystem::remove(path_(name), ec);
         if (ec) { err = "remove failed: " + ec.message(); return false; }
+        if (rolled_) rolled_->erase(key_(name));
         return true;
     }
 
@@ -755,40 +770,71 @@ public:
         return false;
     }
 
-    // ---- a rollback that is not saved yet --------------------------------------------
-    // `next` is the override after a rollback, `now` the one before it: remember what belongs to
-    // the project on disk, whose def is `saved`. Not when the project layer is that one anyway.
-    void note_rollback(Override& next, const Override& now, const std::string& saved) const {
+    // ---- which machine layer belongs to the project on disk ---------------------------
+    // `next` is the override after a rollback, `now` the one before it, made with the project
+    // layer `project`; its layer has the id `id` when none is on record.
+    void note_rollback(Override& next, const Override& now, const std::string& project, const std::string& id) const {
         std::lock_guard lk(mu_);
-        const auto keys = machine_only_keys_(now.plugin);
-        if (same_(saved, next.base, keys)) { next.unsaved.erase(project_id_); return; }
-        auto& b = next.unsaved.try_emplace(project_id_, BeforeRollback{without_keys(now.patch, keys), saved, {}}).first->second;
-        b.becomes = next.base;
+        auto& l = next.layers.try_emplace(project_id_, KeptLayers{id, {}}).first->second;
+        std::erase_if(l.others, [&](auto& b) { return b.id == l.now; });
+        l.others.push_back({l.now, without_keys(now.patch, machine_only_keys_(now.plugin)), project});
+        std::random_device rd;
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "%08x%08x", (unsigned)rd(), (unsigned)rd());
+        l.now = buf;
     }
-    // An open found `saved` in instance.json. Was a rollback never saved there, then the machine
-    // layer goes back to the one that belongs to it. False: that could not be written.
-    bool project_opened(const std::string& name, const std::string& saved, std::string& err) {
+    // The id of the layer that `name` runs with; nullopt: no rollback is on record.
+    std::optional<std::string> layer_of(const std::string& name) const {
         std::lock_guard lk(mu_);
+        if (!rolled_locked_().count(key_(name))) return std::nullopt;
+        const auto o = read_(name, nullptr);
+        const auto l = o ? o->layers.find(project_id_) : decltype(o->layers.find(project_id_)){};
+        return o && l != o->layers.end() ? std::optional(l->second.now) : std::nullopt;
+    }
+    // An open found the layer id `id` in instance.json: that machine layer applies from now on.
+    // An id nobody knows: the oldest, the one from before the rollbacks. False: not written.
+    bool project_opened(const std::string& name, const std::string& id, std::string& err) {
+        std::lock_guard lk(mu_);
+        if (!rolled_locked_().count(key_(name))) return true;
         auto o = read_(name, nullptr);
-        const auto b = o ? o->unsaved.find(project_id_) : decltype(o->unsaved.find(project_id_)){};
-        if (!o || b == o->unsaved.end()) return true;
-        const auto keys = machine_only_keys_(o->plugin);
-        if (!same_(saved, b->second.becomes, keys)) {
-            o->patch = overlay(without_keys(b->second.patch, keys), pick_keys(o->patch, keys));
-            o->base = b->second.project;
-        }
-        o->unsaved.erase(b);
+        const auto it = o ? o->layers.find(project_id_) : decltype(o->layers.find(project_id_)){};
+        if (!o || it == o->layers.end() || it->second.now == id || it->second.others.empty()) return true;
+        auto& l = it->second;
+        auto to = std::find_if(l.others.begin(), l.others.end(), [&](auto& b) { return b.id == id; });
+        if (to == l.others.end()) to = l.others.begin();
+        const auto keys = kept_apart_(*o);
+        // The one that goes may be in the working copy: it is exchanged, not dropped.
+        Layer b{l.now, without_keys(o->patch, keys), o->base};
+        std::swap(b, *to);
+        o->patch = overlay(b.patch, pick_keys(o->patch, keys));
+        o->base = b.project;
+        l.now = b.id;
         return put_(name, *o, err);
     }
-    // instance.json of `name` is about to say `saved`, or (`done`) says it.
-    bool project_saved(const std::string& name, const std::string& saved, bool done, std::string& err) {
+    // THE place where a record goes: `on_disk` has the layer ids that instance.json files of this
+    // project have, by override file, its working copy included. Nothing else than the present
+    // layer there (also: no such instance any more): nothing can come back.
+    bool has_layers() const { std::lock_guard lk(mu_); return !rolled_locked_().empty(); }
+    void settle(const std::map<std::string, std::set<std::string>>& on_disk) {
         std::lock_guard lk(mu_);
-        auto o = read_(name, nullptr);   // unreadable: nothing is known of a rollback
-        const auto b = o ? o->unsaved.find(project_id_) : decltype(o->unsaved.find(project_id_)){};
-        if (!o || b == o->unsaved.end()) return true;
-        if (done) o->unsaved.erase(b);
-        else b->second.becomes = saved;
-        return put_(name, *o, err);
+        const auto all = rolled_locked_();
+        const auto names = std::exchange(keys_, {});   // here they are files, not instances
+        for (const auto& key : all) {
+            auto o = read_(key, nullptr);
+            if (!o || !o->layers.count(project_id_)) continue;
+            auto& l = o->layers[project_id_];
+            const auto it = on_disk.find(fold(key));
+            const auto there = it == on_disk.end() ? std::set<std::string>{} : it->second;
+            const size_t had = l.others.size();
+            if (std::all_of(there.begin(), there.end(), [&](auto& i) { return i == l.now; })) o->layers.erase(project_id_);
+            else {
+                for (size_t i = l.others.size(); i-- > 1;) if (!there.count(l.others[i].id)) l.others.erase(l.others.begin() + i);
+                if (l.others.size() == had) continue;
+            }
+            if (std::string err; !put_(key, *o, err))
+                std::fprintf(stderr, "[xinsp2] WARNING: machine override '%s': %s\n", key.c_str(), err.c_str());   // the next one does it
+        }
+        keys_ = names;
     }
 
     // ---- project-layer memory (the project def behind each overridden instance) ----
@@ -828,18 +874,35 @@ private:
         return it != m.end() ? it->second : std::vector<std::string>{};
     }
     std::vector<std::string> machine_only_keys_(const std::string& plugin) const { return of_(machine_only_, plugin); }
+    // The machine_only keys of an override, also when its plugin is not loaded (yet).
+    std::vector<std::string> kept_apart_(const Override& o) const {
+        auto keys = machine_only_keys_(o.plugin);
+        if (auto it = o.by_project.find(project_id_); it != o.by_project.end()) {
+            const auto had = key_names(it->second);
+            keys.insert(keys.end(), had.begin(), had.end());
+        }
+        return keys;
+    }
     std::string key_(const std::string& name) const {
         auto it = keys_.find(name);
         return it == keys_.end() ? name : it->second;
     }
     std::filesystem::path path_(const std::string& name) const { return dir_ / std::filesystem::u8path(key_(name) + ".json"); }
-    static bool same_(const std::string& a, const std::string& b, const std::vector<std::string>& but) {
-        const auto parse = [&](const std::string& t) {
-            const std::string s = without_keys(t, but);
-            return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(s.data(), s.size(), 0), yyjson_doc_free);
-        };
-        const auto x = parse(a), y = parse(b);
-        return x && y && yyjson_equals(yyjson_doc_get_root(x.get()), yyjson_doc_get_root(y.get()));
+    // The override files with a record for the open project.
+    std::set<std::string>& rolled_locked_() const {
+        if (rolled_) return *rolled_;
+        rolled_.emplace();
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir_, ec), end; !dir_.empty() && !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() != ".json") continue;
+            const std::string text = bytes_(it->path()).value_or("");
+            if (text.find("\"layers\"") == std::string::npos) continue;
+            yyjson_doc* d = yyjson_read(text.data(), text.size(), 0);
+            if (d && yyjson_obj_getn(yyjson_obj_get(yyjson_doc_get_root(d), "layers"), project_id_.data(), project_id_.size()))
+                rolled_->insert(u8_(it->path().stem()));
+            yyjson_doc_free(d);
+        }
+        return *rolled_;
     }
     static std::optional<std::string> bytes_(const std::filesystem::path& p) {
         std::ifstream f(p, std::ios::binary);
@@ -881,10 +944,16 @@ private:
         if (auto bp = yyjson_obj_get(root, "by_project"); yyjson_is_obj(bp))
             yyjson_obj_foreach(bp, i, n, k, v)
                 if (yyjson_is_obj(v)) o.by_project[std::string(yyjson_get_str(k), yyjson_get_len(k))] = w(v);
-        if (auto un = yyjson_obj_get(root, "before_rollback"); yyjson_is_obj(un))
-            yyjson_obj_foreach(un, i, n, k, v)
-                if (auto p = yyjson_obj_get(v, "patch"), j = yyjson_obj_get(v, "project"), b = yyjson_obj_get(v, "becomes"); yyjson_is_obj(p) && j && b)
-                    o.unsaved[std::string(yyjson_get_str(k), yyjson_get_len(k))] = {w(p), w(j), w(b)};
+        const auto str = [](yyjson_val* v) { return yyjson_is_str(v) ? std::string(yyjson_get_str(v), yyjson_get_len(v)) : std::string(); };
+        if (auto all = yyjson_obj_get(root, "layers"); yyjson_is_obj(all))
+            yyjson_obj_foreach(all, i, n, k, v) {
+                auto& l = o.layers[std::string(yyjson_get_str(k), yyjson_get_len(k))];
+                l.now = str(yyjson_obj_get(v, "now"));
+                size_t x, m; yyjson_val* e;
+                yyjson_arr_foreach(yyjson_obj_get(v, "others"), x, m, e)
+                    if (auto p = yyjson_obj_get(e, "patch"), j = yyjson_obj_get(e, "project"); yyjson_is_obj(p) && j)
+                        l.others.push_back({str(yyjson_obj_get(e, "id")), w(p), w(j)});
+            }
         yyjson_doc_free(d);
         const auto keys = machine_only_keys_(o.plugin);
         o.unplaced = pick_keys(o.patch, keys);
@@ -906,6 +975,7 @@ private:
     }
 
     mutable std::mutex mu_;
+    mutable std::optional<std::set<std::string>> rolled_;   // see rolled_locked_()
     std::filesystem::path dir_;
     std::unordered_map<std::string, std::string> project_;   // by key
     std::unordered_map<std::string, std::string> keys_;      // instance -> key, where they differ

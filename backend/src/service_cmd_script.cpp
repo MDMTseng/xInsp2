@@ -510,13 +510,14 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             // set_instance_def returns non-zero for defs the new DLL doesn't
             // declare (renamed / deleted) — best-effort, like the param replay,
             // those entries stay cached and quietly no-op.
+            script_refused_({}, {});   // those of the script before
             if (g_eng.script().set_instance_def) {
                 for (auto& [iname, def] : g_eng.instance_def_cache) {
-                    // Without its assets it still gets its def: the alternative is the default in
-                    // the source, which nobody would notice. The state says what is wrong.
+                    // Without its assets it does not get its def, and the default in the source
+                    // is no substitute: it is out of service, as a plugin instance would be.
                     xi::assets::Hold assets;
                     std::string lacks;
-                    (void)xi::assets::store().hold(def, assets, lacks);
+                    const bool whole = xi::assets::store().hold(def, assets, lacks);
                     // Replaying a cached def enters the freshly-swapped DLL's plugin
                     // code while we hold g_eng.script_mu. A plugin that throws
                     // (or faults, via the SEH translator) on an old/incompatible cached
@@ -524,13 +525,18 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
                     // keep replaying the rest (guarded_script_call never touches the
                     // held locks in its catch arms). Best-effort like the param replay:
                     // a nonzero rc (unknown/renamed def) quietly no-ops.
-                    const auto took = guarded_script_call(
+                    int rc = -1;
+                    (void)guarded_script_call(
                         "replay set_instance_def '" + iname + "'",
                         "replay set_instance_def",
-                        [&] { return g_eng.script().set_instance_def(iname.c_str(), def.c_str()); });
-                    if (took == ScriptCallOutcome::Ok && !lacks.empty()) {
-                        set_inst_state(iname, InstState::Faulted, lacks);
-                        push_recent_error(iname, lacks);
+                        [&] {
+                            auto& sc = g_eng.script();
+                            return rc = whole ? sc.set_instance_def(iname.c_str(), def.c_str())
+                               : sc.refuse_instance ? sc.refuse_instance(iname.c_str(), def.c_str(), lacks.c_str()) : -3;
+                        });
+                    if (!whole && rc != -1) {
+                        if (rc == -3) lacks += " (this script DLL was built by an older backend and runs the instance with the default in its source: compile it again)";
+                        script_refused_(iname, lacks);
                     }
                 }
                 if (!g_eng.instance_def_cache.empty()) {

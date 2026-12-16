@@ -554,6 +554,12 @@ void wf_append_health_components_(std::string& out, bool& first, const std::vect
                                   const std::map<std::string, xi::HealthRegistry::RowView>& rows);
 
 // ---- production mode, exported bundles (service_mode.cpp; docs/internals/production-mode.md) ----
+// Script instances that are out of service; script_set_def_ is how a command sets a script
+// instance's def (the caller holds script_mu). Control thread only.
+void script_refused_(const std::string& name, const std::string& why);
+std::string script_refused_text_(const std::string& name);   // "" = it runs
+int script_set_def_(const std::string& name, const std::string& def);
+
 bool bundle_start_(const std::filesystem::path& exe_dir);   // true: this backend is one's; its files are checked
 bool bundle_usable_();                                      // ... and they are all as exported
 std::filesystem::path bundle_plugins_();

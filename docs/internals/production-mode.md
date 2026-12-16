@@ -12,8 +12,9 @@ neither is refused, and `tools/test_production_mode.py` fails until it is in one
 allowed command cannot start a compiler by a detour. A commit of a working copy, and whatever would
 finish an interrupted one from its snapshot (`.xinsp_committed`), check it first (`strange_in_`): in a
 bundle against the manifest, like the project itself (`deploy::check` with `copy`: the same instances
-with the same plugins), in a source project against the project (`code_changes`). Anything other than
-config refuses it. `save_project` takes only a `project.json`-like
+with the same plugins), in a source project against the project (`code_changes`). Another
+program (`is_program`: code, build files, all of `plugins/` and `packages/`, and `project.json` beside
+the params) or another instance set refuses it; data files beside the project do not. `save_project` takes only a `project.json`-like
 file that is not code or a listed file of the bundle. A plugin can read the mode, not set it.
 
 **Start of a bundle.** `bundle_start_` looks for `../deploy.json` from the exe, before the plugin

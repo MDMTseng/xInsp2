@@ -8,6 +8,7 @@
   "has_ui": true,
   "contracts": {"produces": ["xi.frame/1", "xi.fault/1"], "consumes": []},
   "manifest": {
+    "runtime": ["streaming"],
     "switch": "source",
     "inputs": [
       {"key": "command", "type": "string"},

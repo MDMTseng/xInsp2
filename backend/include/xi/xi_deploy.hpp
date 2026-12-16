@@ -80,6 +80,17 @@ inline bool is_code(const fs::path& p) {
            name == "pluginlet.json";
 }
 
+// What a DLL is built from.
+inline bool is_source(const fs::path& p) {
+    static const std::set<std::string> ext = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".cu", ".cmake", ".def", ".lib", ".rc"};
+    return ext.count(lower(assets::u8(p.extension()))) || lower(assets::u8(p.filename())) == "cmakelists.txt";
+}
+// In a source project: not a log, a recipe or a result beside it.
+inline bool is_program(const fs::path& rel) {
+    const auto first = lower(assets::u8(*rel.begin()));
+    return is_code(rel) || is_source(rel) || first == "plugins" || first == "packages";
+}
+
 // `rel` is relative to a project folder. What tuning writes: defs, params, assets.
 inline bool is_config(const fs::path& rel) {
     if (rel.empty()) return false;
@@ -162,7 +173,7 @@ inline bool is_by_the_way_(const fs::path& rel) {
 enum class Part { Program, Project };
 
 // `copy`: a working copy or an unfinished commit, checked as the project in place of
-// project/. Its config may differ, and it may have no file but config that the bundle has not.
+// project/. Its config may differ.
 inline Check check(const Manifest& m, Part part, const fs::path& copy = {}) {
     Check out;
     const auto project = copy.empty() ? m.root / "project" : copy;
@@ -217,7 +228,8 @@ inline Check check(const Manifest& m, Part part, const fs::path& copy = {}) {
             if (copy.empty() ? it.depth() == 0 && assets::u8(in).starts_with(".xinsp_") : is_by_the_way_(in)) { it.disable_recursion_pending(); continue; }
             const auto rel = fs::path(top) / in;
             std::error_code e2;
-            if (it->is_regular_file(e2) && (copy.empty() ? is_code(rel) : !is_config(in)) && !m.files.count(assets::u8(rel)))
+            // (A copy that brings a source file is not just tuned, unless the project has it too.)
+            if (it->is_regular_file(e2) && (is_code(rel) || (!copy.empty() && is_source(in) && read_text(it->path()) != read_text(m.root / rel))) && !m.files.count(assets::u8(rel)))
                 out.errors.push_back(assets::u8(rel) + " is not part of the bundle");
         }
     }
@@ -244,10 +256,23 @@ inline Check check(const Manifest& m, Part part, const fs::path& copy = {}) {
     return out;
 }
 
+// name -> plugin, of every instances/<name>/instance.json.
+inline std::map<std::string, std::string> instances_of_(const fs::path& project) {
+    std::map<std::string, std::string> out;
+    std::error_code ec, e2;
+    for (fs::directory_iterator it(project / "instances", ec), end; !ec && it != end; it.increment(ec)) {
+        if (!fs::exists(it->path() / "instance.json", e2)) continue;
+        const auto d = parse(read_text(it->path() / "instance.json"));
+        out[assets::u8(it->path().filename())] = d ? assets::detail::str(yyjson_doc_get_root(d.get()), "plugin") : std::string();
+    }
+    return out;
+}
+
 // Files in which a working copy, or an unfinished commit, differs from its project other than
 // in config: in production mode a source project must not get code that way. (A bundle has a
-// manifest to compare with: check().) `limit`: enough to name.
-inline std::vector<std::string> code_changes(const fs::path& scratch, const fs::path& canon, size_t limit = 5) {
+// manifest to compare with: check().) `unfinished`: the project may be torn, a commit that was cut
+// short was writing it, so its instances say nothing. `limit`: enough to name.
+inline std::vector<std::string> code_changes(const fs::path& scratch, const fs::path& canon, bool unfinished = false, size_t limit = 5) {
     std::vector<std::string> out;
     const auto walk = [&](const fs::path& a, const fs::path& b, bool compare) {
         std::error_code ec;
@@ -256,7 +281,7 @@ inline std::vector<std::string> code_changes(const fs::path& scratch, const fs::
             const auto rel = it->path().lexically_relative(a);
             std::error_code e2;
             if (is_by_the_way_(rel)) { it.disable_recursion_pending(); continue; }
-            if (!it->is_regular_file(e2) || is_config(rel)) continue;
+            if (!it->is_regular_file(e2) || is_config(rel) || !is_program(rel)) continue;
             const bool same = fs::exists(b / rel, e2) &&
                 (!compare || (fs::file_size(b / rel, e2) == it->file_size(e2) && read_text(b / rel) == read_text(it->path())));
             if (!same) out.push_back(assets::u8(rel));
@@ -268,6 +293,13 @@ inline std::vector<std::string> code_changes(const fs::path& scratch, const fs::
         const auto a = parse(read_text(scratch / "project.json")), b = parse(read_text(canon / "project.json"));
         // The project's own may be torn: a commit that was cut short was writing it.
         if (!a || (b && !same_project_(yyjson_doc_get_root(a.get()), yyjson_doc_get_root(b.get())))) out.push_back("project.json");
+    }
+    if (!unfinished) {
+        const auto a = instances_of_(scratch), b = instances_of_(canon);
+        for (auto& [n, p] : a)
+            if (const auto it = b.find(n); it == b.end()) out.push_back("instance '" + n + "'");
+            else if (p != it->second) out.push_back("plugin of instance '" + n + "'");
+        for (auto& [n, p] : b) if (!a.count(n)) out.push_back("instance '" + n + "' (it is missing)");
     }
     return out;
 }

@@ -402,7 +402,7 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                         std::lock_guard<std::mutex> lk(g_eng.script_mu);
                         if (g_eng.script().ok() && g_eng.script().set_instance_def) {
                             exists = ibefore.has_value();
-                            int rc = !whole && exists ? -2 : g_eng.script().set_instance_def(iname, def_str);
+                            int rc = !whole && exists ? -2 : script_set_def_(iname, def_str);
                             // Mirror the param path above: write g_eng.instance_def_cache so a
                             // later compile_and_load replays THIS recipe's def, not a stale
                             // pre-load value — else editing the script + recompiling reverts

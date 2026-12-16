@@ -508,6 +508,19 @@ static void test_wc_commit() {
     // What an older backend left: the working copy is the only whole one, until it is committed.
     put(canon / kOldMarker, "");
     CHECK(only_copy(canon) && seed_working_copy(canon, work) && commit_tree(work, canon) && !only_copy(canon));
+#ifdef _WIN32
+    put(canon / kOldMarker, "");
+    {   // one that cannot be removed: what was committed after it is whole all the same
+        HANDLE held = CreateFileW((canon / kOldMarker).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(only_copy(canon) && commit_tree(work, canon) && fs::exists(canon / kOldMarker) && !only_copy(canon));
+        CloseHandle(held);
+    }
+    CHECK(commit_tree(work, canon) && !fs::exists(canon / kOldMarker) && !fs::exists(canon / kOldMarkerDone));
+    put(canon / kOldMarkerDone, "");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    put(canon / kOldMarker, "");                                        // a newer one counts
+    CHECK(only_copy(canon) && commit_tree(work, canon) && !only_copy(canon));
+#endif
     CHECK(drop_working_copy(canon));
     // Half a snapshot (a crash while it was copied) is none.
     put(canon / ".xinsp_committed.part" / "project.json", "X");

@@ -52,7 +52,7 @@ inline std::shared_ptr<CAbiInstanceAdapter> PluginManager::make_adapter_guarded_
         inst_name, plugin_name, pi.handle, raw, pi.reentrant, max_concurrency, pi.is_sink);
     inst->adopt_owner_id(owner.release());
     inst->set_on_fault(on_fault);            // item 14: carry the per-instance policy
-    inst->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);   // enable in-place reinit on this DLL
+    inst->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);   // enable in-place reinit on this DLL
     return inst;
 }
 

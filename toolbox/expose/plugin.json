@@ -12,6 +12,7 @@
   "_readonly_doc": "exchange commands an OBSERVER seat may send: all read, or only edit the caller's own per-connection view state (subscriptions / viewport). clear and publish_diag stay control-only.",
   "_sink_doc": "ordered output sink: the host stages use(\"expose\").push(pack) and flushes it in frame order, so live output stays in frame order under parallel dispatch (dispatch_threads>1) instead of completion order. process() on a declared sink is rejected (sinks are fed fire-and-forget via push).",
   "manifest": {
+    "runtime": ["count", "channels", "preview_degraded"],
     "params": [],
     "inputs": [
       {"key": "$channel", "type": "string"},

@@ -77,9 +77,10 @@ for every plugin.
   instance gets the def before it. Put the asset first, then name it.
 
 Instances that a script declares itself follow the same rules: a def whose bytes are missing is
-refused before the script sees it. One difference: a def saved in `project.json` is given to a newly
-loaded script in any case (the alternative is the default in its source), and `get_state` says
-`faulted` with what is missing. A script cannot open an asset.
+refused before the script sees it. When a script is loaded and the saved def of its instance lacks its
+bytes, the instance is out of service: `get_health` says `failed` / `asset_missing`, and every use of
+its `xi::Instance<T>` handle throws (the run ends with that error) instead of working with the default
+in the source. The def is kept, also by a save, until another one is set. A script cannot open an asset.
 
 ## In a plugin
 

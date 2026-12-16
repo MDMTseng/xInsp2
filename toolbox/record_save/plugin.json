@@ -8,6 +8,7 @@
   "readonly_commands": ["get_status", "bundle_status"],
   "optional": [ { "iface": "xi.control", "min": 1 }, { "iface": "xi.events", "min": 1 }, { "iface": "xi.health", "min": 1 } ],
   "manifest": {
+    "runtime": ["count"],
     "inputs": [
       {"key": "$channel", "type": "string"},
       {"key": "$seq", "type": "int"}

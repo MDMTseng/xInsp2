@@ -28,6 +28,11 @@ static void shows() {
     CHECK(s(R"({"r":2})", R"({"r":2.0})") && !s(R"({"o":{"a":2}})", R"({"o":{"a":1}})"));
     CHECK(!s(R"({"x":3})", R"({"n":0})") && s(R"({"x":3})", R"({"n":0})", true));   // a key it does not report
     CHECK(s(R"({"switched_off":"1"})", R"({"n":0})") && !s(R"({"n":3})", "{}", true));
+    // A counter in the def is no configuration (plugin.json manifest.runtime); without that a plugin
+    // that took everything else looks as if it had not.
+    CHECK(!s(R"({"r":2,"n":7})", R"({"r":2,"n":0})", true));
+    CHECK(xi::override_::shows(R"({"r":2,"n":7})", R"({"r":2,"n":0})", dflt, {"switched_off", "n"}, true));
+    CHECK(!xi::override_::shows(R"({"r":2,"n":7})", R"({"r":1.5,"n":0})", dflt, {"switched_off", "n"}, true));
     CHECK(xi::override_::shows(R"({"n":3})", "{}", "{}", kSticky, false));          // it never reports anything
 }
 

@@ -267,6 +267,34 @@ void cmd_list_instances_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         send_instances_(srv, id, merged_inst, params_json.empty() ? "[]" : params_json);
 }
 
+// `name`: a script instance that does not run, and why; why "" = it got its def; name "" = those of the script before.
+void script_refused_(const std::string& name, const std::string& why) {
+    if (name.empty()) {
+        for (const auto& [n, _] : std::exchange(g_eng.script_refused, {})) {
+            set_inst_state(n, InstState::Active);
+            xi::health().remove_row(n);
+        }
+        return;
+    }
+    if (why.empty()) {
+        if (g_eng.script_refused.erase(name)) set_inst_state(name, InstState::Active);
+        return;
+    }
+    g_eng.script_refused[name] = why;
+    std::fprintf(stderr, "[xinsp2] ERROR: instance '%s' does not run: %s\n", name.c_str(), why.c_str());
+    set_inst_state(name, InstState::Faulted, why);
+    push_recent_error(name, why);
+}
+std::string script_refused_text_(const std::string& name) {
+    const auto it = g_eng.script_refused.find(name);
+    return it == g_eng.script_refused.end() ? std::string() : "instance '" + name + "' does not run: " + it->second + "; set its def";
+}
+int script_set_def_(const std::string& name, const std::string& def) {
+    const int rc = g_eng.script().set_instance_def(name.c_str(), def.c_str());
+    if (rc == 0) script_refused_(name, {});
+    return rc;
+}
+
 void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         auto iname = xp::get_string_field(parsed->args_json, "name");
         if (!iname) { send_rsp_err(srv, id, "missing name"); return; }
@@ -389,7 +417,7 @@ void cmd_set_instance_def_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().set_instance_def) {
                 try {
-                    int rc = g_eng.script().set_instance_def(iname->c_str(), def_str.c_str());
+                    int rc = script_set_def_(*iname, def_str);
                     // Cache an accepted def so compile_and_load replays it into the next
                     // DLL load (else the new DLL's file-scope ctor silently reverts it).
                     if (rc == 0) g_eng.instance_def_cache[*iname] = def_str;

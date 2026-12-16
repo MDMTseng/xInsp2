@@ -67,6 +67,8 @@ struct LoadedScript {
     ResetFn            reset            = nullptr;
     ListInstancesFn    list_instances   = nullptr;
     SetInstanceDefFn   set_instance_def = nullptr;
+    using RefuseInstanceFn = int (*)(const char* name, const char* def_json, const char* why);
+    RefuseInstanceFn   refuse_instance = nullptr;   // not in a DLL built before it
     GetInstanceDefFn   get_instance_def = nullptr;
     ExchangeInstanceFn exchange_instance = nullptr;
     SetUseCallbacksFn  set_use_callbacks = nullptr;
@@ -159,6 +161,7 @@ inline bool load_script(const std::string& dll_path, LoadedScript& out, std::str
     out.reset            = reinterpret_cast<LoadedScript::ResetFn>(GetProcAddress(h, "xi_script_reset"));
     out.list_instances   = reinterpret_cast<LoadedScript::ListInstancesFn>(GetProcAddress(h, "xi_script_list_instances"));
     out.set_instance_def = reinterpret_cast<LoadedScript::SetInstanceDefFn>(GetProcAddress(h, "xi_script_set_instance_def"));
+    out.refuse_instance = reinterpret_cast<LoadedScript::RefuseInstanceFn>(GetProcAddress(h, "xi_script_refuse_instance"));
     out.get_instance_def = reinterpret_cast<LoadedScript::GetInstanceDefFn>(GetProcAddress(h, "xi_script_get_instance_def"));
     out.exchange_instance = reinterpret_cast<LoadedScript::ExchangeInstanceFn>(GetProcAddress(h, "xi_script_exchange_instance"));
     out.set_use_callbacks = reinterpret_cast<LoadedScript::SetUseCallbacksFn>(GetProcAddress(h, "xi_script_set_use_callbacks"));
