@@ -82,6 +82,7 @@ Recognised top-level keys (anything else ignored, no error):
 | `on_fault` | string | no | Per-instance override of the plugin's `on_fault` default (`reuse` / `reinit` / `refuse`). See [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "After a caught crash". |
 | `health` | object | no | `{"fault_streak": N}` (N ≥ 1): opt-in inferred outage — N consecutive `xi.fault/1` replies from the pack door set core `degraded`/`fault_streak` on the instance state row; a good reply clears it. Absent/0 = off. See [`../new_gen/04-health-contract.md`](../new_gen/04-health-contract.md#instance-state-rows-p2a). |
 | `override_key` | string | no | Written by `rename_instance`: the name this instance was created with. Its [machine override](ws-protocol.md#machine-base-overrides) is `<machine-dir>/overrides/<override_key>.json`. Its config history goes by this name too. Absent = the folder name. When two instances ask for the same file (a folder copied by hand), one gets it and the other one its own, with an open warning. |
+| `machine_layer` | string | no | Written after a [rollback](ws-protocol.md#rollback) that also changed the machine override: which state of that override this def belongs to. Leave it as it is. |
 | `isolation` | string | no | **Deprecated, ignored** (any value) with a one-time warning — all instances run in-process (process isolation + SHM removed 2026-05; see [`../internals/fe-be.md`](../internals/fe-be.md)). |
 
 `config` need **not** match `get_def()`'s shape — `set_def` ignores unrecognised

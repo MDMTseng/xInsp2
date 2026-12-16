@@ -184,6 +184,9 @@ struct PluginInfo {
     // plugin.json `"manifest": {"sticky": ["switched_off", ...]}`: def keys whose mark the host
     // keeps for as long as it runs (xi_machine_override.hpp "sticky keys").
     std::vector<std::string> sticky;
+    // plugin.json `"manifest": {"runtime": ["count", ...]}`: what get_def() says about the running
+    // object (a counter, a position), not configuration. Never a sign that a def was not taken.
+    std::vector<std::string> runtime;
     // Informational lib-plugin marker (plugin.json `"lib": true`, doc 14): a
     // capability provider with NO data plane — never wired as a pipeline input/
     // output. Parsed for documentation + as a sanity signal; the autoload gate
@@ -779,10 +782,12 @@ public:
     // on_fault=reinit degrades to reuse (documented) — a safe fallback.
     // `machine_only`: the plugin.json keys whose LIVE value a rebuild keeps.
     void arm_reinit(PluginInfo::CFactoryFn factory, const xi_host_api* host, std::vector<std::string> machine_only = {},
-                    std::vector<std::string> sticky = {}) {
+                    std::vector<std::string> sticky = {}, const std::vector<std::string>& runtime = {}) {
         reinit_factory_ = factory; reinit_host_ = host;
         machine_only_ = std::move(machine_only);
         sticky_ = std::move(sticky);
+        not_config_ = sticky_;
+        not_config_.insert(not_config_.end(), runtime.begin(), runtime.end());
         (void)quiet_plugin_call(*this, "get_def()", [&] { default_def_ = read_def().value_or("{}"); return true; });
     }
 
@@ -937,7 +942,7 @@ private:
     // False: it is not committed (unconfirmed() says why). A refused instance stays refused then.
     bool confirm_(const std::string& taken, const assets::Hold& fresh, bool told) {
         auto now = reported_();
-        if (refused() && !override_::shows(taken, now.value_or("{}"), default_def_, sticky_, told)) {
+        if (refused() && !override_::shows(taken, now.value_or("{}"), default_def_, not_config_, told)) {
             const std::string why = "the plugin did not take the def: it reports its defaults";
             { std::lock_guard<std::mutex> lk(def_mu_); refused_why_ = why; }
             set_unconfirmed_(why);
@@ -1116,7 +1121,7 @@ private:
     assets::Hold           live_assets_, staged_assets_;
     std::atomic<bool>      refused_{false};              // see refuse_until_set()
     std::atomic<bool>      prepared_{false};             // a prepare() waits for its commit()
-    std::vector<std::string> machine_only_, sticky_;     // armed by the PM
+    std::vector<std::string> machine_only_, sticky_, not_config_;     // armed by the PM
     // A1/A2 reinit gate: cap calls take it SHARED, reinit's destroy takes it
     // EXCLUSIVE (see cap_reinit_gate()).
     mutable std::shared_mutex cap_gate_;

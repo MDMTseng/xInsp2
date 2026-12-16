@@ -133,6 +133,22 @@ XI_SCRIPT_EXPORT void xi_script_reset() {
 
 // --- Instance registry thunks ---
 
+namespace xi_script_detail {
+// What an instance says its def is; out of service: the def it was not given.
+inline std::string def_of(xi::InstanceBase& inst) {
+    auto out = xi::InstanceRegistry::instance().out_of_service(inst.name());
+    return out->on.load(std::memory_order_acquire) ? out->text(&xi::OutOfService::def) : inst.get_def();
+}
+} // namespace xi_script_detail
+
+// The host could not give `name` its def (an asset is missing): it is out of service until
+// xi_script_set_instance_def succeeds. Dispatch is held. -1: no such instance.
+XI_SCRIPT_EXPORT int xi_script_refuse_instance(const char* name, const char* def_json, const char* why) {
+    if (!xi::InstanceRegistry::instance().find(name)) return -1;
+    xi::InstanceRegistry::instance().out_of_service(name)->set(def_json, why);
+    return 0;
+}
+
 XI_SCRIPT_EXPORT int xi_script_list_instances(char* buf, int buflen) {
     auto list = xi::InstanceRegistry::instance().list();
     std::string out = "[";
@@ -143,7 +159,7 @@ XI_SCRIPT_EXPORT int xi_script_list_instances(char* buf, int buflen) {
         out += ",\"plugin\":";
         xi_script_detail::esc(out, list[i]->plugin_name().c_str());
         out += ",\"def\":";
-        std::string def = list[i]->get_def();
+        std::string def = xi_script_detail::def_of(*list[i]);
         out += def.empty() ? "{}" : def;
         out += "}";
     }
@@ -158,7 +174,9 @@ XI_SCRIPT_EXPORT int xi_script_list_instances(char* buf, int buflen) {
 XI_SCRIPT_EXPORT int xi_script_set_instance_def(const char* name, const char* def_json) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
-    return inst->set_def(def_json) ? 0 : -2;
+    if (!inst->set_def(def_json)) return -2;
+    xi::InstanceRegistry::instance().out_of_service(name)->on.store(false, std::memory_order_release);
+    return 0;
 }
 
 // Symmetric read of set_instance_def: serialize an instance's full def (whatever
@@ -169,7 +187,7 @@ XI_SCRIPT_EXPORT int xi_script_set_instance_def(const char* name, const char* de
 XI_SCRIPT_EXPORT int xi_script_get_instance_def(const char* name, char* buf, int buflen) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
-    std::string def = inst->get_def();
+    std::string def = xi_script_detail::def_of(*inst);
     if (def.empty()) def = "{}";
     int needed = (int)def.size();
     if (buflen < needed + 1) return -needed;

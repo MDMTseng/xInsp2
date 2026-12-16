@@ -191,7 +191,8 @@ public:
                                   const std::string& plugin_name,
                                   std::string* err = nullptr);
     bool save_instance(const std::string& instance_name);
-    std::string saved_def(const std::string& name);
+    std::string saved_layer(const std::string& name);
+    bool rollback_done(const std::string& name, const std::string& project);
     // DESTRUCTIVE: destroys a DLL-backed runtime adapter (finding 5).
     bool remove_instance(const QuiesceToken& quiesced,
                          const std::string& instance_name, bool delete_folder,
@@ -684,6 +685,7 @@ private:
     // instance name -> `override_key` in its instance.json ("" = none), of every instance
     // folder, also one that does not load.
     static std::map<std::string, std::string> override_keys_on_disk_(const std::filesystem::path& instances);
+    void settle_layers_locked_();
     // Tell the override store which instance has which file (`extra`: one being made).
     void bind_override_keys_locked_(const InstanceInfo* extra = nullptr);
     // P2b-2 review #13: the instance rename the next save_project_locked applies

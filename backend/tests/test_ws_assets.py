@@ -690,7 +690,7 @@ namespace xi {
 template <> std::shared_ptr<Knob> make_plugin_instance<Knob>(std::string_view n) { return std::make_shared<Knob>(n); }
 }
 static xi::Instance<Knob> knob{"knob"};
-XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; xi::ok(1, "ok"); }
+XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; xi::ok(1, knob->def_); }
 """
 
 
@@ -729,6 +729,93 @@ def test_script_instance(root):
         f.unlink()
         no(ws, "a.pgm", "rollback", instance="knob", to_gen=gen)
         assert get_def(ws, "knob") == better
+        assert json.loads(result(ws)) == better
+        ok(ws, "save_project", path=str(proj / "project.json"))
+    # The project comes to a machine without that asset. The script is not told, does not go on
+    # with the default in its source, and everybody can see it. The def is kept, also by a save.
+    rmtree(proj / "assets")
+    (root / "m2").mkdir()
+    with backend(root / "m2") as ws:
+        ok(ws, "open_project", path=str(proj))
+        for _ in range(2):                                                # and again after the next compile
+            ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
+            ws.events.clear()
+            assert result(ws) == "inspect error"                          # the run fails, and the log says why
+            said = json.dumps(ok(ws, "recent_errors"))
+            assert "does not run" in said and "a.pgm" in said, said
+            assert get_def(ws, "knob") == better
+            no(ws, "does not run", "exchange_instance", name="knob", cmd={})
+            no(ws, "does not run", "prepare_instance", name="knob", **{"def": {}})
+            assert not cmd(ws, "commit_group", instances=["knob"])["ok"]
+            ok(ws, "accept_partial_commit")
+            row = [c for c in ok(ws, "get_health")["components"] if c["name"] == "knob"]
+            assert [(c["kind"], c["health"], c["reason_code"]) for c in row] == [("instance", "failed", "asset_missing")], row
+            ok(ws, "save_project", path=str(proj / "project.json"))
+            assert sha(v2) in (proj / "project.json").read_text("utf8")
+        put(ws, "a.pgm", v2)
+        ok(ws, "set_instance_def", name="knob", **{"def": better})
+        assert json.loads(result(ws)) == better
+        assert [c["health"] for c in ok(ws, "get_health")["components"] if c["name"] == "knob"] == ["ok"]
+        ok(ws, "exchange_instance", name="knob", cmd={})
+
+
+USER = """#include <xi/xi.hpp>
+#include <xi/xi_use.hpp>
+#include <xi/xi_script_pack.hpp>
+#include <xi/xi_result.hpp>
+XI_INSPECT_ENTRY(t, frame) {
+    (void)t; (void)frame;
+    static int n = 0;
+    auto im = [] { xi::Image i(32, 32, 1); std::memset(i.data(), 40, 32 * 32); return i; };
+    auto pack = [&] { xi::ScriptPackBuilder b; b.add_str("$channel", "c"); b.add_i64("$seq", ++n); b.add_i64("n", n); b.add_image("image", im()); return b.seal(); };
+    for (const char* p : {%s}) { (void)xi::use(p).process(pack()); xi::use(p).push(pack()); }
+    xi::ok(1, "used");
+}
+"""
+
+
+def test_toolbox_recovers(root):
+    """Every toolbox plugin, after it was used: a def that cannot be taken puts it out of service,
+    and the same def without the mistake brings it back. What get_def() says about the running
+    object (counters) is no sign that a def was not taken: the plugin names such keys."""
+    machine, proj = root / "m1", project(root)
+    machine.mkdir()
+    infos = {}
+    for f in sorted((REPO / "toolbox").glob("*/plugin.json")):
+        i = json.loads(f.read_text("utf8"))
+        if (f.parent / i["dll"]).exists(): infos[i["name"]] = i
+    assert len(infos) > 15, sorted(infos)
+    (proj / "inspect.cpp").write_text(USER % ", ".join(f'"{p}"' for p in infos), "utf8")
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        ok(ws, "put_asset", name="x.bin", bytes="eA==")
+        for p in infos: ok(ws, "create_instance", name=p, plugin=p)
+        out = str(root / "out")
+        ok(ws, "set_instance_def", name="record_save", **{"def": {"output_dir": out, "enabled": True, "record_non_live": True}})
+        ok(ws, "compile_and_load", path=str(proj / "inspect.cpp"))
+        for _ in range(3): result(ws)
+        ok(ws, "set_instance_def", name="record_replay", **{"def": {"dir": out}})
+        fresh = {p: get_def(ws, p) for p in infos}
+        for p in infos:
+            for c in ("start", "load", "step", "next", "play", "tick", "enable"): cmd(ws, "exchange_instance", name=p, cmd={"command": c})
+        time.sleep(1)                                                     # the sources run the script now
+        used = {p: get_def(ws, p) for p in infos}
+        for p in infos: ok(ws, "save_instance_config", name=p)
+    print("  moved by use: " + ", ".join(f"{p}: {sorted(k for k in used[p] if used[p][k] != fresh[p].get(k))}" for p in infos if used[p] != fresh[p]))
+    for p in infos:
+        f = proj / "instances" / p / "instance.json"
+        j = json.loads(f.read_text("utf8"))
+        j["config"]["$x"] = {"$asset": "x.bin", "sha256": "0" * 64}
+        f.write_text(json.dumps(j), "utf8")
+    with backend(machine) as ws:
+        ok(ws, "open_project", path=str(proj))
+        bad = []
+        for p in infos:
+            assert "does not run" in no(ws, "", "exchange_instance", name=p, cmd={}), p
+            r = cmd(ws, "set_instance_def", name=p, **{"def": {**used[p], "$x": None}})
+            if not r["ok"] or not [c for c in ok(ws, "get_health")["components"] if c["kind"] == "instance" and c["name"] == p and c["health"] == "ok"]:
+                bad.append((p, r, used[p]))
+        assert not bad, bad
 
 
 def test_old_commit(root):

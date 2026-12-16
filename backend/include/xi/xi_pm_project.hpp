@@ -166,6 +166,7 @@ inline bool PluginManager::commit_working_copy(const QuiesceToken& /*quiesced: p
         std::fprintf(stderr, "[xinsp2] working copy: commit FAILED (disk full, a file in use?)\n");
         return false;
     }
+    settle_layers_locked_();
     std::fprintf(stderr, "[xinsp2] working copy: committed to %s\n",
                  canonical_path_.c_str());
     return true;
@@ -830,6 +831,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             ii.plugin_name = *plugin;
             ii.folder_path = entry.path().string();
             if (auto k = keys.find(inst_name); k != keys.end() && k->second != inst_name) ii.override_key = k->second;
+            ii.layer = extract_string(ic, "machine_layer").value_or("");
             if (auto g = extract_string(ic, "group")) ii.group = *g;   // dispatch group for this source's triggers
             // Optional per-instance concurrency cap (reentrant plugins only;
             // 0/absent = unlimited). Parse JSON for the numeric field.
@@ -966,7 +968,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         adapter->adopt_owner_id(owner.release());
                         adapter->set_on_fault(ii.on_fault);             // item 14
                         adapter->set_fault_streak(ii.fault_streak);     // P2a
-                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);        // enable in-place reinit
+                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);        // enable in-place reinit
                         ii.instance = std::move(adapter);
                         created = true;
                     }
@@ -975,9 +977,8 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                     std::string cfg_val;
                     if (overrides_) {
                         overrides_->set_machine_only(*plugin, pi.machine_only, pi.sticky);
-                        std::string saved = "{}", why;
-                        (void)detail_find_key(ic, "config", saved);
-                        if (!overrides_->project_opened(inst_name, saved, why))
+                        std::string why;
+                        if (!overrides_->project_opened(inst_name, ii.layer, why))
                             last_open_warnings_.push_back({inst_name, *plugin, "its machine override is the one of a rollback that was never saved: " + why});
                     }
                     const bool live_state = !pi.machine_only.empty();   // always gets a first def, so a later edit is not its first
@@ -1090,6 +1091,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
             "backing instances/%s/instance.json — INERT, not created.\n",
             nm.c_str(), pl.c_str(), nm.c_str());
     }
+    settle_layers_locked_();
     // P4a: an override whose instance is not in this project is KEPT (overrides
     // are machine-wide: it may belong to another recipe) and reported.
     if (overrides_) {

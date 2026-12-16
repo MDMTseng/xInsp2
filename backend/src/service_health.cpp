@@ -223,7 +223,7 @@ void health_open_warnings_() {
 const char* instance_fault_reason_(const std::string& name) {
     const auto inst = xi::InstanceRegistry::instance().find(name);
     const auto* a = dynamic_cast<const xi::CAbiInstanceAdapter*>(inst.get());
-    if (!a) return xi::kReasonPrepareFailed;
+    if (!a) return g_eng.script_refused.count(name) ? xi::kReasonAssetMissing : xi::kReasonPrepareFailed;
     return a->refused() ? (a->asset_error().empty() ? xi::kReasonPrepareFailed : xi::kReasonAssetMissing)
                         : a->unconfirmed().empty() ? xi::kReasonPrepareFailed : xi::kReasonAssetMissing;
 }

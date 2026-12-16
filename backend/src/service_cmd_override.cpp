@@ -135,7 +135,7 @@ bool override_plan_set_def_(const std::string& name, const std::string& plugin, 
         plan.next.patch = *patch;
         plan.next.base = project;
         // Whatever becomes of a rollback that is not saved, what is set now holds.
-        for (auto& [_, b] : plan.next.unsaved)
+        for (auto& [_, l] : plan.next.layers) for (auto& b : l.others)
             b.patch = ov::diff_patch(b.project, ov::without_keys(requested, machine_only_keys_(plugin)), b.patch).value_or(b.patch);
         plan.project = project;
         return true;
@@ -167,14 +167,15 @@ bool override_plan_rollback_(const std::string& name, const std::string& plugin,
     if (!plan.old || plan.old->plugin != plugin) return true;   // no override applies
     auto eff_now = snapshot_def_(name);
     if (!eff_now) { err = "cannot read the current def of '" + name + "'"; return false; }
-    auto l = ov::split_layers(target, plan.old->patch, store.project_layer(name, plugin, *eff_now, *plan.old));
+    const std::string project = store.project_layer(name, plugin, *eff_now, *plan.old);
+    auto l = ov::split_layers(target, plan.old->patch, project);
     if (!l) { err = "the stored def cannot be split over the project and the machine override; clear_override it first"; return false; }
     plan.write = true;
     plan.next = *plan.old;
     plan.next.patch = l->patch;
     plan.next.base = l->project;
     plan.project = l->project;
-    store.note_rollback(plan.next, *plan.old, g_eng.plugin_mgr().saved_def(name));
+    store.note_rollback(plan.next, *plan.old, project, g_eng.plugin_mgr().saved_layer(name));
     return true;
 }
 
@@ -290,7 +291,7 @@ void cmd_clear_override_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         if (!p) return send_rsp_err(srv, id, "clear_override: override patch is not an object");
         next.patch = *p;
         next.unplaced = ov::without_keys(old->unplaced, names);
-        for (auto& [_, b] : next.unsaved) b.patch = ov::remove_keys(b.patch, paths).value_or(b.patch);
+        for (auto& [_, l] : next.layers) for (auto& b : l.others) b.patch = ov::remove_keys(b.patch, paths).value_or(b.patch);
     } else {
         next = ov::Override{old->plugin, "{}", old->base};
     }

@@ -373,6 +373,7 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             if (reserved_script_command_(command))
                 return send_rsp_err(srv, id, "exchange command '" + command + "' is reserved for the core's "
                                     "orchestration on script instances; use prepare_instance / commit_group / rollback");
+            if (auto out = script_refused_text_(*iname); !out.empty()) return send_rsp_err(srv, id, out);
             // Script instances declare no readonly commands: always bracketed.
             auto before = snapshot_def_(*iname);
             bool sent = false;
@@ -508,6 +509,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             std::string cmd = "{\"command\":\"prepare\",\"def\":" + def_str;
             if (folder) { cmd += ",\"folder\":"; xp::json_escape_into(cmd, *folder); }
             cmd += "}";
+            if (!(err = script_refused_text_(*iname)).empty()) return false;
             xi::assets::Hold assets;   // like a plugin instance: without its assets it is not asked
             if (!xi::assets::store().hold(def_str, assets, err)) return false;
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
@@ -720,7 +722,10 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             } else {
                 // Script-side instances keep the exchange convention.
                 bool found = false;
-                if (g_script_superseded.count(targets[i])) {
+                if (auto why = script_refused_text_(targets[i]); !why.empty()) {
+                    r = "{\"error\":" + xi::json_escape(why) + "}";
+                    found = true;
+                } else if (g_script_superseded.count(targets[i])) {
                     if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
                     out[i].warning = kStaleSuperseded;
                     proved = false;
@@ -1141,7 +1146,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             {
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().set_instance_def) {
-                    try { rc = g_eng.script().set_instance_def(iname->c_str(), def->c_str()); }
+                    try { rc = script_set_def_(*iname, *def); }
                     catch (const seh_exception& e) { xi::recover_seh_stack_or_die(e.code, "rollback set_instance_def"); }
                     catch (const std::exception&) {}
                 }
@@ -1160,7 +1165,11 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
             outs[0].ok = false;
             outs[0].result = "{\"error\":\"effective def unreadable after rollback\"}";
         }
-        if (outs[0].ok && plan_written) override_finish_plan_(*iname, plan, true);
+        if (outs[0].ok && plan_written) {
+            override_finish_plan_(*iname, plan, true);
+            if (!g_eng.plugin_mgr().rollback_done(*iname, plan.project))
+                outs[0].warning = "it is live, but its instance.json could not be written: until it is saved, a restart has the def before it";
+        }
         if (outs[0].ok) {
             refresh_script_def_cache_(*iname, outs[0].after);
             ConfigExtra extra; extra.layer = layer();

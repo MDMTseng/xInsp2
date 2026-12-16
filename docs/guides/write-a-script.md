@@ -428,6 +428,8 @@ re-resolves to the host's current instance after each load.
 > advanced capability you opt into explicitly with `#include <xi/xi_instance.hpp>`
 > (it is no longer auto-included by the umbrella). Reach for `xi::use` first; use
 > `xi::Instance<T>` only when you deliberately want the script to own the instance.
+> `if (handle)` is false, and using it throws, while its saved def lacks an
+> [asset](../reference/assets.md).
 
 Image sources are ordinary plugins too — they don't sit behind a pull/`grab`
 API. A source seals a pack and emits it (a pack-mode source emits a sealed pack),

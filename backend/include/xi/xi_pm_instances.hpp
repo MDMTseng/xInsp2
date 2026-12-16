@@ -138,7 +138,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
         ii.on_fault = pi.default_on_fault;
         adapter->set_on_fault(ii.on_fault);
         adapter->set_fault_streak(ii.fault_streak);
-        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);
+        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);
         ii.instance = std::move(adapter);
     }
     InstanceRegistry::instance().add(ii.instance);
@@ -208,6 +208,7 @@ inline bool PluginManager::remove_instance(const QuiesceToken& /*quiesced: proof
                                  instance_name.c_str(), ec.message().c_str());
         } else if (std::filesystem::is_empty(folder, ec)) std::filesystem::remove(folder, ec);   // never saved
     }
+    settle_layers_locked_();
     save_project_locked();
     // V3: if that was the last project instance of an autoload lib plugin, the
     // machine provider steps back in (idempotent — no-op for non-autoload plugins
@@ -336,12 +337,13 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     ii.on_fault        = old_on_fault;   // item 14: rename preserves the policy
     ii.fault_streak    = old_fault_streak;   // P2a
     if (key != new_name) ii.override_key = key;
+    ii.layer           = it->second.layer;
     auto adapter = std::make_shared<CAbiInstanceAdapter>(
         new_name, plugin_name, pi.handle, raw, pi.reentrant, ii.max_concurrency, pi.is_sink);
     adapter->adopt_owner_id(owner.release());   // ctor images now belong to the live adapter
     adapter->set_on_fault(ii.on_fault);
     adapter->set_fault_streak(ii.fault_streak);   // P2a
-    adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky);
+    adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);
     ii.instance = std::move(adapter);
     // Carry the host-tracked lifecycle state across the rename in the SAME
     // locked op as the registries (old_name != new_name is guaranteed above).
@@ -414,15 +416,57 @@ PluginManager::snapshot_instances() {
     return out;
 }
 
-// The def in the instance.json of `name`: the project layer as it is on disk ("{}" = none).
-inline std::string PluginManager::saved_def(const std::string& name) {
+// What a rollback over both layers must know: the machine layer `name` was saved with.
+inline std::string PluginManager::saved_layer(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = project_.instances.find(name);
-    std::ifstream f(std::filesystem::path(it == project_.instances.end() ? std::string() : it->second.folder_path) / "instance.json", std::ios::binary);
+    return it == project_.instances.end() ? std::string() : it->second.layer;
+}
+// A rollback is live, and `project` is its project layer. Is that what the disk has already, then
+// there is nothing left to save but that the two belong together. False: that was not written.
+inline bool PluginManager::rollback_done(const std::string& name, const std::string& project) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = project_.instances.find(name);
+    if (it == project_.instances.end()) return true;
+    std::ifstream f(std::filesystem::path(it->second.folder_path) / "instance.json", std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
-    std::string def;
-    return detail_find_key(ss.str(), "config", def) ? def : "{}";
+    f.close();   // it is written below
+    std::string def = "{}";
+    (void)detail_find_key(ss.str(), "config", def);
+    std::vector<std::string> mo;
+    if (auto pit = plugins_.find(it->second.plugin_name); pit != plugins_.end()) mo = pit->second.machine_only;
+    const auto parse = [&](const std::string& t) {
+        const std::string d = override_::without_keys(t, mo);
+        return std::unique_ptr<yyjson_doc, void (*)(yyjson_doc*)>(yyjson_read(d.data(), d.size(), 0), yyjson_doc_free);
+    };
+    const auto a = parse(def), b = parse(project);
+    return !a || !b || !yyjson_equals(yyjson_doc_get_root(a.get()), yyjson_doc_get_root(b.get())) || save_instance_json(it->second);
+}
+// After everything that changes which instance.json files there are, or what they say.
+inline void PluginManager::settle_layers_locked_() {
+    namespace fs = std::filesystem;
+    if (!overrides_ || !overrides_->has_layers()) return;
+    const fs::path canon = canonical_path_.empty() ? project_.folder_path : canonical_path_;
+    std::error_code ec;
+    if (canon.empty() || fs::exists(canon / xi::wc::kCommittedDir, ec) || ec) return;   // a commit has to be finished first
+    std::map<std::string, std::set<std::string>> on_disk;
+    for (const auto& tree : {canon, canon / kWorkingCopyDir}) {
+        for (fs::directory_iterator it(tree / "instances", ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e2;
+            if (!fs::exists(it->path() / "instance.json", e2) && !e2) continue;
+            std::ifstream f(it->path() / "instance.json", std::ios::binary);
+            std::stringstream ss;
+            ss << f.rdbuf();
+            const std::string text = ss.str(), name = it->path().filename().string();
+            const bool whole = extract_string(text, "plugin").has_value();
+            const auto key = extract_string(text, "override_key").value_or("");
+            on_disk[override_::fold(override_::Store::valid_name(key) ? key : name)]
+                .insert(whole ? extract_string(text, "machine_layer").value_or("") : "?");   // "?": nobody knows
+        }
+        if (ec && ec != std::errc::no_such_file_or_directory) return;   // not read: nobody can say
+    }
+    overrides_->settle(on_disk);
 }
 
 inline void PluginManager::set_instance_state(const std::string& name, InstState s,
@@ -743,6 +787,8 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         out += "  \"group\": "; pm_json_escape(out, ii.group); out += ",\n";
     }
     if (!ii.override_key.empty()) { out += "  \"override_key\": "; pm_json_escape(out, ii.override_key); out += ",\n"; }
+    const std::string layer = (overrides_ ? overrides_->layer_of(ii.name) : std::nullopt).value_or(ii.layer);
+    if (!layer.empty()) { out += "  \"machine_layer\": "; pm_json_escape(out, layer); out += ",\n"; }
     // item 14: round-trip a per-instance on_fault OVERRIDE — only when it differs
     // from the plugin default (so a save doesn't drop a user's override, nor bake
     // the plugin default into every instance.json).
@@ -780,14 +826,6 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
         out += def;
     }
     out += "\n}\n";
-    // A rollback that moved both layers ends here: from this write on the two belong together.
-    const auto saved = [&](bool done) {
-        std::string why;
-        if (!overrides_ || overrides_->project_saved(ii.name, def, done, why)) return true;
-        std::fprintf(stderr, "[xinsp2] '%s' %s: %s\n", ii.name.c_str(), done ? "is saved, its machine override is not up to date" : "not saved", why.c_str());
-        return false;
-    };
-    if (!saved(false)) return false;
     // D-P1-5: surface atomic_write failures so the user knows their
     // edit didn't reach disk.
     if (!xi::atomic_write(path, out)) {
@@ -797,7 +835,8 @@ inline bool PluginManager::save_instance_json(const InstanceInfo& ii) {
             path.string().c_str());
         return false;
     }
-    (void)saved(true);   // not done: the next open sees that the project has it
+    ii.layer = layer;
+    settle_layers_locked_();
     return true;
 }
 

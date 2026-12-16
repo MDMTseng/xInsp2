@@ -756,6 +756,7 @@ PluginClientsSwitch reset_project_boundary_state_() {   // decl in header (cross
     g_eng.saved_param_types.clear();
     g_eng.saved_param_warned.clear();
     g_eng.instance_def_cache.clear();
+    g_eng.script_refused.clear();
     g_eng.persistent_kv_bytes.clear();
     g_eng.persistent_kv_schema = 0;
     }

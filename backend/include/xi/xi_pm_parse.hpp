@@ -198,6 +198,7 @@ inline void parse_machine_keys(const std::string& json, PluginInfo& pi) {
     pi.machine_only = parse_string_list(json, "machine_only");
     std::string manifest;
     pi.sticky = detail_find_key(json, "manifest", manifest) ? parse_string_list(manifest, "sticky") : std::vector<std::string>{};
+    pi.runtime = manifest.empty() ? std::vector<std::string>{} : parse_string_list(manifest, "runtime");
     for (auto& k : pi.sticky)
         if (std::find(pi.machine_only.begin(), pi.machine_only.end(), k) == pi.machine_only.end()) pi.machine_only.push_back(k);
 }

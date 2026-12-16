@@ -180,6 +180,9 @@ struct Engine {
     std::unordered_map<std::string, std::string> saved_param_types;
     std::unordered_set<std::string> saved_param_warned;
     std::unordered_map<std::string, std::string> instance_def_cache;
+    // Script instances that are out of service (an asset of their def is not there) -> why.
+    // Control thread only.
+    std::map<std::string, std::string> script_refused;
     // Synthetic ticks ($timer), only when configured: 0 = none. Set with
     // set_timer_interval_; the timer thread waits on timer_cv and costs nothing at 0.
     std::atomic<int> timer_interval_ms{0};

@@ -7,6 +7,7 @@
   "has_ui": true,
   "pluginlets": ["controls"],
   "manifest": {
+    "runtime": ["ticks", "last_fps"],
     "inputs": [],
     "outputs": []
   }

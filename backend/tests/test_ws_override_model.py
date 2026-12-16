@@ -17,8 +17,9 @@ say what the model says:
   7. an instance whose def the plugin refuses does not run, and keeps that def until it gets a
      better one;
   8. a commit that was cut short is finished as it was, without what was edited since;
-  9. a rollback that nobody saved is gone after a restart, with both its layers: the machine
-     override never stays with a project it was not made for.
+  9. a rollback that nobody saved is gone after a restart, with both its layers, and one that
+     nobody committed is gone after a discard: the machine override never stays with a project
+     it was not made for. What is kept for that goes when nothing can come back any more.
 
   test_ws_override_model.py <backend> <switch_probe_plugin> <switch_probe_staged> [--seeds A-B] [--steps N]
 
@@ -64,19 +65,25 @@ def ref(t): return {"$asset": t[0], "sha256": sha(t[1])} if t else ""
 
 # ---- the model -----------------------------------------------------------------------------
 # An instance is known by its key: the name it was created with, or a fresh one when another
-# instance of the project has that. disk = {"inst": {name: [key, plugin, n, t]}, "dirs": {names},
+# instance of the project has that. disk = {"inst": {name: [key, plugin, n, t, layer]}, "dirs": {names},
 # "files": {asset: version}}. t = (asset, version), () = none.
+
+def others(o): return [w for l in o["layers"].values() for w in l["others"]]
+
 
 class Model:
     def __init__(self):
         self.ov = {}        # key -> {"plugin", "n": int|None, "t": t|None, "auto": {project: bool},
-                            #         "was": {project: {"n", "t", "disk", "to"}}}: the n and t from before
-                            # a rollback that project does not have on disk yet; its def (n, t) there, and the new one
+                            #         "base": (n, t) of the project it was written against,
+                            #         "layers": {project: {"now": id, "others": [{"id", "n", "t", "base"}]}}}:
+                            # n and t from before a rollback, while that may come back
+        self.ids = 0
+        self.cut = False    # a rollback was killed before that save
         self.canon = {p: {"inst": {}, "dirs": set(), "files": {}} for p in PROJECTS}
         self.work = {p: None for p in PROJECTS}      # the scratch
         self.pending = {}                            # project whose commit was cut short -> what was committed
         self.proj = None; self.wc = False
-        self.live = {}                               # name -> dict(key, plugin, n, t, auto, on, off)
+        self.live = {}                               # name -> dict(key, plugin, n, t, auto, on, off, layer)
         self.staged = {}                             # name -> (key, value) that a commit_group makes live
         self.off = set()                             # (project, key) somebody switched off
         self.idle = set()                            # off, but nobody said so: until the project is closed
@@ -100,14 +107,14 @@ class Model:
 
     last_plugin = None
 
-    def make(self, key, plugin, n, t):
+    def make(self, key, plugin, n, t, layer=""):
         k = (self.proj, key)
         o = self.ov.get(key)
         auto = bool(o and o["plugin"] == plugin and o["auto"].get(self.proj))
         known = self.last_plugin.get(k, plugin)
         if (k in self.off or k in self.idle or k in self.known) and known != plugin: self.off.add(k)   # in doubt
         off = k in self.off
-        return dict(key=key, plugin=plugin, n=n, t=t, auto=auto, off=off, on=auto and not off and k not in self.idle)
+        return dict(key=key, plugin=plugin, n=n, t=t, layer=layer, auto=auto, off=off, on=auto and not off and k not in self.idle)
 
     @property
     def known(self): return self.last_plugin
@@ -124,13 +131,29 @@ class Model:
         if p in self.pending: self.canon[p] = self.pending.pop(p)
 
     def load(self):
-        for k, _, n, t in self.disk["inst"].values():
+        for k, _, n, t, layer in self.disk["inst"].values():
             o = self.ov.get(k)
-            was = o and o["was"].pop(self.proj, None)
-            if was:
-                if was["to"] != (n, t): o["n"], o["t"] = was["n"], was["t"]
-                self._tidy(k)
+            l = o and o["layers"].get(self.proj)
+            if l and l["now"] != layer:
+                w = next((w for w in l["others"] if w["id"] == layer), l["others"][0])
+                have = dict(id=l["now"], n=o["n"], t=o["t"], base=o["base"])
+                l["now"], o["n"], o["t"], o["base"] = w["id"], w["n"], w["t"], w["base"]
+                w.update(have)
         self.live = {n: self.make(*v) for n, v in self.disk["inst"].items()}
+        self.settle()
+
+    def settle(self):
+        """Nothing but the present layer on disk, here or in the working copy: forget the others."""
+        if self.proj in self.pending: return
+        there = {}
+        for d in (self.canon[self.proj], self.work[self.proj]):
+            for v in (d or {"inst": {}})["inst"].values(): there.setdefault(v[0], set()).add(v[4])
+        for k in list(self.ov):
+            l = self.ov[k]["layers"].get(self.proj)
+            if not l: continue
+            if there.get(k, set()) <= {l["now"]}: del self.ov[k]["layers"][self.proj]
+            else: l["others"] = l["others"][:1] + [w for w in l["others"][1:] if w["id"] in there[k]]
+            self._tidy(k)
 
     def open(self, p, wc, same_session=False):
         self.close()
@@ -149,10 +172,11 @@ class Model:
 
     def save(self, name):
         i = self.live[name]
-        self.disk["inst"][name] = [i["key"], i["plugin"], i["n"], i["t"]]
+        l = self.ov.get(i["key"], {"layers": {}})["layers"].get(self.proj)
+        if l: i["layer"] = l["now"]
+        self.disk["inst"][name] = [i["key"], i["plugin"], i["n"], i["t"], i["layer"]]
         self.disk["dirs"].add(name)
-        o = self.ov.get(i["key"])
-        if o and o["was"].pop(self.proj, None): self._tidy(i["key"])
+        self.settle()
 
     # One command, done. False = it must be refused, and nothing changes.
     def do(self, op, *a):
@@ -189,6 +213,7 @@ class Model:
         self.gone(self.live.pop(name)); self.staged.pop(name, None)
         self.disk["inst"].pop(name, None)
         if delete: self.disk["dirs"].discard(name)
+        self.settle()
         return True
 
     def do_rename(self, a, b):
@@ -225,12 +250,14 @@ class Model:
 
     def do_project(self, name, n):
         self.live[name]["n"] = n
+        self._base(self.live[name])
         self._applied(self.live[name])
         return True
 
     def do_ref(self, name, t):
         if t[1] == NEVER: return False
         self.live[name]["t"] = t
+        self._base(self.live[name])
         self._applied(self.live[name])
         return True
 
@@ -242,20 +269,28 @@ class Model:
         i = self.live[name]
         o = self.ov.get(i["key"])
         applies = o and o["plugin"] == i["plugin"]
-        before = applies and dict(n=o["n"], t=o["t"])
+        before = applies and dict(n=o["n"], t=o["t"], base=(i["n"], i["t"]))
         for k, v in (("n", n), ("t", t)):
             if applies and o[k] is not None: o[k] = v
             else: i[k] = v
         if applies:
-            disk, now = tuple(self.disk["inst"][name][2:]), (i["n"], i["t"])
-            if disk == now: o["was"].pop(self.proj, None)
-            else: o["was"].setdefault(self.proj, dict(before, disk=disk))["to"] = now
+            self.ids += 1
+            l = o["layers"].setdefault(self.proj, {"now": i["layer"], "others": []})
+            l["others"] = [w for w in l["others"] if w["id"] != l["now"]] + [dict(before, id=l["now"])]
+            l["now"] = self.ids
+            self._base(i)
+            # Only the machine layer moved: there is nothing to save.
+            if self.disk["inst"][name][2:4] == [i["n"], i["t"]] and not self.cut: self.save(name)
         return True
 
     # Versions the project in `d` names, or an instance runs with from the project layer.
     def pinned(self, d, live=()):
         ts = {i[3] for i in d["inst"].values()} | {i["t"] for i in live}
         return {t[1] for t in ts if t and d["files"].get(t[0]) != t[1]}
+
+    def _base(self, i):
+        o = self.ov.get(i["key"])
+        if o and o["plugin"] == i["plugin"]: o["base"] = (i["n"], i["t"])
 
     def _applied(self, i):   # an effective def: the plugin takes auto_enable from it, if it is there
         o = self.ov.get(i["key"])
@@ -265,12 +300,13 @@ class Model:
         i = self.live[name]
         o = self.ov.get(i["key"])
         if o and o["plugin"] != i["plugin"] or (d.get("t") or (0, 0))[1] == NEVER: return False
-        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "t": None, "auto": {}, "was": {}})
+        o = self.ov.setdefault(i["key"], {"plugin": i["plugin"], "n": None, "t": None, "auto": {}, "layers": {}})
+        self._base(i)
         for k in ("n", "t"):
             if k in d:
                 o[k] = GONE if d[k] is None else d[k] if d[k] != i[k] else None
-                for w in o["was"].values():    # what is set now holds, whatever becomes of the rollback
-                    w[k] = GONE if d[k] is None else d[k] if d[k] != w["disk"][k == "t"] else None
+                for w in others(o):    # what is set now holds, whatever becomes of the rollback
+                    w[k] = GONE if d[k] is None else d[k] if d[k] != w["base"][k == "t"] else None
         if "auto_enable" in d: o["auto"][self.proj] = d["auto_enable"]
         self._applied(i)
         self._tidy(i["key"])
@@ -278,7 +314,7 @@ class Model:
 
     def _tidy(self, key):
         o = self.ov[key]
-        if o["n"] is None and o["t"] is None and not o["auto"] and not o["was"]: del self.ov[key]
+        if o["n"] is None and o["t"] is None and not o["auto"] and not o["layers"]: del self.ov[key]
 
     def do_clear(self, name, key):
         i = self.live[name]
@@ -286,9 +322,10 @@ class Model:
         if not o: return False
         if key not in ("n", "t") and o["plugin"] == i["plugin"]: i["auto"] = False
         if key is None: del self.ov[i["key"]]; return True
+        self._base(i)
         if key in ("n", "t"):
             o[key] = None
-            for w in o["was"].values(): w[key] = None
+            for w in others(o): w[key] = None
         else: o["auto"].pop(self.proj, None)
         self._applied(i)
         self._tidy(i["key"])
@@ -303,6 +340,7 @@ class Model:
         for n in self.live: self.save(n)
         self.pending.pop(self.proj, None)
         self.canon[self.proj] = copy.deepcopy(self.work[self.proj])
+        self.settle()
         return True
 
     def do_discard(self):
@@ -492,6 +530,12 @@ def run(seed, base):
             p = k.split("~")[1].split(".")[0] if "~" in k else ""
             keys.add(k.replace("~" + p, real_key.suffix[p]) if p else k)
         if files != keys: return f"override files {files} != {keys}"
+        for k, o in m.ov.items():
+            p = k.split("~")[1].split(".")[0] if "~" in k else ""
+            f = base / "machine" / "overrides" / ((k.replace("~" + p, real_key.suffix[p]) if p else k) + ".json")
+            have = {Path(x).name: len(l["others"]) for x, l in json.loads(f.read_text()).get("layers", {}).items()}
+            need = {p: len(l["others"]) for p, l in o["layers"].items()}
+            if have != need: return f"layers kept in {f.name}: {have} != {need}"
         return None
 
     def opened(p, wc):
@@ -553,7 +597,7 @@ def run(seed, base):
         if r < .63: return "project", n, value()
         if r < .67: return "ref", n, t
         if r < .72: return "put", rnd.choice(FILES), rnd.randint(1, 9)
-        if r < .76:
+        if r < .77:
             old = gens.get((M.proj, M.live[n]["key"], M.live[n]["plugin"]))
             if old: g = rnd.choice(sorted(old)); return "rollback", n, g, *old[g]
         if r < .79: return "clear", n, rnd.choice([None, "n", "t", "auto_enable"])
@@ -580,6 +624,7 @@ def run(seed, base):
             return Locked(base / M.proj / "project.json")
         return None
 
+    soon = []                    # what comes next for certain
     try:
         for p in PROJECTS:
             opened(p, False)
@@ -606,13 +651,14 @@ def run(seed, base):
                 be.kill()
                 recover([M])
             else:
-                op, *a = pick()
+                op, *a = soon.pop(0) if soon else pick()
+                if op not in ("commit", "discard") and a[0] not in M.live and op != "create": continue
                 if op == "create" and a[0] in M.live: continue
                 if op == "rename" and a[0] == a[1]: continue
                 name, args = WIRE[op](*a)
                 after = copy.deepcopy(M)
                 want = after.do(op, *a)
-                f = fault(op, a) if rnd.random() < .15 and want else None
+                f = fault(op, a) if want and (rnd.random() < .15 or op == "commit" and soon and rnd.random() < .7) else None
                 if f:
                     trace.append((op, *a, "(its file operation fails)")); count["faults"] += 1
                     try: rsp = be.cmd(name, **args)
@@ -632,7 +678,8 @@ def run(seed, base):
                     M = after
                     if rnd.random() < .5: time.sleep(rnd.choice([.01, .15]))   # the rebuild comes by itself
                 elif want and rnd.random() < (.4 if op == "rollback" else .04) and not (op == "commit" and any(
-                        M.disk["inst"][n][2:] != [i["n"], i["t"]] for n, i in M.live.items())):
+                        M.disk["inst"][n][2:] != [i["n"], i["t"], M.ov.get(i["key"], {"layers": {}})["layers"].get(M.proj, {"now": i["layer"]})["now"]]
+                        for n, i in M.live.items())):
                     trace.append((op, *a, "(killed meanwhile)")); count["kills"] += 1
                     be.send(name, args)
                     time.sleep(rnd.choice([0, .001, .003, .01, .03]))
@@ -641,6 +688,8 @@ def run(seed, base):
                     if op in ("create", "remove"):       # only its folder is there
                         c = copy.deepcopy(after if op == "remove" else M)
                         c.disk["dirs"].add(a[0]); both.append(c)
+                    if op == "rollback":                 # on record, and not what is on disk
+                        c = copy.deepcopy(M); c.cut = True; c.do(op, *a); c.cut = False; both.append(c)
                     if op == "rename":                   # the def of the last save, not the live one
                         c = copy.deepcopy(after)
                         c.disk["inst"][a[1]][2:] = M.disk["inst"][a[0]][2:]; c.ov = copy.deepcopy(M.ov); both.append(c)
@@ -650,7 +699,10 @@ def run(seed, base):
                     rsp = be.cmd(name, **args)
                     assert rsp["ok"] == want, f"reply {rsp}, expected ok={want}"
                     if want or op == "commit": M = after
-                    if want and op == "rollback" and rnd.random() < .4:     # done, and not saved
+                    if want and op == "rollback" and rnd.random() < .6:      # what may become of it
+                        soon = rnd.choice([[("save", a[0]), ("discard",)], [("commit",), ("discard",)], [("remove", a[0], True)],
+                                           [("remove", a[0], False), ("discard",)], [("save", a[0]), ("rollback", *a), ("discard",)]])
+                    elif want and op == "rollback" and rnd.random() < .5:     # done, and not saved
                         trace.append(("kill",)); count["kills"] += 1
                         be.kill()
                         recover([M])
@@ -727,6 +779,33 @@ def fixed(base):
             again(True)
             be.ok("rollback", instance="a", to_gen=g1); be.ok("discard_working_copy")
             assert now() == (2, 2), now()
+            be.ok("rollback", instance="a", to_gen=g1); be.ok("save_instance_config", name="a")      # saved is not committed
+            again(True)
+            assert now() == (1, 1)
+            be.ok("discard_working_copy")
+            assert now() == (2, 2) and ov.read_bytes() == before, (now(), ov.read_text())
+            # A commit that does nothing, for the lack of an asset; then one that is done.
+            be.ok("create_instance", name="z", plugin=plugin)
+            be.ok("exchange_instance", name="z", cmd={"t": ref((FILES[0], NEVER))})
+            be.ok("rollback", instance="a", to_gen=g1)
+            assert not be.cmd("commit_working_copy")["ok"] and now() == (1, 1)
+            be.ok("discard_working_copy")
+            assert now() == (2, 2), now()
+            # Only the machine layer moves: nothing to save, so a restart has it.
+            set_({"n": 3}, "machine"); g3 = set_({"n": 4}, "machine")["def_gen"] - 1
+            be.ok("rollback", instance="a", to_gen=g3)
+            again(True)
+            assert now() == (3, 2), now()
+            be.ok("discard_working_copy")
+            assert now() == (4, 2), now()
+            set_({"n": 2}, "machine")
+            be.ok("rollback", instance="a", to_gen=g1); be.ok("remove_instance", name="a", delete_folder=True)
+            assert b'"layers"' in ov.read_bytes()
+            be.ok("discard_working_copy")                              # it comes back, and so does its layer
+            assert now() == (2, 2), now()
+            be.ok("rollback", instance="a", to_gen=g1); be.ok("commit_working_copy")
+            assert now() == (1, 1) and b'"layers"' not in ov.read_bytes()
+            set_({"t": T[1]}); set_({"n": 2}, "machine"); be.ok("commit_working_copy")
             open_(); shutil.rmtree(proj / ".xinsp_work")
             # An override set after it holds, the rest of the rollback does not.
             again()
@@ -737,11 +816,11 @@ def fixed(base):
             # Killed between the two writes of the save that ends it: instance.json has it.
             be.ok("rollback", instance="a", to_gen=g1)
             unsaved = ov.read_bytes()
-            assert b"before_rollback" in unsaved
+            assert b'"layers"' in unsaved
             be.ok("save_instance_config", name="a")
-            assert b"before_rollback" not in ov.read_bytes()
+            assert b'"layers"' not in ov.read_bytes()
             be.kill(); ov.write_bytes(unsaved); again()
-            assert now() == (1, 1) and b"before_rollback" not in ov.read_bytes(), now()
+            assert now() == (1, 1) and b'"layers"' not in ov.read_bytes(), now()
             for pause in (0, .0005, .001, .002, .004, .008):    # or at any point of it: one or the other
                 set_({"t": T[1]}); set_({"n": 2}, "machine"); be.ok("save_instance_config", name="a")
                 be.ok("rollback", instance="a", to_gen=g1)
@@ -767,7 +846,9 @@ def fixed(base):
             assert (row()["health"], row()["reason_code"]) == ("failed", "asset_missing"), row()
             set_({"t": T[0]})
             assert row()["health"] == "ok", row()
-            be.ok("remove_instance", name="a", delete_folder=True)
+            be.ok("rollback", instance="a", to_gen=g1)
+            be.ok("remove_instance", name="a", delete_folder=True)      # nothing of it can come back
+            assert b'"layers"' not in ov.read_bytes()
             be.ok("clear_override", instance="a")
     finally:
         be.kill()
