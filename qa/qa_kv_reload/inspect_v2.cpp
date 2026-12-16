@@ -44,5 +44,5 @@ void xi_inspect_entry(int /*frame*/) {
     b.add_i64("version", 2);
     b.add_i64("migrated_from", mig_from);
     auto pack = b.seal();
-    if (pack) xi::use("expose").push(pack);
+    if (pack.valid()) xi::use("expose").push(pack);
 }

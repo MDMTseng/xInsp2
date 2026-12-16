@@ -31,6 +31,7 @@ XI_INSPECT_ENTRY(t, frame) {
     out.add_i64("$seq", 1);
     xi::use("plc").push(out.seal());
     auto p = t.pack();
+    if (p.is_fault()) return xi::ng(9, std::string(p.fault_reason().value_or("fault")));
     auto img = p ? p.image_blob("frame") : std::nullopt;
     if (!img) return xi::ok(1, "template " + std::to_string(want));
     long long sum = 0;

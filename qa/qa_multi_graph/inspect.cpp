@@ -91,7 +91,7 @@ void run_line(const xi::ScriptPack& tp, const char* tag, const char* det, const 
     eb.add_i64("w", w);
     eb.add_i64("h", h);
     eb.add_i64("fault", 0);
-    if (auto out = eb.seal()) xi::use("expose").push(out);
+    if (auto out = eb.seal(); out.valid()) xi::use("expose").push(out);
 
     char msg[160];
     std::snprintf(msg, sizeof msg, "%s seq=%lld blob=%lld w=%d h=%d c=%d prov=%s",
@@ -126,7 +126,7 @@ void run_line_a_fault(const xi::ScriptPack& tp, long long seq) {
     eb.add_i64("$seq", seq);
     eb.add_i64("seq", seq);
     eb.add_i64("fault", 1);
-    if (auto out = eb.seal()) xi::use("expose").push(out);
+    if (auto out = eb.seal(); out.valid()) xi::use("expose").push(out);
 
     char msg[160];
     std::snprintf(msg, sizeof msg, "A seq=%lld FAULT sc=%d reason=%s prov=%s",
@@ -143,7 +143,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;                       // synthetic timer tick
 
     auto tp = t.pack();
-    if (!tp) return;                                  // no pack on this tick
+    if (!tp.valid()) return;                                  // no pack on this tick
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
     auto img = tp.image_blob("frame");
     const int w = img ? img->width    : 0;

@@ -56,7 +56,7 @@ XI_INSPECT_ENTRY(t, frame) {
     }
 
     auto p = t.pack();
-    if (!p) { xi::ng(2, "active trigger with no pack"); return; }
+    if (!p.valid()) { xi::ng(2, "active trigger with no pack"); return; }
 
     // A corrupt / truncated / foreign file is not an exception: the source
     // emits a normal sealed pack carrying $fault, and its cursor still advances

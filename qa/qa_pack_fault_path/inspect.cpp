@@ -37,7 +37,7 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     if (!t.is_active()) return;
     auto tp = t.pack();
-    if (!tp) return;                                  // no pack on this tick
+    if (!tp.valid()) return;                                  // no pack on this tick
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
 
     // ---- A. PRODUCE: the script-minted upstream fault ----------------------

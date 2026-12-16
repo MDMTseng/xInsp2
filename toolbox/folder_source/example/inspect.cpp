@@ -39,7 +39,7 @@ XI_INSPECT_ENTRY(t, frame) {
     }
 
     auto p = t.pack();
-    if (!p) { xi::ng(2, "active trigger with no pack"); return; }
+    if (!p.valid()) { xi::ng(2, "active trigger with no pack"); return; }
 
     const std::string file   = std::string(p.get_str("$file").value_or("?"));
     const std::string label  = std::string(p.get_str("$label").value_or("-"));

@@ -47,7 +47,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- 1. the frame, straight off the camera's pack ----------------------
     auto tp = t.pack();
-    if (!tp) return;                                   // nothing to judge yet
+    if (!tp) { xi::ng(9, std::string(tp.fault_reason().value_or("no pack")).c_str()); return; }
     const long long seq = (long long)tp.get_i64("seq").value_or(-1);
     auto img = tp.image_blob("frame");
     if (!img || img->payload.empty() || img->dt != "u8") { xi::ng(1, "camera pack carried no u8 frame"); return; }

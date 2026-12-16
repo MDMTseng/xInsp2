@@ -367,7 +367,7 @@ XI_INSPECT_ENTRY(t, frame) {         // t = the trigger, passed in explicitly
     (void)frame;
     if (!t.is_active()) return;
     auto id = t.id_string();
-    if (auto f = t.pack()) {                 // empty if the event carries no pack
+    if (auto f = t.pack()) {                 // false: no pack, or a fault (f.fault_reason())
         auto img = f.image_blob("frame");     // key matches what the source emitted
         int64_t seq = f.get_i64("seq").value_or(-1);   // metadata = ordinary entries
         // Surface results by pushing a pack to the expose sink:

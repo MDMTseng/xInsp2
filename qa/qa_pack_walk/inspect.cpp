@@ -45,7 +45,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
 
     auto f = t.pack();
-    if (!f) return;                                  // no pack on this tick → NA
+    if (!f.valid()) return;                                  // no pack on this tick → NA
 
     // 1. generic producer-agnostic walk.
     int n = 0;

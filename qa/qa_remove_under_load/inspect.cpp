@@ -24,7 +24,7 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     if (!t.is_active()) return;
     auto tp = t.pack();
-    if (tp) {
+    if (tp.valid()) {
         // Keep the victim's refs in the dispatch flow (result ignored on purpose).
         auto r = xi::use("victim").process(tp);
         (void)r;
@@ -35,5 +35,5 @@ XI_INSPECT_ENTRY(t, frame) {
     rb.inherit_origin(tp);
     rb.add_str("$channel", "rul");
     rb.add_i64("tick", 1);
-    if (auto out = rb.seal()) xi::use("expose").push(out);
+    if (auto out = rb.seal(); out.valid()) xi::use("expose").push(out);
 }

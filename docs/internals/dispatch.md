@@ -25,7 +25,7 @@ emit and hands it to the worker; the script reads it via `xi::current_trigger()`
 ```cpp
 auto t = xi::current_trigger();
 if (!t.is_active()) return;            // false for synthetic timer ticks
-if (auto f = t.pack()) {               // the event's sealed pack (ScriptPack)
+if (auto f = t.pack()) {               // false: no pack, or a fault pack (ScriptPack)
     auto img    = f.image_blob("cam_left");        // image entry by key
     auto seq    = f.get_i64("seq");                // metadata = ordinary entries (nullopt on a miss)
 }

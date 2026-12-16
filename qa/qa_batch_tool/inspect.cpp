@@ -27,7 +27,7 @@
 XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     auto tp = t.pack();
-    if (!tp) { xi::ng(9, "no trigger pack"); return; }
+    if (!tp) { xi::ng(9, std::string(tp.fault_reason().value_or("no pack")).c_str()); return; }
     if (tp.get_str("$file").value_or("").starts_with("slow/"))
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     auto img = tp.image_blob("frame");

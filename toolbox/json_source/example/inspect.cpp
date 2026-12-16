@@ -34,7 +34,7 @@ XI_INSPECT_ENTRY(t, frame) {
     }
 
     auto p = t.pack();
-    if (!p) { xi::ng(2, "no pack from src"); return; }
+    if (!p.valid()) { xi::ng(2, "no pack from src"); return; }
 
     // Scalars land as canonical entries under their JSON field names.
     const long long seq   = p.get_i64("seq").value_or(-1);

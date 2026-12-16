@@ -219,9 +219,10 @@ using TriggerLeaderFn  = int32_t (*)(char* buf, int32_t buflen);
 // Trigger took it via retain() when it was built from the view). Copies are cheap
 // (a shared_ptr bump) and keep the pack + its pool buffers alive — safe to hold
 // past the dispatch and to capture BY VALUE into xi::async / xi::parallel_for,
-// exactly like an xi::Image or a TriggerSnapshot. ABSENT pack (a Record-era
-// event, or no pack plane on the host) ⇒ an empty ScriptPack: bool-false, all
-// getters std::nullopt — fail-loud in the script's hands, never a crash.
+// exactly like an xi::Image or a TriggerSnapshot. ABSENT pack (a timer tick,
+// or no pack plane on the host) ⇒ an empty ScriptPack: bool-false, all
+// getters std::nullopt — fail-loud in the script's hands, never a crash. A FAULT
+// pack is bool-false as well, but valid(), and fault_reason() says why.
 
 // A borrowed image entry read out of a pack: descriptor + a zero-copy view over
 // the pool buffer's pixels. Valid for the life of the owning ScriptPack.
@@ -250,9 +251,11 @@ public:
                 std::shared_ptr<const void> keepalive)
         : h_(h), fi_(fi), keep_(std::move(keepalive)) {}
 
-    // A pack is present iff we hold a live handle AND the host's pack vtable.
+    // valid(): there is a pack — a live handle AND the host's pack vtable. A fault pack
+    // is one, with its reason: use this to forward a pack whatever it is.
     bool valid() const { return fi_ && h_ != XI_PACK_NULL; }
-    explicit operator bool() const { return valid(); }
+    // `if (pack)`: there is one to work with, so present and NOT a fault.
+    explicit operator bool() const { return valid() && !is_fault(); }
 
     // Number of keyed entries (0 on an empty pack).
     int32_t count() const { return (valid() && fi_->count) ? fi_->count(h_) : 0; }
@@ -414,7 +417,7 @@ class ScriptTypedPack {
 public:
     explicit ScriptTypedPack(ScriptPack f) : f_(std::move(f)) {}
     bool valid() const { return f_.valid(); }
-    explicit operator bool() const { return f_.valid(); }
+    explicit operator bool() const { return bool(f_); }   // not for a fault pack
     const ScriptPack& pack() const { return f_; }
 
     template <int Slot> std::optional<int64_t> get_i64() const {
@@ -619,7 +622,7 @@ public:
             // so report the pack's source identity — the emitting instance
             // (leader) and the pack's $src stamp — instead of silently nothing.
             // Gated on a pack being present ⇒ a bare Record trigger is unchanged.
-            if (auto p = pack()) {
+            if (auto p = pack(); p.valid()) {                // a fault pack has a source too
                 if (!data_->leader.empty()) out.push_back(data_->leader);
                 if (auto s = p.src(); s && !s->empty() &&
                     (out.empty() || out.front() != *s))
@@ -709,7 +712,7 @@ public:
         if (!name) return false;
         if (data_) {
             if (data_->images.find(name) != data_->images.end()) return true;
-            if (auto p = pack()) {                       // pack path only
+            if (auto p = pack(); p.valid()) {            // pack path only
                 if (!data_->leader.empty() && data_->leader == name) return true;
                 if (auto s = p.src(); s && *s == name) return true;
             }
@@ -886,9 +889,9 @@ public:
     //
     //   XI_INSPECT_ENTRY(t, frame) {
     //       auto f = t.pack();                              // pack-mode source
-    //       if (!f) return;
+    //       if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
     //       auto r = xi::use("det0").process(f);            // drive the door
-    //       if (r.is_fault()) { xi::ng(9, "det0 fault"); return; }
+    //       if (!r) { xi::ng(9, std::string(r.fault_reason().value_or("no answer")).c_str()); return; }
     //       auto blobs = r.get_i64("blob_count");           // nullopt = it did not say
     //       if (!blobs) { xi::ng(9, "no blob_count"); return; }
     //   }
@@ -908,7 +911,7 @@ public:
     // the dispatch and capture by value into xi::async / xi::parallel_for.
     //
     // FAILS CLOSED: whatever kept the instance from answering comes back as a
-    // FAULT pack (is_fault()). "$fault" is one of the instance_* reasons of
+    // FAULT pack: `if (!r)` is true, is_fault() too. "$fault" is one of the instance_* reasons of
     // xi_pack_contract.hpp, "$fault_key" and "$src" the instance name: no such
     // instance, crashed, out of service, being rebuilt, no pack door, a declared
     // sink (feed it with push()), a door that failed hard. Two answers without data
@@ -960,7 +963,7 @@ public:
     // instance's xi.pack@1 pack door WITHOUT an intervening plugin:
     //
     //   XI_INSPECT_ENTRY(t, frame) {
-    //       if (auto f = t.pack()) xi::use("expose").push(f);
+    //       if (auto f = t.pack(); f.valid()) xi::use("expose").push(f);   // a fault goes on too
     //   }
     //
     // ZERO-COPY + AS-IS: the sealed pack handle crosses the seam untouched — no

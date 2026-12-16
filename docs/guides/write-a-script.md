@@ -42,7 +42,7 @@ XI_INSPECT_ENTRY(t, frame) {
     (void)frame;
     if (!t.is_active()) return;         // skip synthetic timer ticks
     auto f = t.pack();                  // the sealed pack a source emitted
-    if (!f) return;                     // no pack on this event → NA, not a crash
+    if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
     auto in = f.image_blob("frame");     // std::optional<ImageBlobView>
     if (!in || in->dt != "u8" || in->channels != 3) {   // say so: a plain return is no verdict
         xi::ng(9, "expected a u8 RGB frame"); return;
@@ -71,8 +71,8 @@ XI_INSPECT_ENTRY(t, frame) {
     b.add_image("frame", blur);
     b.add_i64("thresh", (int)thresh);                // slider value, no recompile
     auto result = xi::use("detector0").process(b.seal());
-    if (result.is_fault()) {                // missing, crashed, out of service, refused the input ...
-        xi::ng(9, std::string(result.fault_reason().value_or("detector0 fault")).c_str());
+    if (!result) {                          // missing, crashed, out of service, refused the input ...
+        xi::ng(9, std::string(result.fault_reason().value_or("no answer")).c_str());
         return;
     }
     // The verdict needs it, so it is required. Never `value_or(0)`: "the detector did
@@ -134,7 +134,7 @@ There are **two** ways to declare the entry, and new scripts should use the firs
 XI_INSPECT_ENTRY(t, frame) {          // `t` is a xi::Trigger, `frame` is int
     if (!t.is_active()) return;
     auto f = t.pack();                // the source's sealed pack
-    if (!f) return;
+    if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
     // ... inspect f.image_blob("frame") / f.get_i64(...) ...
 }
 ```
@@ -453,15 +453,25 @@ Two answers carry no data and are **not** faults:
 - The plugin ran and wrote nothing: `out.valid()`, without entries. A source whose door is
   only a tick answers like this.
 
-`if (out)` and `out.valid()` only say that there is a pack; a fault pack is one. (Until
-2026-12-17 these failures gave an empty pack, so a script that only checks `if (!out)` must
-now check `is_fault()`.)
+**The check to use.** `if (!out)` is true for an empty pack and for a fault pack, and
+`fault_reason()` says which:
 
-So check `is_fault()`, and read every value the verdict depends on as **required**: `get_*`
-gives `std::nullopt` when it is missing, and a missing one is an NG. `value_or(...)` is for
-values that only go to a log or a display. `xi::workflow(..).call` follows the same rule: a
-failed call has `code != 0` and its `pack` is a fault pack; a call that worked but set no
-output gives an empty one.
+```cpp
+auto out = xi::use("det0").process(in);
+if (!out) { xi::ng(9, std::string(out.fault_reason().value_or("no answer")).c_str()); return; }
+auto count = out.get_i64("count");                  // required: a missing value is an NG
+if (!count) { xi::ng(9, "det0 gave no count"); return; }
+```
+
+`is_fault()` alone misses only the empty pack. `out.valid()` asks something else: is there a
+pack at all? A fault pack is one, so use `valid()` where you hand a pack on and the next one
+should see the fault. Scripts written before 2026-12-17, when these failures gave an empty
+pack, keep working with `if (!out)` after a recompile; one that checks `!out.valid()` must
+change to `!out`.
+
+`value_or(...)` is for values that only go to a log or a display. `xi::workflow(..).call`
+follows the same rule: a failed call has `code != 0` and its `pack` is a fault pack; a call
+that worked but set no output gives an empty one.
 
 `xi::use` works seamlessly across script reloads: the proxy
 re-resolves to the host's current instance after each load.
@@ -841,8 +851,8 @@ trigger's payload (`t.pack()`), and what you push to a sink. **Read** it as a
 
 // ---- read (a ScriptPack: t.pack(), or a door reply) --------------------------
 auto f = t.pack();
-if (!f) return;                                    // operator bool == valid()
-if (f.is_fault()) { xi::ng(1, "poisoned input"); return; }  // check BEFORE reading
+// `if (!f)` = no pack, or a fault pack: check it BEFORE reading, and keep the reason
+if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
 auto    n  = f.get_i64("count");                   // typed, std::optional, nullopt on miss
 if (!n) { xi::ng(9, "no count"); return; }         // the verdict needs it: a miss is not a 0
 bool    ok = f.get_bool("pass").value_or(false);   // a miss must fall on the NG side
@@ -1168,7 +1178,7 @@ Inside the script:
 XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
     auto f = t.pack();
-    if (!f) return;
+    if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
 
     auto left  = f.image_blob("cam_left");
     auto right = f.image_blob("cam_right");
@@ -1209,7 +1219,7 @@ correlated to the frame, straight off `t.pack()`:
 XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
     auto f = t.pack();
-    if (!f) return;
+    if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
 
     auto cmd   = f.get_str("command");          // std::optional<string_view>
     int recipe = (int)f.get_i64("recipe").value_or(-1);
@@ -1296,7 +1306,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
 
     auto f = t.pack();                       // borrowed, read-only view
-    if (!f) return;                          // no pack on this event → NA (not a crash)
+    if (!f) { xi::ng(9, std::string(f.fault_reason().value_or("no pack")).c_str()); return; }
 
     int64_t seq = f.get_i64("seq").value_or(-1);   // typed reads, std::nullopt on miss
     if (auto img = f.image_blob("frame")) {         // descriptor + zero-copy pixels
@@ -1311,8 +1321,9 @@ XI_INSPECT_ENTRY(t, frame) {
 the host publishes no pack plane, or on the legacy ambient entry
 (`xi::current_trigger()`). **The pack rides the explicit
 `XI_INSPECT_ENTRY(t, frame)` entry** (§ the entry point). Absent-pack is
-fail-loud in your hands, never a fault — the reads just return `std::nullopt`, so
-always check `if (f)` before reading.
+fail-loud in your hands — the reads just return `std::nullopt`, so
+always check `if (!f)` before reading. A source that failed sends a fault pack: that is
+`bool`-false too, and `f.fault_reason()` has the reason.
 
 Getters (all borrowed, valid for the life of the pack view): `get_i64`,
 `get_f64`, `get_bool`, `get_str`, `get_bin`, `image_blob`, `get_mp`, plus
@@ -1344,7 +1355,7 @@ holds — the trigger's own, or a `ScriptPackBuilder`-built one — to a pack-do
 
 ```cpp
 XI_INSPECT_ENTRY(t, frame) {
-    if (auto f = t.pack()) xi::use("expose").push(f);   // zero-copy, as-is
+    if (auto f = t.pack(); f.valid()) xi::use("expose").push(f);   // as-is, a fault too
 }
 ```
 

@@ -63,7 +63,7 @@ XI_INSPECT_ENTRY(t, frame) {
     }
 
     auto tp = t.pack();
-    if (!tp) return;                       // Record-era trigger: not this graph
+    if (!tp.valid()) return;                       // Record-era trigger: not this graph
     const std::string src = t.primary_source();
 
     if (src == "cam") {

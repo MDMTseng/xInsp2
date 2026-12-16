@@ -27,7 +27,7 @@ XI_INSPECT_ENTRY(t, frame) {
     if (!t.is_active()) return;
 
     auto f = t.pack();
-    if (!f) return;                                  // no pack on this tick → NA
+    if (!f.valid()) return;                                  // no pack on this tick → NA
 
     int64_t seq = f.get_i64("seq").value_or(-1);
     auto L = f.image_blob("left");

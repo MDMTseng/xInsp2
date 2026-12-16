@@ -46,7 +46,7 @@ XI_INSPECT_ENTRY(t, frame) {
 
     // ---- 1. SENSE: the pack frame + the plant's per-frame state echo -------
     auto tp = t.pack();
-    if (!tp) return;                                  // no pack on this tick → NA
+    if (!tp.valid()) return;                                  // no pack on this tick → NA
     const long long seq  = (long long)tp.get_i64("seq").value_or(-1);
     const double    gain = tp.get_f64("gain").value_or(-1.0);
     auto img = tp.image_blob("frame");

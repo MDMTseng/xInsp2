@@ -266,6 +266,28 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
+    SECTION("(3b) a fault frame from a source reaches the script with its reason");
+    {
+        xi_pack_builder b = fi->builder_new();
+        fi->builder_add_str(b, "$fault", "missed_trigger", 14);
+        fi->builder_add_str(b, "$src", "cam9", 4);
+        xi_pack_handle ev = fi->builder_seal(b);
+        xi_trigger_view v{};
+        v.is_active = 1;
+        v.leader_source = "bus";
+        v.pack = ev;
+        v.host = &host;
+        xi::Trigger t(&v);
+        fi->release(ev);
+        auto f = t.pack();
+        CHECK(!f && f.valid() && f.is_fault());
+        CHECK(f.fault_reason() == "missed_trigger");
+        CHECK(t.has_source("bus") && t.has_source("cam9"));
+        auto out = xi::use("det0").process(f);
+        CHECK(!out && out.fault_reason() == "missed_trigger" && out.prov() == "cam9/det0");
+    }
+
+    // -----------------------------------------------------------------------
     SECTION("(4) fail-loud contract: missing 'frame' -> sealed $fault pack, not empty");
     {
         xi_pack_builder b = fi->builder_new();
@@ -273,7 +295,7 @@ int main() {
         auto in  = own_pack(fi->builder_seal(b), fi);
         auto out = xi::use("det0").process(in);
         CHECK(out.valid());                                      // a contract failure is still a pack
-        if (out) {
+        if (out.valid()) {
             auto fault = out.get_str("$fault");
             CHECK(fault && *fault == "missing_input");
             CHECK(out.fault_key().value_or("") == xi::pack_contract::kFrame);
@@ -289,6 +311,7 @@ int main() {
         // No result fails closed: a fault pack with the reason and the instance name.
         auto why = [&](const char* n, const xi::ScriptPack& p) {
             auto r = xi::use(n).process(p);
+            CHECK(!r && r.valid());                  // `if (!r)` and is_fault() both catch it
             CHECK(r.is_fault() && r.fault_key() == n && r.src() == n && r.fault_detail());
             return std::string(r.fault_reason().value_or(""));
         };
