@@ -276,8 +276,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);   // off: a send in progress ends before this returns
         memory_.said(on);
         enabled_ = on;
-        if (!on) {   // what is lost from here on is the operator's decision
-            lost_ = false;
+        if (!on) {   // what is lost from here on is the operator's decision, not what is too old already
+            trim_();
             for (auto& h : q_) h.owed = false;
         }
     }
@@ -288,22 +288,25 @@ public:
     //
     // False = answer with a fault: the output is enabled, and this item was neither sent nor
     // held, or one that was held earlier is lost (too old, too many). Each loss is told once,
-    // by the next push(), also when that one's own item is sent. True while switched off.
+    // by the next push() while enabled, also when that one's own item is sent. True while
+    // switched off.
     template <class Send>
     [[nodiscard("false = not delivered: answer with out.fault(...)")]]
     bool push(T item, Send&& send) {
         std::lock_guard<std::mutex> lk(mu_);
         drain_(send);
-        if (!(open_() && q_.empty() && send_(item, send))) {
+        const bool sent = open_() && q_.empty() && send_(item, send);
+        const bool on = enabled_;   // once: set_enabled(false) may come at any time
+        if (!sent) {
             ++counts_.blocked;
             if (hold_) {
-                q_.push_back({std::move(item), Clock::now(), enabled_});
+                q_.push_back({std::move(item), Clock::now(), on});
                 trim_();
-            } else {
+            } else if (on) {
                 lost_ = true;
             }
         }
-        return !std::exchange(lost_, false) || !enabled_;
+        return !on || !std::exchange(lost_, false);
     }
     // Send what was held (after enable, after a reconnect). push() does it too.
     template <class Send>

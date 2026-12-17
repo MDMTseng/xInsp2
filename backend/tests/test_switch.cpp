@@ -244,6 +244,24 @@ static void output_tells_a_loss() {
     read(h, R"({"off_policy":"hold","hold_max":0})");
     h.set_connected(false);
     CHECK(!h.push(10, send));     // no room to hold it
+
+    // Lost while it was on: switching it off and on again does not hide that, nor does a push
+    // while it is off. With and without somebody who looked at the counts in between.
+    for (bool looked : {true, false}) {
+        Out x;
+        read(x, R"({"off_policy":"hold","hold_max_age_ms":30})");
+        x.set_enabled(true);
+        x.set_connected(false);
+        CHECK(x.push(1, send));
+        std::this_thread::sleep_for(60ms);
+        if (looked) CHECK(x.counts().expired == 1);
+        x.set_enabled(false);
+        CHECK(x.push(2, send));
+        std::this_thread::sleep_for(60ms);
+        x.set_enabled(true);
+        x.set_connected(true);
+        CHECK(!x.push(3, send) && x.push(4, send) && x.counts().expired == 2);
+    }
 }
 
 static void output_disabled_before_a_def() {
