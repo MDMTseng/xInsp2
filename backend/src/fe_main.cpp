@@ -21,6 +21,7 @@
 #include <xi/xi_clock.hpp>            // xi::wall_ms / xi::mono_ms (single clock home)
 #include <xi/xi_be_exit.hpp>
 #include <xi/xi_crash_report.hpp>     // xi::enrich_from_crash_report (unit-tested)
+#include <xi/xi_log_keep.hpp>         // xi::keep_log
 #include <xi/xi_crash_history.hpp>    // xi::CrashHistory (structured BE-death JSONL)
 #include <xi/xi_fe_status.hpp>        // xi::FeStatus (live status snapshot -> JSON file)
 #include <xi/xi_heartbeat.hpp>        // xi::HeartbeatMonitor (is the serving loop alive)
@@ -637,6 +638,7 @@ static std::string build_cmdline(const FeConfig& c) {
 
 static Spawned spawn_backend(const FeConfig& c, HANDLE job) {
     Spawned sp;
+    xi::keep_log(c.be_log);   // best effort; the open below empties the log in any case
     // Truncate + open the BE log; inheritable so the child writes into it and
     // we can parse the crash line afterwards.
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
@@ -1085,6 +1087,7 @@ static std::vector<std::string> build_argv(const FeConfig& c) {
 // onto a stale log whose old "autostart: ready" marker could fool the boot gate).
 static Spawned spawn_backend(const FeConfig& c) {
     Spawned sp;
+    xi::keep_log(c.be_log);   // best effort; the open below empties the log in any case
     int logfd = ::open(c.be_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (logfd < 0) {
         std::fprintf(stderr, "[xinsp-fe] BE log open failed (%s): %s — treating as "
