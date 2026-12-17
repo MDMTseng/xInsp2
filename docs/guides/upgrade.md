@@ -31,3 +31,4 @@ alter behaviour without a compile error, or that need an action, are listed.
 |---|---|
 | Sources and outputs remember their switch; a source tells the host whether it is on. | Adopt `auto_start`, `switched_off` and `xi.source@1`: [plugin conventions](./plugin-conventions.md#switches). |
 | Short sleeps | As for scripts. |
+| `xi::OutputSwitch::push()` returns a `bool`. An output that is enabled but did not deliver used to answer "taken". | `if (!out_.push(cmd, send_)) out.fault("not_delivered", "plc");` in `process()`. The compiler warns where the result is ignored. See [outputs](./plugin-conventions.md#output-enabled--disabled). |

@@ -138,6 +138,9 @@ try:
     check(not cam()["streaming"] and cam()["frames"] == 0, "a project without a script yet: the source waits")
     c.compile_and_load(str(script), timeout=120); inspects("and starts when the script is there")
 
+    kept = [p.read_text("utf-8", "replace") for p in TMP.glob("be.log.[1-5]")]
+    check(len(kept) == 1 and "autostart: ready" in kept[0], f"the log of the backend that died is kept ({len(kept)})")
+
     print("[stop] an operator stops it")
     cam("stop"); until("visible, not alarmed", lambda s: runs(s) and health(s)["sources_off"] == ["cam"])
     crash(); time.sleep(1); inspects("it stays stopped across a restart", want=False)
@@ -200,6 +203,7 @@ try:
     n = deaths(); old = pid(); c.close(); os.kill(old, signal.SIGTERM)
     s = until("the last try stays up and says so", lambda s: s["state"] == "degraded" and s["reason"] == "ProjectNotOpen", 90)
     old = pid(); time.sleep(4); check(pid() == old and fe.poll() is None and not s["latched"], "no respawn loop, no exit")
+    n = len(list(TMP.glob("be.log.[0-9]*"))); check(deaths() > 5 and n == 5, f"{deaths()} deaths, {n} logs kept")
     (PROJ / "away.json").rename(PROJ / "project.json"); connect()
     c.open_project(str(PROJ), timeout=120); c.compile_and_load(str(script), timeout=120)
     until("repaired in place", runs, 10); inspects("and inspecting")

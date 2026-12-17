@@ -16,12 +16,17 @@
 //
 // Build: see CMake add lines in the EDGE report. Run: test_qa_edge[.exe].
 //
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 #include <xi/xi_crash_report.hpp>
+#include <xi/xi_log_keep.hpp>
 #include <xi/xi_crash_history.hpp>
 #include <xi/xi_fe_status.hpp>
 #include <xi/xi_be_health.hpp>
@@ -67,8 +72,57 @@ static fs::path scratch(const char* tag) {
     return d;
 }
 
+static std::string read_file(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
+// The log of a dead backend is moved aside, the last 5 of them.
+static void log_keep() {
+    fs::path d = scratch("logkeep");
+    const std::string log = (d / "be.log").string();
+    const auto kept = [&] {
+        std::vector<std::string> v;
+        for (auto& e : fs::directory_iterator(d)) if (e.path() != log) v.push_back(read_file(e.path()));
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    const auto died = [&](const std::string& text, int age_s) {
+        write_file(log, text);
+        fs::last_write_time(log, fs::file_time_type::clock::now() - std::chrono::seconds(age_s));
+        return xi::keep_log(log);
+    };
+    CHECK(xi::keep_log(log).empty());             // the first start
+    for (int i = 1; i <= 7; ++i) {
+        const std::string name = died(std::to_string(i), 100 - i);
+        CHECK(read_file(name) == std::to_string(i) && !fs::exists(log));
+    }
+    const std::vector<std::string> last = {"3", "4", "5", "6", "7"};
+    CHECK(kept() == last);
+    CHECK(died("", 0).empty() && kept() == last); // an empty one does not push out a real one
+
+    // The oldest cannot be replaced: the next one is. None can: nothing changes.
+    const auto block = [&](const char* text) {
+        for (int i = 1; i <= xi::kKeptLogs; ++i) {
+            const fs::path p = log + "." + std::to_string(i);
+            if (!fs::is_regular_file(p) || read_file(p) != text) continue;
+            fs::remove(p);
+            fs::create_directories(p / "x");
+            fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(1));
+        }
+    };
+    block("3");
+    CHECK(!died("8", 10).empty());
+    for (const char* t : {"5", "6", "7", "8"}) block(t);
+    CHECK(died("9", 5).empty() && read_file(log) == "9");
+    CHECK(xi::keep_log(d.string()).empty());      // not a file
+    std::error_code ec;
+    fs::remove_all(d, ec);
+}
+
 int main() {
     using xi::BeExitEvent;
+    log_keep();
 
     // CR-U1: parse a known-good report -> fills exception/module/last_phase.
     {

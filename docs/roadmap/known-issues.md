@@ -11,7 +11,7 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 
 | Item | State | Where |
 |---|---|---|
-| An output with `xi::OutputSwitch` answers "taken" while its device is unplugged and only counts the pack as `blocked`. The line stays `running` unless the plugin reports `link_down`. | open, **first** | `xi_switch.hpp` |
+| An output with `xi::OutputSwitch` answers "taken" while its device is unplugged and only counts the pack as `blocked`. The line stays `running` unless the plugin reports `link_down`. | **fixed**: `push()` returns false, the plugin answers with a fault | `xi_switch.hpp` |
 | A call that waited during a rebuild can enter the new instance although it refused its def, and judge with the plugin's defaults. | open, read | `service_guard.hpp`, `xi_cabi_adapter.hpp` |
 | A null reply of a plugin clears its fault streak, so repeated hard failures look recovered. | open, read | `service_sinks.cpp` |
 | With more workers than watchdog slots (64) a delivery can run unwatched. | open, read | `service_state.hpp`, `service_sinks.cpp` |
@@ -22,7 +22,7 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 | Queues are limited in frames, not in bytes: 100 frames of 20 MP colour are about 6 GB. | open | `xi_project_model.hpp` |
 | The exported HMI opens from `file://` and uses module scripts, which Chromium browsers usually block. | open, not tried | `tools/export_bundle.py`, `hmi/index.html` |
 | A def change is written out once per command, and the copies differ (`load_project` skips the crash count). | open, read | `service_cmd_project*.cpp`, `service_cmd_override.cpp` |
-| The supervisor empties the backend log at every respawn, so the log of the backend that died is lost. The crash history and dumps stay. | open | `fe_main.cpp` `spawn_backend` |
+| The supervisor empties the backend log at every respawn, so the log of the backend that died is lost. The crash history and dumps stay. | **fixed**: the last 5 are kept as `<be-log>.1` to `.5` | `xi_log_keep.hpp` |
 | `ws_override_model` failed once; 21 repeats passed. Cause unknown. | open | `vscode-extension/test`, ctest |
 
 ## Open at `cad2572` — summary

@@ -149,25 +149,26 @@ static void output() {
     CHECK(!o.enabled());
     read(o, "{}");
     CHECK(!o.enabled());
-    o.push(1, send);
+    CHECK(o.push(1, send));       // switched off: no fault
     CHECK(got.empty() && o.counts().blocked == 1 && o.counts().held == 0);
     CHECK(o.command("enable") && !o.command("other"));
-    o.push(2, send);
+    CHECK(o.push(2, send));
     CHECK(got == std::vector<int>{2} && o.counts().sent == 1);
 
     read(o, R"({"off_policy":"hold","hold_max":2,"hold_max_age_ms":60000})");
     device = false;
-    for (int v : {3, 4, 5}) o.push(v, send);
+    CHECK(o.push(3, send) && o.push(4, send));   // held
+    CHECK(!o.push(5, send));      // held, but 3 is lost for it
     CHECK(!o.connected() && o.enabled());
     CHECK(o.counts().held == 2 && o.counts().expired == 1 && o.counts().blocked == 4);
     device = true;
-    o.push(6, send);              // still off: nobody said the device is back
+    CHECK(!o.push(6, send));      // still off: nobody said the device is back
     CHECK(got.size() == 1 && o.counts().held == 2);
     o.set_connected(true);
-    o.push(7, send);
+    CHECK(o.push(7, send));
     CHECK((got == std::vector<int>{2, 5, 6, 7}));   // held first, in order
     o.set_enabled(false);
-    o.push(8, send);
+    CHECK(o.push(8, send));
     read(o, R"({"hold_max_age_ms":20})");
     std::this_thread::sleep_for(60ms);
     o.set_enabled(true);
@@ -182,7 +183,7 @@ static void output_age_during_flush() {
     Out o;
     read(o, R"({"off_policy":"hold","hold_max_age_ms":300})");
     auto never = [](const int&) { return false; };
-    for (int v : {1, 2, 3}) o.push(v, never);
+    for (int v : {1, 2, 3}) CHECK(o.push(v, never));
     const auto pushed = std::chrono::steady_clock::now();
     o.set_enabled(true);
     o.flush([&](const int& v) {
@@ -192,6 +193,57 @@ static void output_age_during_flush() {
     });
     CHECK(got == std::vector<int>{1});
     CHECK(o.counts().sent == 1 && o.counts().expired == 2 && o.counts().held == 0);
+}
+
+// What push() answers: false only for an output that is on and loses something.
+static void output_tells_a_loss() {
+    bool device = false;
+    int sent = 0;
+    auto send = [&](const int&) { sent += device; return device; };
+    Out o;                        // drop
+    read(o, "{}");
+    o.set_connected(false);
+    CHECK(o.push(1, send));       // off, whatever the device does
+    o.set_enabled(true);
+    CHECK(!o.push(2, send));      // it is unplugged
+    o.set_connected(true);
+    CHECK(!o.push(3, send));      // the send fails
+    CHECK(!o.push(4, send));
+    device = true;
+    o.set_connected(true);
+    CHECK(o.push(5, send) && sent == 1);
+    o.set_connected(false);
+    CHECK(!o.push(6, send));
+    o.set_enabled(false);
+    CHECK(o.push(7, send));
+
+    Out h;
+    read(h, R"({"off_policy":"hold","hold_max_age_ms":30})");
+    h.set_enabled(true);
+    h.set_connected(false);
+    CHECK(h.push(1, send));       // held
+    std::this_thread::sleep_for(60ms);
+    CHECK(h.counts().expired == 1);
+    h.set_connected(true);
+    CHECK(!h.push(2, send) && h.counts().sent == 1);   // 2 is sent, 1 is lost: told once
+    CHECK(h.push(3, send));
+    h.set_connected(false);
+    CHECK(h.push(4, send));
+    h.set_enabled(false);         // the operator gives up what is held
+    std::this_thread::sleep_for(60ms);
+    CHECK(h.push(5, send));       // held while off
+    std::this_thread::sleep_for(60ms);
+    h.set_enabled(true);
+    h.set_connected(true);
+    CHECK(h.push(6, send) && h.counts().expired == 3);
+    h.set_connected(false);
+    CHECK(h.push(7, send));
+    read(h, R"({"off_policy":"drop"})");   // drops what is held
+    h.set_connected(true);
+    CHECK(!h.push(8, send) && h.push(9, send));
+    read(h, R"({"off_policy":"hold","hold_max":0})");
+    h.set_connected(false);
+    CHECK(!h.push(10, send));     // no room to hold it
 }
 
 static void output_disabled_before_a_def() {
@@ -265,6 +317,7 @@ int main() {
     source_long_wait_and_fault();
     output();
     output_age_during_flush();
+    output_tells_a_loss();
     output_disabled_before_a_def();
     output_rebuild();
     if (fails) { std::fprintf(stderr, "%d CHECK(s) FAILED\n", fails); return 1; }

@@ -8,6 +8,7 @@
 //                     `auto_start` starts it once a script is loaded.
 //   OutputSwitch<T>   the gate in front of a device: off at open, `enable` / `disable`,
 //                     what arrives while it is off is counted and dropped, or held.
+//                     push() says whether the plugin may answer "taken".
 //
 #include <algorithm>
 #include <atomic>
@@ -241,6 +242,8 @@ private:
 // plugin.json: "machine_only": ["auto_enable"], "manifest": {"switch": "output", "sticky": ["switched_off"]}.
 //
 // `switched_off`: see SwitchMemory.
+//
+// process():   if (!out_.push(cmd, send_)) out.fault("not_delivered", "device");
 template <class T>
 class OutputSwitch {
 public:
@@ -273,20 +276,34 @@ public:
         std::lock_guard<std::mutex> lk(mu_);   // off: a send in progress ends before this returns
         memory_.said(on);
         enabled_ = on;
+        if (!on) {   // what is lost from here on is the operator's decision
+            lost_ = false;
+            for (auto& h : q_) h.owed = false;
+        }
     }
 
     // `send(const T&) -> bool`; false = the device did not take it: the output counts as
     // disconnected and the item is treated as one that came while it was off. Items are
     // sent one at a time, held ones first, in order.
+    //
+    // False = answer with a fault: the output is enabled, and this item was neither sent nor
+    // held, or one that was held earlier is lost (too old, too many). Each loss is told once,
+    // by the next push(), also when that one's own item is sent. True while switched off.
     template <class Send>
-    void push(T item, Send&& send) {
+    [[nodiscard("false = not delivered: answer with out.fault(...)")]]
+    bool push(T item, Send&& send) {
         std::lock_guard<std::mutex> lk(mu_);
         drain_(send);
-        if (open_() && q_.empty() && send_(item, send)) return;
-        ++counts_.blocked;
-        if (!hold_) return;
-        q_.push_back({std::move(item), Clock::now()});
-        trim_();
+        if (!(open_() && q_.empty() && send_(item, send))) {
+            ++counts_.blocked;
+            if (hold_) {
+                q_.push_back({std::move(item), Clock::now(), enabled_});
+                trim_();
+            } else {
+                lost_ = true;
+            }
+        }
+        return !std::exchange(lost_, false) || !enabled_;
     }
     // Send what was held (after enable, after a reconnect). push() does it too.
     template <class Send>
@@ -311,7 +328,7 @@ public:
     }
 
 private:
-    struct Held { T item; Clock::time_point at; };
+    struct Held { T item; Clock::time_point at; bool owed; };   // owed: the output was enabled, push() said "taken"
     bool open_() const { return enabled_ && connected_; }
     template <class Send> bool send_(const T& item, Send& send) {
         if (!send(item)) { connected_ = false; return false; }
@@ -325,7 +342,11 @@ private:
     void trim_() {   // too many or too old: gone and counted
         if (q_.empty()) return;   // the normal case reads no clock
         const auto oldest = Clock::now() - age_;
-        while (!q_.empty() && (!hold_ || q_.size() > max_ || q_.front().at < oldest)) { q_.pop_front(); ++counts_.expired; }
+        while (!q_.empty() && (!hold_ || q_.size() > max_ || q_.front().at < oldest)) {
+            lost_ = lost_ || q_.front().owed;
+            q_.pop_front();
+            ++counts_.expired;
+        }
     }
     mutable std::mutex        mu_;
     std::atomic<bool>         enabled_{false}, connected_{true};
@@ -334,6 +355,7 @@ private:
     size_t                    max_ = 100;
     std::chrono::milliseconds age_{5000};
     std::deque<Held>          q_;
+    bool                      lost_ = false;   // something was lost that push() has not told yet
     Counts                    counts_;
 };
 

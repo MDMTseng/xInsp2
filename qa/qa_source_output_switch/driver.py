@@ -291,6 +291,27 @@ try:
     s = plc("enable"); check((s["sent"], s["expired"]) == (0, 1), f"too old: not sent, counted: {s}")
     plcdef({"off_policy": "drop"})
 
+    print("[unplugged] an output that is on and does not deliver")
+    def one(what, lost, state):
+        results.clear(); c.call("run"); quiet()
+        want = (["plc"] if lost else None, state, "undelivered" if state == "degraded" else "")
+        def got():
+            h = c.call("get_health")
+            return results[0].get("undelivered"), h["state"], next(x["reason_code"] for x in h["components"] if x["kind"] == "instance" and x["name"] == "plc")
+        end = time.time() + 3
+        while (g := got()) != want and time.time() < end: time.sleep(0.05)
+        check(g == want, f"{what}: {g}")
+    plc("enable"); one("it delivers", False, "running")
+    plc("device", up=False); one("unplugged", True, "degraded")
+    plc("disable"); one("switched off: no fault", False, "running")
+    plc("enable"); one("on, still unplugged", True, "degraded")
+    plc("device", up=True); one("plugged in again", False, "running")
+    plcdef({"off_policy": "hold", "hold_max": 1, "hold_max_age_ms": 200}); plc("device", up=False)
+    one("held is taken", False, "running"); one("one held is pushed out", True, "degraded")
+    time.sleep(0.4); plc("device", up=True); one("one held became too old", True, "degraded")
+    one("and it delivers", False, "running")
+    plcdef({"off_policy": "drop", "hold_max": 3})
+
     print("[killed] a script switches the output off, and the backend dies 30 ms later")
     c.call("save_instance_config", {"name": "plc"}); auto(); c.set_param("work_ms", 0)
     back = []

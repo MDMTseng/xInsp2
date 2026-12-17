@@ -35,9 +35,9 @@ public:
         for (auto v : last_) last.push(v);
         return s.set("last", last).dump();
     }
-    void process(xi::PackIn& in, xi::PackOut&) override {
+    void process(xi::PackIn& in, xi::PackOut& out) override {
         if (crash_) { crash_ = false; volatile int* p = nullptr; *p = 1; }
-        out_.push(in.i64("$seq").value_or(-1), send_);
+        if (!out_.push(in.i64("$seq").value_or(-1), send_)) out.fault("not_delivered", "plc");
     }
 
 private:   // not reentrant: the host serializes process / exchange / set_def

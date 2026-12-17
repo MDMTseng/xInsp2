@@ -182,6 +182,10 @@ the per-frame log.
 - **FE owns the crash-history timeline** (respawn events, reasons, forensics over
   time); **BE owns the per-crash artifacts** (minidump + JSON report). Reading and
   symbolicating a report is in [`../guides/debug.md`](../guides/debug.md).
+- **The backend log** (`--be-log`) belongs to the running backend: the FE empties it before every
+  start. It first renames the old one to `<be-log>.1` to `.5`, the oldest of them is replaced: **the
+  file time says which is the newest, not the number**. Best effort: one that another program holds
+  open (Windows) is not kept, and the restart does not wait for it.
 - **`fe_status`** is the FE's status channel (`fe-status.json`): the value a UI
   reads instead of inferring state from a WS disconnect. On a respawn cap the
   status latches `"down"` carrying the death reason + forensics.
@@ -194,5 +198,5 @@ the per-frame log.
 
 - [`../guides/debug.md`](../guides/debug.md) — crash reports + minidumps + attach.
 - [`../guides/deploy.md`](../guides/deploy.md) — production boot order + bundle.
-- `backend/src/fe_main.cpp` / `fe/include/xi/xi_crash_history.hpp` / `xi_fe_status.hpp` / `xi_be_health.hpp` — sources.
+- `backend/src/fe_main.cpp` / `fe/include/xi/xi_crash_history.hpp` / `xi_fe_status.hpp` / `xi_be_health.hpp` / `xi_log_keep.hpp` — sources.
 - `../new_gen/04-health-contract.md` — the health/state contract the mirror projects.
