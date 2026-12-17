@@ -363,10 +363,12 @@ missing, crashed, was out of service, or acked with a `$fault` / null pack is na
 script's. Both outputs are attempted, or neither is.
 
 **Health.** A failed delivery also sets a flag on the target's adapter; the next accepted one
-clears it (one relaxed load when it is not set). The main loop looks at the flags every 250 ms
+clears it (one relaxed load when it is not set). Both happen before the next call can enter the
+instance (`run_pack_door`), so the last delivery has the last word, whichever worker is slow. The main loop looks at the flags every 250 ms
 (`deliveries_check_`, `service_health.cpp`) and keeps `undelivered` on the instance's health row,
-which holds the line in `degraded`. A rebuild clears the flag; a target that an operator switched
-off is skipped.
+which holds the line in `degraded`. A rebuild clears the flag; so does an
+operator who switched the target off, but not while a script's `exchange`, which may have switched
+it on again, is still to be recorded (`control_tick_`).
 
 **A hung sink.** The flush has its own watchdog budget (the same `--watchdog` ms as an
 inspect), armed after the run got its turn, and only when something is staged. A delivery

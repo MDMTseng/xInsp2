@@ -311,6 +311,17 @@ try:
     time.sleep(0.4); plc("device", up=True); one("one held became too old", True, "degraded")
     one("and it delivers", False, "running")
     plcdef({"off_policy": "drop", "hold_max": 3})
+    # The host records what a script switched a moment later. It must not take the miss for one
+    # of an output that is off.
+    hidden = 0
+    plc("slow_get_def", ms=300)
+    for _ in range(10):
+        plc("device", up=True); c.set_param("off", 0); c.call("run"); quiet(); time.sleep(0.3)
+        plc("device", up=False); c.set_param("off", 2); results.clear(); c.call("run"); quiet(); time.sleep(1.2)
+        assert results[0].get("undelivered") == ["plc"], results
+        hidden += c.call("get_health")["state"] != "degraded"
+    check(hidden == 0, f"off and on again by the script, and unplugged: degraded each time ({hidden} of 10 hidden)")
+    c.set_param("off", 0); plc("slow_get_def", ms=0); plc("device", up=True)
 
     print("[killed] a script switches the output off, and the backend dies 30 ms later")
     c.call("save_instance_config", {"name": "plc"}); auto(); c.set_param("work_ms", 0)

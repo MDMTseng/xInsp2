@@ -23,6 +23,7 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 | The exported HMI opens from `file://` and uses module scripts, which Chromium browsers usually block. | open, not tried | `tools/export_bundle.py`, `hmi/index.html` |
 | A def change is written out once per command, and the copies differ (`load_project` skips the crash count). | open, read | `service_cmd_project*.cpp`, `service_cmd_override.cpp` |
 | The supervisor empties the backend log at every respawn, so the log of the backend that died is lost. The crash history and dumps stay. | **fixed**: the last 5 are kept as `<be-log>.1` to `.5` | `xi_log_keep.hpp` |
+| Commands that an output holds (`off_policy: "hold"`) are lost without a report when its instance is made new (fault reinit, plugin rebuild) or the backend ends. They are not sent again: whether the device got them is not known. | open, by design | `xi_switch.hpp` |
 | `ws_override_model` failed once; 21 repeats passed. Cause unknown. | open | `vscode-extension/test`, ctest |
 
 ## Open at `cad2572` — summary

@@ -175,9 +175,12 @@ configuration.) Rules:
   was neither sent nor held. The run's `run_result` then names the instance in `undelivered`, and the
   line is `degraded` until a push is taken again. An output that is switched off owes nothing: true.
   An item that is held counts as taken. If it is lost later (too old, pushed out, or `off_policy` set
-  to `"drop"`), `expired` counts it at once and the **next** `push()` returns false, once, even when
-  its own item is sent. Until that push the line looks well, so a plugin that holds should also report
+  to `"drop"`), `expired` counts it at once and the **next** `push()` while it is
+  enabled returns false, once, even when its own item is sent. `disable` gives up what is still held, not
+  a loss that has happened. Until that push the line looks well, so a plugin that holds should also report
   a lost link through [`xi.health@1`](./write-a-plugin.md#reporting-your-own-service-state--xihealth1-optional).
+  **Held items are lost without any report** when the instance is made new (a fault reinit, a plugin
+  rebuild, a project opened again) or the backend ends: they live in the plugin object.
 
 ```json
 "machine_only": ["auto_enable"],
