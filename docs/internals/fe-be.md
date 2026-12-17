@@ -185,7 +185,8 @@ the per-frame log.
 - **The backend log** (`--be-log`) belongs to the running backend: the FE empties it before every
   start. It first renames the old one to `<be-log>.1` to `.5`, the oldest of them is replaced: **the
   file time says which is the newest, not the number**. Best effort: one that another program holds
-  open (Windows) is not kept, and the restart does not wait for it.
+  open (Windows) is not kept, and the restart does not wait for it. Where no new file can be made
+  (POSIX), the old log gets its name back and is emptied.
 - **`fe_status`** is the FE's status channel (`fe-status.json`): the value a UI
   reads instead of inferring state from a WS disconnect. On a respawn cap the
   status latches `"down"` carrying the death reason + forensics.

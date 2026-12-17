@@ -1087,8 +1087,11 @@ static std::vector<std::string> build_argv(const FeConfig& c) {
 // onto a stale log whose old "autostart: ready" marker could fool the boot gate).
 static Spawned spawn_backend(const FeConfig& c) {
     Spawned sp;
-    xi::keep_log(c.be_log);   // best effort; the open below empties the log in any case
+    const std::string kept = xi::keep_log(c.be_log);   // best effort; the open below empties the log in any case
     int logfd = ::open(c.be_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    // No new file can be made (no inode, a read-only folder): empty the old one instead.
+    if (logfd < 0 && !kept.empty() && ::rename(kept.c_str(), c.be_log.c_str()) == 0)
+        logfd = ::open(c.be_log.c_str(), O_WRONLY | O_TRUNC);
     if (logfd < 0) {
         std::fprintf(stderr, "[xinsp-fe] BE log open failed (%s): %s — treating as "
                      "spawn failure (won't launch onto a stale log)\n",
