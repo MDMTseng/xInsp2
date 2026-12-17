@@ -179,6 +179,8 @@ configuration.) Rules:
   enabled returns false, once, even when its own item is sent. `disable` gives up what is still held, not
   a loss that has happened. Until that push the line looks well, so a plugin that holds should also report
   a lost link through [`xi.health@1`](./write-a-plugin.md#reporting-your-own-service-state--xihealth1-optional).
+  **Held items are lost without any report** when the instance is made new (a fault reinit, a plugin
+  rebuild, a project opened again) or the backend ends: they live in the plugin object.
 
 ```json
 "machine_only": ["auto_enable"],
