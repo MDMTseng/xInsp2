@@ -138,4 +138,5 @@ qa/qa_ui_egress/no_codec/inspect.cpp
 
 # qa runtime artifacts (health snapshots + removed-instance residue)
 qa/**/*.log.health
+qa/**/*.log.[1-9]
 qa/qa_remove_under_load/instances/victim/
