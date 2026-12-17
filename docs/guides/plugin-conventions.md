@@ -171,6 +171,13 @@ configuration.) Rules:
   before each send, so a slow device does not get a command that became too old on the way. Use it only for a device
   that may act late (a database, not a rejector).
 - A lost connection closes the same gate: `send` returns false, or `set_connected(false)`.
+- `push()` returns **false when you must answer with a fault**: the output is enabled, and the item
+  was neither sent nor held. The run's `run_result` then names the instance in `undelivered`, and the
+  line is `degraded` until a push is taken again. An output that is switched off owes nothing: true.
+  An item that is held counts as taken. If it is lost later (too old, pushed out, or `off_policy` set
+  to `"drop"`), `expired` counts it at once and the **next** `push()` returns false, once, even when
+  its own item is sent. Until that push the line looks well, so a plugin that holds should also report
+  a lost link through [`xi.health@1`](./write-a-plugin.md#reporting-your-own-service-state--xihealth1-optional).
 
 ```json
 "machine_only": ["auto_enable"],
@@ -180,7 +187,9 @@ configuration.) Rules:
 ```cpp
 bool set_def(const std::string& j) override { auto d = xi::Json::parse(j); ... out_.read_def(d); return true; }
 std::string get_def() const override { auto d = xi::Json::object(); ... out_.write_def(d); return d.dump(); }
-void process(xi::PackIn& in, xi::PackOut&) override { out_.push(command_of(in), send_); }
+void process(xi::PackIn& in, xi::PackOut& out) override {
+    if (!out_.push(command_of(in), send_)) out.fault("not_delivered", "plc");
+}
 std::string exchange(const std::string& j) override {
     if (out_.command(c)) out_.flush(send_);        // enable / disable / reset_counts
     auto s = xi::Json::object(); out_.write_status(s); return s.dump();

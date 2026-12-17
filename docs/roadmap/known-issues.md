@@ -11,7 +11,7 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 
 | Item | State | Where |
 |---|---|---|
-| An output with `xi::OutputSwitch` answers "taken" while its device is unplugged and only counts the pack as `blocked`. The line stays `running` unless the plugin reports `link_down`. | open, **first** | `xi_switch.hpp` |
+| An output with `xi::OutputSwitch` answers "taken" while its device is unplugged and only counts the pack as `blocked`. The line stays `running` unless the plugin reports `link_down`. | **fixed**: `push()` returns false, the plugin answers with a fault | `xi_switch.hpp` |
 | A call that waited during a rebuild can enter the new instance although it refused its def, and judge with the plugin's defaults. | open, read | `service_guard.hpp`, `xi_cabi_adapter.hpp` |
 | A null reply of a plugin clears its fault streak, so repeated hard failures look recovered. | open, read | `service_sinks.cpp` |
 | With more workers than watchdog slots (64) a delivery can run unwatched. | open, read | `service_state.hpp`, `service_sinks.cpp` |

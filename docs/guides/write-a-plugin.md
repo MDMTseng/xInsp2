@@ -346,7 +346,8 @@ deciding "unchanged" and running stale code forever.
 > does: when the PLC, disk or server did not take the pack, call `out.fault("link_down", ...)`
 > in `process()`. The run's `run_result` then names the instance in `undelivered`, and the line is
 > `degraded` until the sink takes a pack again. Do not answer with a fault because the
-> operator switched the output off: that is no failure. A sink
+> operator switched the output off: that is no failure.
+> [`xi::OutputSwitch`](./plugin-conventions.md#output-enabled--disabled) decides this for you: its `push()` returns false when a fault is due. A sink
 > that queues and sends later answers before it knows, so it reports through
 > [`xi.health@1`](#reporting-your-own-service-state--xihealth1-optional) instead.
 

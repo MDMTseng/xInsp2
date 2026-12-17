@@ -47,7 +47,8 @@ public:
     // Called by the host's staged-sink flush. `in` is the pack the script pushed,
     // with the "$seq" the script stamped. Leave `out` untouched when the line took
     // it. When it did not, say so: out.fault("link_down") — the host then names this
-    // instance in `undelivered` of the run's run_result.
+    // instance in `undelivered` of the run's run_result. With a device behind it use
+    // xi::OutputSwitch (xi_switch.hpp): fault when its push() returns false.
     void process(xi::PackIn& in, xi::PackOut& /*out*/) override {
         const long long seq = in.i64_or(xi::pack_contract::kSeq, -1);   // frame arrival id
 
