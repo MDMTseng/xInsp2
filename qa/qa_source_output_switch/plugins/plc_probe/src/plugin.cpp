@@ -13,6 +13,7 @@ public:
     std::string get_def() const override {
         auto d = xi::Json::object().set("send_ms", send_ms_);
         out_.write_def(d);
+        if (def_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(def_ms_));
         return d.dump();
     }
     bool set_def(const std::string& j) override {
@@ -26,6 +27,7 @@ public:
         auto p = xi::Json::parse(j);
         const std::string c = p["command"].as_string();
         if (c == "arm_crash") crash_ = true;
+        else if (c == "slow_get_def") def_ms_ = p["ms"].as_int();
         else if (c == "device") { device_ = p["up"].as_bool(); if (device_) out_.set_connected(true); }
         else if (!out_.command(c) && c != "get_status") return exchange_unknown_command(c);
         out_.flush(send_);
@@ -41,7 +43,7 @@ public:
     }
 
 private:   // not reentrant: the host serializes process / exchange / set_def
-    int send_ms_ = 0;
+    int send_ms_ = 0, def_ms_ = 0;
     bool device_ = true, crash_ = false;
     std::vector<int64_t> last_;   // the last commands the device got
     std::function<bool(const int64_t&)> send_ = [this](const int64_t& seq) {

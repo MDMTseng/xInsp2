@@ -124,6 +124,44 @@ int main() {
         CHECK(!xi::Json::parse(off.get())["enabled"].as_bool(true) && re.get());
         CHECK(!status(*a)["enabled"].as_bool(true) && status(*a)["n"].as_int() == 3);
     }
+    {   // The answer to a delivery is kept before the next call can enter: the last one counts.
+        auto a = make();
+        std::future<void> first, next;
+        const auto push = [&](auto taken) {
+            const auto h = a->run_pack_door(XI_PACK_NULL, taken);
+            if (h != XI_PACK_NULL) xi::PackRegistry::instance().release(h);
+        };
+        first = std::async(std::launch::async, [&] { xi::install_seh_translator(); push([&](xi_pack_handle) {
+            hold = 1;
+            next = std::async(std::launch::async, [&] { xi::install_seh_translator(); push([](xi_pack_handle) { return true; }); });
+            CHECK(next.wait_for(100ms) == std::future_status::timeout && !waiting);   // it waits at the door
+            return false;
+        }); });
+        while (!waiting) std::this_thread::sleep_for(1ms);
+        CHECK(a->not_taking());         // the next one is inside: it knows
+        waiting = 0;
+        first.get();
+        next.get();
+        CHECK(!a->not_taking());
+
+        push([](xi_pack_handle) { return false; });
+        const auto miss = a->not_taking();
+        push([](xi_pack_handle) { return false; });
+        a->excuse(miss);
+        CHECK(a->not_taking());         // the second one is not excused
+        a->excuse(a->not_taking());
+        CHECK(!a->not_taking());
+        push([](xi_pack_handle) { return false; });
+        CHECK(a->reinit() && !a->not_taking());   // another object
+    }
+    {   // A script's exchange may have moved the switch: noted before anybody else can enter.
+        auto a = make();
+        bool wake = false;
+        (void)a->exchange("{}");
+        CHECK(!a->switch_used());
+        (void)a->exchange_from_script(R"({"command":"enable"})", wake);
+        CHECK(wake && a->take_switch_used() && !a->switch_used());
+    }
     const std::string lost = R"({"$asset":"gone.bin","sha256":")" + std::string(64, '0') + "\"}";
     auto refs = [&](const xi::CAbiInstanceAdapter& a) { return xi::assets::refs_of(a.committed_def()).size(); };
     {   // It takes the def and adds an asset that nobody has: not a def to go back to.

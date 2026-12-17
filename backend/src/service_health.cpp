@@ -255,8 +255,14 @@ static void deliveries_check_() {
     for (auto& inst : xi::InstanceRegistry::instance().list()) {
         auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
         if (!a) continue;
-        if (a->not_taking() && g_eng.plugin_mgr().switched_off(a->name())) a->forget_undelivered();
-        const bool bad = a->not_taking();
+        // The miss first: one that a script's `enable` made possible comes after the note of it.
+        const uint64_t miss = a->not_taking();
+        if (miss && g_eng.plugin_mgr().switched_off(a->name())) {
+            some = true;
+            if (a->switch_used()) continue;   // it may be on by now: next time, when that is recorded
+            a->excuse(miss);
+        }
+        const bool bad = a->not_taking() != 0;
         some = some || bad;
         if (!xi::health().set_undelivered(a->name(), bad) || !bad) continue;
         const std::string msg = "it did not take a pack that was pushed to it (undelivered)";

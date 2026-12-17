@@ -1,5 +1,5 @@
 // switch_probe_plugin.cpp — an output plugin (xi::OutputSwitch) for test_switch_rebuild.cpp.
-// get_def() can be held at a latch, and made to crash. "t" may be an asset reference: the
+// get_def() and process() can be held at a latch, get_def() and made to crash. "t" may be an asset reference: the
 // status has the text of that file as "asset". n = 13 is refused. With PROBE_STAGED it stages
 // n and t (XI_PLUGIN_STAGED). exchange can make it misbehave: "drop_commits": the next commits
 // do nothing and say nothing; "teach": the next def it takes comes with this "t" instead, as if
@@ -19,7 +19,7 @@
 #include <thread>
 #include <utility>
 
-static std::atomic<int> g_hold{0}, g_waiting{0};   // hold: get_def() number `hold` waits while it is set
+static std::atomic<int> g_hold{0}, g_waiting{0};   // hold: get_def() or process() number `hold` waits while it is set
 #ifdef _WIN32
 #  define PROBE_API extern "C" __declspec(dllexport)
 #else
@@ -36,12 +36,10 @@ public:
         auto d = xi::Json::object().set("n", conf_.n).set("t", xi::Json::parse(conf_.t));
         out_.write_def(d);
         if (!call_.empty()) d.set("call", call_);
-        if (g_hold > 0 && --g_hold == 0) {
-            g_waiting = 1;
-            while (g_waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        latch_();
         return d.dump();
     }
+    void process(xi::PackIn&, xi::PackOut&) override { latch_(); }
     bool set_def(const std::string& j) override {
         if (reject_ > 0) { --reject_; return false; }
         const auto d = xi::Json::parse(j);
@@ -92,6 +90,12 @@ public:
     }
 
 private:
+    static void latch_() {
+        if (g_hold > 0 && --g_hold == 0) {
+            g_waiting = 1;
+            while (g_waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     struct Conf { int n = 0; std::string t = "\"\"", asset; };
     void taught_() { if (!teach_.empty()) conf_.t = std::exchange(teach_, {}); }
     // A part of a def: what it does not have stays as it is in `c`.
@@ -121,6 +125,7 @@ private:
     xi::OutputSwitch<int> out_;
 };
 XI_PLUGIN_IMPL(SwitchProbe)
+XI_PLUGIN_PACK_DOOR(SwitchProbe)
 #ifdef PROBE_STAGED
 XI_PLUGIN_STAGED(SwitchProbe)
 #endif

@@ -562,13 +562,21 @@ public:
     // one a later reinit restores. nullopt = get_def() failed.
     struct DefSpan { std::optional<std::string> before, after; };
     std::string exchange(const std::string& cmd_json, DefSpan& span) { return exchange_(cmd_json, &span); }
-    std::string exchange_(const std::string& cmd_json, DefSpan* span) {
+    // From a script, which may move the switch of the instance. The host hears of it before
+    // anybody else can enter the instance, so it never takes a delivery made after that for one
+    // of before. `wake`: see note_switch_used().
+    std::string exchange_from_script(const std::string& cmd_json, bool& wake) { return exchange_(cmd_json, nullptr, &wake); }
+    std::string exchange_(const std::string& cmd_json, DefSpan* span, bool* wake = nullptr) {
         if (!exchange_fn_ || !inst_) return "{}";
 #ifndef NDEBUG
         LcGate lc(this, "exchange"); if (!lc.ok()) return "{}";
 #endif
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
+        struct Moved {   // also when it crashes
+            CAbiInstanceAdapter* a; bool* wake;
+            ~Moved() { if (wake && !a->sticky_.empty()) *wake = a->note_switch_used(); }
+        } moved{this, wake};
         // B6 (burr audit): per-thread scratch instead of a fresh 64 KiB vector
         // per call — steady-state exchange() calls stop allocating (grow-only,
         // never shrunk). RE-ENTRANCY VERDICT: safe. exchange() is entered only
@@ -603,13 +611,24 @@ public:
     // return is a NEW sealed pack handle the caller owns (host pack registry).
     // XI_PACK_NULL when the plugin has no door. Caller owns the SEH boundary,
     // exactly as with process().
-    xi_pack_handle run_pack_door(xi_pack_handle in) {
+    // `taken`: the call is a delivery, and taken(out) says whether the plugin took the pack. The
+    // answer is kept (not_taking) before the next call can enter, so the last delivery has the
+    // last word. A reentrant instance has no such order: there the last one to end has it.
+    template <class Taken = std::nullptr_t>
+    xi_pack_handle run_pack_door(xi_pack_handle in, Taken taken = nullptr) {
         if (!has_pack_door() || !inst_) return XI_PACK_NULL;
 #ifndef NDEBUG
         LcGate lc(this, "process"); if (!lc.ok()) return XI_PACK_NULL;
 #endif
         ImagePool::OwnerGuard og(owner_id_);
         CallScope cs(this);
+        constexpr bool kDelivery = !std::is_same_v<Taken, std::nullptr_t>;
+        struct Answer {   // a crash = not taken
+            CAbiInstanceAdapter* a; bool taken = false;
+            ~Answer() {
+                if constexpr (kDelivery) { if (taken) a->forget_undelivered(); else a->note_not_taken(a->object()); }
+            }
+        } answer{this};
         DataPlaneMark dp;   // capability plane: no registration from inside a door
         xi_pack_handle out = frame_proc_->process(inst_, in);
         // Ownership handoff — the same fix as the capability funnel
@@ -625,6 +644,7 @@ public:
             ImagePool::untag_pack_ref(out, owner_id_);
         else
             raise_plugin_fault(take_fault_fn_);   // a NULL output may hide a caught crash
+        if constexpr (kDelivery) answer.taken = out != XI_PACK_NULL && taken(out);
         return out;
     }
 
@@ -763,23 +783,31 @@ public:
         control_due.store(true, std::memory_order_release);
         return first;
     }
+    bool switch_used() const { return switch_used_.load(std::memory_order_acquire); }
     bool take_switch_used() { return switch_used_.exchange(false, std::memory_order_acq_rel); }
     static bool rebuild_here() { auto f = may_rebuild_here.load(std::memory_order_acquire); return !f || f(); }
     void note_turned_away() { turned_away_.fetch_add(1, std::memory_order_relaxed); }
     uint64_t turned_away() const { return turned_away_.load(std::memory_order_relaxed); }
     // Which plugin object lives here: 1, and one more after every rebuild.
     uint64_t object() const { return object_.load(std::memory_order_acquire); }
-    // Packs a script pushed to this instance that it did not take. `object`: object() from before
-    // the delivery. The rebuild after a crash can be done before the run gets here; what the old
-    // object did not take says nothing about the new one.
-    void note_undelivered(uint64_t object) {
-        undelivered_.fetch_add(1, std::memory_order_relaxed);
-        if (not_taking_.exchange(object, std::memory_order_relaxed) != object) delivery_due.store(true, std::memory_order_release);
+    // Packs a script pushed to this instance that it did not take.
+    void note_undelivered() { undelivered_.fetch_add(1, std::memory_order_relaxed); }
+    // `object` did not take the last pack pushed to it: what the old object did not take says
+    // nothing about the one after a rebuild. From run_pack_door(), or for a pack that did not
+    // get into the plugin, then with object() from before the attempt.
+    void note_not_taken(uint64_t object) {
+        not_taking_.store(object << 32 | (misses_.fetch_add(1, std::memory_order_relaxed) + 1), std::memory_order_release);
+        delivery_due.store(true, std::memory_order_release);
     }
-    // It took one, or is another object now, or is switched off. One relaxed load when all is well.
+    // It took one. One relaxed load when all is well.
     void forget_undelivered() { if (not_taking_.load(std::memory_order_relaxed)) not_taking_.store(0, std::memory_order_relaxed); }
-    // The last pack pushed to it was not taken.
-    bool not_taking() const { return not_taking_.load(std::memory_order_relaxed) == object(); }
+    // The last pack pushed to it was not taken: which miss that was, else 0.
+    uint64_t not_taking() const {
+        const uint64_t m = not_taking_.load(std::memory_order_acquire);
+        return m >> 32 == (object() & 0xFFFFFFFFu) ? m : 0;
+    }
+    // Forget this miss, not one that came since.
+    void excuse(uint64_t miss) { not_taking_.compare_exchange_strong(miss, 0, std::memory_order_acq_rel); }
     static inline std::atomic<bool> delivery_due{false};   // some instance is not_taking() since health looked last
     uint64_t undelivered() const { return undelivered_.load(std::memory_order_relaxed); }
 
@@ -1126,7 +1154,8 @@ private:
     std::atomic<uint64_t>  turned_away_{0};              // calls refused while it was pending
     std::atomic<uint64_t>  undelivered_{0};
     std::atomic<uint64_t>  object_{1};
-    std::atomic<uint64_t>  not_taking_{0};               // the object that did not take its last pack
+    std::atomic<uint64_t>  not_taking_{0};               // object << 32 | miss: it did not take its last pack
+    std::atomic<uint32_t>  misses_{0};
     std::atomic<int>       reinit_fails_{0};             // consecutive rebuild failures
     PluginInfo::CFactoryFn reinit_factory_ = nullptr;    // armed by the PM
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM

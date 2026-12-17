@@ -90,7 +90,6 @@ void apply_pending_reinit_(const char* name, xi::CAbiInstanceAdapter* adapter) {
     xi::health().set_lifecycle(name, xi::Lifecycle::Ready);
     if (rebuilt) {
         adapter->reset_reinit_fails();
-        adapter->forget_undelivered();   // what the old object did not take
         xi::health().clear_instance_degraded(name);   // recovered → ok / running
         std::string warning;
         if (!adapter->last_restore_ok()) {
@@ -197,41 +196,39 @@ private:
 // (a crashed door -> -2, on_fault policy applied; the borrowed input handle is
 // still ours, so nothing leaks). Return codes: 0 delivered; -1 no such instance;
 // -2 door crashed; -3 quarantined; -4 no xi.pack@1 door; -8 it did not take the pack.
-// `object`: which plugin object it went to, for note_undelivered_ (0 = none).
-static int use_push_pack_inline_(const char* name, xi_pack_handle pack, uint64_t& object) {
-    object = 0;
+// Health hears the answer from run_pack_door(), or here when the pack did not get that far.
+static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     if (!adapter) return -4;
-    object = adapter->object();
-    if (!adapter->has_pack_door()) return -4;
+    const uint64_t object = adapter->object();
+    if (!adapter->has_pack_door()) { adapter->note_not_taken(object); return -4; }
     bool taken = false;
     // Wave-2 #1: the six-step ritual now lives in guarded_plugin_call (data
     // plane ⇒ quarantine-gated).
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "pack door",
                                  /*gate_quarantined=*/true, [&] {
-        xi_pack_handle ack = adapter->run_pack_door(pack);
-        if (ack == XI_PACK_NULL) return;
-        taken = !xi::pack_contract::is_fault(xi::pack_v1_iface(), ack);
-        xi::PackRegistry::instance().release(ack);
+        xi_pack_handle ack = adapter->run_pack_door(pack, [&](xi_pack_handle h) {
+            return taken = !xi::pack_contract::is_fault(xi::pack_v1_iface(), h);
+        });
+        if (ack != XI_PACK_NULL) xi::PackRegistry::instance().release(ack);
     });
     if (r.kind == PluginCallResult::Kind::Quarantined) {
         if (adapter->reinit_pending()) adapter->note_turned_away();
+        adapter->note_not_taken(object);
         return -3;
     }
     if (!r.ok()) return -2;
-    if (!taken) return -8;
-    adapter->forget_undelivered();
-    return 0;
+    return taken ? 0 : -8;
 }
 
 // A pack this run pushed to `name` was not taken: named in the run's result, counted on the
-// instance. `object`: which plugin object did not take it (0 = the one there now). Failure path only.
-static void note_undelivered_(const char* name, uint64_t object = 0) {
+// instance. Failure path only.
+static void note_undelivered_(const char* name) {
     if (!g_run_ctx || !g_run_ctx->result_slot) return;   // no run to report it
     if (auto inst = xi::InstanceRegistry::instance().find(name))
-        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) a->note_undelivered(object ? object : a->object());
+        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) a->note_undelivered();
     if (std::find(g_undelivered.begin(), g_undelivered.end(), name) == g_undelivered.end())
         g_undelivered.emplace_back(name);
 }
@@ -251,7 +248,7 @@ static void warn_push_off_thread_(const char* name);
 // pack-door target runs inline. Fail-fast at call time (missing instance / no
 // door) so the script's push() gets an honest false instead of a silent
 // flush-time drop.
-static int stage_or_push_(const char* name, xi_pack_handle pack, uint64_t& object);
+static int stage_or_push_(const char* name, xi_pack_handle pack);
 int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     if (!name || pack == XI_PACK_NULL) return -1;
     // J4: push() STAGES into g_staged, which is drained ONLY on the dispatch thread
@@ -263,18 +260,19 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     // analogue of the READ guard on current_trigger()). Reject BEFORE retaining, loudly
     // + once per sink name.
     if (push_off_dispatch_thread_()) { warn_push_off_thread_(name); return -6; }
-    uint64_t object = 0;
-    const int rc = stage_or_push_(name, pack, object);
-    if (rc < 0) note_undelivered_(name, object);   // a script that ignores push()'s false still reports it
+    const int rc = stage_or_push_(name, pack);
+    if (rc < 0) note_undelivered_(name);   // a script that ignores push()'s false still reports it
     return rc;
 }
-static int stage_or_push_(const char* name, xi_pack_handle pack, uint64_t& object) {
+static int stage_or_push_(const char* name, xi_pack_handle pack) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) { wf_note_missing_(name, true); return -1; }
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!a || !a->has_pack_door()) return -4;
+    if (!a) return -4;
+    const uint64_t object = a->object();
+    if (!a->has_pack_door()) { a->note_not_taken(object); return -4; }
     UseScope use(a);
-    if (!use) return -3;
+    if (!use) { a->note_not_taken(object); return -3; }
     if (a->is_sink()) {
         // Our staged ref: the script's own ScriptPack ref may die right after
         // push() returns, so retain BEFORE returning. Balanced by
@@ -292,7 +290,7 @@ static int stage_or_push_(const char* name, xi_pack_handle pack, uint64_t& objec
         g_staged.push_back(std::move(item));
         return 0;
     }
-    return use_push_pack_inline_(name, pack, object);
+    return use_push_pack_inline_(name, pack);
 }
 
 // Script→plugin request/reply (xi::use(name).exchange(cmd)). exchange() ENTERS
@@ -320,9 +318,10 @@ int use_exchange_cb(const char* name, const char* cmd,
     UseScope use(adapter);
     if (!use) return -3;
     int n = 0;
+    bool wake = false;
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "exchange()",
                                  /*gate_quarantined=*/true, [&] {
-        std::string result = inst->exchange(cmd);
+        std::string result = adapter ? adapter->exchange_from_script(cmd, wake) : inst->exchange(cmd);
         int need = (int)result.size();
         if (rsplen < need + 1) { n = -need; return; }
         std::memcpy(rsp, result.data(), result.size());
@@ -331,7 +330,7 @@ int use_exchange_cb(const char* name, const char* cmd,
     });
     if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
     // Recorded by control_tick_, at once: no file work on this thread.
-    if (adapter && !adapter->sticky().empty() && adapter->note_switch_used())
+    if (wake)
         if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire)) s->wake();
     if (!r.ok()) return -1;   // crash/throw stays -1 — see the retry note above
     return n;
@@ -711,9 +710,8 @@ void flush_staged_emits_() {   // decl in header
         // needs no ref rebalance here because the door BORROWS the handle either
         // way. release_trigger_event_ drops our staged ref on every path.
         if (wd.slot >= 0) xi::crash::set(g_eng.wd_sink[wd.slot], sizeof g_eng.wd_sink[0], it.target.c_str());
-        uint64_t object = 0;
-        if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack, object) < 0)
-            note_undelivered_(it.target.c_str(), object);
+        if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack) < 0)
+            note_undelivered_(it.target.c_str());
         release_trigger_event_(it.rec);   // drops our staged pack ref on every path
     }
     // B4 (burr audit): hand the local's CAPACITY back to g_staged so the next
