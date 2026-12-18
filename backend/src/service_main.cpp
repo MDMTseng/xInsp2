@@ -1032,6 +1032,7 @@ int main(int argc, char** argv) {
                 "                       resumes on crash respawn). commit_working_copy to save\n"
                 "  --priority=CLASS     process priority: high|above|normal|below|realtime (Win)\n"
                 "  --timer-1ms          raise the timer resolution of the whole process to 1 ms (Win; can disturb camera SDKs)\n"
+                "  --first-run-id=N     test: run ids start after N (checks the 64-bit frame paths)\n"
                 "  --mode=production    no compiler, no change of the script, plugin or instance set (--aot: the same).\n"
                 "                       An exported bundle (deploy.json beside bin/) is always in it\n"
                 "  --without-instance=NAME  do not create this instance (repeatable; export --verify)\n"
@@ -1058,6 +1059,9 @@ int main(int argc, char** argv) {
     // early, before any inspection can emit. See init_process_identity_.
     init_process_identity_();
 
+    // Test hook: start run ids high, past INT32_MAX, to prove the 64-bit frame paths.
+    if (const auto v = xi::cli::parse_str_flag(argc, argv, "--first-run-id"); !v.empty())
+        g_eng.run_id.store(std::strtoll(v.c_str(), nullptr, 10));
     // ---- thread/process performance knobs --------------------------------------
 #ifdef _WIN32
     // The OS timer resolution stays as it is (~15.6 ms): raising it changes every wait of
@@ -1581,7 +1585,7 @@ int main(int argc, char** argv) {
     // This thread only decides and ends the process. It logs nothing, allocates nothing and
     // takes no lock: the wedged code may hold it (xi_last_words.hpp).
     enum { WdOverran = 1, WdFinished, WdTrip };
-    static char wd_who[sizeof g_eng.wd_sink[0] / sizeof g_eng.wd_sink[0][0]] = {};   // written before WdTrip is told
+    static std::atomic<const char*> wd_who{""};   // an interned output name (never freed); set before WdTrip is told
     auto& wd_words = xi::LastWords::start([](int what) {
         if (what == WdOverran) {
             std::fprintf(stderr, "[xinsp2] watchdog: inspect overran %dms — grace period before hard trip\n", g_eng.watchdog_ms.load());
@@ -1591,7 +1595,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[xinsp2] watchdog: overrunning inspect finished during grace — not tripped\n");
             return;
         }
-        const std::string who = *wd_who ? "delivery to output '" + std::string(wd_who) + "'" : "inspect";
+        const char* w = wd_who.load(std::memory_order_acquire);
+        const std::string who = *w ? "delivery to output '" + std::string(w) + "'" : "inspect";
         std::fprintf(stderr,
             "[xinsp2] watchdog HARD trip - %s exceeded %dms and stayed "
             "wedged past the grace; exiting for supervisor respawn (rc=0x%04X)\n",
@@ -1620,13 +1625,14 @@ int main(int argc, char** argv) {
         // grace) is left for the next loop iteration to get its OWN grace,
         // rather than being hard-killed without warning.
         int64_t wd_snap[WD_SLOTS];
+        uint64_t wd_gsnap[WD_SLOTS];
         while (g_eng.watchdog_run.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             int64_t now = now_ms();
             bool any_overran = false;
             for (int i = 0; i < WD_SLOTS; ++i) {
                 int64_t dl = g_eng.wd_deadlines[i].load();
-                if (dl != 0 && now >= dl) { wd_snap[i] = dl; any_overran = true; }
+                if (dl != 0 && now >= dl) { wd_snap[i] = dl; wd_gsnap[i] = g_eng.wd_gen[i].load(); any_overran = true; }
                 else                       { wd_snap[i] = 0; }
             }
             if (!any_overran) continue;
@@ -1642,12 +1648,11 @@ int main(int argc, char** argv) {
             // inspect reusing the slot is not mistaken for the original stuck one.
             bool still_stuck = false;
             for (int i = 0; i < WD_SLOTS; ++i) {
-                if (wd_snap[i] != 0 && g_eng.wd_deadlines[i].load() == wd_snap[i]) {
-                    // Which output, when it is not the inspect. Re-check the deadline after the
-                    // copy: a slot that finished and was reused meanwhile gives a mixed name.
-                    for (size_t k = 0; k + 1 < sizeof wd_who; ++k)
-                        wd_who[k] = g_eng.wd_sink[i][k].load(std::memory_order_relaxed);
-                    if (g_eng.wd_deadlines[i].load() != wd_snap[i]) { wd_who[0] = 0; continue; }
+                // Same deadline AND same arming (generation): not a reused slot.
+                if (wd_snap[i] != 0 && g_eng.wd_deadlines[i].load() == wd_snap[i] &&
+                    g_eng.wd_gen[i].load() == wd_gsnap[i]) {
+                    // Which output, when it is not the inspect: one atomic id of an interned name.
+                    wd_who.store(wd_name_of(g_eng.wd_sink[i].load(std::memory_order_acquire)), std::memory_order_release);
                     still_stuck = true;
                     break;
                 }

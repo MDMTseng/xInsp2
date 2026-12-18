@@ -778,13 +778,16 @@ public:
     // Defaults: prepare ≡ set_def (immediate, host-gated), commit ≡ no-op — a
     // simple plugin overrides neither and the host falls back automatically.
     // commit() returns false when the staged def did not go live (v13; it was
-    // void). drop_staged() forgets what prepare() staged: the host calls it when
-    // that def must never go live (a later change replaced it).
+    // void). drop_staged() forgets what prepare() staged and returns true when it
+    // did: the host calls it after a failed commit and when a later change made the
+    // staged def obsolete; it keeps the def's assets pinned until true. A plugin
+    // that overrides prepare()/commit() (XI_PLUGIN_STAGED) must override it: the
+    // default says "not dropped".
     virtual bool prepare(const std::string& def, const std::string& folder) {
         (void)folder; return set_def(def);
     }
     virtual bool commit() { return true; }
-    virtual void drop_staged() {}
+    virtual bool drop_staged() { return false; }
 
 protected:
     // NOTE: the redundant `create_image` (returned a handle-based HostImage) was
@@ -1114,7 +1117,7 @@ extern "C" XI_EXPORT                                               \
 int xi_plugin_prepare(void* inst, const char* def_json, const char* folder) {  \
     try {                                                                      \
         /* v13: def_json == NULL = drop what is staged */                      \
-        if (!def_json) { static_cast<ClassName*>(inst)->drop_staged(); return 0; } \
+        if (!def_json) return static_cast<ClassName*>(inst)->drop_staged() ? 0 : -1; \
         return static_cast<ClassName*>(inst)->prepare(def_json ? def_json : "", \
                                                   folder ? folder : "") ? 0 : -1; \
     } XI_PLUGIN_CATCH_("prepare()")                                            \

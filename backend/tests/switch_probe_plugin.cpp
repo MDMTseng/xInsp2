@@ -2,7 +2,8 @@
 // get_def() and process() can be held at a latch, get_def() and made to crash. "t" may be an asset reference: the
 // status has the text of that file as "asset". n = 13 is refused. With PROBE_STAGED it stages
 // n and t (XI_PLUGIN_STAGED). exchange can make it misbehave: "drop_commits": the next commits
-// do nothing and say nothing; "teach": the next def it takes comes with this "t" instead, as if
+// fail (they return false; "keep_on_fail" leaves the staged def in place then, "refuse_drop":
+// the next drops fail); "commits" in the status counts commit() calls; "teach": the next def it takes comes with this "t" instead, as if
 // it had taught itself an asset; "t": the same, now. "call" in a def: the capability that set_def()
 // calls.
 #include <xi/xi_abi.hpp>
@@ -72,12 +73,18 @@ public:
     }
     bool commit() override {   // v13: a dropped commit says so
         std::lock_guard<std::mutex> g(mu_);
-        if (drop_commits_ > 0) { --drop_commits_; staged_.reset(); return false; }
+        ++commits_;
+        if (drop_commits_ > 0) { --drop_commits_; if (!keep_on_fail_) staged_.reset(); return false; }
         if (staged_) { conf_ = *staged_; taught_(); out_.read_def(xi::Json::parse(staged_def_)); }
         staged_.reset();
         return true;
     }
-    void drop_staged() override { std::lock_guard<std::mutex> g(mu_); staged_.reset(); }
+    bool drop_staged() override {
+        std::lock_guard<std::mutex> g(mu_);
+        if (refuse_drop_ > 0) { --refuse_drop_; return false; }
+        staged_.reset();
+        return true;
+    }
 #endif
     std::string exchange(const std::string& j) override {
         const auto c = xi::Json::parse(j);
@@ -90,10 +97,12 @@ public:
         conf_.n = c["n"].as_int(conf_.n);
         reject_ = c["reject"].as_int(reject_);   // the next N defs
         drop_commits_ = c["drop_commits"].as_int(drop_commits_);
+        keep_on_fail_ = c["keep_on_fail"].as_bool(keep_on_fail_);
+        refuse_drop_ = c["refuse_drop"].as_int(refuse_drop_);
         if (c["teach"].valid()) teach_ = c["teach"].dump();
         if (c["t"].valid()) conf_.t = c["t"].dump();
         crash_ = c["crash_get_def"].as_bool(crash_);
-        auto s = xi::Json::object().set("n", conf_.n).set("asset", conf_.asset);
+        auto s = xi::Json::object().set("n", conf_.n).set("asset", conf_.asset).set("commits", commits_);
         return out_.write_status(s).dump();
     }
 
@@ -128,7 +137,8 @@ private:
     std::optional<Conf> staged_;
     std::string staged_def_;
     std::string teach_, call_;
-    int reject_ = 0, drop_commits_ = 0;
+    int reject_ = 0, drop_commits_ = 0, refuse_drop_ = 0, commits_ = 0;
+    bool keep_on_fail_ = false;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;
 };

@@ -15,7 +15,7 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 | A call that waited during a rebuild can enter the new instance although it refused its def, and judge with the plugin's defaults. | open, read | `service_guard.hpp`, `xi_cabi_adapter.hpp` |
 | A null reply of a plugin clears its fault streak, so repeated hard failures look recovered. | **fixed** (unbuilt): a null reply counts as a fault | `service_sinks.cpp` |
 | With more workers than watchdog slots (64) a delivery can run unwatched. | **fixed** (unbuilt): 256 slots, a start warning above 128 workers, `unwatched` count in `set_watchdog_ms` | `service_state.hpp`, `service_sinks.cpp` |
-| The output name in the watchdog's last log line is copied without synchronisation. | **fixed** (unbuilt): relaxed per-byte atomics + deadline re-check | `service_state.hpp` |
+| The output name in the watchdog's last log line is copied without synchronisation. | **fixed**: one atomic id of an interned name per slot + a slot generation | `service_state.hpp` |
 | `exchange` runs a command twice when the reply is larger than 64 KiB. | **fixed** (ABI v13): the reply is kept and fetched with `cmd == NULL` | `xi_abi.hpp`, `xi_cabi_adapter.hpp` |
 | `emit_pack` returns nothing: a source does not learn that its frame was dropped. | **fixed** (ABI v13): returns `XI_EMIT_*` | `xi_abi.h` |
 | A script DLL has no ABI version; an old one loads. | **fixed** (ABI v13): `xi_script_abi_version`, checked at load | `xi_script_loader.hpp` |

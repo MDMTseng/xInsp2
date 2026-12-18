@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -139,8 +140,6 @@ void control_tick_() {
         std::string err;
         xi::quiet_plugin_call(*a, "get_def()", [&] { def = a->read_def(); return true; });
         g_eng.plugin_mgr().keep_switch(a->name(), def, err);   // logs
-        // A script switched it: its live def moved, so a def staged before is obsolete.
-        staged_def_superseded_(a->name());
     }
     for (auto& inst : all) {
         auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
@@ -504,7 +503,10 @@ xi::crash::Context& crash_ctx() { return xi::crash::ctx(); }
 int wd_arm(int64_t deadline) {   // decl in header
     for (int i = 0; i < WD_SLOTS; ++i) {
         int64_t expect = 0;
-        if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, deadline)) return i;
+        if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, deadline)) {
+            g_eng.wd_gen[i].fetch_add(1, std::memory_order_acq_rel);
+            return i;
+        }
     }
     // Cold path: every slot busy. Count it and say so once; the call runs unwatched.
     if (g_eng.wd_unwatched.fetch_add(1, std::memory_order_relaxed) == 0)
@@ -515,6 +517,33 @@ int wd_arm(int64_t deadline) {   // decl in header
 WdSlot::WdSlot(int wd_ms) {
     // D-P1-10: monotonic clock — an NTP/DST jump would skip every deadline or hang it.
     if (wd_ms > 0) slot = wd_arm(xi::mono_ms() + wd_ms);
+}
+namespace {
+constexpr uint32_t kWdNames = 1024;
+char g_wd_names[kWdNames][64];             // written once each, before its id is published
+std::atomic<uint32_t> g_wd_name_count{0};
+std::mutex g_wd_name_mu;
+}
+uint32_t wd_name_id(const std::string& name) {   // decl in header
+    thread_local std::string last;                // one delivery target after another: no lock
+    thread_local uint32_t last_id = 0;
+    if (last_id && name == last) return last_id;
+    std::lock_guard<std::mutex> lk(g_wd_name_mu);
+    const uint32_t n = g_wd_name_count.load(std::memory_order_relaxed);
+    uint32_t id = 0;
+    for (uint32_t i = 0; i < n && !id; ++i)
+        if (std::strncmp(g_wd_names[i], name.c_str(), sizeof g_wd_names[0] - 1) == 0) id = i + 1;
+    if (!id && n < kWdNames) {
+        std::snprintf(g_wd_names[n], sizeof g_wd_names[0], "%s", name.c_str());
+        g_wd_name_count.store(n + 1, std::memory_order_release);
+        id = n + 1;
+    }
+    last = name;
+    last_id = id;
+    return id;
+}
+const char* wd_name_of(uint32_t id) {   // decl in header
+    return id && id <= g_wd_name_count.load(std::memory_order_acquire) ? g_wd_names[id - 1] : "";
 }
 void wd_disarm(int slot) { if (slot >= 0) g_eng.wd_deadlines[slot].store(0); }   // decl in header
 // CommitGate::on_park: time a run waits for someone else's commit is not its own. The
@@ -712,7 +741,7 @@ void flush_staged_emits_() {   // decl in header
     struct Budget : WdSlot {
         using WdSlot::WdSlot;
         // Whoever gets the slot next is not delivering.
-        ~Budget() { if (slot >= 0) g_eng.wd_sink[slot][0].store(0, std::memory_order_relaxed); }
+        ~Budget() { if (slot >= 0) g_eng.wd_sink[slot].store(0, std::memory_order_release); }
     } wd(g_eng.watchdog_ms.load());
     // Move out first so g_staged is empty BEFORE any release: a throw mid-flush must
     // not let StagedEmitGuard re-release an item we already freed (worst case: a leak
@@ -732,13 +761,7 @@ void flush_staged_emits_() {   // decl in header
         // use_push_pack_inline_ owns the SEH boundary + fault policy; a failure
         // needs no ref rebalance here because the door BORROWS the handle either
         // way. release_trigger_event_ drops our staged ref on every path.
-        if (wd.slot >= 0) {   // byte by byte, NUL-terminated (the watchdog may read it now)
-            auto& d = g_eng.wd_sink[wd.slot];
-            constexpr size_t cap = sizeof d / sizeof d[0];
-            size_t k = 0;
-            for (const char* p = it.target.c_str(); *p && k + 1 < cap; ++p, ++k) d[k].store(*p, std::memory_order_relaxed);
-            d[k].store(0, std::memory_order_relaxed);
-        }
+        if (wd.slot >= 0) g_eng.wd_sink[wd.slot].store(wd_name_id(it.target), std::memory_order_release);
         if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack) < 0)
             note_undelivered_(it.target.c_str());
         release_trigger_event_(it.rec);   // drops our staged pack ref on every path

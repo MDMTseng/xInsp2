@@ -58,7 +58,7 @@ public:
         if (auto t = staged_.exchange(nullptr)) retired_ = live_.exchange(std::move(t));
         return true;
     }
-    void drop_staged() override { staged_.store(nullptr); }
+    bool drop_staged() override { staged_.store(nullptr); return true; }
     std::string get_def() const override {
         auto t = live_.load();
         return "{\"label\":" + xi::json_escape(t->label) + ",\"template\":" + t->def + "}";

@@ -69,7 +69,7 @@ int main() {
         static char large[300000];
         const char* big = R"({"big":1000})";
         CHECK(ex(inst, big, small, (int)sizeof small) == -1010);
-        CHECK(ex(inst, "{}", small, (int)sizeof small) > 0);              // a new command...
+        CHECK(ex(inst, R"({"big":5})", small, (int)sizeof small) == 15);  // a new command...
         CHECK(ex(inst, nullptr, large, (int)sizeof large) == 0);          // ...dropped the old reply
         CHECK(ex(inst, big, small, (int)sizeof small) == -1010);
         CHECK(ex(inst, nullptr, nullptr, 0) == 0);                        // abandoned: dropped
@@ -226,6 +226,33 @@ int main() {
             CHECK(a->prepare(R"({"n":4})", ""));
             a->commit();
             CHECK(a->unconfirmed().find("gone.bin") != std::string::npos && xi::Json::parse(a->committed_def())["n"].as_int() == 3 && refs(*a) == 0);
+        }
+        {   // ABI v13: a failed commit asks the plugin to drop the staged def. The pins (and the
+            // staged def) go only when it says it did; either way that def is never committed.
+            auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc", "switch_probe", staged, make2(&host, "plc"));
+            auto commits = [&] { return xi::Json::parse(a->exchange("{}"))["commits"].as_int(); };
+            CHECK(a->set_def(R"({"n":1})"));
+            a->exchange(R"({"drop_commits":1,"keep_on_fail":true})");
+            CHECK(a->prepare(R"({"n":7})", "") && a->holds_staged());
+            bool threw = false;
+            try { a->commit(); } catch (const std::exception&) { threw = true; }
+            CHECK(threw && !a->holds_staged() && commits() == 1);       // dropped: pins released
+            a->commit();                                                 // nothing prepared: no hook
+            CHECK(commits() == 1 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
+
+            a->exchange(R"({"drop_commits":1,"refuse_drop":1})");
+            CHECK(a->prepare(R"({"n":8})", "") && a->holds_staged());
+            threw = false;
+            std::string why;
+            try { a->commit(); } catch (const std::exception& e) { threw = true; why = e.what(); }
+            CHECK(threw && a->holds_staged() && why.find("did not drop") != std::string::npos);   // still pinned
+            a->commit();                                                 // never committed later
+            CHECK(commits() == 2 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
+            a->drop_staged();                                            // acknowledged now: released
+            CHECK(!a->holds_staged());
+            CHECK(a->prepare(R"({"n":9})", ""));                        // a fresh prepare commits again
+            a->commit();
+            CHECK(commits() == 3 && xi::Json::parse(a->get_def())["n"].as_int() == 9);
         }
         FreeLibrary(staged);
     } else CHECK(!"the staged probe");

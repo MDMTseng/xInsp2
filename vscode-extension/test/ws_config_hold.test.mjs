@@ -73,16 +73,18 @@ public:
     bool prepare(const std::string& j, const std::string&) override {
         auto d = xi::Json::parse(j); next_ = d["v"].as_int(0); fail_ = d["fail"].as_bool(false); return true;
     }
-    bool commit() override { if (fail_) throw std::runtime_error("no"); v_ = next_; return true; }
+    bool commit() override { ++commits_; if (fail_) throw std::runtime_error("no"); v_ = next_; return true; }
+    bool drop_staged() override { return true; }
     std::string exchange(const std::string& c) override {
         auto d = xi::Json::parse(c);
         blind_ = d["blind"].as_bool(blind_); stubborn_ = d["stubborn"].as_bool(stubborn_);
         if (d["set_v"].valid()) v_ = d["set_v"].as_int(v_);   // a def change by a command
-        return "{}";
+        return xi::Json::object().set("commits", commits_.load()).dump();
     }
 private:
     std::atomic<int> v_{1};
     int log_ = 0, next_ = 0;
+    std::atomic<int> commits_{0};
     bool fail_ = false, blind_ = false, stubborn_ = false;
 };
 XI_PLUGIN_IMPL(Part)
@@ -195,7 +197,10 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
             await both(1);
             await breakIt();
             // Nothing staged: both commits are no-ops and prove nothing (ABI v13 review #1/#2).
+            const hooks = async () => [(await ex(s, 'a', {})).commits, (await ex(s, 'b', {})).commits];
+            const before = await hooks();
             await s.cmd('commit_group', { instances: ['a', 'b'] });
+            assert.deepEqual(await hooks(), before, 'no commit hook ran');
             await held('a has v 7, b has v 1');
             await both(8);
             await up('both have v 8');
@@ -204,7 +209,7 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
             await both(1);
             await s.ok('prepare_instance', { name: 'a', def: { v: 5 } });
             await ex(s, 'a', { set_v: 9 });
-            const r = (await s.cmd('commit_group', { instances: ['a'] })).results[0];
+            const r = (await s.ok('commit_group', { instances: ['a'] })).results[0];
             assert.match(r.warning ?? '', /replaced by a later change/);
             assert.equal(JSON.parse(typeof r.result === 'string' ? r.result : JSON.stringify(r.result)).v, 9);
             await both(1);
@@ -217,10 +222,13 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
         });
         await t.test('load_project: a set_def that crashes is counted like any other', async () => {
             await both(1);
+            const rowB = async () => (await s.ok('get_health')).components.find((c) => c.kind === 'instance' && c.name === 'b');
+            const c0 = (await rowB())?.crash_count ?? 0;
             const r = await s.cmd('load_project', recipe('crash.json', { a: { v: 1 }, b: { v: 1, crash: true } }));
             assert.equal(r.ok, false);
-            const row = (await s.ok('get_health')).components.find((c) => c.kind === 'instance' && c.name === 'b');
-            assert.ok(row && row.crash_count >= 1, JSON.stringify(row));
+            const row = await rowB();
+            assert.equal(row?.crash_count, c0 + 1, JSON.stringify(row));      // counted once
+            assert.notEqual(row.service, 'ok', JSON.stringify(row));          // on_fault: the state row is Faulted
             await s.ok('load_project', recipe('fine.json', { a: { v: 1 }, b: { v: 1 } }));
             await both(1);
         });

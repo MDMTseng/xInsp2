@@ -88,12 +88,14 @@ Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlug
 `commit()` then **atomically swaps** staging → live; the host calls it **gated**
 (serialized vs `process()`, and under `commit_group` after draining dispatch).
 `commit()` returns `bool` (export: `int`, 0 = live; v13). `false`, an exception or a
-crash fails the commit. The host then calls `xi_plugin_prepare(inst, NULL, NULL)`
-(SDK: `drop_staged()`) so the plugin forgets the staged def; the def's assets stay
-pinned until that returns 0. The host never commits that def later: only a fresh
-`prepare` does. It also drops staging the same way when a later def change (a
-`set_instance_def`, a def-changing exchange, a switch a script used) makes the
-staged def obsolete. A `commit_group` proves a target only with a fresh prepare;
+crash fails the commit; the reply carries the commit's own fault. The host then calls
+`xi_plugin_prepare(inst, NULL, NULL)` (SDK: `bool drop_staged()`, which a staged plugin
+**must** override — the default answers "not dropped") so the plugin forgets the staged
+def; the def's assets stay pinned until that returns 0. The host never calls the commit
+hook again until a fresh `prepare` succeeded. It also drops staging the same way when
+the live def changed after the prepare (a `set_def`, a def-changing exchange, a switch a
+script used): checked at commit, after the drain, from a revision the adapter keeps,
+independent of the config history. A `commit_group` proves a target only with a fresh prepare;
 the host no longer compares `get_def()` with the prepared def. Report in
 `get_def()` what `commit()` made live.
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const
@@ -221,7 +223,10 @@ Rules for the kept reply: it belongs to the calling **thread**, and the fetch
 comes next on that thread. One reply is pending per thread: a new command drops
 an unfetched one. `exchange(inst, NULL, NULL, 0)` drops it (the host calls this
 when it cannot allocate the buffer). A fetch on another thread gets 0. The same
-rules hold for `xi_script_exchange_instance` and the script's `xi::use(name).exchange`. Convention: return the post-command `get_def()` so a UI/script gets a
+rules hold for `xi_script_exchange_instance` and the script's `xi::use(name).exchange`,
+with one difference in the "nothing kept" answer: the plugin export returns **0**,
+the script-side surfaces (`xi_script_exchange_instance`, the host's `use_exchange_cb`)
+return **-1**, their "no such instance" value. Convention: return the post-command `get_def()` so a UI/script gets a
 single mutate-and-observe round-trip. For the unknown-command fallthrough use
 `xi::Plugin::exchange_unknown_command(name)` → `{"error":"unknown_command",
 "command":"<name>"}` (a misspelled command otherwise looks like a successful

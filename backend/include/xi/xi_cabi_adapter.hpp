@@ -527,6 +527,7 @@ public:
         if (!hold_assets_(j, hold)) return false;
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
+        def_rev_.fetch_add(1, std::memory_order_acq_rel);   // a def staged before is obsolete
         if (set_def_fn_(inst_, j.c_str()) == 0) return confirm_(j, hold, /*told=*/true);
         raise_plugin_fault(take_fault_fn_);
         return false;
@@ -602,7 +603,10 @@ public:
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         if (span) {
             span->after = def_in_call_();
-            if (span->before && span->after && *span->before != *span->after) (void)keep_committed_(*span->after, {});
+            if (span->before && span->after && *span->before != *span->after) {
+                def_rev_.fetch_add(1, std::memory_order_acq_rel);   // a def staged before is obsolete
+                (void)keep_committed_(*span->after, {});
+            }
         }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
@@ -676,9 +680,18 @@ public:
         assets::Hold hold;
         if (!hold_assets_(def, hold)) return false;
         ImagePool::OwnerGuard g(owner_id_);
+        // To tell at commit whether the live def moved meanwhile. No plugin call here:
+        // prepare runs ungated, next to process().
+        const uint64_t rev = def_rev_.load(std::memory_order_acquire);
+        const uint64_t sw = switch_seq_.load(std::memory_order_acquire);
+        std::optional<std::string> live;
+        { std::lock_guard<std::mutex> lk(def_mu_); if (!committed_def_.empty()) live = committed_def_; }
         bool ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0;
         if (ok) {   // nothing is live yet: the committed def stays what it is
             std::lock_guard<std::mutex> lk(def_mu_);
+            rev_at_prepare_ = rev;
+            switch_at_prepare_ = sw;
+            def_at_prepare_ = std::move(live);
             staged_def_ = def;
             std::swap(staged_assets_, hold);
             prepared_.store(true, std::memory_order_release);
@@ -690,20 +703,51 @@ public:
     // pipeline runs is serialized vs process() for a non-reentrant plugin; under
     // a host commit_group the dispatch is already drained, so it's uncontended.
     // No export → no-op (a plugin with no double-slot already swapped in set_def).
+    // Nothing successfully prepared since the last commit/drop → no-op as well: the
+    // plugin's commit hook is never called for a def the host did not stage.
     void commit() override {
         if (!commit_fn_ || !inst_) return;
+        if (!prepared_.load(std::memory_order_acquire)) return;
 #ifndef NDEBUG
         LcGate lc(this, "commit"); if (!lc.ok()) return;
 #endif
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
+        // Did the live def move after the prepare (a set_def, a def-changing exchange, a
+        // switch a script used)? Then the staged def is obsolete: drop it, never commit it.
+        // Checked here, after the drain, independent of the config history.
+        {
+            uint64_t rev0, sw0;
+            std::optional<std::string> at;
+            { std::lock_guard<std::mutex> lk(def_mu_); rev0 = rev_at_prepare_; sw0 = switch_at_prepare_; at = def_at_prepare_; }
+            bool moved = def_rev_.load(std::memory_order_acquire) != rev0;
+            // A script used a switch since the prepare: did that move the def? (A read-only
+            // command on the same instance did not, and leaves the prepare valid.)
+            if (!moved && switch_seq_.load(std::memory_order_acquire) != sw0) {
+                const auto now = def_in_call_();
+                moved = now && at && *now != *at;
+            }
+            if (moved) {
+                prepared_.store(false, std::memory_order_release);
+                if (prepare_fn_(inst_, nullptr, nullptr) == 0) drop_staged_state_();
+                else (void)take_plugin_fault_text(take_fault_fn_);
+                throw std::runtime_error("nothing was committed: the live def changed after the prepare; prepare again");
+            }
+        }
         if (commit_fn_(inst_) != 0) {   // v13: commit returns a status
+            // Keep the commit's own fault before the drop call can overwrite the record.
+            uint32_t code = 0;
+            char what[240] = {};
+            const int kind = take_fault_fn_ ? take_fault_fn_(&code, what, (int)sizeof what) : XI_PLUGIN_FAULT_NONE;
             // The plugin may still hold the def it failed to commit: tell it to drop it.
-            // Its assets stay pinned until it says it did; never commit it later.
+            // Its assets stay pinned until it says it did; it is never committed later.
             prepared_.store(false, std::memory_order_release);
             const bool dropped = prepare_fn_(inst_, nullptr, nullptr) == 0;
             if (dropped) drop_staged_state_();
-            raise_plugin_fault(take_fault_fn_);   // a crash or a throw (in commit or the drop) says more
+            else if (const auto t = take_plugin_fault_text(take_fault_fn_); !t.empty())
+                std::fprintf(stderr, "[xinsp2] '%s': dropping the staged def %s\n", name_.c_str(), t.c_str());
+            if (kind == XI_PLUGIN_FAULT_HARDWARE) throw seh_exception(code);
+            if (kind == XI_PLUGIN_FAULT_THREW) throw std::runtime_error(what);
             throw std::runtime_error(dropped ? "commit() failed: the staged def is not live"
                                              : "commit() failed and the plugin did not drop the staged def");
         }
@@ -717,12 +761,20 @@ public:
 
     // ABI v13: tell the plugin to forget what prepare() staged (prepare(inst, NULL, NULL)).
     // Ungated like prepare(): it touches the staging slot only.
+    // The pins go only when the plugin acknowledges (returns 0); either way the def is
+    // never committed (prepared_ falls).
     void drop_staged() {
         if (!prepare_fn_ || !inst_) return;
         ImagePool::OwnerGuard g(owner_id_);
-        if (prepare_fn_(inst_, nullptr, nullptr) != 0) raise_plugin_fault(take_fault_fn_);
+        prepared_.store(false, std::memory_order_release);
+        if (prepare_fn_(inst_, nullptr, nullptr) != 0) {
+            raise_plugin_fault(take_fault_fn_);
+            throw std::runtime_error("the plugin did not drop its staged def");
+        }
         drop_staged_state_();
     }
+    // Is a staged def (and its asset pins) still held? Tests / diagnostics.
+    bool holds_staged() const { std::lock_guard<std::mutex> lk(def_mu_); return !staged_def_.empty(); }
     void drop_staged_state_() {
         assets::Hold h;
         { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); staged_def_.clear(); }
@@ -807,6 +859,7 @@ public:
     static inline std::atomic<bool> control_due{false};
     // True: nobody said so since the control thread looked last, so it must be woken.
     bool note_switch_used() {
+        switch_seq_.fetch_add(1, std::memory_order_acq_rel);
         const bool first = !switch_used_.exchange(true, std::memory_order_acq_rel);
         control_due.store(true, std::memory_order_release);
         return first;
@@ -1196,6 +1249,11 @@ private:
     assets::Hold           live_assets_, staged_assets_;
     std::atomic<bool>      refused_{false};              // see refuse_until_set()
     std::atomic<bool>      prepared_{false};             // a prepare() waits for its commit()
+    std::atomic<uint64_t>  def_rev_{0};                  // bumped when the live def changes outside a commit
+    uint64_t               rev_at_prepare_ = 0;          // def_mu_: def_rev_ when the staged def was prepared
+    std::optional<std::string> def_at_prepare_;          // def_mu_: the committed def then (switch check)
+    std::atomic<uint64_t>  switch_seq_{0};               // bumped when a script used a switch
+    uint64_t               switch_at_prepare_ = 0;       // def_mu_
     std::vector<std::string> machine_only_, sticky_, not_config_;     // armed by the PM
     // A1/A2 reinit gate: cap calls take it SHARED, reinit's destroy takes it
     // EXCLUSIVE (see cap_reinit_gate()).

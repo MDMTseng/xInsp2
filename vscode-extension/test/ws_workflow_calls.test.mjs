@@ -374,3 +374,34 @@ test('a failed scoped commit stops dispatch and clears switching', { timeout: 40
         await s.until(() => s.results.slice(n).some((x) => x.workflow === 'w1' && x.class === 'ok'), 10000, 'w1 runs again');
     });
 });
+
+// ABI v13: a nested call hands the callee the 64-bit run id as its frame; runs above
+// INT32_MAX (the backend starts its run ids there) must not wrap.
+const BIG = `
+#include <xi/xi.hpp>
+#include <xi/xi_result.hpp>
+#include <xi/xi_workflow.hpp>
+#include <string>
+XI_WORKFLOW(f, XI_OUT(i64, frame)) { wf.out.add_i64("frame", wf.frame); }
+XI_INSPECT_ENTRY(t, frame) {
+    (void)t; (void)frame;
+    auto a = xi::workflow("f").call();
+    auto b = xi::workflow("f").call_async().get();
+    xi::result(1, std::to_string(a.pack.get_i64("frame").value_or(-1)) + "/" +
+                  std::to_string(b.pack.get_i64("frame").value_or(-1)));
+}
+`;
+
+test('call / call_async above INT32_MAX: the callee frame is the 64-bit run id', { timeout: 300000 }, async () => {
+    const dir = tmpProject('xi-wfbig-');
+    writeProject(dir, {}, {}, BIG);
+    const first = 2 ** 31 + 5;
+    await withBackend(async (c) => {
+        await c.nextText(); // hello
+        const s = session(c);
+        await open(s, dir);
+        const r = await s.run({});
+        assert.ok(r.run_id > 2 ** 31, `run_id ${r.run_id}`);
+        assert.equal(r.msg, `${r.run_id}/${r.run_id}`);
+    }, { args: [`--first-run-id=${first}`] });
+});

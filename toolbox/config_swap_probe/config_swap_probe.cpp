@@ -131,7 +131,7 @@ public:
         if (auto s = staged_.load()) { active_.store(s); staged_.store(nullptr); }
         return true;
     }
-    void drop_staged() override { staged_.store(nullptr); }
+    bool drop_staged() override { staged_.store(nullptr); return true; }
 
     std::string exchange(const std::string& cmd) override {
         const std::string command = xi::Json::parse(cmd)[ckeys::kCommand].as_string();

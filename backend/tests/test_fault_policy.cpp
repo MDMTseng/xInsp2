@@ -95,7 +95,7 @@ static void trampoline_faults(const char* dll_path) {
                 else if (where == "set_def") CHECK(ad.set_def("{\"v\":5}"));
                 else if (where == "get_def") CHECK(ad.get_def().find("\"v\"") != std::string::npos);
                 else if (where == "prepare") CHECK(ad.prepare("{\"v\":6}", ""));
-                else ad.commit();
+                else { CHECK(ad.prepare("{\"v\":7}", "")); ad.commit(); }   // v13: no commit hook without a prepare
             });
         };
         for (const char* w : {"process", "exchange", "set_def", "get_def", "prepare", "commit"}) {

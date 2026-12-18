@@ -196,9 +196,12 @@ struct Engine {
     xi::InflightRuns inflight;   // detached plugin notices (service_seat.cpp), never an inspection
     std::atomic<int> watchdog_ms{0};
     std::atomic<int64_t> wd_deadlines[WD_SLOTS];
-    // The output a slot is delivering to ("" = the inspect itself). Relaxed per-byte
-    // atomics: the watchdog thread reads it while a worker writes it (no lock, no UB).
-    std::atomic<char> wd_sink[WD_SLOTS][64] = {};
+    // The output a slot is delivering to, as an interned name id (0 = the inspect itself;
+    // wd_name_of). One atomic store per delivery; the watchdog reads it without a lock.
+    std::atomic<uint32_t> wd_sink[WD_SLOTS] = {};
+    // Bumped each time a slot is armed: the watchdog tells a reused slot from a stuck one
+    // even when the deadlines are equal.
+    std::atomic<uint64_t> wd_gen[WD_SLOTS] = {};
     std::atomic<int> watchdog_trips{0};
     std::atomic<uint64_t> wd_unwatched{0};   // calls that found no free watchdog slot (ran unwatched)
     std::thread watchdog_thread;
@@ -316,6 +319,10 @@ struct StagedEmitGuard { ~StagedEmitGuard() { drain_staged_emits_(); } };
 
 // Watchdog slot arm/disarm (definitions in service_sinks.cpp).
 int  wd_arm(int64_t deadline);
+// Output names for the watchdog: interned once, never freed, so a name the watchdog
+// reads stays valid. 0 = none / the table is full.
+uint32_t wd_name_id(const std::string& name);
+const char* wd_name_of(uint32_t id);   // "" for 0 / unknown
 void wd_disarm(int slot);
 // RAII (watchdog-leak family): the arm/disarm pair used to be a manual ritual at every exit,
 // and one that was forgotten leaked an ARMED slot, whose deadline overruns for good and

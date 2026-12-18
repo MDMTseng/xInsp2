@@ -41,6 +41,7 @@ public:
         return true;
     }
     bool commit() override { fire("commit"); v_ = next_; return true; }
+    bool drop_staged() override { return true; }
 
 private:
     void fire(const std::string& where) {

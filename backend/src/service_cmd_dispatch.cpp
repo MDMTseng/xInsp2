@@ -53,7 +53,8 @@ void cmd_set_timer_fps_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* pa
 }
 
 static constexpr const char* kEndHold =
-    "commit it again, roll back or set the instances' defs, or accept_partial_commit";
+    "prepare the targets again and commit them (a commit without a fresh prepare proves nothing), "
+    "roll back or set the instances' defs, or accept_partial_commit";
 
 // The input of a cmd:run as a sealed PACK (frame image + flat meta entries): the same
 // payload shape a source's emit_pack produces. Nothing to inject = no trigger
@@ -344,9 +345,11 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 if (track && adapter) {
-                    // A verified def change makes a def staged before it obsolete (Codex v13 #4).
-                    if (record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after))
-                        staged_def_superseded_(*iname);
+                    record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after);
+                    // A verified def change makes a def staged before it obsolete — read from the two
+                    // snapshots, not from the history (which may be off). The adapter's revision
+                    // check at commit covers the other ways a def moves (Codex v13b).
+                    if (defs.before && defs.after && !same_def_(*defs.before, *defs.after)) staged_def_superseded_(*iname);
                     // What an operator switched off is on disk before he hears that it is off.
                     if (std::string why; !adapter->sticky().empty() && !g_eng.plugin_mgr().keep_switch(*iname, defs.after, why)) {
                         send_rsp_err(srv, id, "'" + *iname + "' did it, but whether it is switched off could not be recorded: after a "
@@ -772,6 +775,9 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 if (!ok && !found) r = "{\"error\":\"instance not found\"}";
                 // Review #2: a script commit "succeeds" for any reply, so verify the
                 // effective def is the one prepare staged.
+                // Like a backend target: only a fresh prepare whose def is now live proves
+                // the commit; a bare retry is a no-op that proves nothing (Codex v13b).
+                bool fresh = false;
                 if (ok) {
                     auto it = g_script_prepared.find(targets[i]);
                     if (it != g_script_prepared.end()) {
@@ -781,10 +787,11 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                             ok = false;
                             r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
                                 "script instance handle the prepare/commit exchange commands?)\"}";
-                        }
+                        } else fresh = true;
                         g_script_prepared.erase(it);
                     }
                 }
+                if (!fresh) proved = false;
             }
             const ConfigFault fault = config_fault_get_();
             set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
@@ -820,10 +827,16 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
 // the workers from running a queued frame.
 static bool hold_if_partial_(const std::vector<std::string>& targets, const std::vector<std::optional<std::string>>& before,
                              const std::vector<CommitOutcome>& outs) {
-        bool all = true, proved = true;
-        for (auto& o : outs) { all = all && o.ok; proved = proved && o.proved; }
+        bool all = true;
+        std::set<std::string> proved;   // committed with a fresh prepare
+        for (size_t i = 0; i < outs.size(); ++i) {
+            all = all && outs[i].ok;
+            if (outs[i].ok && outs[i].proved) proved.insert(targets[i]);
+        }
         if (all) {
-            if (proved) config_fault_covered_({targets.begin(), targets.end()});
+            // A fault group ends when ALL of ITS targets were proved here; an unprepared
+            // extra target of this command (a wider selector) does not veto it.
+            config_fault_covered_(proved);
             return false;
         }
         FaultGroup g;
