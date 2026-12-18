@@ -598,7 +598,7 @@ public:
         std::optional<std::string> watched;
         if (watch) watched = def_in_call_();
         thread_local std::vector<char> buf;
-        if (buf.size() < 64 * 1024) buf.resize(64 * 1024);
+        if (buf.size() < detail::kExchangeInitialCap) buf.resize(detail::kExchangeInitialCap);
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
         // ABI v13: -(exact content size) = the plugin KEPT the reply; fetch it with cmd == NULL
         // (the command is not run a second time). Alloc n+1: content + the trailing NUL.

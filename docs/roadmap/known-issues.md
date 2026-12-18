@@ -82,6 +82,32 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Correctness — latent / edge (real, but not currently reachable or needs a rare race)
 
+- **Magic numbers and "change together" sites left open (v13 review, 2026-12-18).** The
+  high-risk ones were fixed: named `XI_USE_*` codes (a crashed exchange is no longer
+  reported as a name miss; held is one code), one kept-reply helper and one
+  `kExchangeInitialCap` with a `static_assert` against the codes, stale v11/v12 text,
+  and the ABI literal in `ws_packages` / `example_pkg` (now checked). Still open:
+  - WS protocol `"abi":2` is written twice (`service_seat.cpp` hello,
+    `service_cmd_project_lc.cpp` `cmd_version_`); `parseWsAbi` reads only the first.
+  - Watchdog: the deadline sentinels (`0` free, `-1` arming, `INT64_MAX` parked) are
+    unnamed literals in two files; "2 slots per worker" is written twice; the name
+    table (1024 × 64 bytes) truncates names at 63 bytes (two outputs sharing a 63-byte
+    prefix share an id) and, when full, silently reports "the inspect itself"; poll
+    (100 ms) and grace (1000 ms) are literals.
+  - Tests and clients match error text (`kStaleSuperseded`, "the previous def is live",
+    "commit() failed", "built for ABI 12"); a machine-readable `code` field would let
+    wording change freely.
+  - No lint for stale `XI_ABI_VERSION (**N**)` / "currently vN" in docs.
+  - Pinned twice on purpose (fails compile if one drifts): the 22 `xi.pack@1` entries and
+    the 104-byte host table; only their doc mentions can drift.
+  - `bundle_min_free_mb` 5120 is restated in two docs.
+  - Hand-made JSON: `bad()` in `service_cmd_dispatch.cpp` concatenates unescaped text
+    (constants only today); `xi_crash_dump.hpp` and `xi_pm_json.hpp` keep their own
+    escapes.
+  - `InspectTvFn` (loader) and the `XI_INSPECT_ENTRY` export signature are not tied at
+    compile time; the legacy `int` entry still wraps at 2^31 runs.
+  - `test_switch_rebuild` hardcodes the probe's 10-byte reply padding.
+
 - **Staged defs: windows left open on purpose (ABI v13, 2026-12-18).**
   Plugins are trusted, so these are documented rather than fixed. The full fix is to
   serialize def changes with processing (a deferred design topic).

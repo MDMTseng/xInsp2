@@ -142,6 +142,9 @@ inline std::string trigger_id_hex128(uint64_t hi, uint64_t lo) {
 // xi_record_out/xi_record_image + the borrowed yyjson doc) was removed with the
 // xi::Record data plane. The pack sibling UsePackProcessFn (below) is the sole
 // use()->process callback.
+// exchange: >= 0 reply length; an XI_USE_* code (xi_abi.h: ENOENT, ECRASHED,
+// EQUARANTINED, EHELD); below XI_USE_MIN_CODE, -(size) of a reply the host kept
+// (fetch it with cmd == NULL, xi_kept_reply.hpp).
 using UseExchangeFn = int (*)(const char* name, const char* cmd,
                               char* rsp, int rsplen);
 using UseGrabFn     = xi_image_handle (*)(const char* name, int timeout_ms);
@@ -151,7 +154,7 @@ using UseGrabFn     = xi_image_handle (*)(const char* name, int timeout_ms);
 // (host pack registry — release through xi_pack_v1) or XI_PACK_NULL if the
 // plugin's door returned nothing (a hard internal failure; a mere CONTRACT
 // failure is a normal sealed pack carrying "$fault", see xi_pack_proc_v1).
-// Negative returns mirror UseProcessFn: -1 no such instance; -2 the door
+// Negative returns are XI_USE_* (xi_abi.h): -1 no such instance; -2 the door
 // crashed (SEH) or threw; -3 instance quarantined (on_fault=refuse);
 // -4 the plugin publishes no xi.pack@1 door (a Record-only plugin);
 // -5 the target is a declared ORDERED SINK (process-on-sink is a static
@@ -166,7 +169,9 @@ using UsePackProcessFn = int (*)(const char* name, xi_pack_handle in,
 // the script's ScriptPack ref (t.pack()'s keepalive) is the only one the SDK
 // side manages. Returns: 0 staged/delivered; -1 no such instance; -2 the door
 // crashed; -3 instance quarantined; -4 instance has no xi.pack@1 door;
-// -8 the door answered with a fault or XI_PACK_NULL: it did not take the pack.
+// -6 off the dispatch thread; -7 held (a commit failed half way, or dispatch is
+// stopping); -8 the door answered with a fault or XI_PACK_NULL: it did not take
+// the pack. (XI_USE_* in xi_abi.h.)
 using UsePushPackFn = int (*)(const char* name, xi_pack_handle pack);
 
 // Trigger callbacks (host-side wires these in via xi_script_set_trigger_callbacks)
@@ -941,12 +946,14 @@ public:
         // a fresh 64KB allocation every call. Same non-nesting safety as
         // process(): exchange_fn is a plugin and can't re-enter xi::use().
         static thread_local std::vector<char> buf;
-        if (buf.size() < 64 * 1024) buf.resize(64 * 1024);
+        if (buf.size() < detail::kExchangeInitialCap) buf.resize(detail::kExchangeInitialCap);
         int n = exchange_fn(name_.c_str(), cmd.c_str(), buf.data(), (int)buf.size());
-        if (n == -1) { warn_use_miss_(host, name_.c_str()); return "{}"; }  // no such instance
-        // ABI v13: -size = the host kept the reply; take it with cmd == NULL (the
-        // command is not run again). -3 = refused (out of service).
-        if (n < 0 && n != -3)
+        if (n == XI_USE_ENOENT) { warn_use_miss_(host, name_.c_str()); return "{}"; }  // no such instance
+        // An XI_USE_* code (crashed, out of service, held) answers "{}"; it is never a
+        // size (xi_kept_reply.hpp). Below that, -size = the host kept the reply: take
+        // it with cmd == NULL (the command is not run again).
+        if (n < 0 && n >= XI_USE_MIN_CODE) return "{}";
+        if (n < 0)
             n = detail::fetch_kept_reply(buf, n, 1,
                 [&](char* b, int len) { return exchange_fn(name_.c_str(), nullptr, b, len); },
                 [&] { exchange_fn(name_.c_str(), nullptr, nullptr, 0); });
@@ -1010,7 +1017,7 @@ public:
         auto push_fn = reinterpret_cast<UsePushPackFn>(g_use_push_pack_fn_);
         if (!push_fn || !p.valid()) return false;
         int rc = push_fn(name_.c_str(), p.handle());
-        if (rc == -1)   // -4 (live instance, no pack door) is NOT a name miss
+        if (rc == XI_USE_ENOENT)   // XI_USE_ENODOOR (live instance, no pack door) is NOT a name miss
             warn_use_miss_(reinterpret_cast<const xi_host_api*>(g_use_host_api_),
                            name_.c_str());
         // -6 (off-thread) is logged host-side where the dispatch-thread markers live.
@@ -1036,19 +1043,19 @@ private:
         auto* host = reinterpret_cast<const xi_host_api*>(g_use_host_api_);
         const char *why = pc::kInstanceFailed, *detail = "its pack door failed without a reason";
         switch (rc) {
-        case -1: why = pc::kInstanceMissing;      detail = "no instance of this name"; break;
-        case -2: why = pc::kInstanceCrashed;      detail = "process() crashed or threw"; break;
-        case -3: why = pc::kInstanceQuarantined;  detail = "out of service until its config is set again"; break;
-        case -4: why = pc::kInstanceNoPackDoor;   detail = "the plugin publishes no xi.pack@1 door"; break;
-        case -5: why = pc::kInstanceIsSink;       detail = "an output: feed it with push(), not process()"; break;
-        case -7: why = pc::kInstanceCommitFailed; detail = "a config commit failed half way, or dispatch is stopping"; break;
+        case XI_USE_ENOENT: why = pc::kInstanceMissing;      detail = "no instance of this name"; break;
+        case XI_USE_ECRASHED: why = pc::kInstanceCrashed;      detail = "process() crashed or threw"; break;
+        case XI_USE_EQUARANTINED: why = pc::kInstanceQuarantined;  detail = "out of service until its config is set again"; break;
+        case XI_USE_ENODOOR: why = pc::kInstanceNoPackDoor;   detail = "the plugin publishes no xi.pack@1 door"; break;
+        case XI_USE_ESINK: why = pc::kInstanceIsSink;       detail = "an output: feed it with push(), not process()"; break;
+        case XI_USE_EHELD: why = pc::kInstanceCommitFailed; detail = "a config commit failed half way, or dispatch is stopping"; break;
         case kNoHost_: why = pc::kInstanceNoHost; detail = "this host does not wire process()"; break;
         default: break;
         }
         // -2 / -3 are logged host-side, where the fault policy runs.
-        if (rc == -1) warn_use_miss_(host, name_.c_str());
-        else if (rc == -4) warn_use_no_pack_door_(host, name_.c_str());
-        else if (rc == -5) warn_use_sink_target_(host, name_.c_str());
+        if (rc == XI_USE_ENOENT) warn_use_miss_(host, name_.c_str());
+        else if (rc == XI_USE_ENODOOR) warn_use_no_pack_door_(host, name_.c_str());
+        else if (rc == XI_USE_ESINK) warn_use_sink_target_(host, name_.c_str());
         return own_(fi, pc::propagate_fault(fi, in, name_.c_str(), why, detail));
     }
 

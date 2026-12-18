@@ -545,7 +545,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 // Script-side prepare enters plugin code — guard like the backend
                 // path above (and exchange_instance) so a throw/fault isn't fatal.
                 try {
-                    std::vector<char> buf(64 * 1024);
+                    std::vector<char> buf(xi::detail::kExchangeInitialCap);
                     // -1 = instance not found (terminal); other negatives = grow+retry.
                     int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
                         [&](char* b, int len, bool again) {
@@ -773,7 +773,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     // it as a per-target failure and keep committing the rest).
                     try {
                         const char* commit_cmd = R"({"command":"commit"})";
-                        std::vector<char> buf(64 * 1024);
+                        std::vector<char> buf(xi::detail::kExchangeInitialCap);
                         // -1 = instance not found (terminal); other negatives = grow+retry.
                         int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
                             [&](char* b, int len, bool again) {

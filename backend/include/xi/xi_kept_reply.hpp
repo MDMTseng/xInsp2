@@ -11,12 +11,21 @@
 // What "nothing kept for this key" returns differs per surface and is the caller's
 // choice (`miss`): -1 on the script/host surfaces (= instance not found), 0 for a
 // plugin export (an empty reply).
+#include "xi_abi.h"   // XI_USE_MIN_CODE
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <utility>
 
 namespace xi::detail {
+
+// The first buffer of every script/plugin text call (exchange replies, lists, defs).
+inline constexpr size_t kExchangeInitialCap = 64 * 1024;
+// A kept reply returns -(size). It can only be that small when it did not fit, so with
+// this cap -1..XI_USE_MIN_CODE are never sizes, always XI_USE_* codes.
+static_assert(kExchangeInitialCap > (size_t)(-(XI_USE_MIN_CODE)) + 1,
+              "a kept reply's -size must not overlap the XI_USE_* codes");
 
 // Producer side. Key = what the reply belongs to (an instance name or pointer).
 template <class Key>

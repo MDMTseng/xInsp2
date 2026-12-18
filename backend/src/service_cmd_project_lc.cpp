@@ -106,7 +106,7 @@ static void record_loaded_instances_(xi::ws::Server& srv, const char* op) {
 static void script_values_(std::string& params, std::string& instances) {
     std::lock_guard<std::mutex> lk(g_eng.script_mu);
     if (!g_eng.script().ok()) return;
-    std::vector<char> buf(64 * 1024);
+    std::vector<char> buf(xi::detail::kExchangeInitialCap);
     // Over 64 KiB a list says -needed: grow and ask again (no -1 error return here).
     auto list = [&](auto fn, std::string& out) {
         if (!fn) return;

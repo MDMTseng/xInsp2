@@ -123,14 +123,14 @@ static thread_local xi::detail::KeptReply<std::string> t_kept_;   // xi_kept_rep
 static int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
     try {
-        if (!name) return -1;
-        if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/-1);
+        if (!name) return XI_USE_ENOENT;
+        if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/XI_USE_ENOENT);
         t_kept_.forget();   // a new command drops an unfetched reply
         auto inst = xi::InstanceRegistry::instance().find(name);
-        if (!inst) return -1;
-        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get()); a && a->refused()) return -3;
+        if (!inst) return XI_USE_ENOENT;
+        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get()); a && a->refused()) return XI_USE_EQUARANTINED;
         return t_kept_.deliver(inst->exchange(cmd), name, rsp, rsplen);
-    } catch (...) { return -1; }
+    } catch (...) { return XI_USE_ECRASHED; }
 }
 
 // polaris2 Gate P2 — minimal runner copy of the service's use_pack_process_cb:
@@ -141,24 +141,24 @@ static int use_exchange_cb(const char* name, const char* cmd,
 // for contract symmetry only.
 static int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
-    if (!name || !out) return -1;
+    if (!name || !out) return XI_USE_ENOENT;
     if (xi::pack_contract::is_fault(xi::pack_v1_iface(), in)) {   // as in the service: poison never enters a plugin
         *out = xi::pack_contract::propagate_fault(xi::pack_v1_iface(), in, name);
         return 0;
     }
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) return -1;
+    if (!inst) return XI_USE_ENOENT;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!adapter || !adapter->has_pack_door()) return -4;
-    if (adapter->refused()) return -3;   // its def names an asset that is not there: never with defaults
-    if (adapter->is_sink()) return -5;   // U3: sink feed is push(), fail-loud
+    if (!adapter || !adapter->has_pack_door()) return XI_USE_ENODOOR;
+    if (adapter->refused()) return XI_USE_EQUARANTINED;   // its def names an asset that is not there: never with defaults
+    if (adapter->is_sink()) return XI_USE_ESINK;   // U3: sink feed is push(), fail-loud
     try {
         *out = adapter->run_pack_door(in);
         return 0;
     } catch (...) {
         std::fprintf(stderr, "[runner] use_pack_process('%s') crashed/threw\n", name);
         *out = XI_PACK_NULL;
-        return -2;
+        return XI_USE_ECRASHED;
     }
 }
 

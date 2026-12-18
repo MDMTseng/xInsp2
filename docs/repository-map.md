@@ -13,7 +13,7 @@ tests. This page groups those directories into **four products**, then gives a
 per-package fact table.
 
 The one hard compatibility contract across everything is the **plugin ABI**
-(`xi_host_api`), currently **v12** (`XI_ABI_VERSION 12`, `xi_abi.h:164` — v12 is
+(`xi_host_api`), currently **v13** (`XI_ABI_VERSION 13`, `xi_abi.h`; v12 was
 THE CUT: the Record process path was deleted and the plugin data plane is the
 `xi.pack@1` door only; read at load via `xi_plugin_abi_version()`; see [`reference/c-abi.md`](./reference/c-abi.md) and
 [`internals/adr-001-host-api-freeze.md`](./internals/adr-001-host-api-freeze.md)).

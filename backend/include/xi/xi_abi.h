@@ -451,6 +451,20 @@ enum {
 #define XI_EMIT_STOPPED    -5   /* the queue is stopping (project close, shutdown) */
 #define XI_EMIT_EINVAL     -6   /* XI_PACK_NULL or a dead handle; no pack plane */
 
+/* Script -> host xi::use() callback results (script DLL <-> host, ABI v13).
+ * 0 or more = OK (exchange: the reply length). A kept exchange reply is
+ * -(its size): callers start with a buffer far larger than -XI_USE_MIN_CODE
+ * (xi_kept_reply.hpp static_asserts it), so -1..XI_USE_MIN_CODE is always a code. */
+#define XI_USE_ENOENT       -1   /* no instance of this name */
+#define XI_USE_ECRASHED     -2   /* the plugin crashed or threw in the call */
+#define XI_USE_EQUARANTINED -3   /* out of service (on_fault=refuse, or its def is refused) */
+#define XI_USE_ENODOOR      -4   /* the plugin publishes no xi.pack@1 door */
+#define XI_USE_ESINK        -5   /* process() on an ordered sink: feed it with push() */
+#define XI_USE_EOFFTHREAD   -6   /* push() off the dispatch thread */
+#define XI_USE_EHELD        -7   /* held: a commit failed half way, or dispatch is stopping */
+#define XI_USE_ENOTTAKEN    -8   /* the door answered with a fault: it did not take the pack */
+#define XI_USE_MIN_CODE     -8
+
 /* xi.pack@1 (HOST door) — the Pack value-type ABI. Build a pack, read a
  * sealed one, manage its refcount, and emit it into host dispatch. Every
  * getter returns 1 on success and 0 when the key is absent OR its stored tag

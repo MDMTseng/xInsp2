@@ -594,7 +594,7 @@ Arguments are listed under each entry.
 `args: {}` → `data: { "version": "0.1.0", "abi": 2, "commit": "abc123" }`
 
 `abi` here is the **WS protocol** version — distinct from the C plugin-ABI struct
-version `XI_ABI_VERSION` (**12**, see `reference/c-abi.md`). It is a hardcoded
+version `XI_ABI_VERSION` (**13**, see `reference/c-abi.md`). It is a hardcoded
 constant, emitted verbatim by the backend in `service_main.cpp` (`hello`) /
 `service_cmd_project_lc.cpp` (`cmd_version_`), and is **now `2`** — bumped from `1` at **THE CUT
 (v12)** to stamp the v11→v12 breaking break (the same value the `hello` event

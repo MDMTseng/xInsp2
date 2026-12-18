@@ -244,7 +244,13 @@ when it cannot allocate the buffer). A fetch on another thread gets 0. The same
 rules hold for `xi_script_exchange_instance` and the script's `xi::use(name).exchange`,
 with one difference in the "nothing kept" answer: the plugin export returns **0**,
 the script-side surfaces (`xi_script_exchange_instance`, the host's `use_exchange_cb`)
-return **-1**, their "no such instance" value. Convention: return the post-command `get_def()` so a UI/script gets a
+return **-1**, their "no such instance" value. One implementation serves every
+producer and consumer: `xi_kept_reply.hpp`. The script surfaces answer with named codes
+(`XI_USE_*` in `xi_abi.h`: `ENOENT` -1, `ECRASHED` -2, `EQUARANTINED` -3, `ENODOOR` -4,
+`ESINK` -5, `EOFFTHREAD` -6, `EHELD` -7, `ENOTTAKEN` -8); a crashed exchange is
+`ECRASHED` (not a name miss) and a held instance is `EHELD` for process, push and
+exchange alike. A kept reply's `-size` never falls in that range: every caller starts
+with a `kExchangeInitialCap` (64 KiB) buffer, checked by a `static_assert`. Convention: return the post-command `get_def()` so a UI/script gets a
 single mutate-and-observe round-trip. For the unknown-command fallthrough use
 `xi::Plugin::exchange_unknown_command(name)` → `{"error":"unknown_command",
 "command":"<name>"}` (a misspelled command otherwise looks like a successful
@@ -395,7 +401,7 @@ retain-release / emit — is **§6.1** below.
 ## 6. The `get_interface` planes — pack + capabilities (polaris2)
 
 Everything in this section rides `get_interface` in one direction or the other
-— **zero new `xi_host_api` slots**, so the frozen v12 struct and the freeze
+— **zero new `xi_host_api` slots**, so the host struct and the freeze
 guard are untouched. Canonical source: `xi_abi.h` (the vtables) +
 `xi_pack_abi.hpp` / `xi_cap_abi.hpp` (the host implementations).
 
@@ -605,7 +611,7 @@ order frozen from birth; a change ships as the next version.
 The first five slots match frozen @4. The sixth slot is
 `xi_image_handle (*get_blob_handle)(xi_pack_handle, const char* key)`.
 It returns `XI_IMAGE_NULL` for missing keys, non-blobs and invalid inputs.
-ABI v12 and the host table are unchanged.
+Adding @5 left the host table unchanged.
 
 The handle identifies the same immutable buffer as `get_blob`. The read
 takes no reference. Keep the pack alive while using the borrow and never

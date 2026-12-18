@@ -13,12 +13,11 @@
 //     next version or a carved interface behind get_interface.
 //
 // So this file pins TWO things at once:
-//   (a) the 14 v12 fields — every OFFSET and exact fn-pointer TYPE, in order.
-//       These are the v11 fields MINUS read_image_file, the six doc slots, and
-//       emit_record (the Record yyjson-doc dispatch path). Every field after
-//       instance_folder shifted UP accordingly.
-//   (b) the pins: get_interface at offset 104 (last field), version == 12,
-//       size 112, min-compat 12.
+//   (a) the 13 v13 fields — every OFFSET and exact fn-pointer TYPE, in order:
+//       the v12 fields minus compress_image (v12 had dropped read_image_file,
+//       the six doc slots and emit_record).
+//   (b) the pins: get_interface at offset 96 (last field), version == 13,
+//       size 104, min-compat 13.
 //
 // Why per-field and not just sizeof: sizeof catches a size delta, but a same-
 // size reorder or retype (swapping two void(*)(...) fields, or widening an

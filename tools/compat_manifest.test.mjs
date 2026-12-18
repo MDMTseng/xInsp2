@@ -136,3 +136,10 @@ test('README known-compatible row vs matrix (advisory drift warning)', () => {
     // Advisory only — never fails the gate.
     assert.ok(true);
 });
+
+test('the example package accepts the current plugin ABI', () => {
+    // A literal range in its package.json would silently refuse the example at the next bump.
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'toolbox', '_packages', 'example_pkg', 'package.json'), 'utf8'));
+    const v = parseAbi().version;
+    assert.equal(pkg.abi, `>=${v} <${v + 1}`, `example_pkg abi "${pkg.abi}" does not name host ABI ${v}`);
+});

@@ -68,7 +68,7 @@ template <class Thunk>
 static std::string script_list_(Thunk&& thunk) {
     std::lock_guard<std::mutex> lk(g_eng.script_mu);
     if (!g_eng.script().ok() || !thunk()) return {};
-    std::vector<char> buf(64 * 1024);
+    std::vector<char> buf(xi::detail::kExchangeInitialCap);
     int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false, [&](char* b, int len) { return thunk()(b, len); });
     return n > 0 ? std::string(buf.data(), (size_t)n) : std::string();
 }
@@ -228,7 +228,7 @@ void cmd_list_instances_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* p
         {
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok()) {
-                std::vector<char> buf(64 * 1024);
+                std::vector<char> buf(xi::detail::kExchangeInitialCap);
                 // list_instances / list_params have no -1 error return — every
                 // negative is -needed (grow + retry).
                 if (g_eng.script().list_instances) {

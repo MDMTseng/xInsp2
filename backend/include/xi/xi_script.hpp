@@ -27,8 +27,10 @@
 //
 // Versioning: the entry contract is a SCRIPT-export ABI, versioned by symbol
 // PRESENCE (like the optional trigger-leader / meta / owner callbacks) — a clean
-// additive break, independent of the xi_host_api struct ABI (XI_ABI_VERSION,
-// currently 11, which this change does NOT touch). The loader (xi_script_loader
+// additive break. Since v13 every script DLL also exports xi_script_abi_version =
+// XI_ABI_VERSION, and the loader requires it to equal the host's: any XI_ABI_VERSION
+// bump (also one that only touches the plugin table) makes scripts recompile. That
+// is deliberate: scripts are compiled by the host from source on load anyway. The loader (xi_script_loader
 // .hpp) accepts a DLL exporting either symbol and prefers _tv; the dispatch
 // (service_main.cpp run_one_inspection) builds the view when _tv is present.
 //

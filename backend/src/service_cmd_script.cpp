@@ -475,7 +475,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             if (g_eng.script().set_param) {
                 std::map<std::string, LiveParam> declared;
                 if (!g_eng.saved_param_types.empty() && g_eng.script().list_params) {
-                    std::vector<char> buf(64 * 1024);
+                    std::vector<char> buf(xi::detail::kExchangeInitialCap);
                     int n = script_grow_retry(buf, /*minus_one_is_terminal=*/false,
                         [&](char* b, int len) { return g_eng.script().list_params(b, len); });
                     if (n > 0) declared = parse_params_(std::string(buf.data(), (size_t)n));

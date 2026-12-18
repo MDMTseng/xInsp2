@@ -200,11 +200,11 @@ private:
 // Health hears the answer from run_pack_door(), or here when the pack did not get that far.
 static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) return -1;
+    if (!inst) return XI_USE_ENOENT;
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!adapter) return -4;
+    if (!adapter) return XI_USE_ENODOOR;
     const uint64_t object = adapter->object();
-    if (!adapter->has_pack_door()) { adapter->note_not_taken(object); return -4; }
+    if (!adapter->has_pack_door()) { adapter->note_not_taken(object); return XI_USE_ENODOOR; }
     bool taken = false;
     // Wave-2 #1: the six-step ritual now lives in guarded_plugin_call (data
     // plane ⇒ quarantine-gated).
@@ -218,10 +218,10 @@ static int use_push_pack_inline_(const char* name, xi_pack_handle pack) {
     if (r.kind == PluginCallResult::Kind::Quarantined) {
         if (adapter->reinit_pending()) adapter->note_turned_away();
         adapter->note_not_taken(object);
-        return -3;
+        return XI_USE_EQUARANTINED;
     }
-    if (!r.ok()) return -2;
-    return taken ? 0 : -8;
+    if (!r.ok()) return XI_USE_ECRASHED;
+    return taken ? 0 : XI_USE_ENOTTAKEN;
 }
 
 // A pack this run pushed to `name` was not taken: named in the run's result, counted on the
@@ -251,7 +251,7 @@ static void warn_push_off_thread_(const char* name);
 // flush-time drop.
 static int stage_or_push_(const char* name, xi_pack_handle pack);
 int use_push_pack_cb(const char* name, xi_pack_handle pack) {
-    if (!name || pack == XI_PACK_NULL) return -1;
+    if (!name || pack == XI_PACK_NULL) return XI_USE_ENOENT;
     // J4: push() STAGES into g_staged, which is drained ONLY on the dispatch thread
     // that runs the inspect (drain_/flush_staged_emits_). A push from a xi::parallel_for
     // / xi::async CHILD worker would stage into THAT child's thread_local g_staged,
@@ -260,20 +260,20 @@ int use_push_pack_cb(const char* name, xi_pack_handle pack) {
     // trigger/dispatch thread; off-thread is a fail-loud programming error (the WRITE
     // analogue of the READ guard on current_trigger()). Reject BEFORE retaining, loudly
     // + once per sink name.
-    if (push_off_dispatch_thread_()) { warn_push_off_thread_(name); return -6; }
+    if (push_off_dispatch_thread_()) { warn_push_off_thread_(name); return XI_USE_EOFFTHREAD; }
     const int rc = stage_or_push_(name, pack);
     if (rc < 0) note_undelivered_(name);   // a script that ignores push()'s false still reports it
     return rc;
 }
 static int stage_or_push_(const char* name, xi_pack_handle pack) {
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) { wf_note_missing_(name, true); return -1; }
+    if (!inst) { wf_note_missing_(name, true); return XI_USE_ENOENT; }
     auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!a) return -4;
+    if (!a) return XI_USE_ENODOOR;
     const uint64_t object = a->object();
-    if (!a->has_pack_door()) { a->note_not_taken(object); return -4; }
+    if (!a->has_pack_door()) { a->note_not_taken(object); return XI_USE_ENODOOR; }
     UseScope use(a);
-    if (!use) { a->note_not_taken(object); return -3; }
+    if (!use) { a->note_not_taken(object); return XI_USE_EHELD; }
     if (a->is_sink()) {
         // Our staged ref: the script's own ScriptPack ref may die right after
         // push() returns, so retain BEFORE returning. Balanced by
@@ -301,29 +301,26 @@ static int stage_or_push_(const char* name, xi_pack_handle pack) {
 // crash feeds note_instance_crash_ + apply_on_fault_policy_ — otherwise a
 // quarantined instance is still entered every frame via exchange(), and an
 // exchange()-only crash-loop never trips health/reinit/refuse.
-// NOTE on the crash return: this surface keeps -1 (NOT the pack path's -2).
-// The script-side caller (UseProxy::exchange, xi_use.hpp) treats -1 as the
-// terminal miss and RETRIES any other negative as "buffer too small, need -n
-// bytes" — a -2 would re-enter a just-crashed plugin once more. The -3
-// quarantine refuse is safe under that retry: the retry hits this gate again
-// and is refused without touching the plugin.
+// Returns XI_USE_* codes (xi_abi.h): a crash is XI_USE_ECRASHED, not a name miss. The
+// script-side caller tells codes from a kept reply's -size by range (xi_kept_reply.hpp),
+// so it never fetches after a code and never re-enters a crashed plugin.
 // ABI v13: a reply too big for the script's buffer is kept here, -size returned, and the
 // script fetches it on the same thread with cmd == NULL. The command runs once. One
 // pending reply per thread: a new command drops it; cmd == NULL with rsp == NULL drops it.
 static thread_local xi::detail::KeptReply<std::string> t_kept_;   // xi_kept_reply.hpp
 int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
-    if (!name) return -1;
-    if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/-1);
+    if (!name) return XI_USE_ENOENT;
+    if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/XI_USE_ENOENT);
     t_kept_.forget();   // a new command drops an unfetched reply
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) { wf_note_missing_(name, false); return -1; }
+    if (!inst) { wf_note_missing_(name, false); return XI_USE_ENOENT; }
     // Item-14 gates live on the C-ABI adapter; a non-adapter instance has no
     // quarantine/reinit state — guarded_plugin_call skips the gates/policy for
     // a null adapter but keeps the culprit stamp + catch + stack recovery.
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
     UseScope use(adapter);
-    if (!use) return -3;
+    if (!use) return XI_USE_EHELD;
     int n = 0;
     bool wake = false;
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "exchange()",
@@ -331,11 +328,11 @@ int use_exchange_cb(const char* name, const char* cmd,
         std::string result = adapter ? adapter->exchange_from_script(cmd, wake) : inst->exchange(cmd);
         n = t_kept_.deliver(std::move(result), name, rsp, rsplen);
     });
-    if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
+    if (r.kind == PluginCallResult::Kind::Quarantined) return XI_USE_EQUARANTINED;
     // Recorded by control_tick_, at once: no file work on this thread.
     if (wake)
         if (auto* s = g_eng.srv_for_bp.load(std::memory_order_acquire)) s->wake();
-    if (!r.ok()) return -1;   // crash/throw stays -1 — see the retry note above
+    if (!r.ok()) return XI_USE_ECRASHED;   // a code, never a size (xi_kept_reply.hpp)
     return n;
 }
 
@@ -362,7 +359,7 @@ int use_exchange_cb(const char* name, const char* cmd,
 // -7 = the instance is held: a commit failed half way, or dispatch is stopping.
 int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
-    if (!name || !out) return -1;
+    if (!name || !out) return XI_USE_ENOENT;
     // U1 fault SHORT-CIRCUIT (docs/new_gen/15): a poison input never enters
     // plugin code. The funnel mints a NEW sealed fault pack — the original
     // "$fault"/"$fault_key"/"$fault_detail" (+ "$seq") with this hop stamped
@@ -378,14 +375,14 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
         return 0;
     }
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) { wf_note_missing_(name, false); return -1; }
+    if (!inst) { wf_note_missing_(name, false); return XI_USE_ENOENT; }
     auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!adapter) return -4;                       // non-C-ABI instance: no door
+    if (!adapter) return XI_USE_ENODOOR;                       // non-C-ABI instance: no door
     UseScope use(adapter);
-    if (!use) return -7;
+    if (!use) return XI_USE_EHELD;
     // U3: static misuse — checked BEFORE the fault gates (the plugin is never
     // entered, no health/quarantine state is touched).
-    if (adapter->is_sink()) return -5;
+    if (adapter->is_sink()) return XI_USE_ESINK;
     // Round-3 S4: the Wave-2 consolidation moved the -4 no-pack-door check
     // BEFORE the quarantine gate (which lives inside guarded_plugin_call), so a
     // quarantined door-less instance started answering -4 where the old
@@ -395,8 +392,8 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     // duplicates guarded_plugin_call's check on purpose (it must run before the
     // -4 check, which in turn must run before the plugin is entered); the
     // re-check inside guarded_plugin_call is a harmless no-op.
-    if (adapter->quarantined()) return -3;
-    if (!adapter->has_pack_door()) return -4;      // Record-only plugin
+    if (adapter->quarantined()) return XI_USE_EQUARANTINED;
+    if (!adapter->has_pack_door()) return XI_USE_ENODOOR;      // Record-only plugin
     // It faulted and is being rebuilt: this frame gets a marker in place of a result, and is
     // counted (get_health `skipped_recovering`). Checked again by guarded_plugin_call.
     const auto recovering = [&] {
@@ -411,10 +408,10 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
                                  /*gate_quarantined=*/true, [&] {
         *out = adapter->run_pack_door(in);         // OwnerGuard + CallScope inside
     });
-    if (r.kind == PluginCallResult::Kind::Quarantined) return adapter->reinit_pending() ? recovering() : -3;
+    if (r.kind == PluginCallResult::Kind::Quarantined) return adapter->reinit_pending() ? recovering() : XI_USE_EQUARANTINED;
     if (!r.ok()) {
         *out = XI_PACK_NULL;                       // a torn result is never handed out
-        return -2;
+        return XI_USE_ECRASHED;
     }
     // P2a opt-in inferred outage: off (default) = this one branch on a cached int.
     if (adapter->fault_streak_n()) {

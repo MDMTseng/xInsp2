@@ -10,7 +10,7 @@
 | Fact | Value (how verified) |
 |---|---|
 | Branch model | `master` == `polaris2_main` == `origin/master` == `origin/polaris2_main` @ the 2026-12-12 merges (see "Merged 2026-12-12"; was `cad2572`). The old "polaris never merges to master" rule ended when `polaris2_main` began merging into master (first `6cbb626`, 2026-07-22; last `c91b142`, 2026-07-31); `master` is the only line now. |
-| C ABI | `XI_ABI_VERSION 12` (`backend/include/xi/xi_abi.h:164`) — v12 = THE CUT: Record path deleted, plugin data plane = the `xi.pack@1` door only. Contract: [`reference/c-abi.md`](./reference/c-abi.md). |
+| C ABI | `XI_ABI_VERSION 13` (`backend/include/xi/xi_abi.h`) — v13: const pixels, status returns, kept exchange replies, int64 frame (v12 = THE CUT: plugin data plane = the `xi.pack@1` door only). Contract: [`reference/c-abi.md`](./reference/c-abi.md). |
 | WS command surface | **48** commands in `g_cmd_table` (`backend/src/service_main.cpp:288`). Per-command handler/file map: [`backend/src/MAP.md`](../backend/src/MAP.md). |
 | The gate | `python tools/gate.py` — 8 stages in order: `docs` → `build` → `sdk` → `ctest` → `fixtures` → `live` → `qa` → `fuzz` (`STAGE_ORDER`, `tools/gate.py:103`). CI runs the same script. Node/extension suites are **outside** the gate (see [`testing.md`](./testing.md)). |
 | Downstream consumer | The measurement app lives in `../integration_test` (sibling of this repo): a calibrate → shape-match → measure lane that builds against the **main checkout** `../xInsp2` and plugins from `../plugins`. It does not edit xInsp2 — its friction arrives as bug reports/requests. Start at its `README.md`. Don't break the main checkout under it: work in a pool worktree (§5). |

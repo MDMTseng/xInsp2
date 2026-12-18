@@ -1,6 +1,6 @@
 //
 // golden_plugin.cpp — the GOLDEN xi C-ABI plugin, pinned to the CURRENT ABI
-// (XI_ABI_VERSION 11 / XI_ABI_MIN_COMPAT 11). It is the single most important ABI
+// (it tracks XI_ABI_MIN_COMPAT, 13 at v13). It is the single most important ABI
 // safety net (see docs/internals/adr-001-host-api-freeze.md): a minimal but REAL
 // plugin that the compat test loads through the genuine plugin-load path
 // (plugin_abi_compatible → CAbiInstanceAdapter) and runs process() on once,
@@ -42,7 +42,7 @@
 // plugin still loads + runs. It tracks XI_ABI_MIN_COMPAT so it always sits
 // exactly at the floor — the oldest still-loadable version. See ADR-001 /
 // core_fix_plan.md §12 Phase 4.
-static constexpr int kGoldenAbiVersion = XI_ABI_MIN_COMPAT;   // == 11 at v11
+static constexpr int kGoldenAbiVersion = XI_ABI_MIN_COMPAT;   // == 13 at v13
 static_assert(XI_ABI_VERSION >= kGoldenAbiVersion,
               "host ABI regressed below the golden's pinned version — the golden "
               "must remain loadable (kGoldenAbiVersion <= host version).");
