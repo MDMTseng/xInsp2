@@ -92,10 +92,15 @@ crash fails the commit; the reply carries the commit's own fault. The host then 
 `xi_plugin_prepare(inst, NULL, NULL)` (SDK: `bool drop_staged()`, which a staged plugin
 **must** override — the default answers "not dropped") so the plugin forgets the staged
 def; the def's assets stay pinned until that returns 0. The host never calls the commit
-hook again until a fresh `prepare` succeeded. It also drops staging the same way when
-the live def changed after the prepare (a `set_def`, a def-changing exchange, a switch a
-script used): checked at commit, after the drain, from a revision the adapter keeps,
-independent of the config history. A `commit_group` proves a target only with a fresh prepare;
+hook again until a fresh `prepare` succeeded: a commit spends its prepare before the
+hook runs. A replacement `prepare` makes the earlier one ineligible before it starts; if it
+fails, the host asks for a drop and keeps the assets of both defs pinned until the plugin
+acknowledges. A crash in `commit()` (also from a `/EHsc` plugin) or in the drop is caught;
+the commit's fault is the one reported. Staging is also dropped when the live def changed
+after the prepare (a `set_def`, a def-changing exchange, including one a script sent while
+something is staged): checked at commit, after the drain, from a revision the adapter
+keeps, independent of the config history. A `commit_group` target with nothing freshly
+prepared is a no-op: its hook is not called and its state (a quarantine too) stays. A `commit_group` proves a target only with a fresh prepare;
 the host no longer compares `get_def()` with the prepared def. Report in
 `get_def()` what `commit()` made live.
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const

@@ -489,6 +489,9 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             xi::Lifecycle prior = xi::Lifecycle::Starting;
             if (!xi::health().lifecycle_of(*iname, prior)) prior = xi::Lifecycle::Starting;
             xi::health().set_lifecycle(*iname, xi::Lifecycle::Warming);
+            // The record of an earlier prepare goes before the hook: a replacement that fails
+            // half way may already have overwritten the plugin's slot (Codex v13c).
+            g_staged_defs.erase(name);
             auto r = guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(),
                                          "prepare()", /*gate_quarantined=*/false, [&] {
                 ok = inst->prepare(def_str, folder ? *folder : std::string());
@@ -739,6 +742,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             } else {
                 // Script-side instances keep the exchange convention.
                 bool found = false;
+                std::optional<std::string> prepared_def;   // the fresh prepare this commit spends
                 if (auto why = script_refused_text_(targets[i]); !why.empty()) {
                     r = "{\"error\":" + xi::json_escape(why) + "}";
                     found = true;
@@ -746,7 +750,15 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
                     out[i].warning = kStaleSuperseded;
                     proved = false;
+                } else if (auto pit = g_script_prepared.find(targets[i]); pit == g_script_prepared.end()) {
+                    // Nothing freshly prepared: the commit hook is not called (it could apply an
+                    // old slot), and a no-op proves nothing (Codex v13c).
+                    if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
+                    proved = false;
                 } else {
+                // The prepare is spent from here on, whatever the hook does.
+                prepared_def = std::move(pit->second.def);
+                g_script_prepared.erase(pit);
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                     // Script-side commit enters plugin code — guard like the backend
@@ -774,28 +786,23 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 }
                 if (!ok && !found) r = "{\"error\":\"instance not found\"}";
                 // Review #2: a script commit "succeeds" for any reply, so verify the
-                // effective def is the one prepare staged.
-                // Like a backend target: only a fresh prepare whose def is now live proves
-                // the commit; a bare retry is a no-op that proves nothing (Codex v13b).
-                bool fresh = false;
-                if (ok) {
-                    auto it = g_script_prepared.find(targets[i]);
-                    if (it != g_script_prepared.end()) {
-                        out[i].want = it->second.def;
-                        auto eff = snapshot_def_(targets[i]);
-                        if (!eff || !same_def_(*eff, it->second.def)) {
-                            ok = false;
-                            r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
-                                "script instance handle the prepare/commit exchange commands?)\"}";
-                        } else fresh = true;
-                        g_script_prepared.erase(it);
+                // effective def is the one prepare staged. Only that proves the commit.
+                if (ok && prepared_def) {
+                    out[i].want = *prepared_def;
+                    auto eff = snapshot_def_(targets[i]);
+                    if (!eff || !same_def_(*eff, *prepared_def)) {
+                        ok = false;
+                        r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
+                            "script instance handle the prepare/commit exchange commands?)\"}";
                     }
                 }
-                if (!fresh) proved = false;
+                if (!prepared_def) proved = false;
             }
             const ConfigFault fault = config_fault_get_();
-            set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
-                           ok ? "" : "commit failed");
+            // A no-op commit (nothing freshly prepared) applied nothing: it must not lift a
+            // quarantine (on_fault=refuse) nor any other Faulted state (Codex v13c).
+            if (!ok) set_inst_state(targets[i], InstState::Faulted, "commit failed");
+            else if (proved) set_inst_state(targets[i], InstState::Active);
             if (!proved) config_fault_put_(fault);   // nothing new went live: an earlier partial commit is not resolved
             out[i].ok = ok;
             out[i].proved = proved;
@@ -832,12 +839,11 @@ static bool hold_if_partial_(const std::vector<std::string>& targets, const std:
             all = all && outs[i].ok;
             if (outs[i].ok && outs[i].proved) proved.insert(targets[i]);
         }
-        if (all) {
-            // A fault group ends when ALL of ITS targets were proved here; an unprepared
-            // extra target of this command (a wider selector) does not veto it.
-            if (!proved.empty()) config_fault_covered_(proved);
-            return false;
-        }
+        // A fault group ends when ALL of ITS targets were proved here: an unprepared extra
+        // target, or one that failed now, does not veto it. Done first (barrier still held),
+        // before this command's own failure is recorded as a new group.
+        if (!proved.empty()) config_fault_covered_(proved);
+        if (all) return false;
         FaultGroup g;
         for (size_t i = 0; i < targets.size(); ++i) {
             if (outs[i].ok && before[i] && outs[i].after && same_def_(*before[i], *outs[i].after)) continue;   // did not move

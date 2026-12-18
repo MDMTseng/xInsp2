@@ -503,8 +503,13 @@ xi::crash::Context& crash_ctx() { return xi::crash::ctx(); }
 int wd_arm(int64_t deadline) {   // decl in header
     for (int i = 0; i < WD_SLOTS; ++i) {
         int64_t expect = 0;
-        if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, deadline)) {
+        // Claim with a placeholder (-1, never "overran"), publish the new generation, and
+        // only then expose the deadline: the watchdog never sees an armed deadline paired
+        // with the previous call's generation (Codex v13c).
+        if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, -1)) {
+            g_eng.wd_sink[i].store(0, std::memory_order_relaxed);
             g_eng.wd_gen[i].fetch_add(1, std::memory_order_acq_rel);
+            g_eng.wd_deadlines[i].store(deadline, std::memory_order_release);
             return i;
         }
     }

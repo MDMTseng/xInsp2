@@ -1631,8 +1631,8 @@ int main(int argc, char** argv) {
             int64_t now = now_ms();
             bool any_overran = false;
             for (int i = 0; i < WD_SLOTS; ++i) {
-                int64_t dl = g_eng.wd_deadlines[i].load();
-                if (dl != 0 && now >= dl) { wd_snap[i] = dl; wd_gsnap[i] = g_eng.wd_gen[i].load(); any_overran = true; }
+                int64_t dl = g_eng.wd_deadlines[i].load();   // -1: being armed
+                if (dl > 0 && now >= dl) { wd_snap[i] = dl; wd_gsnap[i] = g_eng.wd_gen[i].load(); any_overran = true; }
                 else                       { wd_snap[i] = 0; }
             }
             if (!any_overran) continue;
@@ -1649,10 +1649,13 @@ int main(int argc, char** argv) {
             bool still_stuck = false;
             for (int i = 0; i < WD_SLOTS; ++i) {
                 // Same deadline AND same arming (generation): not a reused slot.
-                if (wd_snap[i] != 0 && g_eng.wd_deadlines[i].load() == wd_snap[i] &&
-                    g_eng.wd_gen[i].load() == wd_gsnap[i]) {
+                const auto same = [&] { return g_eng.wd_deadlines[i].load() == wd_snap[i] && g_eng.wd_gen[i].load() == wd_gsnap[i]; };
+                if (wd_snap[i] != 0 && same()) {
                     // Which output, when it is not the inspect: one atomic id of an interned name.
-                    wd_who.store(wd_name_of(g_eng.wd_sink[i].load(std::memory_order_acquire)), std::memory_order_release);
+                    // Revalidated after the read: the call may have ended and the slot been reused.
+                    const uint32_t id = g_eng.wd_sink[i].load(std::memory_order_acquire);
+                    if (!same()) continue;
+                    wd_who.store(wd_name_of(id), std::memory_order_release);
                     still_stuck = true;
                     break;
                 }

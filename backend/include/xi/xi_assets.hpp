@@ -489,6 +489,12 @@ public:
         if (path) *path = *p;
         return pin;
     }
+    // How many pins hold this blob now (tests / diagnostics).
+    int pin_count(const std::string& sha) const {
+        std::lock_guard lk(mu_);
+        auto it = pins_.find(sha);
+        return it == pins_.end() ? 0 : it->second;
+    }
     // Every reference of a def. False + err = at least one is malformed or not available.
     bool hold(std::string_view def, Hold& out, std::string& err) {
         std::vector<Ref> refs;

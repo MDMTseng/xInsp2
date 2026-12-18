@@ -7,6 +7,9 @@
 #include <xi/xi_pack_abi.hpp>
 
 #include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <xi/xi_assets.hpp>
 #include <cstdio>
 #include <future>
 #include <memory>
@@ -253,6 +256,34 @@ int main() {
             CHECK(a->prepare(R"({"n":9})", ""));                        // a fresh prepare commits again
             a->commit();
             CHECK(commits() == 3 && xi::Json::parse(a->get_def())["n"].as_int() == 9);
+        }
+        {   // The same with a real asset in the staged def: the store keeps the blob pinned
+            // through a refused drop and releases it after the plugin acknowledges one.
+            namespace fs = std::filesystem;
+            const fs::path dir = fs::temp_directory_path() / "xi_switch_rebuild_assets";
+            fs::remove_all(dir);
+            xi::assets::store().open(dir / "store");
+            fs::create_directories(dir);
+            { std::ofstream(dir / "a.bin", std::ios::binary) << "staged asset bytes"; }
+            const std::string sha = xi::assets::store().import(dir / "a.bin").sha256();
+            const std::string with_asset = R"J({"n":8,"x":{"$asset":"a.bin","sha256":")J" + sha + "\"}}";
+            auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc2", "switch_probe", staged, make2(&host, "plc2"));
+            CHECK(a->set_def(R"({"n":1})"));
+            a->exchange(R"({"drop_commits":1,"keep_on_fail":true,"refuse_drop":1})");
+            CHECK(a->prepare(with_asset, "") && xi::assets::store().pin_count(sha) == 1);
+            bool threw = false;
+            try { a->commit(); } catch (const std::exception&) { threw = true; }
+            CHECK(threw && xi::assets::store().pin_count(sha) == 1);   // drop refused: still pinned
+            a->drop_staged();                                          // acknowledged
+            CHECK(xi::assets::store().pin_count(sha) == 0);
+            // A replacement prepare that fails keeps the old pins until a drop is acknowledged.
+            CHECK(a->prepare(with_asset, "") && xi::assets::store().pin_count(sha) == 1);
+            a->exchange(R"({"refuse_drop":1})");   // n = 13 is refused by prepare
+            CHECK(!a->prepare(R"({"n":13})", "") && xi::assets::store().pin_count(sha) == 1);
+            a->commit();                                               // nothing eligible: no hook
+            CHECK(xi::Json::parse(a->get_def())["n"].as_int() == 1);
+            a->drop_staged();
+            CHECK(xi::assets::store().pin_count(sha) == 0);
         }
         FreeLibrary(staged);
     } else CHECK(!"the staged probe");
