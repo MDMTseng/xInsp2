@@ -433,8 +433,9 @@ int use_pack_process_cb(const char* name, xi_pack_handle in, xi_pack_handle* out
     }
     // P2a opt-in inferred outage: off (default) = this one branch on a cached int.
     if (adapter->fault_streak_n()) {
+        // A null reply counts as a fault too (known-issues: it used to clear the streak).
         const int edge = adapter->note_reply_fault(
-            xi::pack_contract::is_fault(xi::pack_v1_iface(), *out));
+            xi::pack_contract::reply_is_bad(xi::pack_v1_iface(), *out));
         // Edge only (rare); the registry re-reads the streak under its lock so
         // racing workers' edges cannot leave a stale latch (review #20).
         if (edge != 0) xi::health().streak_edge(name, adapter->fault_streak());

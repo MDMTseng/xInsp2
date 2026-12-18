@@ -614,7 +614,8 @@ public:
 - `hs_.set_custom("homing")` publishes a free sync token the host passes through.
 - Without your code, an instance can opt in to an inferred outage:
   `instance.json` `"health": {"fault_streak": N}` marks it `degraded` after N
-  consecutive fault-pack replies.
+  consecutive fault-pack replies. A `XI_PACK_NULL` reply counts as a fault
+  (see "Faults, not nulls"); only a normal pack ends the streak.
 
 Full contract: [`../reference/c-abi.md`](../reference/c-abi.md#64-xihealth1--plugin-service-self-report).
 

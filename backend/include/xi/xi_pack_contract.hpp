@@ -133,6 +133,12 @@ inline bool is_fault(const xi_pack_v1* fi, xi_pack_handle h) {
     return fi && h != XI_PACK_NULL && fi->tag_of && fi->tag_of(h, kFault) >= 0;
 }
 
+// For the fault streak: no reply (XI_PACK_NULL, a hard failure by the "Faults, not
+// nulls" contract) counts as a fault, never as a good reply that ends the streak.
+inline bool reply_is_bad(const xi_pack_v1* fi, xi_pack_handle h) {
+    return h == XI_PACK_NULL || is_fault(fi, h);
+}
+
 // --- provenance chain --------------------------------------------------------
 
 // The chain a pack contributes to its consumer: its own "$prov" if present

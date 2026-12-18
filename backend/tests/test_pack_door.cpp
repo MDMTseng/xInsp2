@@ -26,6 +26,7 @@
 // mock_camera->blob_analysis flow are exercised in the PLUGIN test
 // (toolbox/.../pack_pilot_test) against the actually-built DLLs.
 //
+#include <xi/xi_pack_contract.hpp>  // reply_is_bad
 #include <xi/xi_image_blob_io.hpp>
 #include <xi/xi_pack_abi.hpp>    // PackRegistry, pack_v1_iface, install_pack_abi
 #include <xi/xi_image_pool.hpp>   // ImagePool::make_host_api / cumulative().live_now
@@ -244,6 +245,9 @@ static void test_dispatch_dual_carry() {
     CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f, 0) == XI_EMIT_OK);  // event takes a 2nd ref
     fi->release(f);                                 // drop the emitter's ref (rc 1, held by event)
     CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, XI_PACK_NULL, 0) == XI_EMIT_EINVAL);
+    // fault streak: a null reply is bad, a plain pack is good
+    CHECK(xi::pack_contract::reply_is_bad(fi, XI_PACK_NULL));
+    CHECK(!xi::pack_contract::reply_is_bad(fi, f));
 
     CHECK(got.size() == 1);
 
