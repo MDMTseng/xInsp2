@@ -1005,10 +1005,51 @@ inline int take_plugin_fault(uint32_t* code, char* what, int len) {
         ::xi::detail::note_plugin_fault(where, XI_PLUGIN_FAULT_THREW, 0, nullptr); \
     }
 
+// ---- OpenMP runtime pin (automatic for every plugin built with OpenMP) -------
+// The host unloads plugin DLLs (project close/reopen, rebuild_plugins). When the
+// plugin's FreeLibrary drops the last reference to the OpenMP runtime (MSVC
+// vcomp140.dll, clang libomp) while its worker threads are still alive, those
+// threads run unmapped code and the process crashes. So the first
+// xi_plugin_create pins the runtime module this plugin links: it stays loaded
+// for the life of the process (a few hundred KB), the threads stay valid. The
+// plugin DLL itself still unloads. Compiled in only when the plugin TU is built
+// with OpenMP (_OPENMP); zero cost otherwise. Not on the per-frame path.
+#if defined(_OPENMP)
+#include <omp.h>
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) int __stdcall GetModuleHandleExW(
+    unsigned long dwFlags, const wchar_t* lpModuleName, struct HINSTANCE__** phModule);
+#else
+#include <dlfcn.h>
+#endif
+namespace xi::detail {
+inline bool pin_openmp_runtime() {
+    static const bool pinned = [] {
+        const void* fn = reinterpret_cast<const void*>(&omp_get_max_threads);
+#if defined(_WIN32)
+        constexpr unsigned long kPin = 0x1, kFromAddress = 0x4;   // GET_MODULE_HANDLE_EX_FLAG_*
+        struct HINSTANCE__* h = nullptr;
+        return GetModuleHandleExW(kPin | kFromAddress, static_cast<const wchar_t*>(fn), &h) != 0;
+#else
+        // TODO(linux): verify with libgomp (RTLD_NODELETE keeps it mapped).
+        Dl_info info{};
+        if (!dladdr(fn, &info) || !info.dli_fname) return false;
+        return dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
+#endif
+    }();
+    return pinned;
+}
+} // namespace xi::detail
+#define XI_PIN_OPENMP_RUNTIME_() ((void)::xi::detail::pin_openmp_runtime())
+#else
+#define XI_PIN_OPENMP_RUNTIME_() ((void)0)
+#endif
+
 #define XI_PLUGIN_IMPL(ClassName)                                              \
                                                                                \
 extern "C" XI_EXPORT                                               \
 void* xi_plugin_create(const xi_host_api* host, const char* name) {            \
+    XI_PIN_OPENMP_RUNTIME_();                                                  \
     try { return new ClassName(host, name); }                                   \
     XI_PLUGIN_CATCH_("create()")                                               \
     return nullptr; /* fail-loud: the host logs a skipped instance either way */ \

@@ -221,6 +221,7 @@ the port itself; it's a record so we know what to expect.
 | `backend/include/xi/xi_cli_args.hpp` `get_exe_dir()` | `GetModuleFileNameA` (NOW has an `#else` `read_symlink("/proc/self/exe")` branch) | `/proc/self/exe` (Linux) / `_NSGetExecutablePath` (macOS) |
 | `_strdup` / `_dupenv_s` / `_set_se_translator` | MSVC | `strdup` / `getenv` / signal handler |
 | `MAX_PATH`, `WCHAR`, `wstring` paths | Win32 | `std::filesystem` already portable; drop wide-char conversions |
+| `xi_abi.hpp` `xi::detail::pin_openmp_runtime` (OpenMP runtime pin on first `xi_plugin_create`) | `GetModuleHandleExW(PIN \| FROM_ADDRESS)` | Written: `dladdr` + `dlopen(RTLD_NOLOAD \| RTLD_NODELETE)`, `TODO(linux)` until verified with libgomp. |
 | `service_main.cpp` `set_os_thread_priority_` / `set_os_thread_affinity_` (dispatch-group worker tuning) | `SetThreadPriority` / `SetThreadAffinityMask` + `GetProcessAffinityMask` / `GetCurrentProcessorNumber` | `pthread_setschedprio`/`nice`; `pthread_setaffinity_np` + `cpu_set_t` / `sched_getcpu`. Both already `#ifdef _WIN32` + `TODO(linux)`. |
 | `backend/include/xi/xi_wait.hpp` (precise waits) | `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` + an event | DONE: `sleep_for` / `condition_variable` there are high-res already. |
 | `service_main.cpp` `main()` perf knobs (`--timer-1ms`, `--priority`) | `winmm timeBeginPeriod(1)` (runtime-loaded, opt-in); `SetPriorityClass` | `--timer-1ms`: nothing to do; `setpriority(PRIO_PROCESS)` / `sched_setscheduler`. Already `#ifdef _WIN32` + `TODO(linux)`. |

@@ -734,6 +734,26 @@ target_compile_definitions(harness_staged_test PRIVATE
 add_dependencies(harness_staged_test config_swap_probe)
 add_test(NAME harness_staged_test COMMAND harness_staged_test)
 
+# OpenMP plugin unload (SDK pin in xi_abi.hpp): omp_probe is built with OpenMP;
+# harness_omp_test unloads it with worker threads alive and must exit 0.
+# qa/qa_omp_unload drives the same DLL through a backend project reopen.
+find_package(OpenMP COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+    set(XI_OMP_PROBE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/testing/tests/omp_probe)
+    add_library(omp_probe SHARED ${XI_OMP_PROBE_DIR}/omp_probe.cpp)
+    target_include_directories(omp_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+    target_link_libraries(omp_probe PRIVATE OpenMP::OpenMP_CXX)
+    set_target_properties(omp_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${XI_OMP_PROBE_DIR}
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${XI_OMP_PROBE_DIR})
+    add_executable(harness_omp_test ../sdk/testing/tests/harness_omp_test.cpp)
+    target_include_directories(harness_omp_test PRIVATE
+        ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${XINSP2_TESTING_DIR})
+    target_compile_definitions(harness_omp_test PRIVATE OMP_DLL_PATH="$<TARGET_FILE:omp_probe>")
+    add_dependencies(harness_omp_test omp_probe)
+    add_test(NAME harness_omp_test COMMAND harness_omp_test)
+endif()
+
 # polaris2 CORE-CODEC EVICTION (stage 1) — the HOST's read_image_file
 # (backend/src/xi_image_io.cpp, linked in so its static installer runs)
 # delegating decode to xi.image.decode with an stb fallback: byte-equivalence
