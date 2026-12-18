@@ -150,7 +150,7 @@ void send_hello(xi::ws::Server& srv, xi::ws::ConnId conn, xi::ws::Seat seat) {
     e.name = "hello";
     e.data_json = std::string(R"({"version":")") + XINSP2_VERSION
                 + R"(","commit":")" + XINSP2_COMMIT
-                + R"(","abi":2,"conn":)" + std::to_string(conn)
+                + R"(","abi":)" + std::to_string(xi::proto::kWsProtocolAbi) + R"(,"conn":)" + std::to_string(conn)
                 + R"(,"role":")" + (seat == xi::ws::Seat::Control ? "control" : "observer")
                 + R"(","controller":)" + std::to_string(srv.control_conn())
                 + R"(,"mode":")" + mode_name_() + "\"}";

@@ -878,6 +878,10 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             results += ",\"def_gen\":" + std::to_string(outs[i].def_gen);
             results += ",\"result\":"; results += outs[i].result.empty() ? "null" : outs[i].result;
             if (!outs[i].warning.empty()) { results += ",\"warning\":"; xp::json_escape_into(results, outs[i].warning); }
+            // A machine-readable reason next to the text (clients match this, not the words).
+            if (const auto& w = outs[i].warning; w == kStaleSuperseded) results += ",\"stale\":\"superseded\"";
+            else if (w == kStaleFailed) results += ",\"stale\":\"failed\"";
+            else if (w == kStaleRollback) results += ",\"stale\":\"rollback\"";
             results += "}";
             if (!outs[i].ok) any_fail = true;
         }

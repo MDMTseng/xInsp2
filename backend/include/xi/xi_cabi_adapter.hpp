@@ -603,7 +603,7 @@ public:
         // ABI v13: -(exact content size) = the plugin KEPT the reply; fetch it with cmd == NULL
         // (the command is not run a second time). Alloc n+1: content + the trailing NUL.
         if (n < 0)
-            n = detail::fetch_kept_reply(buf, n, 1,
+            n = detail::fetch_kept_reply(buf, n, detail::kKeptReplyHeadroom,
                 [&](char* b, int len) { return exchange_fn_(inst_, nullptr, b, len); },
                 [&] { exchange_fn_(inst_, nullptr, nullptr, 0); });
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash

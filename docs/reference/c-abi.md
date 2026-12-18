@@ -241,10 +241,8 @@ Rules for the kept reply: it belongs to the calling **thread**, and the fetch
 comes next on that thread. One reply is pending per thread: a new command drops
 an unfetched one. `exchange(inst, NULL, NULL, 0)` drops it (the host calls this
 when it cannot allocate the buffer). A fetch on another thread gets 0. The same
-rules hold for `xi_script_exchange_instance` and the script's `xi::use(name).exchange`,
-with one difference in the "nothing kept" answer: the plugin export returns **0**,
-the script-side surfaces (`xi_script_exchange_instance`, the host's `use_exchange_cb`)
-return **-1**, their "no such instance" value. One implementation serves every
+rules hold for `xi_script_exchange_instance` and the script's `xi::use(name).exchange`;
+a fetch with nothing kept answers **0** (an empty reply) everywhere. One implementation serves every
 producer and consumer: `xi_kept_reply.hpp`. The script surfaces answer with named codes
 (`XI_USE_*` in `xi_abi.h`: `ENOENT` -1, `ECRASHED` -2, `EQUARANTINED` -3, `ENODOOR` -4,
 `ESINK` -5, `EOFFTHREAD` -6, `EHELD` -7, `ENOTTAKEN` -8); a crashed exchange is
@@ -384,6 +382,28 @@ opaque handle and needs no layout stamp, so there is no second gate and
 > `sdk/examples/counter/tests/test_counter.cpp` for the pattern.
 
 ---
+
+### Bumping the ABI — checklist
+
+Change these together (the ones marked *checked* fail a build or test when missed):
+
+1. `xi_abi.h`: `XI_ABI_VERSION`, and for a break `XI_ABI_MIN_COMPAT` and
+   `XI_ABI_EXPECTED_SIZE` (*checked*: `static_assert`s).
+2. `test_abi_freeze.cpp` pins and its header comment; `test_golden_plugin.cpp`
+   (*checked*).
+3. `tools/compat-matrix.json` and the README compatibility table (*checked* by
+   `compat_manifest.test.mjs`); `toolbox/_packages/example_pkg/package.json` `abi`
+   range (*checked*).
+4. The bump table above, `docs/roadmap/abi-vN.md`, `docs/guides/upgrade.md`; an
+   interface changed in place only in a break, recorded here (ADR-001 addendum).
+5. Version text in `ws-protocol.md` (`XI_ABI_VERSION (**N**)`), `NEXT.md`,
+   `repository-map.md` (not checked: search for the old number).
+6. Script DLLs follow `XI_ABI_VERSION` through `xi_script_abi_version`; a bump makes
+   every script recompile (they are compiled from source on load).
+7. External plugins (`xInsp/plugins`, ports) rebuild against the new tree.
+
+The WS protocol version is separate: `xi::proto::kWsProtocolAbi`
+(`xi_protocol.hpp`).
 
 ## 5. Pack at the boundary
 

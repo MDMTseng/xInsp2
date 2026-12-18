@@ -311,7 +311,7 @@ static thread_local xi::detail::KeptReply<std::string> t_kept_;   // xi_kept_rep
 int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
     if (!name) return XI_USE_ENOENT;
-    if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/XI_USE_ENOENT);
+    if (!cmd) return t_kept_.take(name, rsp, rsplen);
     t_kept_.forget();   // a new command drops an unfetched reply
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) { wf_note_missing_(name, false); return XI_USE_ENOENT; }
@@ -476,20 +476,21 @@ xi::crash::Context& crash_ctx() { return xi::crash::ctx(); }
 // (a forced thread kill would leak the per-instance lock + risk heap
 // corruption), so the backend exits and the FE supervisor respawns a clean one.
 // See docs/guides/writing-a-script.md (Parallel dispatch) + internals/fe-be.md.
-// Per-slot inspect deadline (steady_clock epoch-ms); 0 = free. Written by the
+// Per-slot inspect deadline (steady_clock epoch-ms); kWdFree / kWdArming / kWdParked
+// (service_state.hpp) otherwise. Written by the
 // dispatch/run thread that owns the slot, read by the watchdog thread.
 // WATCHDOG_EXIT_CODE moved to service_state.hpp.
 
 // Claim a free watchdog slot for `deadline` (steady-clock epoch-ms). Returns the
 // slot index, or -1 if all slots are busy (then this inspect runs unwatched —
-// only possible with >64 concurrent inspects, far beyond any real pool).
+// only possible with more than WD_SLOTS watched calls at once; see warn_oversubscribe_).
 int wd_arm(int64_t deadline) {   // decl in header
     for (int i = 0; i < WD_SLOTS; ++i) {
-        int64_t expect = 0;
+        int64_t expect = kWdFree;
         // Claim with a placeholder (-1, never "overran"), publish the new generation, and
         // only then expose the deadline: the watchdog never sees an armed deadline paired
         // with the previous call's generation.
-        if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, -1)) {
+        if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, kWdArming)) {
             g_eng.wd_sink[i].store(0, std::memory_order_relaxed);
             g_eng.wd_gen[i].fetch_add(1, std::memory_order_acq_rel);
             g_eng.wd_deadlines[i].store(deadline, std::memory_order_release);
@@ -509,6 +510,8 @@ WdSlot::WdSlot(int wd_ms) {
 namespace {
 constexpr uint32_t kWdNames = 1024;
 char g_wd_names[kWdNames][64];             // written once each, before its id is published
+size_t g_wd_hash[kWdNames];                // of the FULL name: two long names with one
+                                           // 63-byte prefix get their own ids
 std::atomic<uint32_t> g_wd_name_count{0};
 std::mutex g_wd_name_mu;
 }
@@ -519,12 +522,21 @@ uint32_t wd_name_id(const std::string& name) {   // decl in header
     std::lock_guard<std::mutex> lk(g_wd_name_mu);
     const uint32_t n = g_wd_name_count.load(std::memory_order_relaxed);
     uint32_t id = 0;
+    const size_t h = std::hash<std::string>{}(name);
     for (uint32_t i = 0; i < n && !id; ++i)
-        if (std::strncmp(g_wd_names[i], name.c_str(), sizeof g_wd_names[0] - 1) == 0) id = i + 1;
+        if (g_wd_hash[i] == h && std::strncmp(g_wd_names[i], name.c_str(), sizeof g_wd_names[0] - 1) == 0) id = i + 1;
     if (!id && n < kWdNames) {
-        std::snprintf(g_wd_names[n], sizeof g_wd_names[0], "%s", name.c_str());
+        std::snprintf(g_wd_names[n], sizeof g_wd_names[0], "%s", name.c_str());   // shown cut at 63 bytes
+        g_wd_hash[n] = h;
         g_wd_name_count.store(n + 1, std::memory_order_release);
         id = n + 1;
+    } else if (!id) {
+        static bool told = false;   // under g_wd_name_mu
+        if (!told) {
+            told = true;
+            std::fprintf(stderr, "[xinsp2] WARNING: watchdog: more than %u output names; a stuck "
+                                 "output past that is reported as the inspect itself\n", kWdNames);
+        }
     }
     last = name;
     last_id = id;
@@ -533,12 +545,11 @@ uint32_t wd_name_id(const std::string& name) {   // decl in header
 const char* wd_name_of(uint32_t id) {   // decl in header
     return id && id <= g_wd_name_count.load(std::memory_order_acquire) ? g_wd_names[id - 1] : "";
 }
-void wd_disarm(int slot) { if (slot >= 0) g_eng.wd_deadlines[slot].store(0); }   // decl in header
+void wd_disarm(int slot) { if (slot >= 0) g_eng.wd_deadlines[slot].store(kWdFree); }   // decl in header
 // CommitGate::on_park: time a run waits for someone else's commit is not its own. The
 // deadline is put out of reach while any of its threads waits, then moved by the time
 // waited. Runs under the gate mutex.
 void wd_on_park_(const xi::wf::CallNode& root, bool begin) {   // decl in header
-    static constexpr int64_t kNever = INT64_MAX;
     static struct { int waiting = 0; int64_t deadline = 0, since = 0; } park[WD_SLOTS];
     if (root.wd_slot < 0) return;
     auto& p = park[root.wd_slot];
@@ -546,9 +557,9 @@ void wd_on_park_(const xi::wf::CallNode& root, bool begin) {   // decl in header
     if (begin) {
         if (p.waiting++) return;
         p.since = xi::mono_ms();
-        p.deadline = slot.exchange(kNever);
+        p.deadline = slot.exchange(kWdParked);
     } else if (--p.waiting == 0) {
-        int64_t expect = kNever;
+        int64_t expect = kWdParked;
         slot.compare_exchange_strong(expect, p.deadline + (xi::mono_ms() - p.since));
     }
 }

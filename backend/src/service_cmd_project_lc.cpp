@@ -43,7 +43,7 @@ void cmd_ping_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
 void cmd_version_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed) {
         std::string vd = std::string(R"({"version":")") + XINSP2_VERSION
                        + R"(","commit":")" + XINSP2_COMMIT
-                       + R"(","abi":2})";
+                       + R"(","abi":)" + std::to_string(xi::proto::kWsProtocolAbi) + "}";
         send_rsp_ok(srv, id, vd);
 }
 

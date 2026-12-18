@@ -66,11 +66,10 @@ export function parseAbi(root = ROOT) {
 }
 
 export function parseWsAbi(root = ROOT) {
-    // The hello event embeds the WS-protocol version as `"abi":N` in a raw
-    // string literal in send_hello(). Distinct from the plugin ABI above.
-    const txt = read(join(root, 'backend', 'src', 'service_seat.cpp'));
-    const m = txt.match(/"abi"\s*:\s*(\d+)/);
-    if (!m) throw new Error('WS protocol `"abi":N` not found in service_seat.cpp');
+    // One constant serves the hello event and cmd:version. Distinct from the plugin ABI above.
+    const txt = read(join(root, 'backend', 'include', 'xi', 'xi_protocol.hpp'));
+    const m = txt.match(/kWsProtocolAbi\s*=\s*(\d+)/);
+    if (!m) throw new Error('kWsProtocolAbi not found in xi_protocol.hpp');
     return Number(m[1]);
 }
 

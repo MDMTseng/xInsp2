@@ -136,10 +136,10 @@ bool apply_process_priority_(const std::string& cls) {
 // dedicated inspection PC should keep Σ max_parallel ≤ cores (minus a couple for
 // the FE supervisor / OS).
 static void warn_oversubscribe_(int total_workers) {
-    if (2 * total_workers > WD_SLOTS)   // inspect + output flush per worker
+    if (kWdSlotsPerWorker * total_workers > WD_SLOTS)
         std::fprintf(stderr,
             "[xinsp2] WARNING: %d dispatch workers need up to %d watchdog slots, there are %d: "
-            "some calls may run unwatched\n", total_workers, 2 * total_workers, WD_SLOTS);
+            "some calls may run unwatched\n", total_workers, kWdSlotsPerWorker * total_workers, WD_SLOTS);
     unsigned hw = std::thread::hardware_concurrency();
     if (hw > 0 && total_workers > (int)hw)
         std::fprintf(stderr,

@@ -143,3 +143,11 @@ test('the example package accepts the current plugin ABI', () => {
     const v = parseAbi().version;
     assert.equal(pkg.abi, `>=${v} <${v + 1}`, `example_pkg abi "${pkg.abi}" does not name host ABI ${v}`);
 });
+
+test('the WS protocol abi is written only through kWsProtocolAbi', () => {
+    for (const f of ['service_seat.cpp', 'service_cmd_project_lc.cpp']) {
+        const txt = readFileSync(join(ROOT, 'backend', 'src', f), 'utf8');
+        assert.ok(!/"abi"\s*:\s*\d/.test(txt), `${f} writes a literal "abi":N`);
+        assert.ok(txt.includes('kWsProtocolAbi'), `${f} does not use kWsProtocolAbi`);
+    }
+});

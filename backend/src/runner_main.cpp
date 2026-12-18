@@ -124,7 +124,7 @@ static int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
     try {
         if (!name) return XI_USE_ENOENT;
-        if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/XI_USE_ENOENT);
+        if (!cmd) return t_kept_.take(name, rsp, rsplen);
         t_kept_.forget();   // a new command drops an unfetched reply
         auto inst = xi::InstanceRegistry::instance().find(name);
         if (!inst) return XI_USE_ENOENT;

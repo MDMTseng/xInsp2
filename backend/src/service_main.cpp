@@ -1627,12 +1627,14 @@ int main(int argc, char** argv) {
         int64_t wd_snap[WD_SLOTS];
         uint64_t wd_gsnap[WD_SLOTS];
         while (g_eng.watchdog_run.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kWdPollMs));
             int64_t now = now_ms();
             bool any_overran = false;
             for (int i = 0; i < WD_SLOTS; ++i) {
-                int64_t dl = g_eng.wd_deadlines[i].load();   // -1: being armed
-                if (dl > 0 && now >= dl) { wd_snap[i] = dl; wd_gsnap[i] = g_eng.wd_gen[i].load(); any_overran = true; }
+                const int64_t dl = g_eng.wd_deadlines[i].load();
+                // A real deadline; never kWdFree / kWdArming (<= 0) or kWdParked (never reached).
+                const bool armed = dl != kWdFree && dl != kWdArming && dl != kWdParked;
+                if (armed && now >= dl) { wd_snap[i] = dl; wd_gsnap[i] = g_eng.wd_gen[i].load(); any_overran = true; }
                 else                       { wd_snap[i] = 0; }
             }
             if (!any_overran) continue;
@@ -1640,7 +1642,7 @@ int main(int argc, char** argv) {
             // Grace: a slow-but-finishing frame gets 1000 ms to return on its
             // own before we treat it as wedged.
             wd_words.tell(WdOverran);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kWdGraceMs));
 
             // Did every inspect that overran return during the grace? (Its slot
             // is now free or re-armed by a different inspect with a different

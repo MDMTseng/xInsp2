@@ -287,7 +287,7 @@ test('instance commands on one project', { timeout: 300000 }, async (t) => {
             await s.ok('prepare_instance', { name: 'op', def: { v: 50 } });
             await s.ok('set_instance_def', { name: 'op', def: { v: 60 } });
             const r = await s.ok('commit_group', { instances: ['op'] });
-            assert.match(r.results[0].warning, /replaced by a later change/);
+            assert.equal(r.results[0].stale, 'superseded');
             assert.equal(await v(), 60);
             await s.ok('prepare_instance', { name: 'op', def: { v: 51 } });
             await s.ok('rollback', { instance: 'op', to_gen: await firstGen(s, 'op') });

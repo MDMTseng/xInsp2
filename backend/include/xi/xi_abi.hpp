@@ -1043,7 +1043,7 @@ int xi_plugin_exchange(void* inst, const char* cmd,                            \
     auto* self = static_cast<ClassName*>(inst);                                \
     thread_local xi::detail::KeptReply<void*> kept_;   /* xi_kept_reply.hpp */ \
     try {                                                                      \
-        if (!cmd) return kept_.take(inst, rsp, rsplen, /*miss=*/0);            \
+        if (!cmd) return kept_.take(inst, rsp, rsplen);            \
         kept_.forget();   /* a new command drops an unfetched reply */         \
         return kept_.deliver(self->exchange(cmd), inst, rsp, rsplen);          \
     } XI_PLUGIN_CATCH_("exchange()")                                           \

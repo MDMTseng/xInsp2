@@ -954,7 +954,7 @@ public:
         // it with cmd == NULL (the command is not run again).
         if (n < 0 && n >= XI_USE_MIN_CODE) return "{}";
         if (n < 0)
-            n = detail::fetch_kept_reply(buf, n, 1,
+            n = detail::fetch_kept_reply(buf, n, detail::kKeptReplyHeadroom,
                 [&](char* b, int len) { return exchange_fn(name_.c_str(), nullptr, b, len); },
                 [&] { exchange_fn(name_.c_str(), nullptr, nullptr, 0); });
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";

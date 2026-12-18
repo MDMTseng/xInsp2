@@ -8,9 +8,7 @@
 //     least size + 1 to take it;
 //   * cmd == NULL with rsp == NULL (or len <= 0) drops it; a new command drops it too;
 //   * one pending reply per thread.
-// What "nothing kept for this key" returns differs per surface and is the caller's
-// choice (`miss`): -1 on the script/host surfaces (= instance not found), 0 for a
-// plugin export (an empty reply).
+// A fetch with nothing kept for this key returns 0 (an empty reply) on every surface.
 #include "xi_abi.h"   // XI_USE_MIN_CODE
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +20,10 @@ namespace xi::detail {
 
 // The first buffer of every script/plugin text call (exchange replies, lists, defs).
 inline constexpr size_t kExchangeInitialCap = 64 * 1024;
+// Growing after a negative answer: a kept reply has an exact size, so +1 (the NUL);
+// a call that runs again (a list, a def) may answer longer the second time, so more.
+inline constexpr size_t kKeptReplyHeadroom = 1;
+inline constexpr size_t kRerunHeadroom     = 1024;
 // A kept reply returns -(size). It can only be that small when it did not fit, so with
 // this cap -1..XI_USE_MIN_CODE are never sizes, always XI_USE_* codes.
 static_assert(kExchangeInitialCap > (size_t)(-(XI_USE_MIN_CODE)) + 1,
@@ -36,9 +38,9 @@ struct KeptReply {
 
     // cmd == NULL: take the kept reply (or drop it when rsp is NULL / len <= 0).
     template <class K>   // anything comparable with Key (a name as const char*: no copy)
-    int take(const K& k, char* rsp, int len, int miss) {
+    int take(const K& k, char* rsp, int len) {
         if (!rsp || len <= 0) { drop(); return 0; }
-        if (!has || !(key == k)) return miss;
+        if (!has || !(key == k)) return 0;
         const int need = (int)reply.size();
         if (len < need + 1) return -need;
         std::memcpy(rsp, reply.data(), reply.size());

@@ -1452,12 +1452,12 @@ and a new `def_gen`. A failed target gets an `ok:false` record.
 A selector that is present must select something: an empty `instances`, one with an
 entry that is not a name, or a non-string `group` / `plugin` / `workflow` is an error,
 never read as "absent".
-An exception or crash in `commit()` fails the target. The host also reads the effective
-def back, since `commit()` has no return value. A target whose def did not change and
-contradicts the prepared one failed. When the def did change, or lacks prepared
-fields, but is not exactly the prepared one, the target is `ok` and carries a
-`"warning"` (so does its config record): `get_def` may normalize. A target whose def
-can no longer be read after the commit failed: whether it applied is unknown.
+An exception or crash in `commit()`, or a `commit()` that returns a failure (ABI v13),
+fails the target. A target whose def can no longer be read after the commit failed:
+whether it applied is unknown. A target whose staged def was not committed carries a
+`"warning"` text and a machine-readable `"stale"`: `"superseded"` (a later change
+replaced it), `"failed"` (an earlier commit of it failed) or `"rollback"`; match
+`stale`, not the text.
 Overall `ok: false` if any target failed. Resolves backend instances first, then
 script-loaded ones.
 
@@ -2005,7 +2005,7 @@ in full detail above. One-line purpose per entry; args follow the same
 
 | Command | Purpose |
 |---|---|
-| `set_watchdog_ms` `args: { "ms": N }` | Set the per-inspect wall-clock budget in ms (0 = disabled). Reply: `{ "ms": N, "trips": N, "unwatched": N }` — `unwatched` counts calls that found all 256 watchdog slots busy and ran unwatched (2 per busy worker; a load with more than 128 workers warns at start). |
+| `set_watchdog_ms` `args: { "ms": N }` | Set the per-inspect wall-clock budget in ms (0 = disabled). Reply: `{ "ms": N, "trips": N, "unwatched": N }` — `unwatched` counts calls that found all `WD_SLOTS` (256, `service_state.hpp`) watchdog slots busy and ran unwatched (`kWdSlotsPerWorker` = 2 per busy worker; more than `WD_SLOTS / 2` workers warns at start). |
 
 #### Runtime tuning (live, mirrors `project.json` `runtime.*`)
 

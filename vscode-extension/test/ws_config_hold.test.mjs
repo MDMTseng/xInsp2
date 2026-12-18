@@ -210,7 +210,7 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
             await s.ok('prepare_instance', { name: 'a', def: { v: 5 } });
             await ex(s, 'a', { set_v: 9 });
             const r = (await s.ok('commit_group', { instances: ['a'] })).results[0];
-            assert.match(r.warning ?? '', /replaced by a later change/);
+            assert.equal(r.stale, 'superseded');
             assert.equal(JSON.parse(typeof r.result === 'string' ? r.result : JSON.stringify(r.result)).v, 9);
             await both(1);
         });

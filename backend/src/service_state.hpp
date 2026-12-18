@@ -93,7 +93,14 @@ namespace xi { namespace script { struct LoadedScript; } }
 namespace xi { namespace wf { struct WorkflowRt; struct Decl; } }   // P2b-1 (xi_workflow_table.hpp)
 
 // ---- Engine: the host's process-wide mutable state -------------------------
-static constexpr int WD_SLOTS = 256;  // watched calls at once: 2 per busy worker (inspect + its output flush); lanes share them
+static constexpr int WD_SLOTS = 256;  // watched calls at once; lanes share them
+static constexpr int kWdSlotsPerWorker = 2;   // a busy worker: its inspect + its output flush
+// wd_deadlines[slot] values besides a real deadline (steady-clock ms, always > 0):
+static constexpr int64_t kWdFree   = 0;           // nobody holds the slot
+static constexpr int64_t kWdArming = -1;          // claimed, deadline not published yet
+static constexpr int64_t kWdParked = INT64_MAX;   // its run waits for someone else's commit
+static constexpr int kWdPollMs  = 100;    // how often the watchdog scans the slots
+static constexpr int kWdGraceMs = 1000;   // an overrun gets this long to finish before it trips
 
 // Latest status per component (see set_status_internal). Defined here so Engine
 // can hold `std::map<std::string, StatusEntry> status;` by value.

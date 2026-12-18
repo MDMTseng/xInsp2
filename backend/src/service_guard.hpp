@@ -187,7 +187,7 @@ inline int script_grow_retry(Buf& buf, bool minus_one_is_terminal, Fn&& fn) {
     };
     int n = call(false);
     if (n < 0 && !(minus_one_is_terminal && n == -1))
-        n = xi::detail::fetch_kept_reply(buf, n, 1024,
+        n = xi::detail::fetch_kept_reply(buf, n, xi::detail::kRerunHeadroom,
             [&](char*, int) { return call(true); },
             [&] {   // an exchange kept its reply: drop it (cmd NULL, no buffer)
                 if constexpr (std::is_invocable_v<Fn&, char*, int, bool>) (void)fn(nullptr, 0, true);

@@ -29,6 +29,10 @@
 
 namespace xi::proto {
 
+// The WS protocol version (hello + cmd:version "abi"). Distinct from XI_ABI_VERSION.
+// tools/compat_manifest.mjs (parseWsAbi) reads this line.
+inline constexpr int kWsProtocolAbi = 2;
+
 // NOTE: the `vars` wire enum (VarKindWire) + VarItem/Vars structs were removed
 // with the v9 vars/value-store teardown — nothing emits a `vars` frame anymore.
 // Script output now leaves as the `expose` plugin's self-framed XEX1 binary
