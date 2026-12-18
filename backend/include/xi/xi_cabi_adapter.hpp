@@ -694,9 +694,14 @@ public:
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
         if (commit_fn_(inst_) != 0) {   // v13: commit returns a status
-            raise_plugin_fault(take_fault_fn_);   // a crash or a throw says more
-            drop_staged_state_();
-            throw std::runtime_error("commit() failed: the staged def is not live");
+            // The plugin may still hold the def it failed to commit: tell it to drop it.
+            // Its assets stay pinned until it says it did; never commit it later.
+            prepared_.store(false, std::memory_order_release);
+            const bool dropped = prepare_fn_(inst_, nullptr, nullptr) == 0;
+            if (dropped) drop_staged_state_();
+            raise_plugin_fault(take_fault_fn_);   // a crash or a throw (in commit or the drop) says more
+            throw std::runtime_error(dropped ? "commit() failed: the staged def is not live"
+                                             : "commit() failed and the plugin did not drop the staged def");
         }
         if (prepared_.exchange(false, std::memory_order_acq_rel)) {
             assets::Hold h;

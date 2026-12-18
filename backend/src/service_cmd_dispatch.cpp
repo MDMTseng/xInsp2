@@ -424,6 +424,8 @@ struct StagedDef {
 static std::unordered_map<std::string, StagedDef> g_staged_defs;
 static constexpr const char* kStaleSuperseded =
     "nothing was committed: the prepared def was replaced by a later change; prepare it again";
+static constexpr const char* kStaleFailed =
+    "nothing was committed: the last commit of this def failed; prepare it again";
 static constexpr const char* kStaleRollback =
     "nothing was committed: what is staged comes from a failed rollback; prepare a def first";
 // ABI v13: the plugin forgets its staged def. A fault here is logged, not fatal: the
@@ -722,7 +724,9 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     // ABI v13: commit() returns a status (a failure arrived above as Threw),
                     // so the effective def is no longer compared with the prepared one.
                     if (ok && st->second.project) override_project_live_(targets[i], *st->second.project);
-                    g_staged_defs.erase(st);
+                    // A failed commit stays staged as stale: only a fresh prepare commits again.
+                    if (ok) g_staged_defs.erase(st);
+                    else st->second.stale = kStaleFailed;
                 }
             } else {
                 // Script-side instances keep the exchange convention.
