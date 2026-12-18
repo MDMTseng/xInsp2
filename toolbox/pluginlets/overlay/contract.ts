@@ -86,6 +86,8 @@ export interface Meta {
   settings?: Record<string, number | string | boolean>;
   units?: Record<string, string>;
   status?: St;
+  /** failed run (status ng/na, no shapes): one line saying why */
+  reason?: string;
   /** z-order = array order; debug layers start hidden */
   layers: { id: string; label: string; debug?: boolean }[];
   roles?: Record<string, { label: string; style?: Style }>;

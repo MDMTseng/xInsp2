@@ -231,12 +231,13 @@ export class ImageCard extends ChannelCard {
   // drawn by the overlay plet's <xi-overlay-layer> over the full-image box. The
   // element is reused across frames so legend toggles (layers, NG only, labels)
   // persist. config.overlay: false disables; {legend, interactive, options}.
+  // A failed run sends no shapes but a meta.reason line: mount for that too.
   overlayLayer(frame, target) {
     const cfg = this.config?.overlay;
     if (cfg === false) return null;
     const ov = overlayFromFrame(frame);
     const group = ov && groupFor(ov, target);
-    if (!group) return null;
+    if (!group && !ov?.meta.reason) return null;
     let el = this.overlayEl;
     if (!el) {
       el = this.overlayEl = document.createElement("xi-overlay-layer");
@@ -247,7 +248,7 @@ export class ImageCard extends ChannelCard {
       if (cfg?.interactive) el.setAttribute("interactive", "");
       if (cfg?.options) el.options = cfg.options;
     }
-    el.target = group.target;
+    el.target = group ? group.target : target;
     el.overlay = ov;
     return el;
   }

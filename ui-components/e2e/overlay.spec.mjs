@@ -64,6 +64,31 @@ for (const [name, width, query] of STATES) {
   });
 }
 
+// A failed run: no shapes, one meta.reason line inside the image box.
+const FAILED = [
+  ["reason-ng-light-wide", 1100, "theme=light&legend=1&fail=ng"],
+  ["reason-ng-dark-wide", 1100, "theme=dark&legend=1&fail=ng"],
+  ["reason-na-light-narrow", 360, "theme=light&legend=1&fail=na"],
+  ["reason-na-dark-narrow", 360, "theme=dark&legend=1&fail=na"],
+  ["reason-na-dark-wide", 1100, "theme=dark&legend=1&fail=na"],
+];
+for (const [name, width, query] of FAILED) {
+  test(`overlay ${name}`, async ({ page }) => {
+    const layer = await open(page, width, query);
+    expect(Number(await layer.getAttribute("data-drawn"))).toBe(0);
+    const why = layer.locator(".reason");
+    await expect(why).toBeVisible();
+    await expect(why.locator("b")).toHaveText(query.includes("fail=ng") ? "NG" : "NA");
+    const box = await layer.boundingBox(), r = await why.boundingBox();
+    expect(r.height).toBeLessThan(30);                       // one line
+    expect(r.x).toBeGreaterThanOrEqual(box.x);
+    expect(r.x + r.width).toBeLessThanOrEqual(box.x + box.width + 0.5);
+    expect(r.y + r.height).toBeLessThanOrEqual(box.y + box.height + 0.5);
+    expect(await why.getAttribute("title")).toBeTruthy();
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+  });
+}
+
 test("legend toggles and click-to-pick", async ({ page }) => {
   const layer = await open(page, 1100, "theme=light&legend=1&interactive=1");
   await page.locator("xi-overlay-legend button", { hasText: "Labels" }).click();

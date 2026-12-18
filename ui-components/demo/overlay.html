@@ -9,7 +9,8 @@
     fixture is the XEX1 frame captured by overlay_plet_test (OVERLAY_DUMP). Serve
     the REPO ROOT (e2e/overlay.spec.mjs does) and open /ui-components/demo/overlay.html.
     Query: theme=light|dark, legend=1, ngOnly=1, labels=on|off, interactive=1,
-    ng=1 (demo only: marks blobs with area < 3000 px as NG to exercise verdict styling).
+    ng=1 (demo only: marks blobs with area < 3000 px as NG to exercise verdict styling),
+    fail=ng|na (demo only: a failed run - no shapes, meta.status + meta.reason).
   -->
   <style>
     :root { --page:#f3f4f6; --xi-bg:#ffffff; --xi-fg:#1f2937; --xi-muted:#6b7280; --xi-border:#d1d5db; }
@@ -38,6 +39,13 @@
       const area = new Map(prims.filter((p) => p.v).map((p) => [p.id, p.v.area]));
       for (const p of prims) if (area.get(p.id) < 3000) p.st = "ng";
     }
+    if (q.get("fail")) {
+      frame.values["plet/xi.overlay/meta"].status = q.get("fail");
+      frame.values["plet/xi.overlay/meta"].reason = q.get("fail") === "na"
+        ? "No pose match: best score 0.41 is below accept 0.60 (template tab_v2, search ±15°)"
+        : "Burr 0.07 mm on the left edge exceeds limit 0.04 mm";
+      frame.values["plet/xi.overlay/draw"][0].prims = [];
+    }
     const options = {};
     if (q.get("ngOnly")) options.ngOnly = true;
     if (q.get("labels")) options.labels = q.get("labels");
@@ -48,7 +56,8 @@
     document.getElementById("host").append(card);
     document.getElementById("sub").textContent =
       `seq ${frame.seq} · ${frame.values.w}×${frame.values.h} · ${frame.values["plet/xi.overlay/draw"][0].prims.length} prims` +
-      (q.get("ng") ? " · demo NG marking (area < 3000 px)" : "");
+      (q.get("ng") ? " · demo NG marking (area < 3000 px)" : "") +
+      (q.get("fail") ? ` · demo failed run (${q.get("fail")})` : "");
     card.addEventListener("overlay-pick", (e) => {
       document.getElementById("pick").textContent = e.detail.id === null ? "no object" : `picked object #${e.detail.id}`;
     });

@@ -108,6 +108,16 @@ test("image card draws the xi.overlay/1 layer for its image entry and keeps it a
     assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "same element, options kept");
     assert.equal(layer.options.ngOnly, true);
     assert.equal(layer.describe().status.ng, 1);
+    // a failed run: no shapes, meta.status + meta.reason -> the layer shows the line
+    const failed = frame("ng");
+    failed.values["plet/xi.overlay/meta"] = { status: "ng", reason: "no blob above 40 px" };
+    failed.values["plet/xi.overlay/draw"] = [];
+    await el.render(failed, el.revision);
+    assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "mounted for a reason-only frame");
+    layer.paintNow();
+    const why = layer.shadowRoot.querySelector(".reason");
+    assert.equal(why.hidden, false);
+    assert.equal(why.title, "no blob above 40 px");
     // a frame without overlay entries, or config.overlay:false, mounts nothing
     const plain = frame("ok"); delete plain.values["plet/xi.overlay/$v"];
     await el.render(plain, el.revision);

@@ -58,6 +58,16 @@ view_.publish_lazy([&] {                    // runs only while a viewer is subsc
   polyline at 0.5 px before dropping it, clips ids to 32 bytes and labels
   to 64 bytes on UTF-8 boundaries, rounds coordinates to 0.01 px and drops
   non-finite geometry. Drops are counted in `meta.trunc`.
+* A failed run sends no shapes. Call `status(St::ng, "why")` (or
+  `St::na`) instead of adding prims. It sets `meta.status` and a one-line
+  `meta.reason`. Line breaks and tabs become spaces and the line is
+  clipped to `Limits::max_reason` (160 bytes). `status(St)` alone sets
+  no reason.
+
+  ```cpp
+  o.layer("results", "Results").target(xi::pluginlet::LiveView::kImage, w, h);
+  if (!found) o.status(xi::pluginlet::St::na, "no match above 0.60");
+  ```
 
 ### Demand gate and cost
 
@@ -96,7 +106,9 @@ by about 30 %.
 * `hitTest(o, target, x, y, options, view)` returns the topmost visible
   object id at an image point, or null.
 * `describe(o, target, options)` returns the layers, roles, objects with
-  their worst verdict, status counts, settings and unsupported count.
+  their worst verdict, status counts, settings and unsupported count,
+  plus `verdict` (`meta.status`) and `reason` (`meta.reason` as one
+  trimmed line, or null).
 * `registerDrawHook(kind, fn)` adds a custom kind (tier 1.5). Hooks are
   bundled at build time and cannot replace built-in kinds.
 
@@ -126,6 +138,10 @@ and NG only. Below 520 px it collapses to the summary chip. With the
 An in-image legend can cover prims, so a host with chrome should place
 `<xi-overlay-legend>` outside the image and set `legend.layer = layer`.
 The layer then renders its chips there. The HMI image card does this.
+When `meta.reason` is set the layer shows it as one line at the bottom
+left of the image, after a bold `NG` or `NA` tag. A long line ends in an
+ellipsis and the full text is in the tooltip. The HMI image card mounts
+the layer for such a frame even when it has no draw group.
 Point markers are capped to about 40 % of their object's box (shorter
 screen side), so a cross never dominates a small blob.
 `mountOverlayLayer(host, opts)` wraps the element. It returns `null` when

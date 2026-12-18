@@ -253,6 +253,29 @@ int main() {
         CHECK(ov.finish()[2].value.size() > n);
     }
 
+    SECTION("failed run: status + one-line reason, no shapes");
+    {
+        Overlay ov;
+        ov.layer("results", "Results").status(St::na, "no match\r\nabove\t0.60");
+        const auto& e = ov.finish();
+        Node meta = decode(e[1].value);
+        CHECK(meta.get("status")->s == "na");
+        CHECK(meta.get("reason") && meta.get("reason")->s == "no match  above 0.60");
+        CHECK(decode(e[2].value).arr.empty());
+        // plain status() keeps no reason key; an empty reason writes none
+        Overlay a; a.status(St::ng);
+        CHECK(decode(a.finish()[1].value).get("reason") == nullptr);
+        Overlay b; b.status(St::ng, "");
+        CHECK(decode(b.finish()[1].value).get("reason") == nullptr);
+        // clipped at a code-point boundary
+        Overlay::Limits lim; lim.max_reason = 4;
+        Overlay c{true, lim}; c.status(St::ng, "ab\xC3\xA9\xC3\xA9");   // "abéé"
+        CHECK(decode(c.finish()[1].value).get("reason")->s == "ab\xC3\xA9");
+        // inactive: nothing recorded
+        Overlay off{false}; off.status(St::ng, "x");
+        CHECK(off.finish().empty());
+    }
+
     SECTION("limits: prim/point budget, trunc counts, UTF-8 clip, simplify, non-finite");
     {
         Overlay::Limits lim;

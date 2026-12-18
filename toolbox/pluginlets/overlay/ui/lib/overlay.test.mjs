@@ -251,6 +251,21 @@ test("describe: layers, roles, objects (worst verdict), status, settings", () =>
   assert.equal(d.w, 100);
 });
 
+test("describe: failed run carries verdict + one-line reason (no shapes)", () => {
+  const values = { "plet/xi.overlay/$v": 1,
+    "plet/xi.overlay/meta": { status: "na", reason: "  no match\n above 0.60 " },
+    "plet/xi.overlay/draw": [] };
+  const d = describe(overlayFromFrame(values));
+  assert.equal(d.verdict, "na");
+  assert.equal(d.reason, "no match above 0.60");
+  assert.equal(d.objects.length, 0);
+  for (const bad of [undefined, 7, "   "]) {
+    const o = overlayFromFrame({ ...values, "plet/xi.overlay/meta": { status: "ng", reason: bad } });
+    assert.equal(describe(o).reason, null);
+  }
+  assert.equal(describe(overlayFromFrame(frame([]))).verdict, null);
+});
+
 test("drawOps paints halo then stroke, labels as pills", () => {
   const calls = [];
   const ctx = new Proxy({}, {

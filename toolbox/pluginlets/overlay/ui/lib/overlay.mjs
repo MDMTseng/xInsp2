@@ -87,10 +87,17 @@ export function overlayFromFrame(frame) {
     v: OVERLAY_VERSION,
     seq: frame?.seq,
     meta: { ...meta, layers, roles: isObj(meta.roles) ? meta.roles : {},
-      settings: isObj(meta.settings) ? meta.settings : {} },
+      settings: isObj(meta.settings) ? meta.settings : {}, reason: oneLine(meta.reason) },
     groups,
     invalid,
   };
+}
+
+/** meta.reason as one trimmed line, or null (absent / not a string / blank). */
+function oneLine(r) {
+  if (typeof r !== "string") return null;
+  const t = r.replace(/\s+/g, " ").trim();
+  return t || null;
 }
 
 /** The draw group for `target` (default: the first group). */
@@ -208,6 +215,7 @@ export function describe(o, target, options = {}) {
     layers, roles, objects: [...objects.values()], status,
     settings: o ? o.meta.settings : {}, units: isObj(o?.meta.units) ? o.meta.units : {},
     trunc: o?.meta.trunc, invalid: o ? o.invalid : 0, unsupported,
+    verdict: typeof o?.meta.status === "string" ? o.meta.status : null, reason: o?.meta.reason ?? null,
   };
 }
 

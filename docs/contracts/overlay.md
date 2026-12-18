@@ -82,7 +82,8 @@ from current definition geometry, separate from the measured result.
 ## Metadata and limits
 
 `meta` carries `src:{plugin,instance}`, a flat `settings` snapshot from
-the run, `units` by value key, overall `status`, `layers` in drawing
+the run, `units` by value key, overall `status`, an optional one-line
+`reason` (see below), `layers` in drawing
 order (`id,label,debug?`), and `roles` by role id (`label,style?`).
 When dropping data include `trunc:{prims,points}` counts.
 
@@ -102,7 +103,9 @@ only when someone is watching, as the builder's demand gate does.
 
 When a run fails, send no shapes. Set `meta.status` to `ng` or `na`
 and put one line with the reason in `meta.reason`, a string. The
-viewer shows that line in place of the shapes.
+viewer shows that line in place of the shapes. The native builder does
+both with `status(St::ng, "why")`. It turns line breaks and tabs into
+spaces and clips the line to 160 UTF-8 bytes.
 
 ## Transport and current gaps
 

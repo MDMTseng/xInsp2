@@ -6,7 +6,7 @@
 // xi::pluginlet::Overlay builds the three UI-pack entries
 //
 //     plet/xi.overlay/$v    i64 1
-//     plet/xi.overlay/meta  nested canonical msgpack {src,settings,units,status,layers,roles,trunc?}
+//     plet/xi.overlay/meta  nested canonical msgpack {src,settings,units,status,reason?,layers,roles,trunc?}
 //     plet/xi.overlay/draw  nested canonical msgpack [{target,w,h,space?,prims:[...]}]
 //
 // that describe result geometry for a sibling image in the SAME UI pack. It is
@@ -82,6 +82,7 @@ public:
         size_t max_points = 100000;
         size_t max_id     = 32;
         size_t max_label  = 64;
+        size_t max_reason = 160;   // meta.reason, UTF-8 bytes
         double simplify   = 0.5;   // Douglas-Peucker tolerance (px) before dropping
     };
     // One finished pack entry (tag = XI_PACK_TAG_*; value = canonical msgpack).
@@ -179,6 +180,16 @@ public:
         return *this;
     }
     Overlay& status(St s) { if (active_) status_ = s; return *this; }
+    // Failed run: status ng/na plus ONE line saying why (meta.reason). Send no
+    // shapes; the viewer shows the line in their place. CR/LF/TAB become
+    // spaces, the text is clipped to Limits::max_reason bytes. Empty = no reason.
+    Overlay& status(St s, std::string_view reason) {
+        if (!active_) return *this;
+        status_ = s;
+        reason_ = clip(reason, lim_.max_reason);
+        for (char& c : reason_) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        return *this;
+    }
     Overlay& setting(std::string_view k, double d)  { if (active_) settings_.push_back({std::string(k), 1, d, 0, {}}); return *this; }
     Overlay& setting(std::string_view k, int64_t i) { if (active_) settings_.push_back({std::string(k), 0, 0, i, {}}); return *this; }
     Overlay& setting(std::string_view k, int i)     { return setting(k, (int64_t)i); }
@@ -431,7 +442,7 @@ private:
         const bool has_src = !src_plugin_.empty() || !src_instance_.empty();
         const bool has_trunc = trunc_.prims || trunc_.points;
         w.map(1u + has_src + !settings_.empty() + !units_.empty() + (status_ != St::none) +
-              !roles_.empty() + has_trunc);
+              !reason_.empty() + !roles_.empty() + has_trunc);
         if (has_src) {
             w.key("src"); w.map(2);
             w.key("plugin"); w.str(src_plugin_);
@@ -446,6 +457,7 @@ private:
             for (const auto& [k, u] : units_) { w.key(k); w.str(u); }
         }
         if (status_ != St::none) { w.key("status"); w.str(st_name(status_)); }
+        if (!reason_.empty()) { w.key("reason"); w.str(reason_); }
         w.key("layers"); w.array((uint32_t)layers_.size());
         for (const auto& l : layers_) {
             w.map(2u + l.debug);
@@ -578,6 +590,7 @@ private:
     size_t n_prims_ = 0, n_points_ = 0;
     Trunc trunc_;
     St status_ = St::none;
+    std::string reason_;
     std::string src_plugin_, src_instance_;
     std::vector<Val> settings_;
     std::vector<std::pair<std::string, std::string>> units_;

@@ -11,11 +11,14 @@
 //   el.setOptions(patch)                        // merge (layers/roles merge too)
 //   el.view    = { scale, offsetX, offsetY } | null   // null = fit to the box
 //   el.describe()                               // legend + result-table model
+//                                               // (+ verdict, reason = meta.status/reason)
 //   el.hitTest(clientX, clientY) -> object id | null
 //
 // Attributes: `legend` shows the toggle bar (layers, roles, NG only, labels);
 // `interactive` makes clicks select (highlight + `overlay-pick` {id,x,y,seq}).
 // Option changes made from the legend fire `overlay-options` {options}.
+// A failed run's `meta.reason` (one line) shows bottom-left after a bold NG/NA tag
+// (ellipsis when long, full text in the tooltip); hidden when absent.
 // Colours come from --xi-ov-* CSS custom properties (vscode-theme.css).
 
 import {
@@ -54,6 +57,17 @@ const STYLE = `
   :host([interactive]) canvas { pointer-events:auto; cursor:crosshair; }
   canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
   .legend { position:absolute; left:6px; top:6px; right:6px; pointer-events:none; }
+  .reason { position:absolute; left:6px; bottom:6px; max-width:calc(100% - 12px); box-sizing:border-box;
+    padding:3px 8px; border-radius:4px; font:12px/1.3 system-ui,sans-serif;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:auto;
+    color:var(--xi-ov-legend-fg, var(--xi-fg, #1f2937));
+    background:var(--xi-ov-legend-bg, color-mix(in srgb, var(--xi-bg, #ffffff) 88%, transparent));
+    border:1px solid var(--xi-ov-legend-border, var(--xi-border, #cbd5e1));
+    border-left:3px solid var(--xi-ov-neutral, #9ca3af); }
+  .reason[hidden] { display:none; }
+  .reason[data-st=ng] { border-left-color:var(--xi-ov-ng, #ef4444); }
+  .reason b { font-weight:600; margin-right:6px; }
+  .reason[data-st=ng] b { color:var(--xi-ov-ng, #ef4444); }
 ` + CHIP_STYLE;
 
 export class XiOverlayLayer extends HTMLElement {
@@ -78,7 +92,11 @@ export class XiOverlayLayer extends HTMLElement {
     this.legendEl.hidden = true;
     this.legendEl.setAttribute("role", "toolbar");
     this.legendEl.setAttribute("aria-label", "Overlay");
-    root.append(style, this.canvas, this.legendEl);
+    this.reasonEl = document.createElement("div");
+    this.reasonEl.className = "reason";
+    this.reasonEl.hidden = true;
+    this.reasonEl.setAttribute("role", "status");
+    root.append(style, this.canvas, this.legendEl, this.reasonEl);
     this.canvas.addEventListener("click", (e) => this.#onClick(e));
   }
 
@@ -148,12 +166,27 @@ export class XiOverlayLayer extends HTMLElement {
 
   render() {
     if (this.#raf) return;
-    const run = () => { this.#raf = 0; this.#renderLegend(); this.#paint(); };
+    const run = () => { this.#raf = 0; this.#renderLegend(); this.#renderReason(); this.#paint(); };
     if (typeof requestAnimationFrame === "function" && this.isConnected) this.#raf = requestAnimationFrame(run);
     else run();
   }
   /** Synchronous paint (tests / screenshots). Returns { drawn, skipped }. */
-  paintNow() { if (this.#raf) { cancelAnimationFrame?.(this.#raf); this.#raf = 0; } this.#renderLegend(); return this.#paint(); }
+  paintNow() { if (this.#raf) { cancelAnimationFrame?.(this.#raf); this.#raf = 0; } this.#renderLegend(); this.#renderReason(); return this.#paint(); }
+
+  #renderReason() {
+    const el = this.reasonEl;
+    const reason = this.#o?.meta.reason || null;
+    const st = this.#o?.meta.status;
+    el.hidden = !reason;
+    if (!reason) { el.replaceChildren(); delete el.dataset.st; el.removeAttribute("title"); return; }
+    const tag = st === "ng" || st === "na" || st === "ok" ? st : null;
+    if (tag) el.dataset.st = tag; else delete el.dataset.st;
+    const kids = [];
+    if (tag) { const b = document.createElement("b"); b.textContent = tag.toUpperCase(); kids.push(b); }
+    kids.push(reason);
+    el.replaceChildren(...kids);
+    el.title = reason;
+  }
 
   #paint() {
     const c = this.canvas;

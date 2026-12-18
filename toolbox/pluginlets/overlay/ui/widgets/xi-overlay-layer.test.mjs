@@ -141,3 +141,28 @@ test("no overlay in the frame: nothing drawn, legend hidden", () => {
   assert.equal(ov.element.shadowRoot.querySelector(".legend").hidden, true);
   ov.destroy();
 });
+
+test("failed run: meta.reason shows one line with the status tag; hidden otherwise", () => {
+  const { el, size } = box();
+  const failed = { "plet/xi.overlay/$v": 1,
+    "plet/xi.overlay/meta": { status: "ng", reason: "no match\nabove 0.60" },
+    "plet/xi.overlay/draw": [] };
+  const ov = mountOverlayLayer(el, { frame: { values: failed }, legend: true });
+  size(ov.element);
+  assert.deepEqual(ov.element.paintNow(), { drawn: 0, skipped: 0 });
+  const r = ov.element.shadowRoot.querySelector(".reason");
+  assert.equal(r.hidden, false);
+  assert.equal(r.dataset.st, "ng");
+  assert.equal(r.querySelector("b").textContent, "NG");
+  assert.equal(r.textContent, "NGno match above 0.60");
+  assert.equal(r.title, "no match above 0.60");
+  assert.equal(r.getAttribute("role"), "status");
+  ov.element.overlay = { values };                 // next run passes: line goes away
+  ov.element.paintNow();
+  assert.equal(r.hidden, true);
+  assert.equal(r.textContent, "");
+  ov.element.overlay = null;
+  ov.element.paintNow();
+  assert.equal(r.hidden, true);
+  ov.destroy();
+});
