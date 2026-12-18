@@ -22,7 +22,9 @@
 //   ... h.ui.frames                           // XEX1 bytes sent to xi.ui.sink
 //   h.destroy(inst);
 //
-// One Harness per process (the fake cap plane is a plain C callback table).
+// Limits: ONE Harness per process (the fake cap plane is a plain C callback
+// table); a second one exits(2). exchange/get_def start with a 64 KiB buffer
+// and grow to the size the plugin reports. The DLL is unloaded on destruction.
 // Host side: this header includes core headers, so it is for test executables,
 // never for the plugin DLL itself.
 //
@@ -120,9 +122,11 @@ public:
         host_ = ImagePool::make_host_api();
         real_iface_() = host_.get_interface;
         host_.get_interface = &iface_;
+        if (self_()) die_("only one Harness per process; already loaded before", dll_path);
         self_() = this;
         HMODULE dll = LoadLibraryA(dll_path);
         if (!dll) die_("cannot load", dll_path);
+        dll_ = dll;
         auto ver = (int (*)())GetProcAddress(dll, "xi_plugin_abi_version");
         if (!ver || ver() != abi) die_("plugin ABI differs from the expected", dll_path);
         create_   = (xi_plugin_create_fn)GetProcAddress(dll, "xi_plugin_create");
@@ -136,7 +140,10 @@ public:
     }
     Harness(const Harness&) = delete;
     Harness& operator=(const Harness&) = delete;
-    ~Harness() { if (self_() == this) self_() = nullptr; }
+    ~Harness() {
+        if (dll_) FreeLibrary(dll_);
+        if (self_() == this) self_() = nullptr;
+    }
 
     const xi_pack_v1* fi = nullptr;
     const xi_pack_v4* fi4 = nullptr;
@@ -147,12 +154,13 @@ public:
     void  destroy(void* inst) { destroy_(inst); }
     // The plugin's set_def return value: 0 = accepted, negative = refused.
     int set_def(void* inst, const std::string& json) { return set_def_ ? set_def_(inst, json.c_str()) : -1; }
-    std::string get_def(void* inst) { return call_(get_def_, inst); }
+    std::string get_def(void* inst) {
+        if (!get_def_) return {};
+        return grow_([&](char* b, int n) { return get_def_(inst, b, n); });
+    }
     std::string exchange(void* inst, const std::string& cmd) {
         if (!exchange_) return {};
-        std::vector<char> buf(1 << 20);
-        int n = exchange_(inst, cmd.c_str(), buf.data(), int(buf.size()));
-        return n > 0 ? std::string(buf.data(), size_t(n)) : std::string();
+        return grow_([&](char* b, int n) { return exchange_(inst, cmd.c_str(), b, n); });
     }
 
     PackOut input() const { return PackOut(fi, fi4); }
@@ -200,12 +208,17 @@ private:
         if (std::strcmp(id, "xi.cap") == 0 && v == 1) return &cap;
         return real_iface_() ? real_iface_()(id, v) : nullptr;
     }
+    // The ABI answers -n when the buffer is too small (n = bytes needed).
+    static constexpr int kFirstBuffer = 64 * 1024;
     template <class Fn>
-    static std::string call_(Fn fn, void* inst) {
-        if (!fn) return {};
-        std::vector<char> buf(1 << 20);
-        int n = fn(inst, buf.data(), int(buf.size()));
-        return n > 0 ? std::string(buf.data(), size_t(n)) : std::string();
+    static std::string grow_(Fn fn) {
+        std::vector<char> buf(kFirstBuffer);
+        for (int tries = 0; tries < 4; ++tries) {
+            const int n = fn(buf.data(), int(buf.size()));
+            if (n >= 0) return std::string(buf.data(), size_t(n));
+            buf.resize(size_t(-n) + 1);
+        }
+        return {};
     }
     [[noreturn]] static void die_(const char* what, const char* path) {
         std::fprintf(stderr, "xi::testing::Harness: %s %s\n", what, path);
@@ -213,6 +226,7 @@ private:
     }
 
     xi_host_api host_{};
+    HMODULE dll_ = nullptr;
     xi_plugin_create_fn   create_ = nullptr;
     xi_plugin_destroy_fn  destroy_ = nullptr;
     xi_plugin_set_def_fn  set_def_ = nullptr;

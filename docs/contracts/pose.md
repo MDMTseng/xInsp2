@@ -97,8 +97,10 @@ pose when its `target` equals the input image key. When the pose is
 missing it faults with `missing_input`. When it is malformed or not ok
 it faults with `kInvalidPose` (`invalid_pose`). When it belongs to
 another image it faults with `kTargetMismatch` (`target_mismatch`). It
-returns empty after a fault, and `why` gets the code for the overlay
-reason.
+returns empty after a fault. The optional `why` gets the code and the
+optional `detail` one readable line to use as the overlay reason. For an
+empty `follow` the identity pose has an empty `ref`, so it is not valid
+for `write()`. Do not forward it as a pose.
 `compose(l,r)`
 applies `r` first. `invert` returns an empty optional on failure.
 `apply` maps a point. `parse_roi` reads the object above. `transform`

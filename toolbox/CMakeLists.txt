@@ -717,9 +717,10 @@ add_dependencies(overlay_plet_test blob_analysis imgcodec expose)
 add_test(NAME overlay_plet_test COMMAND overlay_plet_test)
 
 # roi_measure through the SDK plugin test harness (sdk/testing/xi_plugin_harness.hpp).
+include(${CMAKE_CURRENT_SOURCE_DIR}/../sdk/testing/harness.cmake)   # XINSP2_TESTING_DIR
 add_executable(roi_measure_test roi_measure/tests/roi_measure_test.cpp)
 target_include_directories(roi_measure_test PRIVATE
-    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/testing)
+    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${XINSP2_TESTING_DIR})
 target_compile_definitions(roi_measure_test PRIVATE
     ROI_MEASURE_DLL_PATH="$<TARGET_FILE:roi_measure>")
 add_dependencies(roi_measure_test roi_measure)

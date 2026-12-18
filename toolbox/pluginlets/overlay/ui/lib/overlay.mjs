@@ -21,6 +21,8 @@ export const OVERLAY_KEYS = Object.freeze({
   draw: "plet/xi.overlay/draw",
 });
 export const OVERLAY_VERSION = 1;
+/** Longest meta.reason, UTF-8 bytes (= contract.ts OverlayLimits.reasonBytes). */
+export const REASON_BYTES = 160;
 
 export const KINDS = Object.freeze([
   "point", "points", "line", "polyline", "rect", "rrect", "circle", "arc", "text", "mask",
@@ -96,7 +98,19 @@ export function overlayFromFrame(frame) {
 /** meta.reason as one trimmed line, or null (absent / not a string / blank). */
 function oneLine(r) {
   if (typeof r !== "string") return null;
-  const t = r.replace(/\s+/g, " ").trim();
+  // eslint-disable-next-line no-control-regex
+  let t = r.replace(/[\s\u0000-\u001f\u007f\u2028\u2029]+/g, " ").trim();
+  if (!t) return null;
+  const enc = new TextEncoder();
+  if (enc.encode(t).length > REASON_BYTES) {             // clip at a code point
+    let out = "", n = 0;
+    for (const ch of t) {
+      const b = enc.encode(ch).length;
+      if (n + b > REASON_BYTES) break;
+      out += ch; n += b;
+    }
+    t = out.trimEnd();
+  }
   return t || null;
 }
 
@@ -215,7 +229,7 @@ export function describe(o, target, options = {}) {
     layers, roles, objects: [...objects.values()], status,
     settings: o ? o.meta.settings : {}, units: isObj(o?.meta.units) ? o.meta.units : {},
     trunc: o?.meta.trunc, invalid: o ? o.invalid : 0, unsupported,
-    verdict: typeof o?.meta.status === "string" ? o.meta.status : null, reason: o?.meta.reason ?? null,
+    metaStatus: typeof o?.meta.status === "string" ? o.meta.status : null, reason: o?.meta.reason ?? null,
   };
 }
 

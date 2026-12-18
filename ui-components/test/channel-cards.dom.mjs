@@ -123,6 +123,8 @@ test("image card draws the xi.overlay/1 layer for its image entry and keeps it a
       "plet/xi.overlay/$v": 1, "plet/xi.overlay/meta": { status: "na", reason: "camera timeout" } } }, el.revision);
     assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "layer kept for an image-less frame");
     assert.ok(el.body.querySelector("[data-no-image]"), "empty box, no stale pixels");
+    assert.equal(el.body.querySelector("[data-no-image]").style.aspectRatio.replace(/\s/g, ""), "4/2",
+      "the empty box keeps the last image's shape");
     layer.paintNow();
     assert.equal(why.hidden, false);
     assert.equal(why.title, "camera timeout");

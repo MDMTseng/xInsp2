@@ -101,14 +101,17 @@ Base plugins draw results only as `xi.overlay/1` shapes. They do not
 output a `result` image with shapes painted on it. Build the shapes
 only when someone is watching, as the builder's demand gate does.
 
-When a run fails, send no shapes. Set `meta.status` to `ng` or `na`
-and put one line with the reason in `meta.reason`, a string. The
-viewer shows that line in place of the shapes. The native builder does
-both with `status(St::ng, "why")`. It turns line breaks and tabs into
-spaces and clips the line to 160 UTF-8 bytes. When the run has no image,
-send the overlay entries alone with `LiveView::publish_values`. The
-frame has no image, so the viewer shows an empty box with the line and
-no earlier pixels.
+Any `meta.status` may carry `meta.reason`, one line of text that the
+viewer shows. A run that could not compute (a [fault](fault.md): input
+missing, pose missing, camera timeout) sends no shapes, sets
+`meta.status` to `na` and gives the reason. A fault is never `ng`.
+`ng` is only for a reject the plugin computed. The reason is at most
+160 UTF-8 bytes, without control characters. The native builder and the
+viewer both enforce this. With the native builder, call
+`status(St::na, why)` and send the overlay alone with
+`LiveView::publish_overlay_values`. Such a frame has no image. The HMI
+image card and the live-view widget then show no earlier pixels, and
+the overlay layer shows the line.
 
 ## Transport and current gaps
 

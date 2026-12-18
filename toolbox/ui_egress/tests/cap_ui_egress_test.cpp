@@ -268,16 +268,49 @@ int main() {
             po.str("$origin", "cam-A");
             auto ph = po.seal();
             xi::PackIn pin(pk, ph, xi::pack_v4_iface());
-            auto im = pin.image_blob("cam");
-            CHECK(im.has_value());
-            if (im) {
-                CHECK(watched.publish_overlay<xi::pluginlet::Overlay>(pin, *im, "cam", [&](auto& o) {
-                    o.layer("r", "R").target(xi::pluginlet::LiveView::kImage, 32, 16);
-                    o.rect("1", "bbox", "r", 1, 1, 4, 4);
-                }));
-                CHECK(has("cam-A") && has("plet/xi.overlay/draw") && has("crop"));
-            }
+            CHECK(watched.publish_overlay<xi::pluginlet::Overlay>(pin, "cam", [&](auto& o) {
+                o.layer("r", "R").target(xi::pluginlet::LiveView::kImage, 32, 16);
+                o.rect("1", "bbox", "r", 1, 1, 4, 4);
+            }));
+            CHECK(has("cam-A") && has("plet/xi.overlay/draw") && has("crop"));
+            // not an image / missing key: nothing built, nothing sent
+            frame.clear();
+            int nb = 0;
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "$origin", [&](auto&) { ++nb; }));
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "nope", [&](auto&) { ++nb; }));
+            CHECK(nb == 0 && frame.empty());
             pk->release(ph);
+        }
+        {
+            // a non-u8 blob is refused (never viewed as u8 or adopted into the encoder)
+            frame.clear();
+            xi::PackOut po(pk, xi::pack_v4_iface());
+            const std::vector<uint16_t> px16(8 * 8, 1000);
+            xi::mp::Writer d;
+            d.map(5); d.key("t"); d.str("xi/image"); d.key("w"); d.int_(8); d.key("h"); d.int_(8); d.key("c"); d.int_(1);
+            d.key("dt"); d.str("u16");
+            auto desc = d.take();
+            CHECK(po.blob("cam16", desc.data(), int32_t(desc.size()), px16.data(), int64_t(px16.size() * 2)));
+            auto ph = po.seal();
+            xi::PackIn pin(pk, ph, xi::pack_v4_iface());
+            int nb = 0;
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "cam16", [&](auto&) { ++nb; }));
+            CHECK(nb == 0 && frame.empty());
+            pk->release(ph);
+        }
+        // THREADING: another lane publishing meanwhile never waits; it drops + counts
+        {
+            const uint64_t before = watched.busy_drops();
+            bool other_sent = true, other_img = true;
+            CHECK(watched.publish_overlay_values<xi::pluginlet::Overlay>([&](auto& o) {
+                std::thread lane([&] {
+                    other_sent = watched.publish_values(ex, 1);
+                    other_img = watched.publish(img);
+                });
+                lane.join();                               // would deadlock if it blocked
+                o.status(xi::pluginlet::St::na, "busy test");
+            }));
+            CHECK(!other_sent && !other_img && watched.busy_drops() == before + 2);
         }
         xi::binary_sink() = nullptr;
         CHECK(!view.publish_values(ex, 1));                // unsubscribed: dropped

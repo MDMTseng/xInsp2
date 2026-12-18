@@ -61,6 +61,10 @@ inline bool valid_name(std::string_view name) {
     return !name.empty() && name.find('/') == name.npos && name.find('\0') == name.npos;
 }
 
+// Fault codes of this contract (write() and bind() emit them).
+inline constexpr const char* kInvalidPose    = "invalid_pose";     // malformed / not ok / bad name
+inline constexpr const char* kTargetMismatch = "target_mismatch";  // pose is for another image key
+
 namespace detail {
 inline std::string match_prefix(const std::string& name, int i) {
     return "pose/" + name + "/match/" + std::to_string(i) + "/";
@@ -109,7 +113,7 @@ inline std::optional<Pose> read_at(const PackIn& in, const std::string& k) {
 // A Pose always represents success. Failures go through PackOut::fault.
 inline bool write(PackOut& out, const std::string& name, const Pose& p) {
     if (!out.valid() || !valid_name(name) || !p.valid()) {
-        out.fault("invalid_pose","pose");
+        out.fault(kInvalidPose,"pose");
         return false;
     }
     return detail::write_at(out, "pose/" + name + "/", p);
@@ -125,7 +129,7 @@ inline std::optional<Pose> read(const PackIn& in, const std::string& name) {
 // under pose/<name>/ with write(). `name` is a plain name (valid_name).
 inline bool write_match(PackOut& out, const std::string& name, int i, const Pose& p) {
     if (!out.valid() || !valid_name(name) || i < 0 || !p.valid()) {
-        out.fault("invalid_pose","pose");
+        out.fault(kInvalidPose,"pose");
         return false;
     }
     return detail::write_at(out, detail::match_prefix(name, i), p);
@@ -146,28 +150,28 @@ inline int match_count(const PackIn& in, const std::string& name) {
     return n;
 }
 
-// Fault codes for a consumer that follows a pose (bind() writes them).
-inline constexpr const char* kInvalidPose    = "invalid_pose";     // ok present, pose malformed / not ok
-inline constexpr const char* kTargetMismatch = "target_mismatch";  // pose is for another image key
-
 // The block every pose consumer needs: bind the `follow` pose for an input
 // image `target`. Empty follow = fixed geometry: returns the identity pose
 // (target = target, ref empty, score 0) and writes nothing. Otherwise reads
 // pose/<follow>/ and returns it when its target equals `target`. On failure
-// it faults `out` and returns empty; `*why` (optional) gets the code, e.g. for
-// the overlay reason:
+// it faults `out` and returns empty. `*why` (optional) gets the fault code and
+// `*detail` (optional) one readable line for the overlay reason, e.g.
+// "pose 'part' is for 'frame', not 'cam2'":
 //   missing pose      -> contract::kMissingInput, key "pose/<follow>/"
 //   malformed, ok!=1  -> kInvalidPose,            key "pose/<follow>/"
 //   other target      -> kTargetMismatch,         key = target
 // An invalid follow name (slash, NUL) counts as kInvalidPose.
 inline std::optional<Pose> bind(const PackIn& in, PackOut& out, std::string_view follow,
-                                std::string_view target, const char** why = nullptr) {
+                                std::string_view target, const char** why = nullptr,
+                                std::string* detail = nullptr) {
     if (why) *why = nullptr;
+    if (detail) detail->clear();
     if (follow.empty()) return Pose{Affine{}, std::string(target), {}, 0};
     const std::string name(follow), prefix = "pose/" + name + "/";
-    auto fail = [&](const char* code, const std::string& key, std::string detail) -> std::optional<Pose> {
+    auto fail = [&](const char* code, const std::string& key, std::string text) -> std::optional<Pose> {
         if (why) *why = code;
-        out.fault(code, key.c_str(), detail);
+        if (detail) *detail = text;
+        out.fault(code, key.c_str(), text);
         return {};
     };
     auto p = read(in, name);

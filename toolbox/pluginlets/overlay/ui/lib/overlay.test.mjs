@@ -8,7 +8,7 @@ import path from "node:path";
 import {
   OVERLAY_KEYS, overlayFromFrame, overlayOps, drawOps, describe, hitTest, visiblePrims,
   registerDrawHook, unregisterDrawHook, screenToImage, mapper, DEFAULT_PALETTE, strokeFor,
-  normalizeOptions, labelWidth, LABEL_H,
+  normalizeOptions, labelWidth, LABEL_H, REASON_BYTES,
 } from "./overlay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -29,6 +29,9 @@ const P = (o) => ({ id: "1", role: "bbox", layer: "res", ...o });
 test("key strings match contract.ts and overlay.hpp", () => {
   const ts = readFileSync(path.join(PLET, "contract.ts"), "utf8");
   const hpp = readFileSync(path.join(PLET, "overlay.hpp"), "utf8");
+  // one value for the longest reason in all three homes
+  assert.ok(hpp.includes(`kMaxReason = ${REASON_BYTES};`), "overlay.hpp kMaxReason");
+  assert.ok(ts.includes(`reasonBytes: ${REASON_BYTES},`), "contract.ts reasonBytes");
   for (const [k, v] of Object.entries(OVERLAY_KEYS)) {
     assert.ok(ts.includes(`${k}: "${v}"`), `contract.ts ${k}`);
     assert.ok(hpp.includes(`"${v}"`), `overlay.hpp ${v}`);
@@ -267,14 +270,20 @@ test("describe: failed run carries verdict + one-line reason (no shapes)", () =>
     "plet/xi.overlay/meta": { status: "na", reason: "  no match\n above 0.60 " },
     "plet/xi.overlay/draw": [] };
   const d = describe(overlayFromFrame(values));
-  assert.equal(d.verdict, "na");
+  assert.equal(d.metaStatus, "na");
   assert.equal(d.reason, "no match above 0.60");
   assert.equal(d.objects.length, 0);
   for (const bad of [undefined, 7, "   "]) {
     const o = overlayFromFrame({ ...values, "plet/xi.overlay/meta": { status: "ng", reason: bad } });
     assert.equal(describe(o).reason, null);
   }
-  assert.equal(describe(overlayFromFrame(frame([]))).verdict, null);
+  assert.equal(describe(overlayFromFrame(frame([]))).metaStatus, null);
+  // control chars / line separators -> spaces; clipped to REASON_BYTES at a code point
+  const long = describe(overlayFromFrame({ ...values,
+    "plet/xi.overlay/meta": { status: "na", reason: "a\u0007b\u2028c " + "é".repeat(200) } })).reason;
+  assert.ok(long.startsWith("a b c é"));
+  assert.ok(new TextEncoder().encode(long).length <= REASON_BYTES);
+  assert.ok(!long.includes("\ufffd"));
 });
 
 test("drawOps paints halo then stroke, labels as pills", () => {

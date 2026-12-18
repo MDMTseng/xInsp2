@@ -13,8 +13,8 @@
 //     #include <live-view/live_view.hpp>
 //     xi::pluginlet::LiveView view_{host, "ui/" + name};   // in the ctor
 //     ...
-//     view_.publish(painted_image);                        // per processed frame
-//     view_.publish_values(extras.data(), extras.size());  // failed run: no image
+//     view_.publish_overlay<Overlay>(in, key, build);      // per processed frame
+//     view_.publish_overlay_values<Overlay>(build);        // failed run: no image
 //
 // It owns the whole fiddly protocol its UI half (live_view.ui.ts) speaks — the
 // author never touches a channel string, a subscription probe, or a viewport
@@ -48,6 +48,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -121,13 +122,91 @@ public:
     };
     static constexpr const char* kImage = live_view_keys::kImage;
 
+    // THREADING. Every publish entry point (publish, publish_lazy,
+    // publish_overlay, publish_values, publish_overlay_values) takes one
+    // internal lock with try_lock: a call that finds another publish in
+    // progress DROPS its frame, returns false and counts it in busy_drops().
+    // process() never waits behind a JPEG encode, and $seq is assigned and the
+    // frame sunk under that lock, so frames never go out older-after-newer.
+    // A dropped failed-run frame is recovered by the next publish.
+
+    // One-liner for a ready image. Prefer publish_overlay for plugin previews.
     bool publish(const Image& img) {
         return publish_lazy([&] { return Input{img}; });
     }
 
-    // Construct views and look up optional UI metadata only on demand.
+    // Low-level: construct views and look up optional UI metadata only on demand.
     template<class Source>
     bool publish_lazy(Source source) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        return publish_lazy_locked_(source);
+    }
+
+    // THE way to publish a plugin preview: input image `key` of `in` (an
+    // xi/image u8 blob, zero copy via its handle), the pack's $origin, and an
+    // overlay built only while a viewer is subscribed. Ov is the overlay type
+    // the HOST picks (xi::pluginlet::Overlay — the plets never include each
+    // other); it needs a default ctor and live_view_extras<Extra>(). Returns
+    // false when not watched, busy, or `key` is not a u8 image.
+    //
+    //   view_.publish_overlay<Overlay>(in, key, [&](Overlay& o) {
+    //       o.src("my_plugin", name()).layer("results", "Results")
+    //        .target(LiveView::kImage, w, h);
+    //       o.rect(...);
+    //   });
+    template <class Ov, class Build>
+    bool publish_overlay(const PackIn& in, std::string_view key, Build build) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        std::optional<Ov> ov;
+        std::vector<Extra> extras;
+        const std::string k(key);
+        return publish_lazy_locked_([&] {
+            auto im = in.image_blob(k.c_str());
+            if (!im || im->dt != "u8") return Input{};          // nothing to show
+            auto& o = ov.emplace();
+            build(o);
+            extras = o.template live_view_extras<Extra>();
+            auto blob = in.blob(k.c_str());
+            return Input{Image::view(im->width, im->height, im->channels, im->payload.data()),
+                         blob ? blob->handle : XI_IMAGE_NULL, {}, nullptr,
+                         in.str("$origin").value_or(""), extras.data(), extras.size()};
+        });
+    }
+
+    // THE way to show a failed run (no image): build the overlay, typically
+    // o.status(St::na, "why") and no shapes, and send it alone. Builds nothing
+    // when nobody is subscribed. See publish_values for what the frame does.
+    template <class Ov, class Build>
+    bool publish_overlay_values(Build build) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        if (!values_demanded_()) return false;
+        Ov o;
+        build(o);
+        auto extras = o.template live_view_extras<Extra>();
+        return send_values_(extras.data(), extras.size());
+    }
+
+    // Low-level: a frame with NO image, only `extras`. Same channel and $seq
+    // counter as publish(); it invalidates the image dedup so the next publish()
+    // resends even unchanged pixels. Sent only while a viewer is subscribed;
+    // not deduped (one small frame per call). The viewer shows no earlier
+    // pixels for it. True when the frame went to the sink.
+    bool publish_values(const Extra* extras, size_t n_extras) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        if (!values_demanded_()) return false;
+        return send_values_(extras, n_extras);
+    }
+
+    // Frames dropped because another publish held the lock.
+    uint64_t busy_drops() const { return busy_drops_.load(std::memory_order_relaxed); }
+
+private:
+    template<class Source>
+    bool publish_lazy_locked_(Source&& source) {
         snapshot_ = demand_();
         if (!snapshot_.viewers) {
             cell_.invalidate();  // resend unchanged pixels after suspension
@@ -154,20 +233,6 @@ public:
         struct Reset { const Input*& p; ~Reset() { p = nullptr; } } reset{pending_};
         return cell_.refresh(h).served();
     }
-
-    // A frame with NO image, only `extras` — e.g. a failed run's overlay entries
-    // (meta.status + meta.reason, no shapes). Same channel and $seq counter as
-    // publish(); it invalidates the image dedup so the next publish() resends
-    // even unchanged pixels (the viewer is not left on this frame). Sent only
-    // while a viewer is subscribed; not deduped (one small frame per call).
-    // Returns true when the frame went to the sink.
-    bool publish_values(const Extra* extras, size_t n_extras) {
-        std::lock_guard lock(mu_);
-        if (!values_demanded_()) return false;
-        return send_values_(extras, n_extras);
-    }
-
-private:
     bool send_values_(const Extra* extras, size_t n_extras) {
         std::vector<xex1::V3Entry> entries;
         for (size_t i = 0; i < n_extras; ++i) {
@@ -189,51 +254,6 @@ private:
     }
 
 public:
-    // The usual preview in one call: input image `key` of `in` (zero copy via its
-    // xi/image blob handle; `im` = in.image_blob(key)), the pack's $origin, and
-    // an overlay built only while a viewer is subscribed. Ov is the overlay
-    // type the HOST picks (xi::pluginlet::Overlay — the plets never include each
-    // other); it needs a default ctor and live_view_extras<Extra>().
-    //
-    //   view_.publish_overlay<Overlay>(in, *im, key, [&](Overlay& o) {
-    //       o.src("my_plugin", name()).layer("results", "Results")
-    //        .target(LiveView::kImage, im->width, im->height);
-    //       o.rect(...);
-    //   });
-    //
-    // Thread-safe: a call that finds another publish in progress drops this
-    // frame (returns false) instead of waiting, as the preview is best-effort.
-    template <class Ov, class Build>
-    bool publish_overlay(const PackIn& in, const ImageBlobView& im, std::string_view key, Build build) {
-        std::unique_lock lock(mu_, std::try_to_lock);
-        if (!lock) return false;
-        std::optional<Ov> ov;
-        std::vector<Extra> extras;
-        return publish_lazy([&] {
-            auto& o = ov.emplace();
-            build(o);
-            extras = o.template live_view_extras<Extra>();
-            const std::string k(key);
-            auto blob = in.blob(k.c_str());
-            return Input{Image::view(im.width, im.height, im.channels, im.payload.data()),
-                         blob ? blob->handle : XI_IMAGE_NULL, {}, nullptr,
-                         in.str("$origin").value_or(""), extras.data(), extras.size()};
-        });
-    }
-
-    // A failed run with no image: build the overlay (e.g. status(St::ng, "why"),
-    // no shapes) and send it alone through publish_values(). Builds nothing and
-    // returns false when nobody is subscribed.
-    template <class Ov, class Build>
-    bool publish_overlay_values(Build build) {
-        std::lock_guard lock(mu_);
-        if (!values_demanded_()) return false;
-        Ov o;
-        build(o);
-        auto extras = o.template live_view_extras<Extra>();
-        return send_values_(extras.data(), extras.size());
-    }
-
     uint64_t hashes() const { return hashes_; }
     const Derived<Frame>::Stats& stats() const { return cell_.stats(); }
     const Viewport&              viewport() const { return vp_; }
@@ -428,7 +448,8 @@ private:
     uint64_t          hashes_ = 0, seq_ = 0;
     Viewport          vp_;
     Derived<Frame>    cell_;
-    std::mutex        mu_;   // publish_overlay / publish_values
+    std::mutex        mu_;   // every publish path, try_lock (see THREADING)
+    std::atomic<uint64_t> busy_drops_{0};
 };
 
 } // namespace xi::pluginlet

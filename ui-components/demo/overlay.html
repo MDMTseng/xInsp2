@@ -12,6 +12,8 @@
     ng=1 (demo only: marks blobs with area < 3000 px as NG to exercise verdict styling),
     fail=ng|na (demo only: a failed run - no shapes, meta.status + meta.reason),
     noimg=1 (with fail: the frame LiveView::publish_values sends - no image, no draw),
+    lv=1 (the live-view widget + overlay layer instead of the HMI card: shows the
+    image, then the frame; with fail+noimg the widget must clear the earlier pixels),
     corners=<r> (demo only: one `points` prim, ring markers of radius r px, on every box corner).
   -->
   <style>
@@ -22,6 +24,8 @@
     h1 { font-size:15px; font-weight:600; margin:0 0 10px; }
     p { margin:0 0 12px; color:var(--xi-muted); font-size:12px; }
     xi-card-image { height:min(calc((100vw - 32px) * 0.75 + 34px), 720px); }
+.lv { position:relative; width:min(100%, 960px); aspect-ratio:640/480; background:var(--xi-bg);
+      border:1px solid var(--xi-border); border-radius:6px; overflow:hidden; }
     #pick { margin-top:8px; font-size:12px; color:var(--xi-muted); min-height:1.4em; }
   </style>
 </head>
@@ -31,7 +35,7 @@
   <div id="host"></div>
   <div id="pick"></div>
   <script type="module">
-    import { decodeXEX1 } from "/ui-components/dist/xi-components.esm.js";
+    import { decodeXEX1, mountLiveView, mountOverlayLayer } from "/ui-components/dist/xi-components.esm.js";
     const q = new URLSearchParams(location.search);
     document.documentElement.dataset.theme = q.get("theme") || "light";
     const bytes = new Uint8Array(await (await fetch("/toolbox/pluginlets/overlay/tests/fixtures/blob-frame.xex1")).arrayBuffer());
@@ -63,6 +67,26 @@
     const options = {};
     if (q.get("ngOnly")) options.ngOnly = true;
     if (q.get("labels")) options.labels = q.get("labels");
+    if (q.get("lv")) {
+      // live-view widget (canvas) with the overlay layer on top, fed like a transport would.
+      const good = decodeXEX1(bytes);
+      const box = document.createElement("div");
+      box.className = "lv";
+      document.getElementById("host").append(box);
+      let feed;
+      mountLiveView(box, "ui/blob0", { onFrame(ch, cb) { feed = cb; return () => {}; }, send() {} });
+      const ov = mountOverlayLayer(box, { frame: good, legend: !!q.get("legend"), options });
+      const im = good.images.find((i) => i.preview);
+      const proj = { w: good.values.w, h: good.values.h, crop: good.values.crop, scale: good.values.scale };
+      feed(im.preview.data, proj);
+      await new Promise((r) => setTimeout(r, 300));          // the image is on screen
+      const img = frame.images.find((i) => i.preview);
+      feed(img ? img.preview.data : null, img ? proj : undefined);
+      ov.update(frame);
+      document.getElementById("sub").textContent = `live-view widget · seq ${frame.seq}` +
+        (q.get("fail") ? ` · demo failed run (${q.get("fail")})` + (img ? "" : ", no image") : "");
+      window.__ready = true;
+    } else {
     const card = document.createElement("xi-card-image");
     card.config = { title: "Station image", overlay: { legend: !!q.get("legend"), interactive: !!q.get("interactive"), options } };
     card.binding = { channel: "ui/blob0" };
@@ -77,6 +101,7 @@
     });
     card.show(frame);
     window.__ready = true;
+    }
   </script>
 </body>
 </html>

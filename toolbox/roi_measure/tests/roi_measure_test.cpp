@@ -110,6 +110,30 @@ XI_TEST(preview_only_while_watched) {
     h().destroy(inst);
 }
 
+XI_TEST(fault_shows_na_reason_no_image) {
+    void* inst = make("part");
+    auto px = patch(10, 10);
+    h().ui.frames.clear();
+    h().ui.subscribed = true;
+    {
+        auto in = h().input();
+        xi::testing::add_image(in, "cam2", W, H, 1, px.data());
+        xi::pose::write(in, "part", {{1, 0, 0, 0, 1, 0}, "frame", "t0", 1});
+        XI_EXPECT_EQ(h().run(inst, in).fault(), xi::pose::kTargetMismatch);
+    }
+    XI_EXPECT_EQ(h().ui.frames.size(), size_t(1));
+    XI_EXPECT(h().ui.any_contains("pose 'part' is for 'frame', not 'cam2'"));
+    XI_EXPECT(!h().ui.any_contains("crop") && !h().ui.any_contains("Measurement ROI"));   // no image, no shapes
+    {
+        auto in = h().input();                               // no image at all
+        XI_EXPECT_EQ(h().run(inst, in).fault(), "missing_input");
+    }
+    XI_EXPECT(h().ui.any_contains("no image 'cam2'"));
+    h().ui.subscribed = false;
+    h().ui.frames.clear();
+    h().destroy(inst);
+}
+
 int main() {
     for (const auto& r : xi::test::run_all()) if (!r.passed) return 1;
     return 0;

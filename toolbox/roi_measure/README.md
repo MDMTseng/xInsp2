@@ -30,8 +30,10 @@ Open a configured instance in VS Code to edit its
 [geometry leaf](../pluginlets/controls/README.md). The editor draws a
 separate outline using the template map in the same preview. See
 [Edit the ROI on the image](../../docs/guides/plugin-conventions.md#edit-the-roi-on-the-image).
-Only successful measurements publish previews. A fault produces no new
-image, so use the numeric fields to repair an out-of-bounds ROI.
+A successful measurement publishes the image with the ROI outline. A
+fault publishes no image and no shapes. It sends status `na` and one line
+saying why, and the viewer shows that line instead of the last good frame.
+Use the numeric fields to repair an out-of-bounds ROI.
 
 ## Run the example
 

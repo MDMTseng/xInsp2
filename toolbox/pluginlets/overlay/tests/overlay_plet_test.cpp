@@ -284,6 +284,15 @@ int main() {
         CHECK(decode(a.finish()[1].value).get("reason") == nullptr);
         Overlay b; b.status(St::ng, "");
         CHECK(decode(b.finish()[1].value).get("reason") == nullptr);
+        Overlay blank; blank.status(St::na, " \t\x1b\x7f ");          // all control/space
+        CHECK(decode(blank.finish()[1].value).get("reason") == nullptr);
+        Overlay sep; sep.status(St::na, "  a\xE2\x80\xA8" "b\x0b" " c  ");   // U+2028, VT, trim
+        CHECK(decode(sep.finish()[1].value).get("reason")->s == "a b  c");
+        // status(St) clears an earlier reason
+        Overlay again; again.status(St::ng, "x").status(St::ok);
+        Node am = decode(again.finish()[1].value);
+        CHECK(am.get("reason") == nullptr && am.get("status")->s == "ok");
+        CHECK(Overlay::Limits{}.max_reason == xi::pluginlet::overlay_keys::kMaxReason);
         // clipped at a code-point boundary
         Overlay::Limits lim; lim.max_reason = 4;
         Overlay c{true, lim}; c.status(St::ng, "ab\xC3\xA9\xC3\xA9");   // "abéé"

@@ -56,6 +56,9 @@ namespace overlay_keys {
     inline constexpr const char* kMeta    = "plet/xi.overlay/meta";
     inline constexpr const char* kDraw    = "plet/xi.overlay/draw";
     inline constexpr int64_t     kV       = 1;
+    // Longest meta.reason in UTF-8 bytes. Mirrored as OverlayLimits.reasonBytes
+    // in contract.ts and REASON_BYTES in ui/lib/overlay.mjs (a test checks).
+    inline constexpr size_t kMaxReason = 160;
     // xi.ui.sink probe reply key (same probe live-view uses).
     inline constexpr const char* kSubscribed = "subscribed";
 }
@@ -82,7 +85,7 @@ public:
         size_t max_points = 100000;
         size_t max_id     = 32;
         size_t max_label  = 64;
-        size_t max_reason = 160;   // meta.reason, UTF-8 bytes
+        size_t max_reason = overlay_keys::kMaxReason;   // meta.reason, UTF-8 bytes
         double simplify   = 0.5;   // Douglas-Peucker tolerance (px) before dropping
     };
     // One finished pack entry (tag = XI_PACK_TAG_*; value = canonical msgpack).
@@ -179,15 +182,29 @@ public:
         if (active_) { src_plugin_ = plugin; src_instance_ = instance; }
         return *this;
     }
-    Overlay& status(St s) { if (active_) status_ = s; return *this; }
-    // Failed run: status ng/na plus ONE line saying why (meta.reason). Send no
-    // shapes; the viewer shows the line in their place. CR/LF/TAB become
-    // spaces, the text is clipped to Limits::max_reason bytes. Empty = no reason.
+    // Overall status; clears any earlier reason.
+    Overlay& status(St s) { if (active_) { status_ = s; reason_.clear(); } return *this; }
+    // Status plus ONE line saying why (meta.reason), shown by the viewer. Any
+    // status may carry one. A run that could not compute (a fault) uses St::na
+    // and sends no shapes; St::ng is only for a reject the plugin computed.
+    // Control characters and U+2028/2029 become spaces, the line is trimmed and
+    // clipped to Limits::max_reason bytes. A blank reason sets none.
     Overlay& status(St s, std::string_view reason) {
         if (!active_) return *this;
-        status_ = s;
-        reason_ = clip(reason, lim_.max_reason);
-        for (char& c : reason_) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        status(s);
+        std::string r(reason);
+        for (size_t i = 0; i < r.size(); ++i) {
+            const auto c = static_cast<unsigned char>(r[i]);
+            if (c < 0x20 || c == 0x7F) r[i] = ' ';
+            else if (c == 0xE2 && i + 2 < r.size() && static_cast<unsigned char>(r[i + 1]) == 0x80 &&
+                     (static_cast<unsigned char>(r[i + 2]) == 0xA8 || static_cast<unsigned char>(r[i + 2]) == 0xA9))
+                r.replace(i, 3, " ");
+        }
+        const size_t b = r.find_first_not_of(' ');
+        if (b == std::string::npos) return *this;
+        const size_t e = r.find_last_not_of(' ');
+        reason_ = clip(std::string_view(r).substr(b, e - b + 1), lim_.max_reason);
+        while (!reason_.empty() && reason_.back() == ' ') reason_.pop_back();
         return *this;
     }
     Overlay& setting(std::string_view k, double d)  { if (active_) settings_.push_back({std::string(k), 1, d, 0, {}}); return *this; }

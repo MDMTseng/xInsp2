@@ -26,21 +26,24 @@ Include the header the same way `blob_analysis` does
 (`#include "../pluginlets/overlay/overlay.hpp"`) or as
 `<overlay/overlay.hpp>` through `xi_use_pluginlet`.
 
+Publish the overlay with live-view's `publish_overlay`, the one way for a
+plugin preview. It passes the input image by its blob handle (zero copy),
+forwards `$origin`, and calls `build` only while a viewer is subscribed:
+
 ```cpp
-std::optional<xi::pluginlet::Overlay> ov;
-std::vector<xi::pluginlet::LiveView::Extra> extras;
-view_.publish_lazy([&] {                    // runs only while a viewer is subscribed
-    auto& o = ov.emplace();
+view_.publish_overlay<xi::pluginlet::Overlay>(in, key, [&](auto& o) {
     o.src("my_plugin", name()).setting("threshold", t)
      .layer("results", "Results").role("bbox", "Bounds")
      .target(xi::pluginlet::LiveView::kImage, w, h);
     o.rect("7", "bbox", "results", x0 - 0.5, y0 - 0.5, x1 - x0 + 1, y1 - y0 + 1)
      .st(pass).v("area", area).label("#7");
-    extras = o.live_view_extras<xi::pluginlet::LiveView::Extra>();
-    return xi::pluginlet::LiveView::Input{img, handle, {}, nullptr, origin,
-                                          extras.data(), extras.size()};
 });
 ```
+
+It returns false when nobody watches, when `key` is not a u8 image, or
+when another publish holds live-view's lock (the frame is dropped, never
+waited for; see THREADING in `live_view.hpp`). `publish_lazy` with
+`live_view_extras<T>()` stays as the low-level path.
 
 * Prim calls take an object id, a role and a layer, then the geometry.
   Use one id for every prim of one result object. The returned handle
@@ -63,46 +66,29 @@ view_.publish_lazy([&] {                    // runs only while a viewer is subsc
   polyline at 0.5 px before dropping it, clips ids to 32 bytes and labels
   to 64 bytes on UTF-8 boundaries, rounds coordinates to 0.01 px and drops
   non-finite geometry. Drops are counted in `meta.trunc`.
-* A failed run sends no shapes. Call `status(St::ng, "why")` (or
-  `St::na`) instead of adding prims. It sets `meta.status` and a one-line
-  `meta.reason`. Line breaks and tabs become spaces and the line is
-  clipped to `Limits::max_reason` (160 bytes). `status(St)` alone sets
-  no reason.
+* `status(St, "why")` sets `meta.status` and a one-line `meta.reason`;
+  any status may carry one. `status(St)` alone clears it. Control
+  characters become spaces, the line is trimmed and clipped to
+  `Limits::max_reason` (the limit is in
+  [overlay.md](../../../docs/contracts/overlay.md#base-plugins-first-batch)).
+* A run that could not compute (a fault: missing input, missing pose,
+  camera timeout) uses `St::na`, never `St::ng`. A fault is not a verdict
+  ([architecture-roles](../../../docs/architecture-roles.md)). Use `St::ng`
+  only for a reject the plugin itself computed. A fault sends no image
+  and no shapes, so use `publish_overlay_values`. Nothing is built while
+  nobody watches, and the next `publish_overlay` resends the image even
+  when the pixels did not change:
 
   ```cpp
-  o.layer("results", "Results").target(xi::pluginlet::LiveView::kImage, w, h);
-  if (!found) o.status(xi::pluginlet::St::na, "no match above 0.60");
+  out.fault(code, key, why);
+  view_.publish_overlay_values<xi::pluginlet::Overlay>([&](auto& o) {
+      o.src("my_plugin", name()).status(xi::pluginlet::St::na, why);
+  });
   ```
 
-  When the run has no image to show (a fault, no frame), send the entries
-  alone with `LiveView::publish_values(extras, n)`. It uses the same channel
-  and `$seq` counter as `publish`, sends only while a viewer is subscribed,
-  and invalidates the image dedup, so the next `publish` resends even
-  unchanged pixels. The HMI image card then shows an empty box with the
-  reason line.
-
-  ```cpp
-  xi::pluginlet::Overlay o(host, "ui/" + name());
-  o.status(xi::pluginlet::St::ng, "camera timeout");
-  auto extras = o.live_view_extras<xi::pluginlet::LiveView::Extra>();
-  view_.publish_values(extras.data(), extras.size());
-  ```
-
-For the usual case (the input image plus an overlay), use
-`LiveView::publish_overlay<Overlay>(in, im, key, build)`. It passes the
-image's blob handle for zero copy, forwards `$origin`, and calls `build`
-only while a viewer is subscribed. It returns false and skips the frame
-when another publish is in progress.
-`publish_overlay_values<Overlay>(build)` is the version for a failed run
-with no image, using `publish_values`.
-
-```cpp
-view_.publish_overlay<xi::pluginlet::Overlay>(in, *im, key, [&](auto& o) {
-    o.src("my_plugin", name()).layer("results", "Results")
-     .target(xi::pluginlet::LiveView::kImage, im->width, im->height);
-    o.rect("7", "bbox", "results", x, y, w, h).st(pass);
-});
-```
+  The HMI image card and the live-view widget show no earlier pixels for
+  it, and the overlay layer shows the line. `publish_values(extras, n)` is
+  the low-level form.
 
 ### Demand gate and cost
 

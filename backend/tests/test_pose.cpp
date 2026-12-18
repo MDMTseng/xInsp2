@@ -121,6 +121,12 @@ int main() {
         }
         xi::PackOut o2(fi);
         CHECK(!bind(sin,o2,"missing","cam2"));       // why is optional
+        std::string why_text;
+        xi::PackOut o3(fi);
+        CHECK(!xi::pose::bind(sin,o3,"part","frame",nullptr,&why_text));
+        CHECK(why_text == "pose 'part' is for 'cam2', not 'frame'");
+        auto h3 = o3.seal();
+        fi->release(h3);
         auto h2 = o2.seal();
         CHECK(xi::PackIn(fi,h2).is_fault());
         fi->release(h2);

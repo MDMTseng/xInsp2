@@ -101,3 +101,36 @@ test("live-view zoom uses original crop coordinates on a downsampled first frame
   await tick(w);
   assert.deepEqual(sent, { type: "viewport", channel: "ui/det", x: 100, y: 50, w: 880, h: 660 });
 });
+
+test("live-view: an image-less frame (jpeg null) clears the pixels; a stale decode never paints", async (t) => {
+  const host = await mount("<div></div>");
+  const calls = [];
+  t.mock.method(w.HTMLCanvasElement.prototype, "getContext", () => ({
+    drawImage() { calls.push("draw"); }, clearRect() { calls.push("clear"); } }));
+  const oldImage = globalThis.Image;
+  t.after(() => { globalThis.Image = oldImage; });
+  let pendingLoad = null;
+  globalThis.Image = class {
+    naturalWidth = 40; naturalHeight = 30;
+    set src(url) { pendingLoad = () => this.onload(); }
+  };
+  let receive;
+  const dispose = mountLiveView(host, "ui/x", {
+    onFrame(channel, cb) { receive = cb; return () => {}; }, send() {},
+  });
+  t.after(dispose);
+  receive(new Uint8Array([1]));
+  pendingLoad();
+  assert.deepEqual(calls, ["draw"]);
+  receive(new Uint8Array([2]));          // decode in flight ...
+  const late = pendingLoad;
+  receive(null);                         // ... then a failed run without image
+  assert.deepEqual(calls, ["draw", "clear"]);
+  assert.ok("noImage" in host.dataset);
+  late();                                // the older image must not come back
+  assert.deepEqual(calls, ["draw", "clear"]);
+  receive(new Uint8Array([3]));
+  pendingLoad();
+  assert.deepEqual(calls, ["draw", "clear", "draw"]);
+  assert.ok(!("noImage" in host.dataset));
+});

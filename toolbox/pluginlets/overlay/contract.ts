@@ -87,7 +87,7 @@ export interface Meta {
   settings?: Record<string, number | string | boolean>;
   units?: Record<string, string>;
   status?: St;
-  /** failed run (status ng/na, no shapes): one line saying why */
+  /** one line saying why, with any status (a fault: status na, no shapes) */
   reason?: string;
   /** z-order = array order; debug layers start hidden */
   layers: { id: string; label: string; debug?: boolean }[];
@@ -134,6 +134,8 @@ export const OverlayLimits = {
   points: 100000,
   idBytes: 32,
   labelBytes: 64,
+  /** meta.reason (overlay.hpp overlay_keys::kMaxReason) */
+  reasonBytes: 160,
   simplifyPx: 0.5,
   roundPx: 0.01,
 } as const;
