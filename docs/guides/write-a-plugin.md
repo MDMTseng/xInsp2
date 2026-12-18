@@ -1047,12 +1047,15 @@ These hold regardless of plugin type (T0–T3) and mirror the script-side rules 
    reopen and on `rebuild_plugins`. OpenMP worker threads outlive the parallel
    region. If the unload drops the last reference to the OpenMP runtime
    (`vcomp140.dll`, `libomp`), those threads run unmapped code and the process
-   crashes. The SDK handles this for you: a plugin built with OpenMP (`_OPENMP`)
-   pins its OpenMP runtime on the first `xi_plugin_create` (`XI_PLUGIN_IMPL`).
-   The runtime then stays loaded for the life of the process, while your DLL
-   still unloads. You need no code and no `OMP_WAIT_POLICY` setting. Only
-   `XI_PLUGIN_IMPL` must be in a source file compiled with OpenMP, which is the
-   case when the whole target links `OpenMP::OpenMP_CXX`.
+   crashes. The SDK handles this for you, however the OpenMP gets in: your own
+   code, a static library you link, or a third-party DLL. `XI_PLUGIN_IMPL` pins
+   every known OpenMP runtime that is loaded (vcomp, libomp, libiomp5) at the
+   first `xi_plugin_create`. `XI_PLUGIN_PACK_DOOR` pins again once after the
+   first `process()`, which covers a library that loads its runtime on first
+   use. A pinned runtime stays loaded for the life of the process, while your
+   DLL still unloads. You need no code and no `OMP_WAIT_POLICY` setting. A
+   runtime with an unknown module name is pinned only when the file with
+   `XI_PLUGIN_IMPL` is itself compiled with OpenMP.
 6. **Reentrancy is about `process`-vs-`process`, not config swaps.** The `CallScope`
    gate already serializes config ops (`set_def` / `commit`) against `process` for a
    non-reentrant instance; opting into `reentrant=true` is what makes N `process`

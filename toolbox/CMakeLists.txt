@@ -734,24 +734,52 @@ target_compile_definitions(harness_staged_test PRIVATE
 add_dependencies(harness_staged_test config_swap_probe)
 add_test(NAME harness_staged_test COMMAND harness_staged_test)
 
-# OpenMP plugin unload (SDK pin in xi_abi.hpp): omp_probe is built with OpenMP;
-# harness_omp_test unloads it with worker threads alive and must exit 0.
-# qa/qa_omp_unload drives the same DLL through a backend project reopen.
+# OpenMP plugin unload (SDK pin in xi_abi.hpp). omp_probe runs OpenMP work and
+# is unloaded with worker threads alive; harness_omp_test must exit 0. Three
+# builds of the same plugin source: OpenMP in the plugin (omp_probe), only in a
+# linked static library (omp_probe_static), only in a third-party DLL
+# (omp_probe_dll). qa/qa_omp_unload drives omp_probe through a backend reopen.
 find_package(OpenMP COMPONENTS CXX)
 if(OpenMP_CXX_FOUND)
     set(XI_OMP_PROBE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/testing/tests/omp_probe)
-    add_library(omp_probe SHARED ${XI_OMP_PROBE_DIR}/omp_probe.cpp)
-    target_include_directories(omp_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+    set(XI_OMP_OUT ${CMAKE_CURRENT_BINARY_DIR}/omp_probe_out)
+    function(xi_omp_probe_target name)
+        target_include_directories(${name} PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
+        set_target_properties(${name} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE ${XI_OMP_OUT}
+            LIBRARY_OUTPUT_DIRECTORY_RELEASE ${XI_OMP_OUT})
+    endfunction()
+    # 1. OpenMP in the plugin itself (also copied next to its plugin.json for qa)
+    add_library(omp_probe SHARED ${XI_OMP_PROBE_DIR}/omp_probe.cpp ${XI_OMP_PROBE_DIR}/omp_spin.cpp)
     target_link_libraries(omp_probe PRIVATE OpenMP::OpenMP_CXX)
+    target_include_directories(omp_probe PRIVATE ${XI_INCLUDE} ${XI_VENDOR})
     set_target_properties(omp_probe PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY_RELEASE ${XI_OMP_PROBE_DIR}
         LIBRARY_OUTPUT_DIRECTORY_RELEASE ${XI_OMP_PROBE_DIR})
+    # 2. OpenMP only in a static library; the plugin TU is built without it
+    add_library(omp_spin_static STATIC ${XI_OMP_PROBE_DIR}/omp_spin.cpp)
+    target_link_libraries(omp_spin_static PRIVATE OpenMP::OpenMP_CXX)
+    add_library(omp_probe_static SHARED ${XI_OMP_PROBE_DIR}/omp_probe.cpp)
+    target_link_libraries(omp_probe_static PRIVATE omp_spin_static)
+    xi_omp_probe_target(omp_probe_static)
+    # 3. OpenMP only in a third-party DLL the plugin links
+    add_library(omp_spin_dll SHARED ${XI_OMP_PROBE_DIR}/omp_spin.cpp)
+    target_link_libraries(omp_spin_dll PRIVATE OpenMP::OpenMP_CXX)
+    target_compile_definitions(omp_spin_dll PRIVATE "OMP_SPIN_API=__declspec(dllexport)")
+    set_target_properties(omp_spin_dll PROPERTIES PREFIX "")
+    add_library(omp_probe_dll SHARED ${XI_OMP_PROBE_DIR}/omp_probe.cpp)
+    target_compile_definitions(omp_probe_dll PRIVATE "OMP_SPIN_API=__declspec(dllimport)")
+    target_link_libraries(omp_probe_dll PRIVATE omp_spin_dll)
+    xi_omp_probe_target(omp_probe_dll)
+    xi_omp_probe_target(omp_spin_dll)
+
     add_executable(harness_omp_test ../sdk/testing/tests/harness_omp_test.cpp)
     target_include_directories(harness_omp_test PRIVATE
         ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${XINSP2_TESTING_DIR})
-    target_compile_definitions(harness_omp_test PRIVATE OMP_DLL_PATH="$<TARGET_FILE:omp_probe>")
-    add_dependencies(harness_omp_test omp_probe)
-    add_test(NAME harness_omp_test COMMAND harness_omp_test)
+    add_dependencies(harness_omp_test omp_probe omp_probe_static omp_probe_dll)
+    add_test(NAME harness_omp_test COMMAND harness_omp_test $<TARGET_FILE:omp_probe>)
+    add_test(NAME harness_omp_static_test COMMAND harness_omp_test $<TARGET_FILE:omp_probe_static>)
+    add_test(NAME harness_omp_dll_test COMMAND harness_omp_test $<TARGET_FILE:omp_probe_dll>)
 endif()
 
 # polaris2 CORE-CODEC EVICTION (stage 1) — the HOST's read_image_file

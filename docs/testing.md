@@ -710,9 +710,11 @@ Precise wording so the baselines aren't over-read:
   `publish_values` are covered by ctest `cap_ui_egress_test` (including RGBA previews).
   ctest `harness_staged_test` runs the harness's prepare / commit / drop wrappers
   on `config_swap_probe`.
-- **OpenMP plugin unload** — `sdk/testing/tests/omp_probe` is a plugin built with OpenMP.
-  ctest `harness_omp_test` unloads it while its OpenMP workers are alive and must
-  exit 0 with the runtime still loaded. `qa/qa_omp_unload` does the same through a
+- **OpenMP plugin unload** — `sdk/testing/tests/omp_probe` runs OpenMP work, built three
+  ways: OpenMP in the plugin, only in a linked static library, only in a third-party
+  DLL. ctests `harness_omp_test`, `harness_omp_static_test` and `harness_omp_dll_test`
+  unload each while its OpenMP workers are alive and must exit 0 with the runtime
+  still loaded. `qa/qa_omp_unload` does the same through a
   backend project reopen and close, then a clean shutdown. Both crash without the
   runtime pin in `xi_abi.hpp`.
 - **Step library, unit level (Step Map P0)** — ctest `xi_step`

@@ -128,7 +128,15 @@ public:
         host_.get_interface = &iface_;
         if (self_()) die_("only one Harness per process; already loaded before", dll_path);
         self_() = this;
-        HMODULE dll = LoadLibraryA(dll_path);
+        // The DLL's own folder is searched for its dependencies (a third-party
+        // DLL next to the plugin), as the host does for plugin folders.
+        std::string native(dll_path);
+#ifdef _WIN32
+        for (char& ch : native) if (ch == '/') ch = '\\';   // the flag wants a native absolute path
+#endif
+        HMODULE dll = LoadLibraryExA(native.c_str(), nullptr,
+                                     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!dll) dll = LoadLibraryA(dll_path);
         if (!dll) die_("cannot load", dll_path);
         dll_ = dll;
         auto ver = (int (*)())GetProcAddress(dll, "xi_plugin_abi_version");

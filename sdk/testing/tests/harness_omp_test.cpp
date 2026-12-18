@@ -10,13 +10,13 @@
 #include <memory>
 #include <thread>
 
-#ifndef OMP_DLL_PATH
-#define OMP_DLL_PATH "xi-omp_probe.dll"
-#endif
-
-int main() {
+// argv[1] = the plugin DLL: omp_probe (OpenMP in the plugin), omp_probe_static
+// (OpenMP only in a linked static library) or omp_probe_dll (only in a
+// third-party DLL). The pin must hold in all three.
+int main(int argc, char** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: harness_omp_test <plugin.dll>\n"); return 2; }
     int fails = 0;
-    auto h = std::make_unique<xi::testing::Harness>(OMP_DLL_PATH);
+    auto h = std::make_unique<xi::testing::Harness>(argv[1]);
     void* inst = h->create("omp0");
     for (int i = 0; i < 3; ++i) {
         auto in = h->input();
