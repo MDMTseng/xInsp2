@@ -194,6 +194,12 @@ int main() {
         CHECK(!xi::script::load_script(GOLDEN_PLUGIN_DLL, ls, err));
         CHECK(err.find("xi_script_abi_version") != std::string::npos);
     }
+    {   // a stamp of another ABI is refused too, naming both versions
+        xi::script::LoadedScript ls;
+        std::string err;
+        CHECK(!xi::script::load_script(STALE_SCRIPT_DLL, ls, err));
+        CHECK(err.find("built for ABI 12") != std::string::npos);
+    }
 
     if (g_failures == 0) {
         std::printf("\nALL TESTS PASSED\n");

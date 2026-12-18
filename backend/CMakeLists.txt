@@ -358,16 +358,19 @@ target_compile_definitions(stale_plugin_v9 PRIVATE STALE_PLUGIN_ABI=9)
 add_library(stale_plugin_v10 SHARED tests/stale_plugin.cpp)
 target_compile_definitions(stale_plugin_v10 PRIVATE STALE_PLUGIN_ABI=10)
 
+add_library(stale_script_probe SHARED tests/stale_script_probe.cpp)   # ABI v13: stamped 12, refused
+
 add_executable(test_golden_plugin tests/test_golden_plugin.cpp)
 target_link_libraries(test_golden_plugin PRIVATE xi_core)
 if(WIN32)
     target_link_libraries(test_golden_plugin PRIVATE Ws2_32)
 endif()
-add_dependencies(test_golden_plugin golden_plugin stale_plugin_v9 stale_plugin_v10)
+add_dependencies(test_golden_plugin golden_plugin stale_plugin_v9 stale_plugin_v10 stale_script_probe)
 target_compile_definitions(test_golden_plugin PRIVATE
     GOLDEN_PLUGIN_DLL="$<TARGET_FILE:golden_plugin>"
     STALE_V9_PLUGIN_DLL="$<TARGET_FILE:stale_plugin_v9>"
-    STALE_V10_PLUGIN_DLL="$<TARGET_FILE:stale_plugin_v10>")
+    STALE_V10_PLUGIN_DLL="$<TARGET_FILE:stale_plugin_v10>"
+    STALE_SCRIPT_DLL="$<TARGET_FILE:stale_script_probe>")
 add_test(NAME golden_plugin COMMAND test_golden_plugin)
 
 # [ABI v12 THE CUT: OQ-7 static cross-plugin Record field contract removed. The
