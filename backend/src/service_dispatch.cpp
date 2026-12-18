@@ -947,7 +947,8 @@ void config_fault_covered_(const std::set<std::string>& targets) {
     auto& gs = g_fault.groups;
     const size_t n = gs.size();
     gs.erase(std::remove_if(gs.begin(), gs.end(), [&](const FaultGroup& g) {
-        return std::all_of(g.targets.begin(), g.targets.end(), [&](auto& t) { return targets.count(t.first) != 0; });
+        return !g.targets.empty() &&
+               std::all_of(g.targets.begin(), g.targets.end(), [&](auto& t) { return targets.count(t.first) != 0; });
     }), gs.end());
     if (gs.size() == n || !gs.empty()) return;
     config_fault_clear_();

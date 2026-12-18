@@ -13,15 +13,15 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 |---|---|---|
 | An output with `xi::OutputSwitch` answers "taken" while its device is unplugged and only counts the pack as `blocked`. The line stays `running` unless the plugin reports `link_down`. | **fixed**: `push()` returns false, the plugin answers with a fault | `xi_switch.hpp` |
 | A call that waited during a rebuild can enter the new instance although it refused its def, and judge with the plugin's defaults. | open, read | `service_guard.hpp`, `xi_cabi_adapter.hpp` |
-| A null reply of a plugin clears its fault streak, so repeated hard failures look recovered. | **fixed** (unbuilt): a null reply counts as a fault | `service_sinks.cpp` |
-| With more workers than watchdog slots (64) a delivery can run unwatched. | **fixed** (unbuilt): 256 slots, a start warning above 128 workers, `unwatched` count in `set_watchdog_ms` | `service_state.hpp`, `service_sinks.cpp` |
+| A null reply of a plugin clears its fault streak, so repeated hard failures look recovered. | **fixed**: a null reply counts as a fault | `service_sinks.cpp` |
+| With more workers than watchdog slots (64) a delivery can run unwatched. | **fixed**: 256 slots, a start warning above 128 workers, `unwatched` count in `set_watchdog_ms` | `service_state.hpp`, `service_sinks.cpp` |
 | The output name in the watchdog's last log line is copied without synchronisation. | **fixed**: one atomic id of an interned name per slot + a slot generation | `service_state.hpp` |
 | `exchange` runs a command twice when the reply is larger than 64 KiB. | **fixed** (ABI v13): the reply is kept and fetched with `cmd == NULL` | `xi_abi.hpp`, `xi_cabi_adapter.hpp` |
 | `emit_pack` returns nothing: a source does not learn that its frame was dropped. | **fixed** (ABI v13): returns `XI_EMIT_*` | `xi_abi.h` |
 | A script DLL has no ABI version; an old one loads. | **fixed** (ABI v13): `xi_script_abi_version`, checked at load | `xi_script_loader.hpp` |
 | Queues are limited in frames, not in bytes: 100 frames of 20 MP colour are about 6 GB. | open | `xi_project_model.hpp` |
 | The exported HMI opens from `file://` and uses module scripts, which Chromium browsers usually block. | open, not tried | `tools/export_bundle.py`, `hmi/index.html` |
-| A def change is written out once per command, and the copies differ (`load_project` skips the crash count). | **fixed** (unbuilt): machine override and `load_project` share `override_guarded_set_def_` (crash count, on_fault, state, staged def made obsolete); `set_instance_def` keeps its own copy with the same steps | `service_cmd_project*.cpp`, `service_cmd_override.cpp` |
+| A def change is written out once per command, and the copies differ (`load_project` skips the crash count). | **fixed**: machine override and `load_project` share `override_guarded_set_def_` (crash count, on_fault, state, staged def made obsolete); `set_instance_def` keeps its own copy with the same steps | `service_cmd_project*.cpp`, `service_cmd_override.cpp` |
 | The supervisor empties the backend log at every respawn, so the log of the backend that died is lost. The crash history and dumps stay. | **fixed**: the last 5 are kept as `<be-log>.1` to `.5` | `xi_log_keep.hpp` |
 | Commands that an output holds (`off_policy: "hold"`) are lost without a report when its instance is made new (fault reinit, plugin rebuild) or the backend ends. They are not sent again: whether the device got them is not known. | open, by design | `xi_switch.hpp` |
 | `ws_override_model` failed once; 21 repeats passed. Cause unknown. | open | `vscode-extension/test`, ctest |

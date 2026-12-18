@@ -694,8 +694,8 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 if (st != g_staged_defs.end() && !stale) out[i].want = st->second.def;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
                 // Only a fresh prepare proves anything. Without one (a bare retry after a partial
-                // commit) a commit() that returns is a no-op: the hold ends only when the live
-                // defs converge (config_fault_settle_, via the touch below).
+                // commit) a commit() that returns is a no-op and the hold stays: it ends with a
+                // fresh commit of the group, a set def that converges, or accept_partial_commit.
                 proved = st != g_staged_defs.end() && !stale;
                 PluginCallResult gr;
                 if (!stale)
@@ -797,7 +797,6 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
                            ok ? "" : "commit failed");
             if (!proved) config_fault_put_(fault);   // nothing new went live: an earlier partial commit is not resolved
-            if (ok && !proved) config_fault_touch_(targets[i]);   // settle compares its live def
             out[i].ok = ok;
             out[i].proved = proved;
             out[i].result = r;
@@ -836,7 +835,7 @@ static bool hold_if_partial_(const std::vector<std::string>& targets, const std:
         if (all) {
             // A fault group ends when ALL of ITS targets were proved here; an unprepared
             // extra target of this command (a wider selector) does not veto it.
-            config_fault_covered_(proved);
+            if (!proved.empty()) config_fault_covered_(proved);
             return false;
         }
         FaultGroup g;
