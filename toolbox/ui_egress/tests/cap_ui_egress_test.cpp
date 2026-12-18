@@ -51,6 +51,7 @@
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
 #include <xi/xi_dynlib.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -227,8 +228,30 @@ int main() {
         frame.clear();
         CHECK(watched.publish(img));
         CHECK(frame.empty());
-        xi::binary_sink() = nullptr;
         CHECK(watched.hashes() == 2 && watched.stats().derived == 1 && watched.stats().deduped == 1);
+
+        // publish_values: a failed run -> a frame with only the extras (no image),
+        // next seq, and the next unchanged image is RESENT (dedup invalidated).
+        xi::mp::Writer mw;
+        mw.map(2); mw.key("status"); mw.str("ng"); mw.key("reason"); mw.str("no blob above 40 px");
+        const std::vector<uint8_t> meta = mw.take();
+        const xi::pluginlet::LiveView::Extra ex[] = {{"plet/xi.overlay/meta", XI_PACK_TAG_MP, &meta},
+                                                     {"skipped", XI_PACK_TAG_MP, nullptr}};
+        auto has = [&](std::string_view s) {
+            return std::search(frame.begin(), frame.end(), s.begin(), s.end()) != frame.end();
+        };
+        CHECK(watched.publish_values(ex, 2));
+        CHECK(frame.size() > 4 && std::memcmp(frame.data(), "XEX1", 4) == 0);
+        CHECK(has("plet/xi.overlay/meta") && has("no blob above 40 px"));
+        CHECK(!has("jpeg") && !has("skipped") && !has("crop"));
+        frame.clear();
+        CHECK(!watched.publish_values(ex + 1, 1));        // nothing to send
+        CHECK(frame.empty());
+        CHECK(watched.publish(img));                       // same pixels, sent again
+        CHECK(!frame.empty() && has("crop"));
+        CHECK(watched.stats().derived == 2);
+        xi::binary_sink() = nullptr;
+        CHECK(!view.publish_values(ex, 1));                // unsubscribed: dropped
     }
 
     SECTION("full path: a subscribed push is encoded ONCE and stored in expose");

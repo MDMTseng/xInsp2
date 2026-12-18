@@ -69,6 +69,20 @@ view_.publish_lazy([&] {                    // runs only while a viewer is subsc
   if (!found) o.status(xi::pluginlet::St::na, "no match above 0.60");
   ```
 
+  When the run has no image to show (a fault, no frame), send the entries
+  alone with `LiveView::publish_values(extras, n)`. It uses the same channel
+  and `$seq` counter as `publish`, sends only while a viewer is subscribed,
+  and invalidates the image dedup, so the next `publish` resends even
+  unchanged pixels. The HMI image card then shows an empty box with the
+  reason line.
+
+  ```cpp
+  xi::pluginlet::Overlay o(host, "ui/" + name());
+  o.status(xi::pluginlet::St::ng, "camera timeout");
+  auto extras = o.live_view_extras<xi::pluginlet::LiveView::Extra>();
+  view_.publish_values(extras.data(), extras.size());
+  ```
+
 ### Demand gate and cost
 
 There are two ways to build only when someone watches:

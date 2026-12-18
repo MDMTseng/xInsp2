@@ -14,6 +14,7 @@
 //     xi::pluginlet::LiveView view_{host, "ui/" + name};   // in the ctor
 //     ...
 //     view_.publish(painted_image);                        // per processed frame
+//     view_.publish_values(extras.data(), extras.size());  // failed run: no image
 //
 // It owns the whole fiddly protocol its UI half (live_view.ui.ts) speaks — the
 // author never touches a channel string, a subscription probe, or a viewport
@@ -149,6 +150,30 @@ public:
         pending_ = &input;
         struct Reset { const Input*& p; ~Reset() { p = nullptr; } } reset{pending_};
         return cell_.refresh(h).served();
+    }
+
+    // A frame with NO image, only `extras` — e.g. a failed run's overlay entries
+    // (meta.status + meta.reason, no shapes). Same channel and $seq counter as
+    // publish(); it invalidates the image dedup so the next publish() resends
+    // even unchanged pixels (the viewer is not left on this frame). Sent only
+    // while a viewer is subscribed; not deduped (one small frame per call).
+    // Returns true when the frame went to the sink.
+    bool publish_values(const Extra* extras, size_t n_extras) {
+        cell_.invalidate();
+        snapshot_ = demand_();
+        if (!snapshot_.viewers || !pk_) return false;
+        std::vector<xex1::V3Entry> entries;
+        for (size_t i = 0; i < n_extras; ++i) {
+            const Extra& x = extras[i];
+            if (!x.value) continue;
+            auto& e = entries.emplace_back();
+            e.key = x.key;
+            e.tag = x.tag;
+            e.value = *x.value;
+        }
+        if (entries.empty()) return false;
+        sink_(xex1::encode_frame_v3(channel_, ++seq_, entries));
+        return true;
     }
 
     uint64_t hashes() const { return hashes_; }

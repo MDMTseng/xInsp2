@@ -105,7 +105,10 @@ When a run fails, send no shapes. Set `meta.status` to `ng` or `na`
 and put one line with the reason in `meta.reason`, a string. The
 viewer shows that line in place of the shapes. The native builder does
 both with `status(St::ng, "why")`. It turns line breaks and tabs into
-spaces and clips the line to 160 UTF-8 bytes.
+spaces and clips the line to 160 UTF-8 bytes. When the run has no image,
+send the overlay entries alone with `LiveView::publish_values`. The
+frame has no image, so the viewer shows an empty box with the line and
+no earlier pixels.
 
 ## Transport and current gaps
 

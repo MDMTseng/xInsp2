@@ -188,6 +188,7 @@ export class ImageCard extends ChannelCard {
         || images.find(i => i.key === (values.$key || "img")) || images[0];
     const jpeg = im?.preview?.data ?? im?.jpeg ?? values[key || "frame"];
     const canvas = node("canvas");
+    let noImage = false;
     canvas.setAttribute("aria-label", this.config?.title || this.binding.channel);
     const ctx = canvas.getContext("2d");
     if (jpeg instanceof Uint8Array) {
@@ -209,6 +210,12 @@ export class ImageCard extends ChannelCard {
         img.data[p+3] = c === 4 ? pixels[i+3] : 255;
       }
       ctx.putImageData(img, 0, 0);
+    } else if (this.config?.overlay !== false && overlayFromFrame(frameIn)?.meta.reason) {
+      // A failed run sent no image (LiveView::publish_values): an empty box with
+      // the overlay's reason line. No previous pixels are implied.
+      const g = groupFor(overlayFromFrame(frameIn), key);
+      canvas.width = values.w || g?.w || 4; canvas.height = values.h || g?.h || 3;
+      noImage = true;
     } else return this.message("card.empty");
     const { x, y, cw, ch, w, h } = projection(values, canvas.width, canvas.height);
     const box = node("div");
@@ -216,6 +223,10 @@ export class ImageCard extends ChannelCard {
     const frame = node("div");
     frame.style.cssText = `position:absolute;inset:0;margin:auto;aspect-ratio:${w}/${h};width:min(100cqw,${100*w/h}cqh);overflow:hidden`;
     canvas.style.cssText = `position:absolute;left:${100*x/w}%;top:${100*y/h}%;width:${100*cw/w}%;height:${100*ch/h}%;object-fit:fill`;
+    if (noImage) {
+      frame.dataset.noImage = "";
+      frame.style.background = "var(--xi-card-noimage-bg, color-mix(in srgb, var(--xi-fg, #1f2937) 10%, transparent))";
+    }
     frame.append(canvas); box.append(frame);
     const layer = this.overlayLayer(frameIn, im?.key ?? key ?? "frame");
     if (layer) frame.append(layer);

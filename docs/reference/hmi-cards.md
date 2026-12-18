@@ -61,7 +61,9 @@ When the frame also carries [xi.overlay/1](../contracts/overlay.md)
 entries with a draw group whose `target` names the shown image, the card
 draws them with the overlay pluginlet's `<xi-overlay-layer>` over the
 fitted area. A failed run's frame with no shapes but a `meta.reason`
-also mounts the layer, which shows that line. Set the card config `overlay` to `false` to hide it, or to
+also mounts the layer, which shows that line. A frame with no image
+and a `meta.reason` (`LiveView::publish_values`) shows an empty box with
+the line, never the previous pixels. Set the card config `overlay` to `false` to hide it, or to
 `{"legend":true,"interactive":true,"options":{"ngOnly":true}}` to show
 the toggle bar above the image (never over it), enable click selection
 and set initial options. The card

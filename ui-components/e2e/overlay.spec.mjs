@@ -71,6 +71,8 @@ const FAILED = [
   ["reason-na-light-narrow", 360, "theme=light&legend=1&fail=na"],
   ["reason-na-dark-narrow", 360, "theme=dark&legend=1&fail=na"],
   ["reason-na-dark-wide", 1100, "theme=dark&legend=1&fail=na"],
+  ["noimg-ng-light-wide", 1100, "theme=light&legend=1&fail=ng&noimg=1"],
+  ["noimg-na-dark-narrow", 360, "theme=dark&legend=1&fail=na&noimg=1"],
 ];
 for (const [name, width, query] of FAILED) {
   test(`overlay ${name}`, async ({ page }) => {
