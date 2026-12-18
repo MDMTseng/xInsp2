@@ -277,6 +277,7 @@ static void test_dispatch_dual_carry() {
         xi::TriggerBus::instance().clear_sink();
         CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f2, 0) == XI_EMIT_NOT_READY);
         fi->release(f2);
+        CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f2, 0) == XI_EMIT_EINVAL);   // released: dead
     }
 
     CHECK(pool_live() == base);   // the pack + its pooled image ref accounted for

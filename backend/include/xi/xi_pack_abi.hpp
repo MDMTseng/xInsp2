@@ -473,7 +473,9 @@ inline int32_t f_emit_pack(const char* emitter, xi_trigger_id id,
     if (f == XI_PACK_NULL) return XI_EMIT_EINVAL;
     // The event's ref is framework-transient — an untracked ++rc, released by
     // the dispatcher on another thread via f_release_for_bus.
-    PackRegistry::instance().retain_untagged(f);       // the event's ref
+    // Same single registry lock as before; a released (dead) handle takes no ref
+    // and is refused instead of routed (Codex v13 #6).
+    if (!PackRegistry::instance().retain_n(f, 1)) return XI_EMIT_EINVAL;   // the event's ref
     return TriggerBus::instance().emit_pack(emitter ? emitter : "", id, ts, f);
 }
 
