@@ -62,6 +62,12 @@ static void test_unknown_keys() {
     }
     CHECK(xi::parse_declarations("not json").unknown_keys.empty());
     CHECK(xi::parse_declarations("[1,2]").unknown_keys.empty());
+    // ABI v13: keys with no effect are named as such, not as unknown.
+    auto r = xi::parse_declarations(
+        R"({"name":"x","trigger_policy":"any","isolation":"process","json_fallback":true,
+            "manifest":{"isolation":1}})");
+    CHECK(r.unknown_keys.empty());
+    CHECK(r.retired_keys.size() == 3);
 }
 
 static void test_schema_matches_host() {

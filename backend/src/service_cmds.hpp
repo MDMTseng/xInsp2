@@ -79,7 +79,7 @@ void control_tick_();
 
 // ---- inspection entry ------------------------------------------------------
 void run_one_inspection(xi::ws::Server& srv,
-                        int frame_hint = 1,
+                        int64_t frame_hint = 1,
                         int64_t run_id = 0,
                         const std::string& frame_path = "",
                         int64_t emit_seq = -1,

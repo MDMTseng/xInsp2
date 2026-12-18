@@ -281,67 +281,8 @@ inline void f_add_bin(xi_pack_builder b, const char* key, const void* data, int3
     if (auto* fb = PackRegistry::instance().builder(b))
         fb->add_bin(key ? key : "", data, len > 0 ? (size_t)len : 0);
 }
-// SOFT-RETIREMENT (CT ruling, 2026-07): the four @1 image slots are DEPRECATED
-// door adapters over the blob plane. They keep working unchanged — hard
-// retirement is deferred to the xInsp3 cutover — but each warns ONCE per process
-// per slot, naming the replacement, so residual callers surface. Same warn-once
-// pattern as the add_mp seam above (an inline function's local static has one
-// instance program-wide → one line per slot regardless of TU).
-inline void warn_legacy_image_slot_(std::atomic<bool>& warned, const char* slot) {
-    if (!warned.exchange(true)) {
-        std::fprintf(stderr,
-            "[xinsp2] xi.pack@1 %s: LEGACY image adapter (deprecated, still "
-            "working; hard-retire at the xInsp3 cutover). New code: "
-            "blob_mint/adopt_blob to produce + read_image_blob to consume an "
-            "xi/image self-describing blob — see docs/new_gen/"
-            "30-self-describing-blob-plane.md and 31-ui-egress-and-plugin-ui.md.\n",
-            slot);
-    }
-}
 
-// The frozen @1 image slots are DOOR ADAPTERS over the blob plane (spec 30,
-// TODO(selfdesc-B) inheritance marker). add_image synthesizes an "xi/image"
-// descriptor + mints a headed blob + copies pixels. A u8 (w,h,c) image → payload
-// w*h*c bytes.
-inline void f_add_image(xi_pack_builder b, const char* key,
-                        int32_t w, int32_t h, int32_t c, const void* px) {
-    auto* fb = PackRegistry::instance().builder(b);
-    if (!fb) return;
-    static std::atomic<bool> warned{false};
-    warn_legacy_image_slot_(warned, "builder_add_image");
-    // Guard the dims BEFORE the signed w*h*c multiply (mint_image does; this
-    // adapter must too — doc 28 finding B①). A non-positive dim, or a product
-    // over the pool cap, is refused rather than dropped silently via a wrapped
-    // length or left to signed-overflow UB.
-    if (w <= 0 || h <= 0 || c <= 0) return;
-    const uint64_t need = uint64_t(w) * uint64_t(h) * uint64_t(c);
-    if (need > uint64_t(INT32_MAX)) return;                    // pool per-buffer cap
-    xi::mp::Bytes desc = xi::make_image_desc(w, h, c, "u8");   // {t,w,h,c,dt}
-    if (desc.empty()) return;                                  // bad shape/dtype
-    fb->add_blob(key ? key : "", desc.data(), int32_t(desc.size()),
-                 px, int64_t(need));
-}
-// adopt_image over a RAW pixel handle: a raw pool buffer has no self-describing
-// head, so zero-copy adoption is impossible in the blob plane. The adapter
-// COPIES the pixels into a freshly-minted headed "xi/image" blob — keeping the
-// frozen slot honest (get_image still returns the pixels) rather than dropping
-// the entry. The caller keeps its own handle ref (we do NOT addref); it releases
-// as before. Zero-copy image hand-off is now: blob_mint(xi/image desc) → DMA into
-// the payload → builder_adopt_blob (package D migrates producers to it).
-inline void f_adopt_image(xi_pack_builder b, const char* key,
-                          int32_t w, int32_t h, int32_t c, xi_image_handle handle) {
-    auto* fb = PackRegistry::instance().builder(b);
-    if (!fb) return;
-    static std::atomic<bool> warned{false};
-    warn_legacy_image_slot_(warned, "builder_adopt_image");
-    const size_t need = size_t(w) * size_t(h) * size_t(c);
-    auto px = xi::pack_pool::view(handle);           // {} for a dead handle
-    if (px.size() < need) return;                    // fail-closed on short/dead
-    xi::mp::Bytes desc = xi::make_image_desc(w, h, c, "u8");
-    if (desc.empty()) return;
-    fb->add_blob(key ? key : "", desc.data(), int32_t(desc.size()),
-                 px.data(), int64_t(need));
-}
+// [v13: f_add_image / f_adopt_image deleted with the xi.pack@1 image slots.]
 // Finding ⑦: canonicalize foreign msgpack AT THE C-ABI SEAM. Before this fix
 // "all foreign msgpack is canonicalized at ingress" was a CONVENTION — only
 // ScriptPack::add_mp and xi::ingress gated; this raw trampoline (reached by
@@ -445,41 +386,7 @@ inline int32_t f_get_bin(xi_pack_handle f, const char* key, const void** ptr, in
     if (len) *len = (int32_t)v->size();
     return 1;
 }
-// get_image adapter: parse a Blob whose descriptor is "xi/image" back into the
-// frozen xi_pack_image shape (w/h/c from the descriptor, pixels = the payload).
-// Fail-closed (0) if the key is absent, not a blob, or not an xi/image blob.
-inline int32_t f_get_image(xi_pack_handle f, const char* key, xi_pack_image* out) {
-    Pack* fr = PackRegistry::instance().pack(f);
-    if (!fr || !key) return 0;
-    static std::atomic<bool> warned{false};
-    warn_legacy_image_slot_(warned, "get_image");
-    auto bv = fr->get_blob(key);
-    if (!bv) return 0;
-    auto t = Pack::desc_find_str(bv->desc, "t");
-    if (!t || *t != std::string_view("xi/image")) return 0;
-    // The frozen xi_pack_image contract is u8 pixels with length == w*h*c. An
-    // xi/image blob may legitimately be u16/f32 (the SDK reader handles dt); the
-    // @1 adapter must NOT lie about it — fail closed unless it is a u8 image
-    // whose payload size matches the dims. A dt-less descriptor is u8 by the
-    // xi/image convention. (doc 28 finding A①: "the frozen door lies".)
-    auto dt = Pack::desc_find_str(bv->desc, "dt");
-    if (dt && *dt != std::string_view("u8")) return 0;
-    auto w = Pack::desc_find_i64(bv->desc, "w");
-    auto h = Pack::desc_find_i64(bv->desc, "h");
-    auto c = Pack::desc_find_i64(bv->desc, "c");
-    if (!w || !h || !c) return 0;
-    if (*w <= 0 || *h <= 0 || *c <= 0) return 0;
-    if (uint64_t(bv->payload.size()) != uint64_t(*w) * uint64_t(*h) * uint64_t(*c))
-        return 0;                                  // dims must match the u8 payload
-    if (out) {
-        out->width    = int32_t(*w);
-        out->height   = int32_t(*h);
-        out->channels = int32_t(*c);
-        out->pixels   = bv->payload.data();
-        out->length   = int32_t(bv->payload.size());
-    }
-    return 1;
-}
+// [v13: f_get_image deleted with the xi.pack@1 image slot.]
 inline int32_t f_get_mp(xi_pack_handle f, const char* key, const void** ptr, int32_t* len) {
     Pack* fr = PackRegistry::instance().pack(f);
     if (!fr || !key) return 0;
@@ -561,13 +468,13 @@ inline void f_release(xi_pack_handle f) {
 // The emit_pack forwarder. The caller (an SDK source) still holds its own ref;
 // we take a SECOND ref for the async dispatch event and hand it to the bus,
 // which consumes it (stores it on the event or releases it if there's no sink).
-inline void f_emit_pack(const char* emitter, xi_trigger_id id,
-                         xi_pack_handle f, int64_t ts) {
-    if (f == XI_PACK_NULL) return;
+inline int32_t f_emit_pack(const char* emitter, xi_trigger_id id,
+                            xi_pack_handle f, int64_t ts) {
+    if (f == XI_PACK_NULL) return XI_EMIT_EINVAL;
     // The event's ref is framework-transient — an untracked ++rc, released by
     // the dispatcher on another thread via f_release_for_bus.
     PackRegistry::instance().retain_untagged(f);       // the event's ref
-    TriggerBus::instance().emit_pack(emitter ? emitter : "", id, ts, f);
+    return TriggerBus::instance().emit_pack(emitter ? emitter : "", id, ts, f);
 }
 
 // The releaser the bus/dispatcher calls to drop an event's pack ref. Owner 0
@@ -609,8 +516,6 @@ inline const xi_pack_v1* pack_v1_iface() {
         &pack_abi_detail::f_add_f64,
         &pack_abi_detail::f_add_str,
         &pack_abi_detail::f_add_bin,
-        &pack_abi_detail::f_add_image,
-        &pack_abi_detail::f_adopt_image,
         &pack_abi_detail::f_add_mp,
         &pack_abi_detail::f_seal,
         &pack_abi_detail::f_abandon,
@@ -622,7 +527,6 @@ inline const xi_pack_v1* pack_v1_iface() {
         &pack_abi_detail::f_get_f64,
         &pack_abi_detail::f_get_str,
         &pack_abi_detail::f_get_bin,
-        &pack_abi_detail::f_get_image,
         &pack_abi_detail::f_get_mp,
         &pack_abi_detail::f_retain,
         &pack_abi_detail::f_release,

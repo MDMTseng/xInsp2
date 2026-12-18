@@ -765,7 +765,7 @@ USER = """#include <xi/xi.hpp>
 XI_INSPECT_ENTRY(t, frame) {
     (void)t; (void)frame;
     static int n = 0;
-    auto im = [] { xi::Image i(32, 32, 1); std::memset(i.data(), 40, 32 * 32); return i; };
+    auto im = [] { xi::Image i(32, 32, 1); std::memset(i.write(), 40, 32 * 32); return i; };
     auto pack = [&] { xi::ScriptPackBuilder b; b.add_str("$channel", "c"); b.add_i64("$seq", ++n); b.add_i64("n", n); b.add_image("image", im()); return b.seal(); };
     for (const char* p : {%s}) { (void)xi::use(p).process(pack()); xi::use(p).push(pack()); }
     xi::ok(1, "used");

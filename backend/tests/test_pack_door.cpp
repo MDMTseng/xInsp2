@@ -60,7 +60,7 @@ static int g_failures = 0;
 
 static int pool_live() { return xi::ImagePool::instance().cumulative().live_now; }
 
-#include "image_adapter_freeze.hpp"
+// [v13: the @1 image-adapter warn-once pin left with the slots.]
 
 // (1) Door probe.
 // ---------------------------------------------------------------------------
@@ -241,8 +241,9 @@ static void test_dispatch_dual_carry() {
     fi->builder_add_i64(b, "seq", 11);
     xi::add_u8_image(xi::pack_v4_iface(), b, "frame", 4, 4, 1, gray.data());
     xi_pack_handle f = fi->builder_seal(b);        // emitter's ref (rc 1)
-    fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f, 0);  // event takes a 2nd ref
+    CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f, 0) == XI_EMIT_OK);  // event takes a 2nd ref
     fi->release(f);                                 // drop the emitter's ref (rc 1, held by event)
+    CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, XI_PACK_NULL, 0) == XI_EMIT_EINVAL);
 
     CHECK(got.size() == 1);
 
@@ -263,7 +264,20 @@ static void test_dispatch_dual_carry() {
         if (ev.pack != XI_PACK_NULL) xi::TriggerBus::instance().release_pack_(ev.pack);
     }
     got.clear();
-    xi::TriggerBus::instance().clear_sink();
+    // ABI v13: the sink's status is what the source gets back; no sink = not ready.
+    xi::TriggerBus::instance().set_sink([](xi::TriggerEvent ev) {
+        xi::TriggerBus::instance().release_pack_(ev.pack);
+        return (int)XI_EMIT_QUEUE_FULL;
+    });
+    {
+        xi_pack_builder b2 = fi->builder_new();
+        fi->builder_add_i64(b2, "seq", 12);
+        xi_pack_handle f2 = fi->builder_seal(b2);
+        CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f2, 0) == XI_EMIT_QUEUE_FULL);
+        xi::TriggerBus::instance().clear_sink();
+        CHECK(fi->emit_pack("cam_frame", XI_TRIGGER_NULL, f2, 0) == XI_EMIT_NOT_READY);
+        fi->release(f2);
+    }
 
     CHECK(pool_live() == base);   // the pack + its pooled image ref accounted for
 }
@@ -896,7 +910,6 @@ static void test_reinit_creator_tag_ownerguard() {
 
 int main() {
     std::printf("[test] xi.pack@1 carved data-plane door + dispatch dual-carry\n");
-    test_image_adapter_warn_once();   // FIRST: observe the process's first adapter use
     test_door_probe();
     test_build_read_roundtrip();
     test_refcount_lifecycle();

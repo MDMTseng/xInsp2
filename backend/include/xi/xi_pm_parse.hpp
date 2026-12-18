@@ -40,6 +40,11 @@ inline constexpr const char* kManifestKeys[] = {
     "has_ui", "contributes", "provides", "requires", "optional", "contracts", "manifest",
 };
 
+// Top-level plugin.json keys with no effect any more (ABI v13 warns at load): a
+// plugin-level trigger_policy / isolation (the project and instance settings of the
+// same name are separate) and json_fallback (the yyjson gate it opened left at v12).
+inline constexpr const char* kRetiredManifestKeys[] = {"trigger_policy", "isolation", "json_fallback"};
+
 // Edit distance, ignoring case. Manifest keys are short, so the plain DP is enough.
 inline size_t key_distance(const std::string& a, const std::string& b) {
     auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; };
@@ -236,9 +241,16 @@ inline PluginInfo::Declarations parse_declarations(const std::string& json) {
         auto* version = yyjson_get_str(yyjson_obj_get(dep, "version"));
         if (name && *name) result.native_deps.push_back({name, version ? version : ""});
     }
-    yyjson_obj_foreach(root, di, dn, key, value)
-        if (auto hint = unknown_key_hint(yyjson_get_str(key)); !hint.empty())
+    yyjson_obj_foreach(root, di, dn, key, value) {
+        const char* k = yyjson_get_str(key);
+        // ABI v13: keys that once meant something and now do nothing.
+        bool retired = false;
+        for (auto* r : kRetiredManifestKeys)
+            if (k && std::strcmp(k, r) == 0) { result.retired_keys.push_back(k); retired = true; }
+        if (retired) continue;
+        if (auto hint = unknown_key_hint(k); !hint.empty())
             result.unknown_keys.push_back(std::move(hint));
+    }
     yyjson_doc_free(doc);
     return result;
 }

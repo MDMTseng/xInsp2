@@ -25,6 +25,7 @@
 #include <xi/xi_cabi_adapter.hpp>
 #include <xi/xi_image_pool.hpp>
 #include <xi/xi_pack_abi.hpp>     // install_pack_abi + pack_v1_iface (xi.pack@1)
+#include <xi/xi_script_loader.hpp> // ABI v13: script DLL version stamp
 
 #ifdef _WIN32
   #include <windows.h>
@@ -88,8 +89,8 @@ int main() {
     // kGoldenAbiVersion = XI_ABI_MIN_COMPAT); this test proves a current plugin
     // still loads + runs, and (below) that a stale pre-v12 plugin is refused.
     // Pinned here so a careless ABI edit fails the build, not just the run.
-    static_assert(XI_ABI_VERSION == 12, "THE CUT baseline: host is v12");
-    static_assert(XI_ABI_MIN_COMPAT == 12, "THE CUT raised min-compat to 12");
+    static_assert(XI_ABI_VERSION == 13, "v13 baseline: host is v13");
+    static_assert(XI_ABI_MIN_COMPAT == 13, "v13 raised min-compat to 13");
 
     HMODULE dll = LoadLibraryA(GOLDEN_PLUGIN_DLL);
     if (!dll) {
@@ -183,6 +184,16 @@ int main() {
     std::printf("[test] Phase-4 break — stale pre-v11 plugins must be REFUSED\n");
     expect_stale_refused(STALE_V9_PLUGIN_DLL, 9);
     expect_stale_refused(STALE_V10_PLUGIN_DLL, 10);
+
+    // (6) ABI v13 — a script DLL without xi_script_abi_version is refused at load
+    // (the golden PLUGIN has an entry-less, stamp-less export table).
+    {
+        std::printf("[test] v13 — a script DLL without the ABI stamp is refused\n");
+        xi::script::LoadedScript ls;
+        std::string err;
+        CHECK(!xi::script::load_script(GOLDEN_PLUGIN_DLL, ls, err));
+        CHECK(err.find("xi_script_abi_version") != std::string::npos);
+    }
 
     if (g_failures == 0) {
         std::printf("\nALL TESTS PASSED\n");

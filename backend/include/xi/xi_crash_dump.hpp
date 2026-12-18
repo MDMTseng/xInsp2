@@ -84,7 +84,7 @@ struct Context {
     char last_phase[32]    {};   // inspect lifecycle phase (reset/inspect/...)
     char last_status[96]   {};   // last xi::status()/set_status text on this thread
     int64_t last_run_id    = 0;  // full run id (wire run_id is int64; don't truncate)
-    int  last_frame        = 0;  // frame hint — int by the xi_inspect_entry(int) ABI
+    int64_t last_frame     = 0;  // frame hint — int64 since ABI v13
 };
 
 // Per-thread crash breadcrumbs. A single global was racy under dispatch_threads
@@ -533,7 +533,7 @@ inline LONG WINAPI write_minidump(EXCEPTION_POINTERS* info) {
         w.append(",\"last_phase\":");   detail::json_escape_append(w, c.last_phase);
         w.append(",\"last_status\":");  detail::json_escape_append(w, c.last_status);
         w.appendf(",\"last_run_id\":%lld", (long long)c.last_run_id);
-        w.appendf(",\"last_frame\":%d", c.last_frame);
+        w.appendf(",\"last_frame\":%lld", (long long)c.last_frame);
         w.append("}");
     }
     // `culprit` (Part III G2.1) = the process-global plugin/instance the host
@@ -568,7 +568,7 @@ inline LONG WINAPI write_minidump(EXCEPTION_POINTERS* info) {
             w.append(",\"last_phase\":");   detail::json_escape_append(w, c.last_phase);
             w.append(",\"last_status\":");  detail::json_escape_append(w, c.last_status);
             w.appendf(",\"last_run_id\":%lld", (long long)c.last_run_id);
-            w.appendf(",\"last_frame\":%d", c.last_frame);
+            w.appendf(",\"last_frame\":%lld", (long long)c.last_frame);
             w.append("}");
         }
     }

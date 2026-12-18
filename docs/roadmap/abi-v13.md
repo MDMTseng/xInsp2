@@ -1,8 +1,8 @@
 # ABI v13 migration checklist
 
-**Blocked on scheduling the external `../plugins` port.** CT decided to ship
-the C4 changes together with that batch so plugin authors port and rebuild
-once. Keep the host at v12 until then. The in-tree image migration is complete.
+**Host side done on branch `feat/abi-v13`** (host, `toolbox/`, `sdk/`, tests).
+The external `../plugins` port is the next step; until it lands those plugins
+are refused by a v13 host. Porting notes: [`../guides/upgrade.md`](../guides/upgrade.md#abi-v13).
 
 Evidence below refers to `e5440b62`. Bare header names are relative to
 `backend/include/xi/`. The [current ABI reference](../reference/c-abi.md)
@@ -10,21 +10,19 @@ describes the shipping contract.
 
 ## Release gates
 
-- **Pending — rebuild all plugin DLLs.** `xi_abi.h:164,171,176` sets both
-  version bounds to 12 and pins the 64-bit host table to 112 bytes.
-  Raise both bounds to 13 and update the layout checks in `xi_abi.h:605–620,936–947`
-  with the slot removals. The loader rejects older binaries below the minimum
-  (`xi_cabi_adapter.hpp:53–70`).
+- **Done — rebuild all plugin DLLs.** `XI_ABI_VERSION` and `XI_ABI_MIN_COMPAT`
+  are 13, the host table is 104 bytes (13 pointers), `xi_pack_v1` 22 entries;
+  `test_abi_freeze.cpp` pins the new layout. A v12 DLL is refused at load.
 - **Already enforced — check package manifests.** `xi_packages.hpp:78–87`
   checks the declared `abi` range against the host. Discovery skips a package
   pinned to `"12"` on v13. A range such as `">=12 <14"` already admits 13,
   so the DLL check still matters. Port and test the binaries before declaring
-  v13 support. See the [package rules](../reference/packages.md)
+  v13 support. The example package now declares `">=13 <14"`. See the [package rules](../reference/packages.md)
   (`docs/reference/packages.md:26–32`).
 
 ## Interface changes
 
-### Make input pixels const — pending
+### Make input pixels const — done
 
 Both `xi.imaging@1` and `xi_host_api` return writable `uint8_t*` from
 `image_data` for every valid handle (`xi_abi.h:253,260–264,736`). Make reads
@@ -34,8 +32,12 @@ Plugins must use `xi.imaging_rw@1.image_write` explicitly for writes
 (`xi_abi.h:286–289`). Allocate a separate output for shared inputs. The
 existing write path returns null unless the handle has a single owner
 (`xi_image_pool.hpp:464–479`).
+Done: `image_data` returns `const uint8_t*`; `xi::Image::data()` and
+`HostImage::data()` lost their mutable overloads; `Plugin::image_write` has no
+mutable fallback; `xi::Image::view_rw` wraps a buffer you fill (a `blob_mint`
+payload).
 
-### Widen the inspection frame — pending
+### Widen the inspection frame — done
 
 The loader types both entry points with `int` (`xi_script_loader.hpp:45,49`).
 The script macro exports that width (`xi_use.hpp:1051–1055`), and
@@ -44,8 +46,11 @@ crash breadcrumb and script. Use `int64_t` throughout the v2
 `xi_inspect_entry_tv` path, including `last_frame` and its two `%d` formatters
 (`xi_crash_dump.hpp:87,536,571`). Rebuild script DLLs and AOT bundles.
 Update handwritten entry points and any plugin helpers that narrow the frame.
+Done: `xi_inspect_entry_tv`, `xi_wf_entry_fn`, `WorkflowCtx::frame`, the run
+path and `last_frame` are 64-bit. The legacy entry without a trigger view keeps `int`
+(the runner drives only that one).
 
-### Delete the three xi.pack@1 image slots — in-tree callers migrated
+### Delete the three xi.pack@1 image slots — done
 
 Remove `builder_add_image`, `builder_adopt_image` and `get_image`
 (`xi_abi.h:463–466,489`), host adapters (`xi_pack_abi.hpp:289,314,434`)
@@ -55,16 +60,19 @@ borrowed `xi.pack@5` handle via `builder_adopt_blob` while the source pack
 lives (`xi_abi.h:568–577,583–602`). The handle path is available.
 `tools/check_image_slots.py:7–21,29–36` guards against reintroducing callers
 while allowing the frozen definitions and tests until the bump.
+Done: slots, adapters, SDK wrappers, `xi_pack_image` and the warn-once test
+deleted; the guard now only exempts the ABI headers and itself.
 
-### Remove the compression fallback — pending
+### Remove the compression fallback — done
 
 The host field `xi_host_api.compress_image` (`xi_abi.h:832`) and
 `xi.preview@1` share an implementation (`xi_image_pool.hpp:763–765,797–798`).
 Delete the field and the legacy branch of `xi::Plugin::compress()`
 (`xi_abi.hpp:616–627`). Use the SDK helper or resolve `xi.preview@1` directly
 and handle an unavailable encoder.
+Done: `compress()` returns 0 without `xi.preview@1`.
 
-### Let `commit` return a status — pending
+### Let `commit` return a status — done
 
 `xi_plugin_commit` is `void`, and the export `XI_PLUGIN_STAGED` generates swallows an
 exception (`xi_abi.hpp`), so the host cannot tell a failed commit from a good one. On
@@ -74,8 +82,14 @@ Change the export to `int xi_plugin_commit(void* inst)` (0 = live, as
 `xi_plugin_prepare`), return nonzero from the macro's catch blocks, and drop the
 comparison. In the same change, define how the host drops a staged def (v12 has no way to
 say it, so after a failed rollback the host skips `commit()`: `StagedDef::abandoned`).
+Done: `int xi_plugin_commit`; `Plugin::commit()` returns `bool`; a nonzero
+return reaches the command as an error. The prepared/effective comparison is
+gone from `commit_group` (rollback still checks its own target). Dropping a
+staged def is `xi_plugin_prepare(inst, NULL, NULL)` (`Plugin::drop_staged()`);
+the host calls it when a later change supersedes the staged def or a rollback
+fails, and still never commits a stale entry.
 
-### Return UTF-8 instance folders — pending
+### Return UTF-8 instance folders — done (at the callback)
 
 Windows currently narrows the filesystem path through the ANSI code page
 with `.string()` before registration (`xi_pm_project.hpp:722,803`,
@@ -84,6 +98,12 @@ with `.string()` before registration (`xi_pm_project.hpp:722,803`,
 copies them verbatim (`xi_image_pool.hpp:736–743`). Preserve UTF-8 from the
 native path through the callback. Plugins should count bytes for buffer sizing
 and decode UTF-8 before calling wide Windows APIs. Remove ANSI conversions.
+Done for what plugins see: the registry stores `path.u8string()` of the native
+path and the callback hands out those bytes; `Plugin::folder()` decodes them.
+Still open inside the host: project and instance folder strings
+(`project_.folder_path`, `InstanceInfo::folder_path`) are narrow ANSI strings, so
+an instance name outside the code page cannot get a folder. That is a host
+refactor with no ABI effect.
 
 ## Additive interfaces planned (not v13 gates)
 
@@ -110,7 +130,7 @@ the natural time for plugins to adopt them:
   The workflow entry takes the same `int32_t frame` as `xi_inspect_entry`, so it
   widens with it at v13. Script DLLs rebuild anyway at v13 (the `int64_t` frame change).
 
-## Manifest warnings — pending
+## Manifest warnings — done
 
 Warn at plugin load when `plugin.json` contains `trigger_policy`, `isolation`
 or `json_fallback`. Remove these keys from plugin manifests. They add no
@@ -120,3 +140,20 @@ but the ABI check discards it (`xi_pm_parse.hpp:307–315`,
 project config and `isolation: "process"` in instance config is separate
 (`xi_pm_project.hpp:446–448,814–825`). No toolbox plugin manifest still
 declares these keys.
+Done: `kRetiredManifestKeys` (`xi_pm_parse.hpp`); one warning per plugin and key at load.
+
+## Found in the first real-camera trial (2026-12-17) — done
+
+- **`exchange` ran the command twice** when the reply was larger than the
+  host's 64 KiB buffer (the retry re-sent the command). Now the export keeps a
+  reply that does not fit, returns `-size`, and the host fetches it with
+  `cmd == NULL`. Same for a script instance (`xi_script_exchange_instance`) and
+  for `xi::use(name).exchange` (`use_exchange_cb`).
+- **`emit_pack` returned nothing.** It returns `XI_EMIT_OK` or the reason
+  (`NOT_READY`, `UNROUTED`, `QUEUE_FULL`, `HELD`, `STOPPED`, `EINVAL`); the
+  status is the return value the dispatch path already computed, no extra work.
+  `Plugin::emit()` passes it on.
+- **A script DLL had no ABI version.** Every script exports
+  `xi_script_abi_version` (force-included support header, or
+  `XI_SCRIPT_ABI_STAMP()`); `load_script` refuses a missing or different one
+  with "recompile the script".

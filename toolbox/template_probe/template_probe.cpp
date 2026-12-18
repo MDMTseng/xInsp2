@@ -53,10 +53,12 @@ public:
         if (t) staged_.store(t);
         return t != nullptr;
     }
-    void commit() override {
+    bool commit() override {
         // The old one is freed by the next load, not here: the lane is held.
         if (auto t = staged_.exchange(nullptr)) retired_ = live_.exchange(std::move(t));
+        return true;
     }
+    void drop_staged() override { staged_.store(nullptr); }
     std::string get_def() const override {
         auto t = live_.load();
         return "{\"label\":" + xi::json_escape(t->label) + ",\"template\":" + t->def + "}";

@@ -94,6 +94,9 @@ XI_SCRIPT_EXPORT void xi_script_omp_warmup(void (*install)(void)) {
 }
 #endif
 
+// ABI v13: the version stamp the loader checks (also with XI_SCRIPT_NO_DEFAULT_THUNKS).
+XI_SCRIPT_ABI_STAMP();
+
 #ifndef XI_SCRIPT_NO_DEFAULT_THUNKS
 
 namespace xi_script_detail {
@@ -196,13 +199,26 @@ XI_SCRIPT_EXPORT int xi_script_get_instance_def(const char* name, char* buf, int
     return needed;
 }
 
+// ABI v13: a reply that does not fit is kept and -size returned; the host takes it
+// with cmd_json == NULL, so the command runs once.
 XI_SCRIPT_EXPORT int xi_script_exchange_instance(const char* name, const char* cmd_json,
                                                   char* rsp_buf, int rsp_buflen) {
+    static thread_local std::string kept, kept_for;
+    if (!name) return -1;
+    if (!cmd_json) {
+        if (kept_for != name) return -1;
+        int needed = (int)kept.size();
+        if (rsp_buflen < needed + 1) return -needed;
+        std::memcpy(rsp_buf, kept.data(), kept.size());
+        rsp_buf[kept.size()] = 0;
+        kept.clear(); kept.shrink_to_fit(); kept_for.clear();
+        return needed;
+    }
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
     std::string rsp = inst->exchange(cmd_json);
     int needed = (int)rsp.size();
-    if (rsp_buflen < needed + 1) return -needed;
+    if (rsp_buflen < needed + 1) { kept = std::move(rsp); kept_for = name; return -needed; }
     std::memcpy(rsp_buf, rsp.data(), rsp.size());
     rsp_buf[rsp.size()] = 0;
     return needed;

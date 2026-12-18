@@ -47,6 +47,15 @@
   #define XI_SCRIPT_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
+#include "xi_abi.h"   // XI_ABI_VERSION
+
+// ABI v13: every script DLL exports the ABI it was built against; the loader
+// refuses a DLL without it or with another version (rebuild the script). The
+// force-included xi_script_support.hpp emits it; a hand-built script DLL that
+// does not include it writes XI_SCRIPT_ABI_STAMP(); once at file scope.
+#define XI_SCRIPT_ABI_STAMP() \
+    XI_SCRIPT_EXPORT int xi_script_abi_version(void) { return XI_ABI_VERSION; }
+
 // The minimum set a script must export:
 //
 //   XI_SCRIPT_EXPORT void xi_inspect_entry(int frame);

@@ -27,6 +27,7 @@
 // can prove the old store was re-shaped, not dropped.
 //
 
+#include <xi/xi_script.hpp>   // XI_SCRIPT_ABI_STAMP (ABI v13)
 #include <xi/xi_kv.hpp>
 
 #include <cstdlib>
@@ -137,3 +138,5 @@ XI_EXPORT int xi_script_kv_change(const uint8_t* old_bytes, int old_len,
 //  self-seed died with the Record state channel; doc 16).]
 
 } // extern "C"
+
+XI_SCRIPT_ABI_STAMP();   // ABI v13: the loader refuses a script DLL without it

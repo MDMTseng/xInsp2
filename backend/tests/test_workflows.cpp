@@ -30,7 +30,7 @@ static int fails = 0;
     } while (0)
 #define SECTION(name) std::fprintf(stderr, "\n[section] %s\n", name)
 
-static int32_t dummy_fn(const xi_trigger_view*, int32_t, xi_pack_handle* o) {
+static int32_t dummy_fn(const xi_trigger_view*, int64_t, xi_pack_handle* o) {
     if (o) *o = XI_PACK_NULL;
     return 0;
 }

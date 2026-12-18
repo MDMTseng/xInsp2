@@ -185,7 +185,7 @@ static void test_round_trip() {
     // Build a small test image with known pixel data.
     xi::Image src(4, 4, 3);
     for (size_t i = 0; i < src.size(); ++i)
-        src.data()[i] = static_cast<uint8_t>(i & 0xFF);
+        src.write()[i] = static_cast<uint8_t>(i & 0xFF);
 
     xi_image_handle h = pool.from_image(src);
     CHECK(h != 0);

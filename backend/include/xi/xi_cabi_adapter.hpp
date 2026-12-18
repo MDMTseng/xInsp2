@@ -225,6 +225,7 @@ struct PluginInfo {
         // and the top-level keys the host does not know (each with its hint).
         std::vector<NativeDep> native_deps;
         std::vector<std::string> unknown_keys;
+        std::vector<std::string> retired_keys;   // kRetiredManifestKeys present (v13 warns)
     } declarations;
 
     // LV2-style capability handshake (core_fix_plan.md §11/§12 Phase 3). Parsed
@@ -591,8 +592,9 @@ public:
         thread_local std::vector<char> buf;
         if (buf.size() < 64 * 1024) buf.resize(64 * 1024);
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
-        // ABI: callee returns -(exact content size). Alloc n+1: content + the trailing NUL the export writes.
-        if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size()); }
+        // ABI v13: -(exact content size) = the plugin KEPT the reply; fetch it with cmd == NULL
+        // (the command is not run a second time). Alloc n+1: content + the trailing NUL.
+        if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = exchange_fn_(inst_, nullptr, buf.data(), (int)buf.size()); }
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         if (span) {
             span->after = def_in_call_();
@@ -691,14 +693,31 @@ public:
 #endif
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
-        commit_fn_(inst_);
-        raise_plugin_fault(take_fault_fn_);   // commit() has no status: this is how a throw shows
+        if (commit_fn_(inst_) != 0) {   // v13: commit returns a status
+            raise_plugin_fault(take_fault_fn_);   // a crash or a throw says more
+            drop_staged_state_();
+            throw std::runtime_error("commit() failed: the staged def is not live");
+        }
         if (prepared_.exchange(false, std::memory_order_acq_rel)) {
             assets::Hold h;
             std::string def;
             { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); std::swap(def, staged_def_); }
             (void)confirm_(def, h, /*told=*/false);   // refused() and unconfirmed() say what came of it
         }
+    }
+
+    // ABI v13: tell the plugin to forget what prepare() staged (prepare(inst, NULL, NULL)).
+    // Ungated like prepare(): it touches the staging slot only.
+    void drop_staged() {
+        if (!prepare_fn_ || !inst_) return;
+        ImagePool::OwnerGuard g(owner_id_);
+        if (prepare_fn_(inst_, nullptr, nullptr) != 0) raise_plugin_fault(take_fault_fn_);
+        drop_staged_state_();
+    }
+    void drop_staged_state_() {
+        assets::Hold h;
+        { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); staged_def_.clear(); }
+        prepared_.store(false, std::memory_order_release);
     }
 
     void* raw_instance() const { return inst_; }

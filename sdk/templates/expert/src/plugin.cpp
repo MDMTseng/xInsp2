@@ -119,9 +119,7 @@ private:
         // BLOB. Mint a headed pool buffer, write the pixels straight into its
         // 64B-aligned payload (a real camera DMAs the grabbed frame here),
         // then adopt it — the pack co-owns the buffer (addref) and we drop
-        // our mint ref. No image memcpy. (The frozen @1 out.adopt_image door
-        // adapter now COPIES raw pixels into a headed blob, so an in-tree
-        // producer mints the headed buffer directly, as here.)
+        // our mint ref. No image memcpy.
         xi::PackOut f = new_pack();
         f.i64("seq", (int64_t)seq_);
         xi::mp::Writer dw;                    // {"t":"xi/image","w","h","c","dt"}

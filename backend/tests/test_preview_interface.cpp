@@ -68,7 +68,7 @@ static std::vector<uint8_t> run_compress(Fn fn, const std::vector<uint8_t>& px,
 }
 
 int main() {
-    std::printf("[test] xi.preview@1 vs legacy compress_image — identical bytes\n");
+    std::printf("[test] xi.preview@1 vs the host encoder — identical bytes\n");
 
     // The interface is the v10 carve; pin so a careless ABI edit fails the build.
     static_assert(XI_ABI_VERSION >= 10, "xi.preview test assumes the v10 door");
@@ -91,7 +91,8 @@ int main() {
     CHECK(pv && pv->compress != nullptr);
 
     // (2) Core proof: legacy field path == interface path, byte for byte.
-    std::vector<uint8_t> legacy = run_compress(host.compress_image, px, w, h, ch, quality);
+    // v13: the compress_image field is gone; compare against the sink directly.
+    std::vector<uint8_t> legacy = run_compress(&fake_encode, px, w, h, ch, quality);
     std::vector<uint8_t> iface  = pv ? run_compress(pv->compress, px, w, h, ch, quality)
                                      : std::vector<uint8_t>{};
     CHECK(!legacy.empty());
@@ -107,18 +108,13 @@ int main() {
         CHECK(via_sdk == legacy);
     }
 
-    // (4) SDK wrapper fallback: simulate a pre-v10 host (no get_interface door)
-    // that still has the legacy compress_image field. The wrapper must fall back
-    // and produce identical bytes.
+    // (4) v13: no fallback — a host without the door has no encoder.
     {
         xi_host_api old_host = host;
-        old_host.get_interface = nullptr;           // pre-v10 host
-        xi::Plugin plug(&old_host, "preview_legacy");
-        std::vector<uint8_t> via_fallback = run_compress(
-            [&](const void* p, int32_t ww, int32_t hh, int32_t cc, int32_t qq,
-                void* o, int32_t cap) { return plug.compress(p, ww, hh, cc, qq, o, cap); },
-            px, w, h, ch, quality);
-        CHECK(via_fallback == legacy);
+        old_host.get_interface = nullptr;
+        xi::Plugin plug(&old_host, "preview_none");
+        uint8_t buf[64];
+        CHECK(plug.compress(px.data(), w, h, ch, quality, buf, (int)sizeof buf) == 0);
     }
 
     // (5) Unknown / wrong-version queries return null (a caller then falls back).

@@ -689,8 +689,8 @@ public:
         };
         api.image_addref   = [](xi_image_handle h) { ImagePool::instance().addref(h); };
         api.image_release  = [](xi_image_handle h) { ImagePool::instance().release(h); };
-        api.image_data     = [](xi_image_handle h) -> uint8_t* {
-            return ImagePool::instance().data(h);
+        api.image_data     = [](xi_image_handle h) -> const uint8_t* {   // v13: read-only
+            return ImagePool::instance().read_data(h);
         };
         api.image_width    = [](xi_image_handle h) -> int32_t {
             return ImagePool::instance().width(h);
@@ -758,11 +758,7 @@ public:
         api.emit_binary = [](const void* data, int32_t len) {
             if (auto fn = xi::binary_sink()) fn(data, len);
         };
-        // ABI v9: JPEG-encode through the host cache via the installed sink
-        // (xi_compress_sink.hpp); returns 0 when no encoder is installed.
-        // Routed through compress_image_impl so the legacy field and the carved
-        // xi.preview@1 interface (get_interface, below) share the IDENTICAL path.
-        api.compress_image = &compress_image_impl;
+        // [v13: the compress_image field is gone; xi.preview@1 is the encoder.]
         // [ABI v12 — the host doc allocator (doc_chunk_*) and doc refcount
         // (doc_retain/release/refcount) slots were DELETED at THE CUT with the
         // Record yyjson-doc dispatch path. Packs carry typed entries directly;
@@ -1228,7 +1224,7 @@ public:
         bool ok = true;
 
         const auto* pv = static_cast<const xi_preview_v1*>(api.get_interface("xi.preview", 1));
-        ok = ok && pv && pv->compress == api.compress_image;
+        ok = ok && pv && pv->compress == &compress_image_impl;
 
         const auto* iv = static_cast<const xi_imaging_v1*>(api.get_interface("xi.imaging", 1));
         ok = ok && iv

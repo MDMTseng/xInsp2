@@ -122,8 +122,9 @@ struct Image {
         img.width    = w;
         img.height   = hh;
         img.channels = ch;
+        // v13: image_data is const; the view stays read-only (writable_ false).
         img.pixels_  = std::shared_ptr<uint8_t>(
-            host->image_data(h),
+            const_cast<uint8_t*>(host->image_data(h)),
             [host, h](uint8_t*) { host->image_release(h); });
         img.pixels_size_ = static_cast<size_t>(w) * hh * ch;
         img.pool_host_   = host;
@@ -142,6 +143,14 @@ struct Image {
         img.pixels_ = std::shared_ptr<uint8_t>(const_cast<uint8_t*>(data),
                                                 [](uint8_t*) {});   // no-op deleter
         img.pixels_size_ = static_cast<size_t>(w) * h * c;
+        return img;
+    }
+
+    // Non-owning WRITABLE view over a buffer the caller owns and may fill (a
+    // blob_mint payload, a fresh image_write pointer). write() works on it.
+    static Image view_rw(int w, int h, int c, uint8_t* data) {
+        Image img = view(w, h, c, data);
+        img.writable_ = !img.empty();
         return img;
     }
 
@@ -166,14 +175,9 @@ struct Image {
     bool     writable() const { return writable_; }
     uint8_t* write() { return writable_ ? pixels_.get() : nullptr; }
 
-    // data() — the LEGACY always-mutable accessor. KEPT so existing operator code
-    // stays green, but it is the ESCAPE HATCH: the non-const overload on an
-    // INPUT-origin image (one from adopt_pool_handle / a trigger .image("x")) is
-    // WRONG — writing through it mutates pool memory ALIASED by other consumers
-    // and silently corrupts their input. Prefer read() to read an input and
-    // write()/output_image() to produce an output; reach for data() only when you
-    // knowingly own the buffer and need the raw pointer.
-    uint8_t*       data()       { return pixels_.get(); }
+    // data() — read-only since v13 (the always-mutable overload was removed:
+    // on an input view it wrote into pool memory other consumers share). Use
+    // write() on an output you own.
     const uint8_t* data() const { return pixels_.get(); }
     int    stride() const { return width * channels; }
 

@@ -123,7 +123,7 @@ private:
         xi_image_handle bh = f.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
                                          (int64_t)w * h * c, &pp);
         if (!bh || !pp) return false;
-        xi::Image v = xi::Image::view(w, h, c, static_cast<const uint8_t*>(pp));
+        xi::Image v = xi::Image::view_rw(w, h, c, static_cast<uint8_t*>(pp));
         paint(v);
         bool ok = f.adopt_blob(key, bh);
         host_->image_release(bh);
@@ -143,14 +143,14 @@ private:
         xi::PackOut f = new_pack();
         f.i64(keys::kSeq, seq);
         add_image_blob_(f, keys::kLeft, W, H, 1, [&](xi::Image& img) {
-            uint8_t* lp = img.data();
+            uint8_t* lp = img.write();
             for (int y = 0; y < H; ++y)
                 for (int x = 0; x < W; ++x)
                     lp[y * W + x] = (uint8_t)(((x + seq) & 31) ? 200 : 32);
             std::memcpy(lp, &seq, sizeof(seq));   // stamp seq: same-event check
         });
         add_image_blob_(f, keys::kRight, W, H, 1, [&](xi::Image& img) {
-            uint8_t* rp = img.data();
+            uint8_t* rp = img.write();
             for (int y = 0; y < H; ++y)
                 for (int x = 0; x < W; ++x)
                     rp[y * W + x] = (uint8_t)(((y + seq) & 31) ? 32 : 200);

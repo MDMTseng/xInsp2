@@ -900,6 +900,7 @@ set_tests_properties(emit_gate_heavy PROPERTIES
 # a stale-call UAF aborts via the fixture's magic check (ASan-visible). The writer
 # cycles distinct on-disk copies so FreeLibrary genuinely unmaps.
 add_library(reload_probe SHARED tests/reload_probe.cpp)
+target_include_directories(reload_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)   # xi_script.hpp (ABI v13 stamp)
 add_executable(test_hot_reload_swap tests/test_hot_reload_swap.cpp)
 target_link_libraries(test_hot_reload_swap PRIVATE xi_core)
 target_compile_definitions(test_hot_reload_swap PRIVATE RELOAD_PROBE_DLL="$<TARGET_FILE:reload_probe>")

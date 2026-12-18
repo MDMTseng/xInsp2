@@ -40,7 +40,7 @@ public:
         next_ = xi::Json::parse(d)["v"].as_int(0);
         return true;
     }
-    void commit() override { fire("commit"); v_ = next_; }
+    bool commit() override { fire("commit"); v_ = next_; return true; }
 
 private:
     void fire(const std::string& where) {

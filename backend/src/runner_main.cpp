@@ -116,15 +116,29 @@ using xi::seh_translator;   // MSVC-only; the portable installer is xi::install_
 // plugin data plane is the xi.pack@1 door only (use_pack_process_cb below); the
 // process_fn ABI slot is fed nullptr in set_use_callbacks.
 
+// ABI v13: a reply too big for the script's buffer is kept here, -size returned, and the
+// script fetches it with cmd == NULL. The command runs once.
+static thread_local std::string t_kept_reply_, t_kept_for_;
+static int take_kept_reply_(const char* name, char* rsp, int rsplen) {
+    if (t_kept_for_ != name) return -1;
+    const int need = (int)t_kept_reply_.size();
+    if (rsplen < need + 1) return -need;
+    std::memcpy(rsp, t_kept_reply_.data(), t_kept_reply_.size());
+    rsp[t_kept_reply_.size()] = 0;
+    t_kept_reply_.clear(); t_kept_reply_.shrink_to_fit(); t_kept_for_.clear();
+    return need;
+}
 static int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
     try {
+        if (!name) return -1;
+        if (!cmd) return take_kept_reply_(name, rsp, rsplen);
         auto inst = xi::InstanceRegistry::instance().find(name);
         if (!inst) return -1;
         if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get()); a && a->refused()) return -3;
         std::string out = inst->exchange(cmd);
         int n = (int)out.size();
-        if (rsplen < n + 1) return -n;
+        if (rsplen < n + 1) { t_kept_reply_ = std::move(out); t_kept_for_ = name; return -n; }
         std::memcpy(rsp, out.data(), out.size());
         rsp[out.size()] = 0;
         return n;

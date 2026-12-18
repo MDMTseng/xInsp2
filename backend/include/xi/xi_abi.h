@@ -159,19 +159,30 @@ extern "C" {
 /*       The v11 layout is the NEW frozen baseline — the ADR-001 freeze discipline */
 /*       resumes here (test_abi_freeze.cpp is re-snapshot to v11).                 */
 /* ------------------------------------------------------------------ */
-#define XI_ABI_VERSION 12  /* v9: + compress_image; v10: + get_interface; v11: shm_* removed, xi.legacy retired; v12: THE CUT — Record process path deleted (plugin data plane = xi.pack@1 door only), read_image_file slot evicted to xi.image.decode */
+/*  13 — v13 (docs/roadmap/abi-v13.md). MAJOR break, min-compat raised 12 → 13:  */
+/*       image_data/xi_imaging_v1.image_data return const (writes go through       */
+/*       xi.imaging_rw@1.image_write); compress_image field DELETED (use           */
+/*       xi.preview@1); xi.pack@1 image slots (builder_add_image /                 */
+/*       builder_adopt_image / get_image) DELETED; xi.pack@1 emit_pack returns a   */
+/*       status (XI_EMIT_*); xi_plugin_commit returns int; exchange returns the    */
+/*       reply size once and hands the kept reply out on a cmd==NULL call         */
+/*       (the command never runs twice); script frame hint is int64_t and a       */
+/*       script DLL exports xi_script_abi_version; instance_folder is UTF-8.       */
+/* ------------------------------------------------------------------ */
+#define XI_ABI_VERSION 13  /* v13: const pixels, compress_image + pack image slots removed, emit_pack/commit status, exchange fetch-once, int64 frame, script ABI stamp, UTF-8 folders. */
+/* history: v9: + compress_image; v10: + get_interface; v11: shm_* removed, xi.legacy retired; v12: THE CUT — Record process path deleted (plugin data plane = xi.pack@1 door only), read_image_file slot evicted to xi.image.decode */
 
 /* Oldest plugin ABI the host loads; bump on every breaking xi_host_api layout
  * change. Raised 6 → 11 in Phase 4 (shm_* block removed); raised 11 → 12 at
  * THE CUT: the Record process path is gone and read_image_file is evicted, so
  * a pre-v12 plugin's compiled-in table view no longer matches — it must be
  * refused (authorized break; all first-party plugins rebuild against v12). */
-#define XI_ABI_MIN_COMPAT 12
+#define XI_ABI_MIN_COMPAT 13  /* v13: every v12 plugin is refused (const pixels, slot removals, status returns) */
 
 /* Expected sizeof(xi_host_api) for the layout guard below (see the ABI LAYOUT
  * GUARD note after the struct). Bump together with XI_ABI_VERSION on any layout
  * change. 64-bit host (all function pointers). */
-#define XI_ABI_EXPECTED_SIZE 112  /* 64-bit: 14 function pointers * 8 bytes. THE CUT (v12) removed from v11's 22: read_image_file (evicted to xi.image.decode), emit_record + doc_chunk_alloc/realloc/free + doc_retain/release/refcount (the Record yyjson-doc dispatch path — sources now emit_pack, plugins use the xi.pack@1 door). */
+#define XI_ABI_EXPECTED_SIZE 104  /* 64-bit: 13 function pointers * 8 bytes. v13 removed compress_image (use xi.preview@1). v12: THE CUT (v12) removed from v11's 22: read_image_file (evicted to xi.image.decode), emit_record + doc_chunk_alloc/realloc/free + doc_retain/release/refcount (the Record yyjson-doc dispatch path — sources now emit_pack, plugins use the xi.pack@1 door). */
 
 /* ------------------------------------------------------------------ */
 /* Image handle — opaque reference to a refcounted image in the host  */
@@ -248,7 +259,7 @@ typedef struct xi_imaging_v1 {
     xi_image_handle (*image_create)(int32_t w, int32_t h, int32_t channels);
     void            (*image_addref)(xi_image_handle h);
     void            (*image_release)(xi_image_handle h);
-    uint8_t*        (*image_data)(xi_image_handle h);
+    const uint8_t*  (*image_data)(xi_image_handle h);  /* v13: read-only; write via xi.imaging_rw@1.image_write */
     int32_t         (*image_width)(xi_image_handle h);
     int32_t         (*image_height)(xi_image_handle h);
     int32_t         (*image_channels)(xi_image_handle h);
@@ -425,16 +436,19 @@ enum {
                              * synthesize/parse an "xi/image" descriptor over it. */
 };
 
-/* A borrowed image view returned by xi_pack_v1.get_image — dimensions +
- * a zero-copy span over the pool buffer's pixels. Valid for the lifetime of
- * the pack handle (i.e. until the caller's last release). */
-typedef struct xi_pack_image {
-    int32_t     width;
-    int32_t     height;
-    int32_t     channels;
-    const void* pixels;    /* zero-copy pool buffer; NULL if unavailable */
-    int32_t     length;    /* pixel byte length (width*height*channels) */
-} xi_pack_image;
+/* [v13: xi_pack_image (the get_image view) was DELETED with the slot.] */
+
+/* xi_pack_v1.emit_pack result (v13). OK = at least one queue took the pack
+ * (with overflow drop_oldest an OLDER frame may have been dropped to make room;
+ * that drop is reported in its run_result, not here). Any other value: the
+ * pack was not queued anywhere and was released by the host. */
+#define XI_EMIT_OK          0
+#define XI_EMIT_NOT_READY  -1   /* no script loaded / the project is being replaced */
+#define XI_EMIT_UNROUTED   -2   /* no workflow subscribes this source (or its $tag) */
+#define XI_EMIT_QUEUE_FULL -3   /* the queue was full (drop_newest / block that could not wait) */
+#define XI_EMIT_HELD       -4   /* a command holds dispatch (reload, def swap) */
+#define XI_EMIT_STOPPED    -5   /* the queue is stopping (project close, shutdown) */
+#define XI_EMIT_EINVAL     -6   /* XI_PACK_NULL or a dead handle; no pack plane */
 
 /* xi.pack@1 (HOST door) — the Pack value-type ABI. Build a pack, read a
  * sealed one, manage its refcount, and emit it into host dispatch. Every
@@ -450,18 +464,9 @@ typedef struct xi_pack_v1 {
     void (*builder_add_f64)(xi_pack_builder b, const char* key, double v);
     void (*builder_add_str)(xi_pack_builder b, const char* key, const char* s, int32_t len);
     void (*builder_add_bin)(xi_pack_builder b, const char* key, const void* data, int32_t len);
-    /* The three image slots stay at their FROZEN offsets but are now DOOR
-     * ADAPTERS over the blob plane (spec 30): builder_add_image synthesizes an
-     * "xi/image" descriptor + mints a blob + copies pixels; builder_adopt_image
-     * copies a raw pixel handle into a headed blob (a raw pixel buffer has no
-     * self-describing head, so zero-copy is impossible — the adapter copies to
-     * keep the frozen slot honest rather than drop the entry); get_image parses
-     * the "xi/image" descriptor of a Blob entry back into xi_pack_image. tag_at
-     * on such an entry returns XI_PACK_TAG_BLOB, not the retired IMAGE tag. */
-    void (*builder_add_image)(xi_pack_builder b, const char* key,
-                              int32_t w, int32_t h, int32_t c, const void* pixels);
-    void (*builder_adopt_image)(xi_pack_builder b, const char* key,
-                                int32_t w, int32_t h, int32_t c, xi_image_handle handle);
+    /* [v13: builder_add_image / builder_adopt_image were DELETED. Put
+     * pixels in a pack with the xi.pack@4/@5 blob door: builder_add_blob
+     * (copy) or builder_adopt_blob (share a pool handle).] */
     /* Trusted canonical msgpack (already in the max-width profile) — nested
      * arrays/maps (doc 07 D3). Foreign/untrusted bytes must go through the
      * host ingress canonicalizer first (not this call). */
@@ -484,7 +489,7 @@ typedef struct xi_pack_v1 {
     int32_t     (*get_f64)(xi_pack_handle f, const char* key, double* out);
     int32_t     (*get_str)(xi_pack_handle f, const char* key, const char** ptr, int32_t* len);
     int32_t     (*get_bin)(xi_pack_handle f, const char* key, const void** ptr, int32_t* len);
-    int32_t     (*get_image)(xi_pack_handle f, const char* key, xi_pack_image* out);
+    /* [v13: get_image DELETED — read the "xi/image" blob via xi.pack@4 get_blob.] */
     int32_t     (*get_mp)(xi_pack_handle f, const char* key, const void** ptr, int32_t* len);
 
     /* ---- lifetime (the Pack analogue of image_addref/image_release) ---- */
@@ -494,9 +499,10 @@ typedef struct xi_pack_v1 {
     /* ---- emit: a source hands a sealed pack to host dispatch. The host
      * takes its own ref (retain) for the async event, so the caller may
      * release right after. id == XI_TRIGGER_NULL mints a fresh id; ts == 0
-     * stamps host now. No-op until a dispatch hook is installed. ---- */
-    void (*emit_pack)(const char* emitter, xi_trigger_id id,
-                       xi_pack_handle f, int64_t ts);
+     * stamps host now. v13: returns XI_EMIT_OK when at least one queue took
+     * the pack, else the reason it was dropped (XI_EMIT_*, below). ---- */
+    int32_t (*emit_pack)(const char* emitter, xi_trigger_id id,
+                         xi_pack_handle f, int64_t ts);
 
     /* ---- additive tail (pre-cutover, polaris2 line): the BOOL entry type.
      * Appended AFTER every original field so no existing offset moves — an
@@ -611,11 +617,11 @@ typedef struct xi_pack_v5 {
  * last field's offset fires on any append or tail shift. */
 #if defined(__cplusplus)
 #include <cstddef>
-static_assert(sizeof(xi_pack_v1) == 25 * sizeof(void*),
+static_assert(sizeof(xi_pack_v1) == 22 * sizeof(void*),  /* v13: 25 - 3 image slots */
               "xi_pack_v1 layout changed: @1 is frozen forever. A verb must be "
               "APPENDED (and only pre-cutover) or shipped as a new xi.pack@N; "
               "update this count only for an intentional additive tail.");
-static_assert(offsetof(xi_pack_v1, get_bool) == 24 * sizeof(void*),
+static_assert(offsetof(xi_pack_v1, get_bool) == 21 * sizeof(void*),
               "xi_pack_v1.get_bool is no longer the last field — a verb was "
               "inserted mid-struct, rewiring every compiled pack plugin's vtable.");
 static_assert(sizeof(xi_pack_v5) == 6 * sizeof(void*) &&
@@ -936,7 +942,7 @@ typedef struct xi_host_api {
     xi_image_handle (*image_create)(int32_t w, int32_t h, int32_t channels);
     void            (*image_addref)(xi_image_handle h);
     void            (*image_release)(xi_image_handle h);
-    uint8_t*        (*image_data)(xi_image_handle h);
+    const uint8_t*  (*image_data)(xi_image_handle h);  /* v13: read-only; write via xi.imaging_rw@1.image_write */
     int32_t         (*image_width)(xi_image_handle h);
     int32_t         (*image_height)(xi_image_handle h);
     int32_t         (*image_channels)(xi_image_handle h);
@@ -1018,23 +1024,9 @@ typedef struct xi_host_api {
     void (*emit_binary)(const void* data, int32_t len);
 
     /* --------------------------------------------------------------- */
-    /* compress_image (ABI v9) — a generic JPEG-encode host service with */
-    /* a content-addressed cache: the same image compressed by several   */
-    /* plugins (or the same plugin repeatedly) is encoded ONCE globally. */
-    /* The host keys a bounded (N-rotate) cache by a content hash of the */
-    /* pixels: a hit returns the cached JPEG immediately; a miss encodes */
-    /* + stores. Convenience only — a plugin that needs JPEG can use this*/
-    /* instead of linking its own codec, and shares the encode of a      */
-    /* buffer reused across the pipeline. Plugin-agnostic; the host does */
-    /* not know or care what the bytes are for.                          */
-    /*   pixels/w/h/channels: the source image (8-bit, 1/3/4 ch).        */
-    /*   quality: 1..100.                                                */
-    /*   out/out_cap: JPEG written here; returns bytes written, or       */
-    /*     -needed if out_cap is too small (resize + retry), 0 on error. */
-    /* Null on a pre-v9 host — plugin then encodes itself.               */
-    int32_t (*compress_image)(const void* pixels, int32_t w, int32_t h,
-                              int32_t channels, int32_t quality,
-                              void* out, int32_t out_cap);
+    /* [ABI v13 — compress_image (v9) was DELETED. The same encoder is   */
+    /* xi.preview@1 (get_interface("xi.preview", 1)); null there means   */
+    /* no encoder — the plugin encodes itself or skips the preview.]     */
 
     /* --------------------------------------------------------------- */
     /* get_interface (ABI v10) — the capability-query door. Resolve a    */
@@ -1100,7 +1092,7 @@ typedef struct xi_host_api {
 } xi_host_api;
 
 /* ------------------------------------------------------------------ *
- * FROZEN SIGNATURE — xi_host_api, v12 (the current frozen baseline).   *
+ * FROZEN SIGNATURE — xi_host_api, v13 (the current frozen baseline).   *
  *                                                                    *
  * Two authorized major breaks preceded it: Phase 4 (v11) removed the   *
  * dead shm_* block and retired xi.legacy; THE CUT (v12) deleted the    *
@@ -1111,11 +1103,11 @@ typedef struct xi_host_api {
  * and NEW capabilities arrive as frozen per-interface structs behind   *
  * get_interface, NOT as new xi_host_api fields.                        *
  *                                                                    *
- * v12 layout = 14 fn pointers (XI_ABI_EXPECTED_SIZE bytes on 64-bit):  *
- * image_create … compress_image, then get_interface as the LAST field. *
+ * v13 layout = 13 fn pointers (XI_ABI_EXPECTED_SIZE bytes on 64-bit):  *
+ * image_create … emit_binary, then get_interface as the LAST field.    *
  * The static_asserts below pin the tail RELATIVE to the size macro     *
  * (self-maintaining — no hand-tracked offsets to drift): get_interface *
- * at XI_ABI_EXPECTED_SIZE - 1*ptr, compress_image at - 2*ptr.          *
+ * at XI_ABI_EXPECTED_SIZE - 1*ptr, emit_binary at - 2*ptr.             *
  * get_interface remains the query door (Phase 1); it is the ONLY       *
  * sanctioned struct field for a capability from here — everything      *
  * else is a carved interface.                                          *
@@ -1150,12 +1142,12 @@ static_assert(sizeof(xi_host_api) == XI_ABI_EXPECTED_SIZE,
 static_assert(offsetof(xi_host_api, get_interface) == XI_ABI_EXPECTED_SIZE - sizeof(void*),
               "get_interface is no longer the last field — a field was added/removed "
               "without updating the ABI guard; bump XI_ABI_VERSION.");
-/* v12 baseline: compress_image is the last non-door field, pinned RELATIVE to
+/* v13 baseline: emit_binary is the last non-door field (compress_image left at v13), pinned RELATIVE to
  * the size macro (XI_ABI_EXPECTED_SIZE - 2*ptr); get_interface appends after it
  * as the final field (- 1*ptr, asserted above). If this fires, a v12 field
  * moved — that breaks every v12 plugin. */
-static_assert(offsetof(xi_host_api, compress_image) == XI_ABI_EXPECTED_SIZE - 2 * sizeof(void*),
-              "the frozen prefix moved: compress_image must remain the last "
+static_assert(offsetof(xi_host_api, emit_binary) == XI_ABI_EXPECTED_SIZE - 2 * sizeof(void*),
+              "the frozen prefix moved: emit_binary must remain the last "
               "non-door field (get_interface appends after it).");
 #endif
 
@@ -1208,9 +1200,14 @@ typedef int   (*xi_plugin_set_def_fn)(void* inst, const char* json);
  *   xi_plugin_prepare(inst, def_json, folder) -> 0 on success. Loads heavy
  *     assets into a background staging slot; called UNGATED (concurrent with
  *     process), so it MUST touch only staging, never live state.
- *   xi_plugin_commit(inst). Atomically swaps staging -> live; called gated. */
+ *   xi_plugin_commit(inst) -> 0 on success (v13; void before). Atomically
+ *     swaps staging -> live; called gated. */
 typedef int   (*xi_plugin_prepare_fn)(void* inst, const char* def_json, const char* folder);
-typedef void  (*xi_plugin_commit_fn)(void* inst);
+/* v13: commit returns 0 = the staged def is live, nonzero = it failed (the
+ * host answers the commit with an error; the live def stays what it was).
+ * To DROP a staged def (a later change replaced it) the host calls
+ * xi_plugin_prepare(inst, NULL, NULL), which discards staging and returns 0. */
+typedef int   (*xi_plugin_commit_fn)(void* inst);
 
 /* OPTIONAL (additive at v12): the fault behind the calling thread's last failed
  * export call. XI_PLUGIN_IMPL and friends catch everything inside the plugin, so a

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <type_traits>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -146,10 +147,20 @@ public:
         return bus;
     }
 
-    using Sink = std::function<void(TriggerEvent)>;
+    // Returns the emit_pack status (XI_EMIT_*). A test sink may return void: set_sink
+    // wraps it to answer XI_EMIT_OK.
+    using Sink = std::function<int(TriggerEvent)>;
 
     // Primary sink: the inspection thread. Only one. Clear via clear_sink.
-    void set_sink(Sink sink) {
+    template <class F>
+    void set_sink(F&& f) {
+        Sink sink;
+        if constexpr (std::is_same_v<std::decay_t<F>, std::nullptr_t>) {
+        } else if constexpr (std::is_void_v<std::invoke_result_t<F&, TriggerEvent>>) {
+            sink = [g = std::forward<F>(f)](TriggerEvent ev) mutable { g(std::move(ev)); return (int)XI_EMIT_OK; };
+        } else {
+            sink = std::forward<F>(f);
+        }
         std::lock_guard<std::mutex> lk(mu_);
         sink_ = std::move(sink);
     }
@@ -174,12 +185,13 @@ public:
     // the dispatched event, or releases it via the installed pack releaser when
     // there is no sink. The pack IS the payload — its image entries and metadata
     // doc are read through the Pack accessors, not off the event.
-    void emit_pack(const std::string& source,
-                    xi_trigger_id id_in,
-                    int64_t ts_us,
-                    xi_pack_handle pack)
+    // Returns XI_EMIT_OK when a queue took the pack, else why it was dropped.
+    int emit_pack(const std::string& source,
+                  xi_trigger_id id_in,
+                  int64_t ts_us,
+                  xi_pack_handle pack)
     {
-        if (pack == XI_PACK_NULL) return;
+        if (pack == XI_PACK_NULL) return XI_EMIT_EINVAL;
         if (ts_us == 0) ts_us = wall_us();
         xi_trigger_id id = xi_trigger_id_is_null(id_in) ? make_trigger_id() : id_in;
 
@@ -207,7 +219,7 @@ public:
         ev.pack          = pack;    // consume the caller's ref
 
         if (to_fire) {
-            to_fire(std::move(ev));
+            return to_fire(std::move(ev));
         } else {
             // No sink: hand the ref back to the installed releaser. A REAL pack
             // (non-null — guaranteed by the XI_PACK_NULL guard at entry) arriving
@@ -228,6 +240,7 @@ public:
                         "set_pack_releaser before pack ingress.\n");
             }
             release_pack_(pack);   // no consumer — drop the ref we were handed
+            return XI_EMIT_NOT_READY;
         }
     }
 

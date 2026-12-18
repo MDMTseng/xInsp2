@@ -78,9 +78,7 @@ public:
         // headed pool buffer, wrap its 64B-aligned payload as a WRITABLE cv::Mat
         // with as_cv_write_blob, and let cv::threshold write the binary image
         // straight INTO it — then adopt the buffer zero-copy (the pack addrefs;
-        // we drop our mint ref). No heap→pool memcpy. (The frozen @1
-        // out.adopt_image door adapter now copies, so an in-tree producer mints
-        // the headed buffer directly.)
+        // we drop our mint ref). No heap→pool memcpy.
         const int w = src->width, h = src->height;
         xi::mp::Writer dw;                        // {"t":"xi/image","w","h","c","dt"}
         dw.map(5);

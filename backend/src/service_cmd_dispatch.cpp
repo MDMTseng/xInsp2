@@ -384,8 +384,8 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
                     std::vector<char> rsp(256 * 1024);
                     // -1 = instance not found (terminal); other negatives = grow+retry.
                     int n = script_grow_retry(rsp, /*minus_one_is_terminal=*/true,
-                        [&](char* b, int len) {
-                            return g_eng.script().exchange_instance(iname->c_str(), cmd_str.c_str(), b, len);
+                        [&](char* b, int len, bool again) {
+                            return g_eng.script().exchange_instance(iname->c_str(), again ? nullptr : cmd_str.c_str(), b, len);
                         });
                     if (n >= 0) { send_rsp_ok(srv, id, std::string(rsp.data(), (size_t)n)); sent = true; }
                     else        send_rsp_err(srv, id, "exchange_instance failed");
@@ -411,10 +411,10 @@ static std::unordered_map<std::string, ScriptPrepared> g_script_prepared;
 static std::set<std::string> g_script_superseded;   // see StagedDef::stale
 // Staged plugin instances: the same, with the instance it was staged on (a removed
 // and recreated one has nothing staged).
-// `stale`: the plugin's staging slot holds a def that must never go live, because another
-// def went live after the prepare, or the rollback that staged it failed. The plugin
-// cannot be told to forget it (no such export in ABI v12), so the host does not call
-// commit() until something else is prepared; the text is the reason, for the reply.
+// `stale`: the plugin's staging slot held a def that must never go live, because another
+// def went live after the prepare, or the rollback that staged it failed. Since ABI v13
+// the plugin is told to drop it (xi_plugin_prepare(inst, NULL, NULL)); the host still does
+// not call commit() until something else is prepared; the text is the reason, for the reply.
 struct StagedDef {
     std::weak_ptr<xi::InstanceBase> inst;
     std::string def;
@@ -426,8 +426,21 @@ static constexpr const char* kStaleSuperseded =
     "nothing was committed: the prepared def was replaced by a later change; prepare it again";
 static constexpr const char* kStaleRollback =
     "nothing was committed: what is staged comes from a failed rollback; prepare a def first";
+// ABI v13: the plugin forgets its staged def. A fault here is logged, not fatal: the
+// host never commits a stale entry anyway.
+static void drop_plugin_staging_(const std::shared_ptr<xi::InstanceBase>& inst) {
+    auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
+    if (!a || !a->staged()) return;
+    try { a->drop_staged(); }
+    catch (const std::exception& e) { std::fprintf(stderr, "[xinsp2] %s: dropping its staged def failed: %s\n", inst->name().c_str(), e.what()); }
+    catch (...) { std::fprintf(stderr, "[xinsp2] %s: dropping its staged def failed\n", inst->name().c_str()); }
+}
+
 void staged_def_superseded_(const std::string& instance) {
-    if (auto it = g_staged_defs.find(instance); it != g_staged_defs.end()) it->second.stale = kStaleSuperseded;
+    if (auto it = g_staged_defs.find(instance); it != g_staged_defs.end()) {
+        if (!it->second.stale) drop_plugin_staging_(it->second.inst.lock());
+        it->second.stale = kStaleSuperseded;
+    }
     if (g_script_prepared.erase(instance)) g_script_superseded.insert(instance);
 }
 
@@ -520,8 +533,8 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                     std::vector<char> buf(64 * 1024);
                     // -1 = instance not found (terminal); other negatives = grow+retry.
                     int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
-                        [&](char* b, int len) {
-                            return g_eng.script().exchange_instance(iname->c_str(), cmd.c_str(), b, len);
+                        [&](char* b, int len, bool again) {
+                            return g_eng.script().exchange_instance(iname->c_str(), again ? nullptr : cmd.c_str(), b, len);
                         });
                     if (n >= 0) {
                         // Remember what was staged: commit verifies the effective def
@@ -706,16 +719,8 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 if (stale) {   // stays marked until the next prepare
                     if (ok) out[i].warning = stale;
                 } else if (st != g_staged_defs.end()) {
-                    if (ok) {
-                        const auto chk = check_commit_(st->second.def, before[i], r);
-                        if (chk == CommitCheck::NotApplied) {
-                            ok = false;
-                            r = "{\"error\":\"commit did not apply the prepared def (the effective def is unchanged and "
-                                "differs from it; did commit() throw? see the backend log)\"}";
-                        } else if (chk == CommitCheck::Unclear) {
-                            out[i].warning = "the effective def differs from the prepared one";
-                        }
-                    }
+                    // ABI v13: commit() returns a status (a failure arrived above as Threw),
+                    // so the effective def is no longer compared with the prepared one.
                     if (ok && st->second.project) override_project_live_(targets[i], *st->second.project);
                     g_staged_defs.erase(st);
                 }
@@ -740,8 +745,8 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                         std::vector<char> buf(64 * 1024);
                         // -1 = instance not found (terminal); other negatives = grow+retry.
                         int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
-                            [&](char* b, int len) {
-                                return g_eng.script().exchange_instance(targets[i].c_str(), commit_cmd, b, len);
+                            [&](char* b, int len, bool again) {
+                                return g_eng.script().exchange_instance(targets[i].c_str(), again ? nullptr : commit_cmd, b, len);
                             });
                         if (n >= 0) { r.assign(buf.data(), (size_t)n); ok = true; }
                         found = n != -1;
@@ -1078,7 +1083,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         bool plan_written = false;
         const auto layer = [&] { return plan.write ? "both" : "project"; };
         // Undo what the rollback did outside the live slot.
-        auto unstage = [&] { if (staged) g_staged_defs[*iname] = {inst, {}, kStaleRollback}; };
+        auto unstage = [&] { if (staged) { drop_plugin_staging_(inst); g_staged_defs[*iname] = {inst, {}, kStaleRollback}; } };
         auto restore_override = [&](std::string& e) {
             if (!plan_written || override_finish_plan_(*iname, plan, false)) return true;
             e += "; the machine override file could not be put back";

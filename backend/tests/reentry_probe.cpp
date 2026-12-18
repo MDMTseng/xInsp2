@@ -49,7 +49,7 @@ XI_EXPORT int  xi_plugin_get_def(void*, char* buf, int cap) {
     return 0;
 }
 XI_EXPORT int  xi_plugin_prepare(void*, const char*, const char*) { return 0; }
-XI_EXPORT void xi_plugin_commit(void*) {}
+XI_EXPORT int  xi_plugin_commit(void*) { return 0; }   // v13: int
 
 // --- test control hook: run f(ctx) once during the next process() ---
 XI_EXPORT void reentry_probe_arm(xi_reentry_fn f, void* ctx) {

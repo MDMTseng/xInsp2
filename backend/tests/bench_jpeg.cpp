@@ -55,7 +55,7 @@ static const char* dispatch_label() {
 
 static xi::Image make_gradient(int w, int h) {
     xi::Image img(w, h, 3);
-    uint8_t* p = img.data();
+    uint8_t* p = img.write();
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             // Smooth RGB gradient — JPEG-friendly (DCT loves low-freq).

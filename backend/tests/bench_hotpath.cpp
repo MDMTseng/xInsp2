@@ -153,8 +153,8 @@ struct Config {
 // trampoline does, minus the body's script-side Trigger view). Writes nothing
 // (lazy reply: no builder) or one i64 output.
 static int g_bench_work = 256;
-static int32_t bench_wf_entry_(const xi_trigger_view* tv, int32_t, xi_pack_handle* out);
-static int32_t bench_wf_entry_out_(const xi_trigger_view* tv, int32_t, xi_pack_handle* out);
+static int32_t bench_wf_entry_(const xi_trigger_view* tv, int64_t, xi_pack_handle* out);
+static int32_t bench_wf_entry_out_(const xi_trigger_view* tv, int64_t, xi_pack_handle* out);
 
 struct Result {
     std::vector<int64_t> lat_us;   // per-completed-frame emit→ordered-result latency
@@ -473,14 +473,14 @@ static int64_t pct(std::vector<int64_t>& v, double p) {
     return v[idx];   // v must be sorted
 }
 
-static int32_t bench_wf_entry_(const xi_trigger_view* tv, int32_t, xi_pack_handle* out) {
+static int32_t bench_wf_entry_(const xi_trigger_view* tv, int64_t, xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
     xi::ImageBlobView iv{};
     xi::read_u8_image(xi::pack_v4_iface(), tv->pack, "frame", iv);
     tiny_inspect((const uint8_t*)iv.payload.data(), (size_t)iv.payload.size(), g_bench_work);
     return 0;
 }
-static int32_t bench_wf_entry_out_(const xi_trigger_view* tv, int32_t f, xi_pack_handle* out) {
+static int32_t bench_wf_entry_out_(const xi_trigger_view* tv, int64_t f, xi_pack_handle* out) {
     bench_wf_entry_(tv, f, out);
     const xi_pack_v1* fi = xi::pack_v1_iface();
     xi_pack_builder b = fi->builder_new();

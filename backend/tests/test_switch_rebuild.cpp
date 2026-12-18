@@ -53,6 +53,14 @@ int main() {
         return a;
     };
     auto status = [](xi::CAbiInstanceAdapter& a) { return xi::Json::parse(a.exchange("{}")); };
+    {   // ABI v13: a reply over 64 KiB comes back whole and the command ran once
+        auto& big = *reinterpret_cast<std::atomic<int>* (*)()>(GetProcAddress(dll, "probe_big_calls"))();
+        auto a = make();
+        const std::string r = a->exchange(R"({"big":200000})");
+        CHECK(r.size() == 200000 + 10);
+        CHECK(big.load() == 1);
+        CHECK(a->exchange(R"({"big":10})").size() == 20 && big.load() == 2);
+    }
     const std::string on = R"({"n":1,"auto_enable":true})";
     xi::CAbiInstanceAdapter::DefSpan span;
     {
@@ -178,7 +186,7 @@ int main() {
     }
     if (HMODULE staged = LoadLibraryA(SWITCH_PROBE_STAGED_DLL)) {
         auto make2 = reinterpret_cast<xi::PluginInfo::CFactoryFn>(GetProcAddress(staged, "xi_plugin_create"));
-        {   // A commit() that does nothing does not bring a refused instance back with its defaults.
+        {   // A commit() that fails does not bring a refused instance back with its defaults.
             auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc", "switch_probe", staged, make2(&host, "plc"));
             a->arm_reinit(make2, &host, {"auto_enable", "switched_off"}, kSticky);
             const std::string bad = R"({"n":13,"auto_enable":true})";
@@ -186,8 +194,10 @@ int main() {
             a->refuse_until_set(bad, "why");
             a->exchange(R"({"drop_commits":1})");
             CHECK(a->prepare(R"({"n":3})", "") && a->refused());
-            a->commit();
-            CHECK(a->refused() && a->quarantined() && a->get_def() == bad && a->refused_why().find("defaults") != std::string::npos);
+            // ABI v13: the plugin says the commit failed; the adapter throws, the refusal stays.
+            bool threw = false;
+            try { a->commit(); } catch (const std::exception&) { threw = true; }
+            CHECK(threw && a->refused() && a->quarantined() && a->get_def() == bad);
             CHECK(a->prepare(R"({"n":3})", ""));
             a->commit();
             CHECK(!a->refused() && !a->quarantined() && a->unconfirmed().empty() && xi::Json::parse(a->get_def())["n"].as_int() == 3);

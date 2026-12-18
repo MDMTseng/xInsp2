@@ -19,6 +19,7 @@
 #include "service_cmds.hpp"
 
 #include <xi/xi_seh.hpp>   // seh_exception + recover_seh_stack_or_die (used inline by the templates below)
+#include <type_traits>
 
 using xi::seh_exception;
 
@@ -175,11 +176,18 @@ inline ScriptCallOutcome guarded_script_call(const std::string& label,
 //     every negative is -needed — pass minus_one_is_terminal = false.
 // The resize widens through int64 first: -(int64_t)n, because -INT_MIN is UB.
 template <class Buf, class Fn>
+// fn(buf, len) or fn(buf, len, again): the 3-argument form learns that this is the
+// second call, so an exchange fetches the reply the script kept (ABI v13: cmd == NULL)
+// instead of running the command again.
 inline int script_grow_retry(Buf& buf, bool minus_one_is_terminal, Fn&& fn) {
-    int n = fn(buf.data(), (int)buf.size());
+    auto call = [&](bool again) {
+        if constexpr (std::is_invocable_v<Fn&, char*, int, bool>) return fn(buf.data(), (int)buf.size(), again);
+        else { (void)again; return fn(buf.data(), (int)buf.size()); }
+    };
+    int n = call(false);
     if (n < 0 && !(minus_one_is_terminal && n == -1)) {
         buf.resize((size_t)(-(int64_t)n) + 1024);
-        n = fn(buf.data(), (int)buf.size());
+        n = call(true);
     }
     return n;
 }

@@ -485,6 +485,10 @@ private:
                 std::fprintf(stderr, "[xinsp2] WARNING: plugin '%s': plugin.json has unknown keys, "
                              "ignored: %s\n", pi.name.c_str(), keys.c_str());
         }
+        for (auto& k : pi.declarations.retired_keys)
+            if (warned_unknown_keys_.insert(pi.name + "\nretired:" + k).second)
+                std::fprintf(stderr, "[xinsp2] WARNING: plugin '%s': plugin.json key '%s' has no effect "
+                             "(ABI v13); remove it\n", pi.name.c_str(), k.c_str());
         try {
             for (auto& w : native_deps::warnings(pi.name, dll_path, pi.declarations.native_deps))
                 std::fprintf(stderr, "[xinsp2] WARNING: %s\n", w.c_str());

@@ -13,6 +13,7 @@
 // Raw C exports + DLL-global state, like race_probe/stage_probe: the test drives
 // load/unload directly and binds a process-global counter each module writes to.
 //
+#include <xi/xi_script.hpp>   // XI_SCRIPT_ABI_STAMP (ABI v13)
 #include <atomic>
 #include <cstdlib>
 
@@ -49,3 +50,5 @@ XI_EXPORT void reload_probe_bind(void* sink) {
 XI_EXPORT unsigned reload_probe_magic() { return g_magic; }
 
 } // extern "C"
+
+XI_SCRIPT_ABI_STAMP();   // ABI v13: the loader refuses a script DLL without it

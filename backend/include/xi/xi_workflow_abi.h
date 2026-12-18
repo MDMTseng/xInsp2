@@ -60,7 +60,7 @@ typedef struct xi_wf_io {
  * `pack` is the workflow's input pack, already I/O-checked by the host). On
  * return `*out` is a sealed reply pack the HOST now owns (one ref), or
  * XI_PACK_NULL when the workflow wrote nothing. Returns 0. */
-typedef int32_t (*xi_wf_entry_fn)(const struct xi_trigger_view* tv, int32_t frame,
+typedef int32_t (*xi_wf_entry_fn)(const struct xi_trigger_view* tv, int64_t frame,  /* v13: int64 */
                                   xi_pack_handle* out);
 
 typedef struct xi_wf_desc {

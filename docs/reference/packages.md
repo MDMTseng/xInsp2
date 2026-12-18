@@ -11,7 +11,7 @@ project open. It does no downloading, dependency resolution or per-frame checks.
 {
   "name": "example_pkg",
   "version": "1.0.0",
-  "abi": ">=12 <14",
+  "abi": ">=13 <14",
   "description": "Sample source plugin that checks for a frame and its size, with its own settings UI.",
   "plugins": ["probe"],
   "plets": ["plets/min_size"],

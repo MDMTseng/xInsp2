@@ -3,6 +3,62 @@
 What an existing project, script or plugin has to change, newest first. Only changes that can
 alter behaviour without a compile error, or that need an action, are listed.
 
+## ABI v13
+
+**Rebuild every plugin and every script.** The backend refuses a plugin built for ABI 12
+(`xi_plugin_abi_version` below 13) and a script DLL without the new version stamp. In-tree
+plugins, the SDK templates and examples are ported; the steps below are for your own code.
+The full list is in [`roadmap/abi-v13.md`](../roadmap/abi-v13.md); the contract in
+[`reference/c-abi.md`](../reference/c-abi.md) §4.
+
+### Plugins (C++ SDK)
+
+| Change | Before (v12) | After (v13) |
+|---|---|---|
+| Input pixels are read-only. `host->image_data()` and `xi::Image::data()` return `const uint8_t*`; `HostImage::data()` has no mutable overload. | `uint8_t* p = img.data(); p[i] = 0;` | Write only into an output you own: `uint8_t* p = img.write();` (`nullptr` on an input view), or `image_write(h)` on a fresh `image_create` handle. A filled `blob_mint` payload: wrap it with `xi::Image::view_rw(w, h, c, (uint8_t*)payload)`. |
+| `xi.pack@1` image slots are gone. | `out.image("img", w, h, c, px);` / `out.adopt_image(...)` / `in.image("img")` | `out.blob(...)` with an `xi/image` descriptor, or `blob_mint` + `adopt_blob`; read with `in.image_blob("img")`. |
+| `compress_image` field is gone. | `host->compress_image(px, w, h, c, q, out, cap)` | `compress(px, w, h, c, q, out, cap)` (SDK, `xi.preview@1`). It returns 0 when the host has no encoder: skip the preview. |
+| `commit()` returns a status, and staging can be dropped. | `void commit() override { swap(); }` | `bool commit() override { swap(); return true; }` — return `false` when the staged def did not go live. Override `void drop_staged()` to forget what `prepare()` staged. |
+| `emit()` returns why a frame was dropped. | `emit(std::move(out));` | `int rc = emit(std::move(out));` — `XI_EMIT_OK`, or `XI_EMIT_NOT_READY` / `_UNROUTED` / `_QUEUE_FULL` / `_HELD` / `_STOPPED` / `_EINVAL`. Ignoring it is allowed. |
+| `instance_folder` is UTF-8. | `std::filesystem::path(folder_path())` | `folder()` (a decoded `std::filesystem::path`). |
+
+### Plugins with hand-written C exports
+
+```c
+/* v12 */
+void xi_plugin_commit(void* inst) { swap(inst); }
+int  xi_plugin_exchange(void* inst, const char* cmd, char* rsp, int len) {
+    /* ... */ if (len < n + 1) return -n;   /* host ran the command again */
+}
+
+/* v13 */
+int xi_plugin_commit(void* inst) { return swap(inst) ? 0 : -1; }
+int xi_plugin_prepare(void* inst, const char* def, const char* folder) {
+    if (!def) { drop_staging(inst); return 0; }   /* the host drops a staged def */
+    /* ... */
+}
+int xi_plugin_exchange(void* inst, const char* cmd, char* rsp, int len) {
+    if (!cmd) return copy_kept_reply(inst, rsp, len);   /* second call: no command */
+    /* ... */ if (len < n + 1) { keep_reply(inst, reply); return -n; }
+}
+```
+
+`xi_plugin_abi_version()` must return 13. `xi_pack_v1::emit_pack` returns `int32_t`,
+`image_data` returns `const uint8_t*`.
+
+### Scripts
+
+| Change | What to do |
+|---|---|
+| The frame number is 64-bit: `XI_INSPECT_ENTRY(t, frame)` gives an `int64_t frame`, `XI_WORKFLOW` bodies `wf.frame` is `int64_t`. | Nothing, unless you store it in an `int` (warning C4244): use `int64_t`. |
+| A script DLL exports `xi_script_abi_version`. | Recompile (the backend does it on open). A hand-built script DLL that does not get `xi_script_support.hpp` force-included writes `XI_SCRIPT_ABI_STAMP();` once. |
+| `xi::Image::data()` is read-only. | `img.write()` on an image you made. |
+
+### Manifests
+
+`plugin.json` keys `trigger_policy`, `isolation` and `json_fallback` do nothing; the backend
+warns at load. Remove them. A package `"abi"` range must admit 13 (`">=13 <14"`).
+
 ## 2026-12-17
 
 **Rebuild every script and plugin.** The new checks are in the headers, so an old DLL keeps the old behaviour.

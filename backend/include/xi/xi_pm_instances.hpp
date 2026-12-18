@@ -94,7 +94,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
 
     // Register the folder BEFORE the factory runs so the plugin can
     // call host->instance_folder() from inside its constructor.
-    InstanceFolderRegistry::instance().set(instance_name, ii.folder_path);
+    InstanceFolderRegistry::instance().set(instance_name, inst_folder);   // v13: UTF-8 from the native path
 
     // V3 precedence: if this plugin is machine-autoloaded, evict the machine
     // provider FIRST so this explicit project instance registers its capability
@@ -298,7 +298,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     // InstanceBase::name() is immutable, so recreate under the new name via
     // the factory; the old instance's config is carried via get_def→set_def.
     // Register the new folder BEFORE the factory so the ctor can read it.
-    InstanceFolderRegistry::instance().set(new_name, new_folder.string());
+    InstanceFolderRegistry::instance().set(new_name, new_folder);   // v13: UTF-8 from the native path
     xi_host_api& host = default_host_api();
     // ImagePoolOwnerScope tags + auto-sweeps the ctor's images so a rename can't
     // orphan them at owner 0 (the leak this guards against). Mirrors

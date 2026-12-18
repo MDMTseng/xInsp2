@@ -506,7 +506,7 @@ static void test_trigger_snapshot_cross_thread() {
     //     deleted Record plane — THE CUT removed it) ---
     xi_image_handle h = host.image_create(8, 8, 1);   // the "ev.images" ref (rc=1)
     {
-        uint8_t* px = host.image_data(h);
+        uint8_t* px = xi::ImagePool::instance().writable_data(h);
         for (size_t i = 0; i < 64; ++i) px[i] = (uint8_t)(0x50 + (i & 0x0F));
     }
     g_trig_images["cam"] = h;
@@ -584,7 +584,7 @@ static void test_explicit_trigger_view_cross_thread() {
     // --- host sets up an in-flight trigger: one image (the metadata doc rode the
     //     deleted Record plane — THE CUT removed it) ---
     xi_image_handle h = host.image_create(8, 8, 1);
-    { uint8_t* px = host.image_data(h); for (size_t i = 0; i < 64; ++i) px[i] = (uint8_t)(0xA0 + (i & 0x0F)); }
+    { uint8_t* px = xi::ImagePool::instance().writable_data(h); for (size_t i = 0; i < 64; ++i) px[i] = (uint8_t)(0xA0 + (i & 0x0F)); }
 
     // --- host fills the explicit view (borrowed handle) and the SDK constructs
     //     the Trigger from it — exactly what run_one_inspection +

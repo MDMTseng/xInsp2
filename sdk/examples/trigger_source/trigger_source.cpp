@@ -95,7 +95,7 @@ private:
         xi_image_handle bh = f.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
                                          (int64_t)w * h * c, &pp);
         if (!bh || !pp) return false;
-        xi::Image v = xi::Image::view(w, h, c, static_cast<const uint8_t*>(pp));
+        xi::Image v = xi::Image::view_rw(w, h, c, static_cast<uint8_t*>(pp));
         paint(v);
         bool ok = f.adopt_blob(key, bh);
         host_->image_release(bh);
@@ -115,7 +115,7 @@ private:
         xi::PackOut f = new_pack();
         f.i64("seq", seq_);
         add_image_blob_(f, "frame", W, H, 1, [&](xi::Image& img) {
-            uint8_t* px = img.data();
+            uint8_t* px = img.write();
             for (int i = 0; i < W * H; ++i) px[i] = (uint8_t)((i + seq_) & 0xFF);
         });
         emit(std::move(f));

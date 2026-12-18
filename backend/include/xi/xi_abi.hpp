@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -111,7 +112,7 @@ public:
         int w = host_->image_width(handle_);
         int h = host_->image_height(handle_);
         int c = host_->image_channels(handle_);
-        const uint8_t* p = const_cast<const xi_host_api*>(host_)->image_data(handle_);
+        const uint8_t* p = host_->image_data(handle_);
         return Image(w, h, c, p);
     }
 
@@ -120,7 +121,12 @@ public:
         if (!host || img.empty()) return {};
         xi_image_handle h = host->image_create(img.width, img.height, img.channels);
         if (!h) return {};
-        uint8_t* dst = host->image_data(h);
+        // v13: image_data is read-only; a fresh handle (refcount 1) is written
+        // through xi.imaging_rw@1.image_write.
+        auto* rw = host->get_interface
+            ? static_cast<const xi_imaging_rw_v1*>(host->get_interface("xi.imaging_rw", 1)) : nullptr;
+        uint8_t* dst = (rw && rw->image_write) ? rw->image_write(h) : nullptr;
+        if (!dst) { host->image_release(h); return {}; }
         std::memcpy(dst, img.data(), img.size());
         return from_handle(host, h);  // take existing refcount=1, no addref
     }
@@ -144,7 +150,7 @@ public:
     xi_image_handle handle() const { return handle_; }
     const xi_host_api* host() const { return host_; }
 
-    uint8_t*       data()     { return host_ ? host_->image_data(handle_) : nullptr; }
+    // v13: read-only. Write a fresh output through Plugin::image_write.
     const uint8_t* data() const { return host_ ? host_->image_data(handle_) : nullptr; }
     int width()    const { return host_ ? host_->image_width(handle_) : 0; }
     int height()   const { return host_ ? host_->image_height(handle_) : 0; }
@@ -214,19 +220,9 @@ public:
         if (valid()) { touched_ = true; fi_->builder_add_bin(b_, k, d, (int32_t)n); }
         return *this;
     }
-    // image()/adopt_image() ride the frozen @1 slots, which are now DOOR
-    // ADAPTERS over the blob plane (spec 30): the entry is stored as an
-    // "xi/image" self-describing blob, read back by PackIn::image(). adopt_image
-    // COPIES the raw pixel handle into a headed blob (a raw buffer has no head —
-    // zero-copy image hand-off is now blob_mint + DMA + adopt_blob).
-    PackOut& image(const char* k, int32_t w, int32_t h, int32_t c, const void* px) {
-        if (valid()) { touched_ = true; fi_->builder_add_image(b_, k, w, h, c, px); }
-        return *this;
-    }
-    PackOut& adopt_image(const char* k, int32_t w, int32_t h, int32_t c, xi_image_handle handle) {
-        if (valid()) { touched_ = true; fi_->builder_adopt_image(b_, k, w, h, c, handle); }
-        return *this;
-    }
+    // [v13: image()/adopt_image() were deleted with the xi.pack@1 image slots.
+    //  Use blob() (copy) or adopt_blob() (share a pool handle) with an
+    //  "xi/image" descriptor — see xi_blob.hpp / docs/guides/upgrade.md.]
     // Nested canonical msgpack (doc 07 D3) — arrays/maps produced by xi::mp::Writer.
     PackOut& mp(const char* k, const void* d, size_t n) {
         if (valid()) { touched_ = true; fi_->builder_add_mp(b_, k, d, (int32_t)n); }
@@ -400,12 +396,7 @@ public:
         if (valid() && fi_->get_str(h_, k, &p, &n)) return std::string_view(p, (size_t)n);
         return std::nullopt;
     }
-    // Zero-copy image view (dims + pool-buffer pixel span). empty pixels ⇒ absent.
-    std::optional<xi_pack_image> image(const char* k) const {
-        xi_pack_image img{};
-        if (valid() && fi_->get_image(h_, k, &img)) return img;
-        return std::nullopt;
-    }
+    // [v13: image() deleted with xi.pack@1 get_image — read the "xi/image" blob.]
     // Raw binary entry bytes — the host resolves inline-slab vs pool-buffer
     // storage to one borrowed span (D1 storage duality). Valid for the call.
     std::optional<std::pair<const uint8_t*, int32_t>> bin(const char* k) const {
@@ -583,6 +574,8 @@ public:
     // Already created by the host before this plugin was constructed.
     // Use it to persist files beyond the JSON config returned by get_def.
     // Returns empty string if running detached from a project.
+    // UTF-8 bytes (ABI v13). Open files through folder(), which decodes them;
+    // std::filesystem::path(folder_path()) would read them in the ANSI code page.
     std::string folder_path() const {
         if (!host_ || !host_->instance_folder) return "";
         char buf[1024];
@@ -594,6 +587,12 @@ public:
             if (n > 0) return std::string(big.data(), (size_t)n);
         }
         return "";
+    }
+
+    // folder_path() as a path (decoded from UTF-8). Empty if detached.
+    std::filesystem::path folder() const {
+        const std::string s = folder_path();
+        return std::filesystem::path(std::u8string(s.begin(), s.end()));
     }
 
     // Publish this instance's latest status string (host keeps it last-value
@@ -612,20 +611,12 @@ public:
     // JPEG-encode an image through the host's content-addressed cache (the same
     // image encoded by several plugins, or repeatedly, is encoded ONCE globally).
     // Returns bytes written into `out`, or -needed if `out_cap` is too small
-    // (resize + retry), 0 on error / no encoder available.
-    //
-    // ABI v10 capability segregation (core_fix_plan.md §12 Phase 2): resolves the
-    // frozen `xi.preview@1` interface via host->get_interface ONCE and caches it;
-    // falls back to the legacy host->compress_image field when the host is pre-v10
-    // (no get_interface) or doesn't publish xi.preview. New plugins ride the
-    // segregated interface; old plugins and pre-v10 hosts keep working via the
-    // field — neither path is privileged, both hit the identical host encoder.
+    // (resize + retry), 0 on error / no encoder available (v13: no
+    // compress_image fallback — a host without xi.preview@1 has no encoder).
     int compress(const void* px, int w, int h, int ch, int quality,
                  void* out, int out_cap) const {
         if (const xi_preview_v1* pv = preview_iface())
             return pv->compress(px, w, h, ch, quality, out, out_cap);
-        if (host_ && host_->compress_image)
-            return host_->compress_image(px, w, h, ch, quality, out, out_cap);
         return 0;
     }
 
@@ -646,15 +637,13 @@ public:
         if (const xi_imaging_rw_v1* rw = imaging_rw_iface()) {
             if (rw->image_read) return rw->image_read(h);
         }
-        return host_ ? const_cast<const xi_host_api*>(host_)->image_data(h) : nullptr;
+        return host_ ? host_->image_data(h) : nullptr;
     }
     uint8_t* image_write(xi_image_handle h) const {
         if (const xi_imaging_rw_v1* rw = imaging_rw_iface()) {
             if (rw->image_write) return rw->image_write(h);
         }
-        // Pre-interface host: no uniqueness gate available — fall back to the
-        // legacy mutable pointer (by-convention discipline).
-        return host_ ? host_->image_data(h) : nullptr;
+        return nullptr;   // v13: no mutable fallback (image_data is const)
     }
 
     // --- xi.pack@1 data plane (polaris2 wave-2) -----------------------------
@@ -704,9 +693,11 @@ public:
     // takes its own ref for the async event, so we drop ours right after. No-op
     // on a host without the pack plane. The C-ABI field it forwards to is
     // `emit_pack` — the pack data plane is the sole emit door.
-    void emit(PackOut&& out, xi_trigger_id id = XI_TRIGGER_NULL, int64_t ts = 0) {
+    // Returns XI_EMIT_OK when a queue took the frame, else why it was dropped
+    // (XI_EMIT_*; v13). Ignoring it is fine for a source that does not care.
+    int emit(PackOut&& out, xi_trigger_id id = XI_TRIGGER_NULL, int64_t ts = 0) {
         const xi_pack_v1* fi = pack_iface();
-        if (!fi) return;
+        if (!fi) return XI_EMIT_EINVAL;
         // U1 provenance (doc 15): emit() deliberately stamps NOTHING. An
         // emitted pack's entry set is the producer's contract — record_replay
         // replaces the stored origin with "replay" itself, and a
@@ -714,9 +705,10 @@ public:
         // surprise entries. A source that wants origin attribution calls
         // out.src(name()) itself; chains materialise at the first door hop.
         xi_pack_handle h = out.seal();
-        if (h == XI_PACK_NULL) return;
-        fi->emit_pack(name_.c_str(), id, h, ts);
+        if (h == XI_PACK_NULL) return XI_EMIT_EINVAL;
+        const int rc = fi->emit_pack(name_.c_str(), id, h, ts);
         fi->release(h);
+        return rc;
     }
 
     // Pack-in/pack-out door: override to consume `in` and fill `out`. Publish
@@ -785,10 +777,14 @@ public:
     //     calls this gated / after draining dispatch, so it's uncontended.
     // Defaults: prepare ≡ set_def (immediate, host-gated), commit ≡ no-op — a
     // simple plugin overrides neither and the host falls back automatically.
+    // commit() returns false when the staged def did not go live (v13; it was
+    // void). drop_staged() forgets what prepare() staged: the host calls it when
+    // that def must never go live (a later change replaced it).
     virtual bool prepare(const std::string& def, const std::string& folder) {
         (void)folder; return set_def(def);
     }
-    virtual void commit() {}
+    virtual bool commit() { return true; }
+    virtual void drop_staged() {}
 
 protected:
     // NOTE: the redundant `create_image` (returned a handle-based HostImage) was
@@ -1033,13 +1029,27 @@ void xi_plugin_destroy(void* inst) {                                           \
 /* xi_plugin_process trampoline is gone — the sole data plane is the xi.pack@1    */ \
 /* door published by XI_PLUGIN_PACK_DOOR (below).                                 */ \
 extern "C" XI_EXPORT                                               \
+/* ABI v13: a reply that does not fit is KEPT and -size is returned; the host */ \
+/* then calls again with cmd == NULL and a big enough buffer to take it. The   */ \
+/* command runs once.                                                           */ \
 int xi_plugin_exchange(void* inst, const char* cmd,                            \
                        char* rsp, int rsplen) {                                \
     auto* self = static_cast<ClassName*>(inst);                                \
+    thread_local std::string kept_;                                            \
+    thread_local void* kept_for_ = nullptr;                                    \
     try {                                                                      \
+        if (!cmd) {                                                            \
+            if (kept_for_ != inst) return 0;                                   \
+            int n = (int)kept_.size();                                         \
+            if (rsplen < n + 1) return -n;                                     \
+            std::memcpy(rsp, kept_.data(), kept_.size());                      \
+            rsp[kept_.size()] = 0;                                             \
+            kept_.clear(); kept_.shrink_to_fit(); kept_for_ = nullptr;         \
+            return n;                                                          \
+        }                                                                      \
         std::string r = self->exchange(cmd);                                   \
         int n = (int)r.size();                                                 \
-        if (rsplen < n + 1) return -n;                                         \
+        if (rsplen < n + 1) { kept_ = std::move(r); kept_for_ = inst; return -n; } \
         std::memcpy(rsp, r.data(), r.size());                                  \
         rsp[r.size()] = 0;                                                     \
         return n;                                                              \
@@ -1097,15 +1107,18 @@ int xi_plugin_take_fault(uint32_t* code, char* what, int len) {                \
 extern "C" XI_EXPORT                                               \
 int xi_plugin_prepare(void* inst, const char* def_json, const char* folder) {  \
     try {                                                                      \
+        /* v13: def_json == NULL = drop what is staged */                      \
+        if (!def_json) { static_cast<ClassName*>(inst)->drop_staged(); return 0; } \
         return static_cast<ClassName*>(inst)->prepare(def_json ? def_json : "", \
                                                   folder ? folder : "") ? 0 : -1; \
     } XI_PLUGIN_CATCH_("prepare()")                                            \
     return -1; /* sentinel: staging failed -> host keeps the live config */    \
 }                                                                              \
 extern "C" XI_EXPORT                                               \
-void xi_plugin_commit(void* inst) {                                            \
-    try { static_cast<ClassName*>(inst)->commit(); }                           \
+int xi_plugin_commit(void* inst) {                                             \
+    try { return static_cast<ClassName*>(inst)->commit() ? 0 : -1; }           \
     XI_PLUGIN_CATCH_("commit()")                                               \
+    return -1; /* v13: a throw is a failed commit */                           \
 }
 
 // Publish the xi.pack@1 pack-in/pack-out door (polaris2 wave-2). Place AFTER

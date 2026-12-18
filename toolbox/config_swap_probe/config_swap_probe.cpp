@@ -127,9 +127,11 @@ public:
 
     // ABI v7 first-class COMMIT: atomic pointer swap of staged → live. Cheap.
     // Under a host commit_group, dispatch is already drained, so it's uncontended.
-    void commit() override {
+    bool commit() override {
         if (auto s = staged_.load()) { active_.store(s); staged_.store(nullptr); }
+        return true;
     }
+    void drop_staged() override { staged_.store(nullptr); }
 
     std::string exchange(const std::string& cmd) override {
         const std::string command = xi::Json::parse(cmd)[ckeys::kCommand].as_string();

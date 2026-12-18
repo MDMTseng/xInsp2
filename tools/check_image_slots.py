@@ -1,4 +1,5 @@
-"""Reject dependencies on v12 image adapters, including embedded C++ samples."""
+"""Reject the xi.pack@1 image slots and the host compress_image field deleted at
+ABI v13, including C++ samples in docs."""
 from pathlib import Path
 import re
 import subprocess
@@ -6,12 +7,12 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 FROZEN = {
     "backend/include/xi/xi_abi.h",
+    "tools/check_image_slots.py",
     "backend/include/xi/xi_abi.hpp",
     "backend/include/xi/xi_pack_abi.hpp",
     "backend/tests/test_abi_freeze.cpp",
-    "backend/tests/image_adapter_freeze.hpp",
-    "backend/tests/test_preview_interface.cpp",
     "docs/reference/c-abi.md",  # frozen vtable listing
+    "docs/guides/upgrade.md",   # v12 -> v13 before/after snippets
 }
 SOURCE = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".inl", ".inc",
           ".mjs", ".cjs", ".js", ".ts", ".py", ".in", ".tmpl", ".ipp", ".tsx", ".jsx"}

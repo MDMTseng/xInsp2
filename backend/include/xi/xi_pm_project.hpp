@@ -928,7 +928,7 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                 auto& pi = pit->second;
                 bool created = false;
                 // Same registration as create_instance — needed for project-load too.
-                InstanceFolderRegistry::instance().set(ii.name, ii.folder_path);
+                InstanceFolderRegistry::instance().set(ii.name, entry.path());   // v13: UTF-8 from the native path
                 // V3 precedence: an explicit project instance of an autoload lib
                 // plugin displaces the boot machine provider so this instance
                 // registers its capabilities cleanly (no ETAKEN). Reinstated on

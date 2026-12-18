@@ -124,7 +124,7 @@ private:
 
 struct WorkflowCtx {
     const Trigger&    t;
-    int               frame;
+    int64_t           frame;   // v13: 64-bit
     ScriptPack        in;
     WorkflowOut       out;
     const xi_wf_desc* desc;
@@ -154,13 +154,13 @@ inline std::vector<xi_wf_desc>& descs() { static std::vector<xi_wf_desc> v; retu
 // name search): builds the ctx, runs the body, and hands the reply (if the
 // body wrote any) to the host as one raw ref. No builder, seal or extra ref
 // when the workflow writes nothing.
-inline int32_t run_entry(const Entry& e, const ::xi_trigger_view* tv, int32_t frame,
+inline int32_t run_entry(const Entry& e, const ::xi_trigger_view* tv, int64_t frame,
                          xi_pack_handle* out) {
     if (out) *out = XI_PACK_NULL;
     ::xi::Trigger t(tv);
     // t.pack() is the input pack also when no trigger is active (a call from a
     // plain cmd:run / timer run).
-    WorkflowCtx ctx{t, (int)frame, t.pack(), WorkflowOut{}, &e.desc};
+    WorkflowCtx ctx{t, frame, t.pack(), WorkflowOut{}, &e.desc};
     e.body(ctx);
     xi_pack_handle h = ctx.out.take_reply();
     if (out) *out = h;
@@ -345,13 +345,13 @@ inline WorkflowRef workflow(std::string name) { return WorkflowRef(std::move(nam
     static void xi_wf_body_##wname(::xi::WorkflowCtx& wf);                            \
     static const ::xi_wf_io xi_wf_io_##wname[] = {                                    \
         ::xi_wf_io{XI_WF_DIR_IN, 0, nullptr, nullptr}, ##__VA_ARGS__ };               \
-    static int32_t xi_wf_fn_##wname(const ::xi_trigger_view*, int32_t, xi_pack_handle*); \
+    static int32_t xi_wf_fn_##wname(const ::xi_trigger_view*, int64_t, xi_pack_handle*); \
     static const ::xi::wf_detail::Entry xi_wf_entry_##wname{                          \
         ::xi::wf_detail::make_desc(#wname, xi_wf_io_##wname,                          \
             (int32_t)(sizeof(xi_wf_io_##wname) / sizeof(xi_wf_io_##wname[0])),       \
             &xi_wf_fn_##wname),                                                       \
         &xi_wf_body_##wname};                                                         \
-    static int32_t xi_wf_fn_##wname(const ::xi_trigger_view* tv, int32_t f,           \
+    static int32_t xi_wf_fn_##wname(const ::xi_trigger_view* tv, int64_t f,           \
                                     xi_pack_handle* o) {                              \
         return ::xi::wf_detail::run_entry(xi_wf_entry_##wname, tv, f, o);             \
     }                                                                                 \

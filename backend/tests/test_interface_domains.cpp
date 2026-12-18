@@ -224,12 +224,12 @@ int main() {
         plug.status("legacy-path");
         CHECK(g_status_src == "domains_legacy");
         CHECK(g_status_txt == "legacy-path");
-        // imaging_rw: no door -> fall back to the legacy image_data pointer for
-        // BOTH read and write (the by-convention discipline; no uniqueness gate).
+        // imaging_rw: no door -> read falls back to image_data; write has no
+        // fallback since v13 (image_data is const).
         xi_image_handle h = host.image_create(2, 2, 1);
         CHECK(h != XI_IMAGE_NULL);
         CHECK(plug.image_read(h)  == host.image_data(h));
-        CHECK(plug.image_write(h) == host.image_data(h));
+        CHECK(plug.image_write(h) == nullptr);
         host.image_release(h);
     }
 

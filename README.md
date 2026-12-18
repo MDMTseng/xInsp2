@@ -625,7 +625,7 @@ publishes that version; package SemVer numbers do not govern plugin loading.
 
 | Backend | Extension | ui-components | Python client | ABI |
 |---------|-----------|---------------|---------------|-----|
-| 0.2.0   | 0.2.0     | 0.1.0         | 0.3.0         | v12 |
+| 0.2.0   | 0.2.0     | 0.1.0         | 0.3.0         | v13 |
 
 All packages are **pre-1.0**: minor bumps may still carry breaking changes,
 and there are no external consumers yet (first-party only). Pin to the

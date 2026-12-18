@@ -16,9 +16,9 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 | A null reply of a plugin clears its fault streak, so repeated hard failures look recovered. | open, read | `service_sinks.cpp` |
 | With more workers than watchdog slots (64) a delivery can run unwatched. | open, read | `service_state.hpp`, `service_sinks.cpp` |
 | The output name in the watchdog's last log line is copied without synchronisation. | open, read | `service_state.hpp` |
-| `exchange` runs a command twice when the reply is larger than 64 KiB. | open, ABI v13 | `xi_abi.hpp`, `xi_cabi_adapter.hpp` |
-| `emit_pack` returns nothing: a source does not learn that its frame was dropped. | open, ABI v13 | `xi_abi.h` |
-| A script DLL has no ABI version; an old one loads. | open, ABI v13 | `xi_script_loader.hpp` |
+| `exchange` runs a command twice when the reply is larger than 64 KiB. | **fixed** (ABI v13): the reply is kept and fetched with `cmd == NULL` | `xi_abi.hpp`, `xi_cabi_adapter.hpp` |
+| `emit_pack` returns nothing: a source does not learn that its frame was dropped. | **fixed** (ABI v13): returns `XI_EMIT_*` | `xi_abi.h` |
+| A script DLL has no ABI version; an old one loads. | **fixed** (ABI v13): `xi_script_abi_version`, checked at load | `xi_script_loader.hpp` |
 | Queues are limited in frames, not in bytes: 100 frames of 20 MP colour are about 6 GB. | open | `xi_project_model.hpp` |
 | The exported HMI opens from `file://` and uses module scripts, which Chromium browsers usually block. | open, not tried | `tools/export_bundle.py`, `hmi/index.html` |
 | A def change is written out once per command, and the copies differ (`load_project` skips the crash count). | open, read | `service_cmd_project*.cpp`, `service_cmd_override.cpp` |
@@ -31,9 +31,9 @@ Found by three architecture reviews, two code reviews and a trial with four USB 
 | Item | Verdict | Where |
 |---|---|---|
 | ~~GraphCapture recorder orphaned (`graph_snapshot` always empty)~~ | **resolved — retired** (step-map D9, 2026-12-12) | `graph_capture`/`graph_snapshot` + `xi_graph_capture.hpp` deleted with the Pipeline Graph |
-| Shared input image still reachable as a mutable pointer | **open (narrowed)** | `xi_abi.h` `image_data`; `xi_image.hpp:176` `data()` |
+| Shared input image still reachable as a mutable pointer | **fixed** (ABI v13: `image_data` and `Image::data()` are const) | `xi_abi.h` `image_data`; `xi_image.hpp:176` `data()` |
 | Non-finite numbers on the JSON control plane | **unverified** (data plane resolved) | def / exchange / WS text JSON |
-| Frame hint `int` wraps at 2^31 | **open** | `xi_script.hpp` entry signatures; `xi_crash_dump.hpp:87` |
+| Frame hint `int` wraps at 2^31 | **fixed** (ABI v13: `int64_t` on the `_tv` and workflow entries) | `xi_script.hpp` entry signatures; `xi_crash_dump.hpp:87` |
 | New-project template emits the legacy v1 script entry | **fixed** `29c994c` | `xi_pm_project.hpp:58-60` |
 | `extension.ts` `activate()` god-function | **open** | `vscode-extension/src/extension.ts:291-2639` |
 | ws-test `Client` boilerplate duplication | **open** (14 files) | `vscode-extension/test/*.test.mjs` |

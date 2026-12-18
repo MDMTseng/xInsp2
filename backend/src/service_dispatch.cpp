@@ -201,7 +201,7 @@ static void account_dropped_frame_(xi::TriggerEvent& ev, uint64_t warn_count,
                         wf, wf_gen);   // P2b-1/2: drops carry the lane's workflow + wf_seq + the decided wf_gen
 }
 
-static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::TriggerEvent ev);
+static int enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::TriggerEvent ev);
 
 static void raise_peak_(std::atomic<uint64_t>& peak, uint64_t n) {
     uint64_t prev = peak.load(std::memory_order_relaxed);
@@ -252,17 +252,18 @@ static void drop_held_(xi::TriggerEvent& ev, xi::wf::WorkflowRt* wf) {
 
 // The lane died between the producer's routing lookup and now (dispatch went down, or the
 // script dropped its workflow). Takes over `ev`; releases `lk`.
-static bool drop_dead_lane_(GroupLane& lane, std::unique_lock<std::mutex>& lk, xi::TriggerEvent& ev,
-                            TriggerEventReleaser& guard) {
+// Returns XI_EMIT_STOPPED (the emit_pack status of the frame).
+static int drop_dead_lane_(GroupLane& lane, std::unique_lock<std::mutex>& lk, xi::TriggerEvent& ev,
+                           TriggerEventReleaser& guard) {
     const uint64_t wc = ++lane.dropped;
     ++g_eng.dropped_lifetime;
     const int64_t  aid  = ++g_eng.run_id;
     const uint64_t dgen = lane.wf->gen.load(std::memory_order_relaxed);
     lk.unlock();
-    if (g_eng.inflight.shutting_down() || !(ev.is_real() || ev.id.hi || ev.id.lo)) return false;   // teardown / a tick: count only
+    if (g_eng.inflight.shutting_down() || !(ev.is_real() || ev.id.hi || ev.id.lo)) return XI_EMIT_STOPPED;   // teardown / a tick: count only
     guard.dismiss();
     account_dropped_frame_(ev, wc, aid, "stopped", "dropped: dispatch went down", lane.wf, dgen, "dispatch_stopped");
-    return false;
+    return XI_EMIT_STOPPED;
 }
 
 // While a command holds the lane nothing drains it, and that command may be about to
@@ -286,8 +287,9 @@ static bool wait_lane_(GroupLane& lane, std::unique_lock<std::mutex>& lk, Ready 
 
 // Enqueue into ONE lane (legacy group lane or a P2b-2 workflow lane). Owns `ev`:
 // queued, or released on every drop/stop exit. Drops are counted on THIS lane and
-// their marker carries THIS lane's workflow.
-static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::TriggerEvent ev) {
+// their marker carries THIS lane's workflow. Returns the emit_pack status: XI_EMIT_OK
+// (queued) or why the frame was dropped.
+static int enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::TriggerEvent ev) {
     TriggerEventReleaser guard(ev);
     // depth 0 is now permitted (RENDEZVOUS lane — see the depth==0 branch below);
     // only genuinely-negative values clamp to the depth=0 floor. The parser
@@ -300,7 +302,8 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
     // lane->stopped is the only state check (lane-ABA guard): a producer that resolved
     // THIS lane before a stop must not deposit into a dead, worker-less lane.
     if (lane->stopped) return drop_dead_lane_(*lane, lk, ev, guard);
-    auto drop_new = [&](const char* policy, const char* why) {
+    bool held_drop = false;   // a "block" wait ended by a command's hold
+    auto drop_new = [&](const char* policy, const char* why) -> int {
         ++lane->dropped; ++g_eng.dropped_lifetime;
         int64_t aid = ++g_eng.run_id;   // arrival slot of the dropped (new) frame
         uint64_t wc = lane->dropped.load();   // throttle reads the per-lane total (under lock)
@@ -310,7 +313,7 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
         // Out-of-band NA marker (not gated — gating would stall the source); the
         // run_id lets a consumer order it against this lane's run results.
         account_dropped_frame_(ev, wc, aid, policy, why, lane->wf, dgen);
-        return false;
+        return held_drop ? XI_EMIT_HELD : XI_EMIT_QUEUE_FULL;
     };
     // A run that emits into its OWN lane (its script called a source's pack door) must not
     // wait for a slot that only its own end frees: its frame is queued when there is room
@@ -334,20 +337,22 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
         const bool own = runs_on_(*lane);
         if (own && !lane->q.empty()) return own_full();
         // 1) Wait for the handoff slot to be free.
-        if (!wait_lane_(*lane, lk, [&] { return lane->q.empty(); }))
+        if (!wait_lane_(*lane, lk, [&] { return lane->q.empty(); })) {
+            held_drop = true;
             return drop_new("block", "dropped: queue full while a command holds dispatch");
+        }
         if (lane->stopped) return drop_dead_lane_(*lane, lk, ev, guard);
         // 2) Snapshot the take-generation UNDER lk, then deposit.
         uint64_t t0 = lane->taken_count;
         push_locked_(*lane, std::move(ev)); guard.dismiss();   // ownership → queue
         lane->cv.notify_one();                               // wake a worker to take it
-        if (own) return true;                                // runs after the run that made it
+        if (own) return XI_EMIT_OK;                          // runs after the run that made it
         // 3) Block until OUR event is TAKEN (taken_count advanced), a stop (it drains
         //    and marks the event) or a hold (the event stays queued and runs after it).
         lane->cv_not_full.wait(lk, [&] {
             return lane->taken_count != t0 || lane->stopped || lane->parked;
         });
-        return true;   // handed off (or stop-woken after deposit — teardown drains q)
+        return XI_EMIT_OK;   // handed off (or stop-woken after deposit — teardown drains q)
     }
     // ---- overflow:"block" back-pressure (opt-in; default stays drop_oldest) -----
     // DANGER — block is ONLY safe for a back-pressure-TOLERANT source that emits on
@@ -365,15 +370,17 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
         // Park until a slot frees OR the lane stops. INTERRUPTIBLE by design: a stop
         // wakes us via cv_not_full and we DEGRADE TO DROP rather than hang. The wait
         // releases lane->mu so the worker can drain and free a slot.
-        if (!wait_lane_(*lane, lk, [&] { return (int)lane->q.size() < depth; }))
+        if (!wait_lane_(*lane, lk, [&] { return (int)lane->q.size() < depth; })) {
+            held_drop = true;
             return drop_new("block", "dropped: queue full while a command holds dispatch");
+        }
         if (lane->stopped) return drop_dead_lane_(*lane, lk, ev, guard);
         // Fall through: a slot is now free AND we still hold lk, so no other producer
         // can steal it before our push below (cv.wait returned with lane->mu HELD).
     }
     if ((int)lane->q.size() < depth) {
         push_locked_(*lane, std::move(ev)); guard.dismiss();   // ownership → queue
-        lane->cv.notify_one(); return true;
+        lane->cv.notify_one(); return XI_EMIT_OK;
     }
     if (ov == "drop_newest") return drop_new("drop_newest", "dropped: queue full (drop_newest)");
     auto& front = lane->q.front();   // drop_oldest (the default + fallback)
@@ -393,7 +400,7 @@ static bool enqueue_into_lane_(const std::shared_ptr<GroupLane>& lane, xi::Trigg
         emit_run_result(*srv, XI_SYS_DROPPED, "dropped: queue full (drop_oldest)", dropped_aid, -1, ds, dg,
                         dt, "dropped", "queue_full", 0, origin,
                         lane->wf, dgen);   // P2b-1/2: drops carry the lane's workflow + wf_seq + the decided wf_gen
-    return true;
+    return XI_EMIT_OK;   // the new frame is queued; the OLDER one was dropped (its own run_result)
 }
 
 // Drop a frame that was already queued in (or taken from) the lane, with its marker. A timer
@@ -409,8 +416,8 @@ static void drop_admitted_(GroupLane& lane, xi::TriggerEvent& ev, const char* po
                            lane.wf->gen.load(std::memory_order_relaxed), reason_code);
 }
 
-static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
-                   bool count_unrouted);
+static int route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
+                  bool count_unrouted);
 
 static void report_undeclared_() {
     auto rs = g_eng.routing.load();
@@ -584,7 +591,7 @@ static void start_lane_workers_(xi::ws::Server* srv_ptr, const std::shared_ptr<G
                 if (ev.manual) ev.manual->wait_replied();
                 ev.dequeued_at_us = xi::wall_us();
                 if (ev.manual) build_manual_pack_(ev, rid);
-                const int frame_seq = ev.manual ? 1 : (int)rid;
+                const int64_t frame_seq = ev.manual ? 1 : rid;
                 const std::string frame_path = ev.manual ? ev.manual->frame_path : std::string();
                 // THE CUT: "is this a real trigger?" is now keyed on pack payload
                 // presence (the Record-era ev.images emptiness check is gone). Use the
@@ -1197,15 +1204,16 @@ void publish_routing_() {
 //            source filters; one retain_n + one enqueue per extra subscriber.
 // `key` = the source instance (ev.leader_source) or "$timer" for a tick.
 // `key` may alias ev.leader_source: ev is only moved after the lookup.
-static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
-                   bool count_unrouted) {
+// Returns the emit_pack status (XI_EMIT_OK if any lane took the frame).
+static int route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::string& key,
+                  bool count_unrouted) {
     TriggerEventReleaser guard(ev);   // every exit below that does not hand it off
     // The snapshot remembers the hold: when it ends, the flag falls before the lanes are
     // published, and a frame that comes in between must still get its marker.
     const bool held = rs.held || dispatch_hold_();
     if (!rs.has_lanes && !held) {   // no script yet, or the project is being replaced
         if (count_unrouted) ++g_eng.not_ready_lifetime;
-        return;
+        return XI_EMIT_NOT_READY;
     }
     if (!rs.wf_mode) {
         const LegacyRoute* r = &rs.legacy_default;
@@ -1214,10 +1222,9 @@ static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::strin
             if (it != rs.legacy_by_source.end()) r = &it->second;
         }
         ev.group = r->group;
-        if (held || !r->lane) { drop_held_(ev, wf_main_rt_()); return; }
+        if (held || !r->lane) { drop_held_(ev, wf_main_rt_()); return XI_EMIT_HELD; }
         guard.dismiss();
-        (void)enqueue_into_lane_(r->lane, std::move(ev));
-        return;
+        return enqueue_into_lane_(r->lane, std::move(ev));
     }
     // Small inline target list (no allocation for the common <= 8 subscribers).
     const WfRoute* inl[8];
@@ -1236,17 +1243,20 @@ static void route_(xi::TriggerEvent& ev, const RoutingSnap& rs, const std::strin
     if (n == 0) {
         if (count_unrouted) ++g_eng.unrouted_lifetime;
         if (it != rs.wf_by_source.end()) it->second.unwanted->fetch_add(1, std::memory_order_relaxed);
-        return;   // guard releases
+        return XI_EMIT_UNROUTED;   // guard releases
     }
     guard.dismiss();
+    int rc = XI_EMIT_HELD;   // OK as soon as one subscriber took it, else the last reason
     xi::wf::fan_out(std::move(ev), n, [&](size_t i, xi::TriggerEvent&& e) {
         const WfRoute& r = *(i < 8 ? inl[i] : more[i - 8]);
         TriggerEventReleaser g(e);
         if (held || !r.lane) { drop_held_(e, r.wf); return; }
         e.group = r.lane->cfg.name;
         g.dismiss();
-        (void)enqueue_into_lane_(r.lane, std::move(e));
+        const int one = enqueue_into_lane_(r.lane, std::move(e));
+        if (rc != XI_EMIT_OK) rc = one;
     });
+    return rc;
 }
 
 // Which sources make frames that no workflow takes? Either the active script declares none that
@@ -1298,7 +1308,7 @@ void install_trigger_sink_() {
         // ONE atomic load per emit; everything below reads this immutable snapshot.
         auto rs = g_eng.routing.load();
         static const RoutingSnap none;
-        route_(ev, rs ? *rs : none, ev.leader_source, /*count_unrouted=*/true);
+        return route_(ev, rs ? *rs : none, ev.leader_source, /*count_unrouted=*/true);
     });
 }
 

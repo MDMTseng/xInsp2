@@ -26,6 +26,8 @@ static std::atomic<int> g_hold{0}, g_waiting{0};   // hold: get_def() or process
 #  define PROBE_API extern "C" __attribute__((visibility("default")))
 #endif
 PROBE_API std::atomic<int>* probe_hold() { return &g_hold; }
+static std::atomic<int> g_big_calls{0};   // exchange({"big":N}) runs (ABI v13: once per call)
+PROBE_API std::atomic<int>* probe_big_calls() { return &g_big_calls; }
 PROBE_API std::atomic<int>* probe_waiting() { return &g_waiting; }
 
 class SwitchProbe : public xi::Plugin {
@@ -68,15 +70,21 @@ public:
         staged_def_ = j;
         return true;
     }
-    void commit() override {
+    bool commit() override {   // v13: a dropped commit says so
         std::lock_guard<std::mutex> g(mu_);
-        if (drop_commits_ > 0) { --drop_commits_; staged_.reset(); return; }
+        if (drop_commits_ > 0) { --drop_commits_; staged_.reset(); return false; }
         if (staged_) { conf_ = *staged_; taught_(); out_.read_def(xi::Json::parse(staged_def_)); }
         staged_.reset();
+        return true;
     }
+    void drop_staged() override { std::lock_guard<std::mutex> g(mu_); staged_.reset(); }
 #endif
     std::string exchange(const std::string& j) override {
         const auto c = xi::Json::parse(j);
+        if (c["big"].valid()) {   // a reply larger than the host's first buffer
+            ++g_big_calls;
+            return "{\"pad\":\"" + std::string((size_t)c["big"].as_int(0), 'x') + "\"}";
+        }
         out_.command(c["command"].as_string());
         if (c["crash"].as_bool()) { volatile int* p = nullptr; *p = 1; }
         conf_.n = c["n"].as_int(conf_.n);

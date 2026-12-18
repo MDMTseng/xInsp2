@@ -579,20 +579,12 @@ private:
         }
     }
 
-    // <project>/instances/<name>/ -> <project>. The host hands the folder as a
-    // narrow string; read it as UTF-8 first, then as the native narrow form.
+    // <project>/instances/<name>/ -> <project>. The host hands the folder as
+    // UTF-8 (ABI v13); folder() decodes it.
     fs::path project_root_() const {
-        const std::string f = folder_path();
-        if (f.empty()) return {};
-        fs::path dir;
-        for (int attempt = 0; attempt < 2 && dir.empty(); ++attempt) {
-            try {
-                fs::path cand = attempt == 0 ? u8path(f) : fs::path(f);
-                std::error_code ec;
-                if (fs::is_directory(cand, ec)) dir = cand;
-            } catch (const std::exception&) {}
-        }
-        if (dir.empty()) return {};
+        fs::path dir = folder();
+        std::error_code ec;
+        if (dir.empty() || !fs::is_directory(dir, ec)) return {};
         dir = dir.lexically_normal();
         if (!dir.has_filename()) dir = dir.parent_path();   // trailing separator
         if (dir.parent_path().filename() != "instances") return {};

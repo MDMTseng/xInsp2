@@ -45,14 +45,15 @@
 // emit_record + doc_chunk_*/doc_retain/release/refcount + read_image_file are
 // gone (14 fields, 112 bytes), and min-compat raised to 12 (pre-v12 plugins
 // refused). The plugin data plane is the xi.pack@1 door.
-static_assert(XI_ABI_VERSION == 12,
-              "xi_host_api is at v12 (THE CUT: Record data plane deleted — the new "
-              "frozen baseline); a further change ships as a carved interface or "
-              "the next version, not an in-place field edit (ADR-001).");
-static_assert(XI_ABI_MIN_COMPAT == 12, "min-compat floor changed — THE CUT raised it to 12 (ADR-001).");
-static_assert(XI_ABI_EXPECTED_SIZE == 112, "expected size changed — v12 is 112 (14 ptrs) (ADR-001).");
+// v13 (docs/roadmap/abi-v13.md): const image_data, compress_image deleted (13
+// fields, 104 bytes), min-compat 13.
+static_assert(XI_ABI_VERSION == 13,
+              "xi_host_api is at v13 (the frozen baseline); a further change ships "
+              "as a carved interface or the next version, not an in-place field edit (ADR-001).");
+static_assert(XI_ABI_MIN_COMPAT == 13, "min-compat floor changed — v13 raised it to 13 (ADR-001).");
+static_assert(XI_ABI_EXPECTED_SIZE == 104, "expected size changed — v13 is 104 (13 ptrs) (ADR-001).");
 static_assert(sizeof(xi_host_api) == XI_ABI_EXPECTED_SIZE,
-              "xi_host_api size changed — the v12 layout is frozen (ADR-001).");
+              "xi_host_api size changed — the v13 layout is frozen (ADR-001).");
 static_assert(sizeof(void*) == 8, "freeze table assumes a 64-bit (8-byte ptr) host.");
 
 // ---- Canonical v12 signature: per-field { offset, type } ----------------
@@ -61,15 +62,15 @@ static_assert(sizeof(void*) == 8, "freeze table assumes a 64-bit (8-byte ptr) ho
 // in-place edit.
 #define XI_FREEZE_FIELD(field, off, ...)                                        \
     static_assert(offsetof(xi_host_api, field) == (off),                        \
-                  "xi_host_api::" #field " moved — the v12 layout is frozen");  \
+                  "xi_host_api::" #field " moved — the v13 layout is frozen");  \
     static_assert(std::is_same<decltype(xi_host_api::field), __VA_ARGS__>::value, \
-                  "xi_host_api::" #field " retyped — the v12 signature is frozen")
+                  "xi_host_api::" #field " retyped — the v13 signature is frozen")
 
 // Image pool (offsets 0..56)
 XI_FREEZE_FIELD(image_create,    0,   xi_image_handle (*)(int32_t, int32_t, int32_t));
 XI_FREEZE_FIELD(image_addref,    8,   void            (*)(xi_image_handle));
 XI_FREEZE_FIELD(image_release,   16,  void            (*)(xi_image_handle));
-XI_FREEZE_FIELD(image_data,      24,  uint8_t*        (*)(xi_image_handle));
+XI_FREEZE_FIELD(image_data,      24,  const uint8_t*  (*)(xi_image_handle));
 XI_FREEZE_FIELD(image_width,     32,  int32_t         (*)(xi_image_handle));
 XI_FREEZE_FIELD(image_height,    40,  int32_t         (*)(xi_image_handle));
 XI_FREEZE_FIELD(image_channels,  48,  int32_t         (*)(xi_image_handle));
@@ -86,20 +87,16 @@ XI_FREEZE_FIELD(instance_folder, 72,  int32_t         (*)(const char*, char*, in
 // Status + WS binary push + JPEG encode (80..96)
 XI_FREEZE_FIELD(set_status,     80,  void            (*)(const char*, const char*));
 XI_FREEZE_FIELD(emit_binary,    88,  void    (*)(const void*, int32_t));
-XI_FREEZE_FIELD(compress_image, 96,  int32_t (*)(const void*, int32_t, int32_t,
-                                                 int32_t, int32_t, void*, int32_t));
+// [v13: compress_image (was @96) DELETED — xi.preview@1 is the encoder.]
 
 // ---- the capability-query door (core_fix_plan.md §12 Phase 1) ----------------
 // get_interface remains the last field, now at offset 104 (= XI_ABI_EXPECTED_SIZE
 // - sizeof(void*)). compress_image is the last non-door field at 96. Future
 // capabilities are carved as frozen interfaces behind this door, NOT appended here.
-XI_FREEZE_FIELD(get_interface, 104, const void* (*)(const char*, uint32_t));
-static_assert(offsetof(xi_host_api, get_interface) == 104,
-              "get_interface must sit at offset 104 (the last field) in the v12 "
-              "layout, right after compress_image @ 96.");
-static_assert(offsetof(xi_host_api, compress_image) == 96,
-              "the v12 layout moved: compress_image must remain the last non-door "
-              "field at offset 96.");
+XI_FREEZE_FIELD(get_interface, 96, const void* (*)(const char*, uint32_t));
+static_assert(offsetof(xi_host_api, get_interface) == 96,
+              "get_interface must sit at offset 96 (the last field) in the v13 "
+              "layout, right after emit_binary @ 88.");
 
 #undef XI_FREEZE_FIELD
 
@@ -123,7 +120,7 @@ static_assert(sizeof(xi_imaging_v1) == 8 * sizeof(void*), "xi_imaging_v1 size ch
 XI_FREEZE_IFACE(xi_imaging_v1, image_create,    0,  xi_image_handle (*)(int32_t, int32_t, int32_t));
 XI_FREEZE_IFACE(xi_imaging_v1, image_addref,    8,  void            (*)(xi_image_handle));
 XI_FREEZE_IFACE(xi_imaging_v1, image_release,   16, void            (*)(xi_image_handle));
-XI_FREEZE_IFACE(xi_imaging_v1, image_data,      24, uint8_t*        (*)(xi_image_handle));
+XI_FREEZE_IFACE(xi_imaging_v1, image_data,      24, const uint8_t*  (*)(xi_image_handle));  // v13: const
 XI_FREEZE_IFACE(xi_imaging_v1, image_width,     32, int32_t         (*)(xi_image_handle));
 XI_FREEZE_IFACE(xi_imaging_v1, image_height,    40, int32_t         (*)(xi_image_handle));
 XI_FREEZE_IFACE(xi_imaging_v1, image_channels,  48, int32_t         (*)(xi_image_handle));
@@ -152,37 +149,34 @@ static_assert(sizeof(xi_log_v1) == 2 * sizeof(void*), "xi_log_v1 size changed (f
 XI_FREEZE_IFACE(xi_log_v1, log,        0, void (*)(int32_t, const char*));
 XI_FREEZE_IFACE(xi_log_v1, set_status, 8, void (*)(const char*, const char*));
 
-// xi.pack@1 (HOST door) — the v3-slab data plane's frozen keyed-buffer vtable =
-// 25 entries. FROZEN FOREVER: the builder_add_bool/get_bool tail was the last
+// xi.pack@1 (HOST door) — the v3-slab data plane's keyed-buffer vtable =
+// 22 entries (v13 deleted the three image slots and made emit_pack return a status). FROZEN FOREVER: the builder_add_bool/get_bool tail was the last
 // pre-cutover append; all later growth ships as xi.pack@4 below (the @3 tensor
 // door was deleted with zero consumers — spec 30). The header
 // carries a size + last-field static_assert too (belt); this pins every field.
-static_assert(sizeof(xi_pack_v1) == 25 * sizeof(void*), "xi_pack_v1 size changed (frozen @1)");
+static_assert(sizeof(xi_pack_v1) == 22 * sizeof(void*), "xi_pack_v1 size changed (v13: 22 entries)");
 XI_FREEZE_IFACE(xi_pack_v1, builder_new,         0,   xi_pack_builder (*)(void));
 XI_FREEZE_IFACE(xi_pack_v1, builder_add_i64,     8,   void (*)(xi_pack_builder, const char*, int64_t));
 XI_FREEZE_IFACE(xi_pack_v1, builder_add_f64,     16,  void (*)(xi_pack_builder, const char*, double));
 XI_FREEZE_IFACE(xi_pack_v1, builder_add_str,     24,  void (*)(xi_pack_builder, const char*, const char*, int32_t));
 XI_FREEZE_IFACE(xi_pack_v1, builder_add_bin,     32,  void (*)(xi_pack_builder, const char*, const void*, int32_t));
-XI_FREEZE_IFACE(xi_pack_v1, builder_add_image,   40,  void (*)(xi_pack_builder, const char*, int32_t, int32_t, int32_t, const void*));
-XI_FREEZE_IFACE(xi_pack_v1, builder_adopt_image, 48,  void (*)(xi_pack_builder, const char*, int32_t, int32_t, int32_t, xi_image_handle));
-XI_FREEZE_IFACE(xi_pack_v1, builder_add_mp,      56,  void (*)(xi_pack_builder, const char*, const void*, int32_t));
-XI_FREEZE_IFACE(xi_pack_v1, builder_seal,        64,  xi_pack_handle (*)(xi_pack_builder));
-XI_FREEZE_IFACE(xi_pack_v1, builder_abandon,     72,  void (*)(xi_pack_builder));
-XI_FREEZE_IFACE(xi_pack_v1, count,               80,  int32_t (*)(xi_pack_handle));
-XI_FREEZE_IFACE(xi_pack_v1, key_at,              88,  const char* (*)(xi_pack_handle, int32_t, int32_t*));
-XI_FREEZE_IFACE(xi_pack_v1, tag_at,              96,  int32_t (*)(xi_pack_handle, int32_t));
-XI_FREEZE_IFACE(xi_pack_v1, tag_of,              104, int32_t (*)(xi_pack_handle, const char*));
-XI_FREEZE_IFACE(xi_pack_v1, get_i64,             112, int32_t (*)(xi_pack_handle, const char*, int64_t*));
-XI_FREEZE_IFACE(xi_pack_v1, get_f64,             120, int32_t (*)(xi_pack_handle, const char*, double*));
-XI_FREEZE_IFACE(xi_pack_v1, get_str,             128, int32_t (*)(xi_pack_handle, const char*, const char**, int32_t*));
-XI_FREEZE_IFACE(xi_pack_v1, get_bin,             136, int32_t (*)(xi_pack_handle, const char*, const void**, int32_t*));
-XI_FREEZE_IFACE(xi_pack_v1, get_image,           144, int32_t (*)(xi_pack_handle, const char*, xi_pack_image*));
-XI_FREEZE_IFACE(xi_pack_v1, get_mp,              152, int32_t (*)(xi_pack_handle, const char*, const void**, int32_t*));
-XI_FREEZE_IFACE(xi_pack_v1, retain,              160, void (*)(xi_pack_handle));
-XI_FREEZE_IFACE(xi_pack_v1, release,             168, void (*)(xi_pack_handle));
-XI_FREEZE_IFACE(xi_pack_v1, emit_pack,           176, void (*)(const char*, xi_trigger_id, xi_pack_handle, int64_t));
-XI_FREEZE_IFACE(xi_pack_v1, builder_add_bool,    184, void (*)(xi_pack_builder, const char*, int32_t));
-XI_FREEZE_IFACE(xi_pack_v1, get_bool,            192, int32_t (*)(xi_pack_handle, const char*, int32_t*));
+XI_FREEZE_IFACE(xi_pack_v1, builder_add_mp,      40,  void (*)(xi_pack_builder, const char*, const void*, int32_t));
+XI_FREEZE_IFACE(xi_pack_v1, builder_seal,        48,  xi_pack_handle (*)(xi_pack_builder));
+XI_FREEZE_IFACE(xi_pack_v1, builder_abandon,     56,  void (*)(xi_pack_builder));
+XI_FREEZE_IFACE(xi_pack_v1, count,               64,  int32_t (*)(xi_pack_handle));
+XI_FREEZE_IFACE(xi_pack_v1, key_at,              72,  const char* (*)(xi_pack_handle, int32_t, int32_t*));
+XI_FREEZE_IFACE(xi_pack_v1, tag_at,              80,  int32_t (*)(xi_pack_handle, int32_t));
+XI_FREEZE_IFACE(xi_pack_v1, tag_of,              88,  int32_t (*)(xi_pack_handle, const char*));
+XI_FREEZE_IFACE(xi_pack_v1, get_i64,             96,  int32_t (*)(xi_pack_handle, const char*, int64_t*));
+XI_FREEZE_IFACE(xi_pack_v1, get_f64,             104, int32_t (*)(xi_pack_handle, const char*, double*));
+XI_FREEZE_IFACE(xi_pack_v1, get_str,             112, int32_t (*)(xi_pack_handle, const char*, const char**, int32_t*));
+XI_FREEZE_IFACE(xi_pack_v1, get_bin,             120, int32_t (*)(xi_pack_handle, const char*, const void**, int32_t*));
+XI_FREEZE_IFACE(xi_pack_v1, get_mp,              128, int32_t (*)(xi_pack_handle, const char*, const void**, int32_t*));
+XI_FREEZE_IFACE(xi_pack_v1, retain,              136, void (*)(xi_pack_handle));
+XI_FREEZE_IFACE(xi_pack_v1, release,             144, void (*)(xi_pack_handle));
+XI_FREEZE_IFACE(xi_pack_v1, emit_pack,           152, int32_t (*)(const char*, xi_trigger_id, xi_pack_handle, int64_t));
+XI_FREEZE_IFACE(xi_pack_v1, builder_add_bool,    160, void (*)(xi_pack_builder, const char*, int32_t));
+XI_FREEZE_IFACE(xi_pack_v1, get_bool,            168, int32_t (*)(xi_pack_handle, const char*, int32_t*));
 
 // xi.pack@4 (HOST door) — the self-describing blob door (spec 30), replacing the
 // retired @3 = 5 entries. FROZEN from birth: a change ships as xi.pack@N+1, never

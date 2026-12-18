@@ -57,9 +57,9 @@ static void draw_digit(xi::Image& img, int dx, int dy, int digit) {
                         int fx = x + px, fy = y + py;
                         if (fx >= 0 && fx < img.width && fy >= 0 && fy < img.height) {
                             int i = (fy * img.width + fx) * img.channels;
-                            img.data()[i + 0] = 255;
-                            img.data()[i + 1] = 255;
-                            img.data()[i + 2] = 255;
+                            img.write()[i + 0] = 255;
+                            img.write()[i + 1] = 255;
+                            img.write()[i + 2] = 255;
                         }
                     }
                 }
@@ -265,7 +265,7 @@ private:
         xi_image_handle bh = f.blob_mint(dw.bytes().data(), (int32_t)dw.bytes().size(),
                                          (int64_t)w * h * c, &pp);
         if (!bh || !pp) return false;
-        xi::Image v = xi::Image::view(w, h, c, static_cast<const uint8_t*>(pp));
+        xi::Image v = xi::Image::view_rw(w, h, c, static_cast<uint8_t*>(pp));
         paint(v);
         // Live-UI preview push (spec 31): the painted pixels are right here in the
         // minted payload — push them to xi.ui.egress (one line, param-gated). The
@@ -318,7 +318,7 @@ private:
             if (!tags_.empty()) f.str("$tag", tags_[(size_t)seq % tags_.size()]);
         }
         add_image_blob_(f, keys::kFrame, w, h, 3, [&](xi::Image& img) {
-            uint8_t* p = img.data();
+            uint8_t* p = img.write();
             // Background: gradient that shifts with frame.
             for (int y = 0; y < h; ++y) {
                 for (int x = 0; x < w; ++x) {

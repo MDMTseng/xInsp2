@@ -104,7 +104,7 @@ struct RunOutcome {
 // emit gate or metrics — that is the emission half's job. Returns false ONLY when no
 // script is loaded, so the driver can early-return (letting its turn + staged guard
 // dtors run, unchanged).
-static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
+static bool run_inspection_compute_(xi::ws::Server& srv, int64_t frame_hint,
                                     int64_t run_id, const std::string& frame_path,
                                     RunOutcome& out, xi::wf::WorkflowRt* wf,
                                     const std::shared_ptr<const xi::wf::Decl>* decl, RunContextScope& run_ctx) {
@@ -269,7 +269,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int frame_hint,
                 s.inspect_tv(&view, frame_hint);
             }
         } else {
-            s.inspect(frame_hint);
+            s.inspect((int)frame_hint);   // the legacy entry stays int
         }
         calls.finish();
         crash_set_phase("done");
@@ -428,7 +428,7 @@ static void emit_run_outcome_(xi::ws::Server& srv, int64_t run_id,
 
 // Thin driver: owns the two RAII guards whose lifetimes straddle the compute→emit seam,
 // then calls compute → emission. Deliberately holds no inspect logic of its own.
-void run_one_inspection(xi::ws::Server& srv, int frame_hint,
+void run_one_inspection(xi::ws::Server& srv, int64_t frame_hint,
                                int64_t run_id, const std::string& frame_path,
                                int64_t emit_seq, EmitGate* gate,
                                xi::wf::WorkflowRt* wf,

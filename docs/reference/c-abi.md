@@ -77,8 +77,8 @@ that loads big assets — model weights, templates, calibration — on a config
 change) can opt into a two-phase swap so the load never stalls the pipeline:
 
 ```c
-int  xi_plugin_prepare(void* inst, const char* def_json, const char* folder);  /* 0 = ok */
-void xi_plugin_commit(void* inst);
+int  xi_plugin_prepare(void* inst, const char* def_json, const char* folder);  /* 0 = ok; def_json NULL = drop staging (v13) */
+int  xi_plugin_commit(void* inst);                                             /* 0 = live (v13; was void) */
 ```
 
 Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlugin)`
@@ -208,8 +208,10 @@ When the handle is null on @4, copy with
 
 **`xi_plugin_exchange(inst, cmd, rsp, len)`** — generic JSON-in/JSON-out RPC, for
 UI button clicks and `xi::use("name").exchange(...)`. Return `> 0` = bytes
-written (excl. NUL); `< 0` = buffer too small, `|value|` = bytes needed (host
-retries). Convention: return the post-command `get_def()` so a UI/script gets a
+written (excl. NUL); `< 0` = buffer too small, `|value|` = bytes needed. Since
+v13 the plugin **keeps** that reply and the host calls again with `cmd == NULL`
+and a big enough buffer to take it, so the command runs once (`XI_PLUGIN_IMPL`
+does this; a hand-written export returns 0 for a `NULL` cmd it has nothing for). Convention: return the post-command `get_def()` so a UI/script gets a
 single mutate-and-observe round-trip. For the unknown-command fallthrough use
 `xi::Plugin::exchange_unknown_command(name)` → `{"error":"unknown_command",
 "command":"<name>"}` (a misspelled command otherwise looks like a successful
@@ -232,16 +234,17 @@ carved `get_interface` interfaces, not new struct fields (§6).
 
 | Group | Fields | Notes |
 |---|---|---|
-| Image pool | `image_create` / `image_addref` / `image_release` / `image_data` / `image_width`/`height`/`channels`/`stride` | Refcounted opaque `uint64` handles; see below. |
+| Image pool | `image_create` / `image_addref` / `image_release` / `image_data` / `image_width`/`height`/`channels`/`stride` | Refcounted opaque `uint64` handles; see below. `image_data` returns `const uint8_t*` since v13: write a fresh output through `xi.imaging_rw@1.image_write`. |
 | Logging | `log(level, msg)` | 0=debug … 3=error → backend stderr. Any thread. SDK: `xi::Plugin::log_debug/log_info/log_warn/log_error(msg)` cover all four levels. |
 | Status | `set_status(source, text)` | Push a status line to the FE status channel → `reference/ws-protocol.md`. |
-| Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. |
+| Instance | `instance_folder(name, buf, len)` | Per-instance scratch dir, created before `create()`; never auto-deleted. **UTF-8** since v13: size buffers in bytes, decode before a wide Windows API (SDK: `xi::Plugin::folder()` returns a `std::filesystem::path`). |
 | Binary push (v8) | `emit_binary(data, len)` | Push an opaque binary frame straight to connected WS clients. The host is a dumb byte pipe — the **frame format is the plugin's contract with its UI** (self-describe: channel/key + payload). Intended for the `expose` plugin shipping one atomic `XEX1` frame (values + JPEG images) per channel (no base64, no poll). Thread-safe from a worker; null on a pre-v8 host. SDK: `xi::Plugin::emit_binary(...)`. See `toolbox/expose`. |
-| Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 field remains for binary compatibility. |
+| Preview | `xi.preview@1` → `compress(px, w, h, c, quality, out, cap)` | Returns bytes written, negative required capacity, or zero. Expose resolves this once for XEX1-v1 and skips image encoding if absent. XEX1-v3 uses `xi.jpeg.encode` with raw fallback. Both paths share imgcodec's content cache. The v9 `compress_image` field was deleted at v13. |
 | Capability door (v10) | `get_interface(id, version)` | Resolve a carved, independently-frozen interface (`xi.pack` / `xi.imaging` / `xi.imaging_rw` / `xi.emit` / `xi.log` / `xi.preview` @1, `xi.emit`@2 (scatter-gather owned binary emit), `xi.emit`@3 (the same, **targeted** at chosen WS connection ids — `emit_binary_owned_to`; see `reference/ws-protocol.md` "Seats"), plus the `xi.pack`@4 self-describing blob supplement — §6.1b — and its `xi.pack`@5 superset (borrowed `get_blob_handle`, §6.1c); the retired `@3` answers NULL — and `xi.cap` / `xi.cap.provider` @1, `xi.health` @1 (plugin service self-report, §6.4), `xi.control` @1 (plugin-issued backend commands, §6.5) and `xi.events` @1 (event subscription, §6.6), `xi.asset` @1 (project assets, §6.7), `xi.source` @1 (what a source declares, §6.8); see `get_interface` in `xi_image_pool.hpp:1050-1080`) or the capability planes (§6). The v12 data plane + dispatch verb both ride this door, not a struct field. |
 
 **Dispatch (the pack plane, not a struct field).** A source emits a frame with
-`xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb, on the
+`xi_pack_v1::emit_pack(emitter, id, pack, ts)` — the one dispatch verb (v13:
+returns `XI_EMIT_OK` or why the frame was dropped, see §6.1), on the
 `xi.pack@1` plane resolved through `get_interface("xi.pack", 1)`, not a raw
 `xi_host_api` slot. It seals a frame pack and hands it over; the host dispatches
 one inspection, and the script reads it via `t.pack()` inside
@@ -284,7 +287,7 @@ decrements (freed at 0; invalid handles are no-ops). `image_stride(h)` is
 
 ## 4. ABI version + load gate
 
-`XI_ABI_VERSION` is **12** (`backend/include/xi/xi_abi.h`). The struct was
+`XI_ABI_VERSION` is **13** (`backend/include/xi/xi_abi.h`). The struct was
 append-only through v5; v6 broke that to remove the retired dispatch fields; v7
 added only OPTIONAL *plugin* exports (not `xi_host_api` fields); v8 then v9
 **appended** `emit_binary` and `compress_image`; v10 appended `get_interface`
@@ -293,8 +296,10 @@ break — it **removed** the five dead `shm_*` slots and stopped publishing the
 whole-table `xi.legacy` view. v12 is **THE CUT**: the Record `process` path is
 deleted (a plugin's data plane is the `xi.pack@1` door only), `read_image_file`
 is evicted to the `xi.image.decode` capability, and the in-process doc slots +
-the record-emit verb are removed. Each layout break raised `XI_ABI_MIN_COMPAT`
-(now **12**), so **every pre-v12 plugin is refused at load** (rebuild required —
+the record-emit verb are removed. v13 makes pixels read-only, deletes
+`compress_image` and the `xi.pack@1` image slots, and adds status returns (table
+below). Each layout break raised `XI_ABI_MIN_COMPAT`
+(now **13**), so **every pre-v13 plugin is refused at load** (rebuild required —
 all first-party plugins are rebuildable in-tree). Within the compatible range the
 gate only refuses a plugin asking for a *newer* ABI than the host. History:
 
@@ -312,12 +317,13 @@ gate only refuses a plugin asking for a *newer* ABI than the host. History:
 | 10 | `get_interface(id, min)` appended (last field) — the capability-query door for carved per-capability interfaces (`xi.imaging` / `xi.doc` / `xi.emit` / `xi.log` / `xi.preview` @1). Additive; older plugins still load. |
 | 11 | **Layout break** (`docs/internals/adr-001-host-api-freeze.md` Phase 4): the five dead `shm_*` slots removed and the whole-table `xi.legacy` query retired. `XI_ABI_EXPECTED_SIZE` → 176 (22 function pointers); `XI_ABI_MIN_COMPAT` raised 6 → 11, so every pre-v11 plugin is now **refused** (rebuild required). |
 | 12 | **THE CUT** (authorized break): the Record `process` path is deleted — a plugin's data plane is the `xi.pack@1` door (`xi_plugin_get_interface("xi.pack",1)` → `xi_pack_proc_v1`) only; the host `process` export and the record-emit host verb are gone (sources emit a sealed pack via `xi_pack_v1::emit_pack`). `read_image_file` evicted to the `xi.image.decode` capability; the in-process doc heap/refcount (`doc_chunk_*`, `doc_retain`/`release`/`refcount`) removed with the Record dispatch path. `XI_ABI_EXPECTED_SIZE` → **112** (14 function pointers); `XI_ABI_MIN_COMPAT` raised 11 → 12, so every pre-v12 plugin is now **refused** (rebuild required). |
+| 13 | **Break** (`docs/roadmap/abi-v13.md`, porting: `docs/guides/upgrade.md`): `image_data` (host table and `xi.imaging@1`) returns `const uint8_t*`; `compress_image` deleted (use `xi.preview@1`); `xi.pack@1` loses `builder_add_image` / `builder_adopt_image` / `get_image` (22 entries) and `emit_pack` returns `XI_EMIT_*`; `xi_plugin_commit` returns `int`; `xi_plugin_prepare(inst, NULL, NULL)` drops staging; an exchange reply that does not fit is kept and fetched with `cmd == NULL`; `instance_folder` is UTF-8. Script DLLs: `xi_inspect_entry_tv` / workflow entries take an `int64_t` frame and every script exports `xi_script_abi_version` (checked at load). `XI_ABI_EXPECTED_SIZE` → **104** (13 function pointers); `XI_ABI_MIN_COMPAT` → 13. |
 
 **The load gate** (a plugin failing it is refused at load with a clear error,
 then `FreeLibrary`'d):
 - **ABI version** — `xi_plugin_abi_version()` is bounded on **both** ends: a
   plugin asking for a version *newer* than the host is refused, and so is one
-  *older* than `XI_ABI_MIN_COMPAT` (currently **12** — the v12 CUT, layered on
+  *older* than `XI_ABI_MIN_COMPAT` (currently **13** — v13, earlier the v12 CUT, layered on
   the v11 `shm_*` removal). A pre-v12 (or pre-versioning, treated as v1) plugin
   would dereference `xi_host_api` at stale offsets — and speaks the deleted Record
   `process` path — so it is refused rather than loaded with a warning. Bump
@@ -382,8 +388,8 @@ values frozen: `I64`=0, `F64`=1, `STR`=2, `BIN`=3, `MP`=5, `BOOL`=6
 case; every non-scalar payload is a self-describing `BLOB` now, and `xi/image` is
 a convention type in its descriptor). v1 has no accessor that returns a raw
 `BLOB` value; a v1-era generic walker sees the tag and skips it — the
-`xi.pack@4` supplement, §6.1b, surfaces it (and the frozen v1 image slots are
-adapters over it).
+`xi.pack@4` supplement, §6.1b, surfaces it (v13 deleted the v1 image slots that
+were adapters over it).
 
 ```c
 typedef struct xi_pack_v1 {
@@ -393,10 +399,7 @@ typedef struct xi_pack_v1 {
     void (*builder_add_f64)(xi_pack_builder b, const char* key, double v);
     void (*builder_add_str)(xi_pack_builder b, const char* key, const char* s, int32_t len);
     void (*builder_add_bin)(xi_pack_builder b, const char* key, const void* data, int32_t len);
-    void (*builder_add_image)(xi_pack_builder b, const char* key,
-                              int32_t w, int32_t h, int32_t c, const void* pixels);
-    void (*builder_adopt_image)(xi_pack_builder b, const char* key,
-                                int32_t w, int32_t h, int32_t c, xi_image_handle handle);
+    /* v13: builder_add_image / builder_adopt_image deleted (use xi.pack@4/@5 blobs) */
     void (*builder_add_mp)(xi_pack_builder b, const char* key, const void* mp, int32_t len);
     xi_pack_handle (*builder_seal)(xi_pack_builder b);      /* consumes b */
     void (*builder_abandon)(xi_pack_builder b);
@@ -410,16 +413,16 @@ typedef struct xi_pack_v1 {
     int32_t     (*get_f64)(xi_pack_handle f, const char* key, double* out);
     int32_t     (*get_str)(xi_pack_handle f, const char* key, const char** ptr, int32_t* len);
     int32_t     (*get_bin)(xi_pack_handle f, const char* key, const void** ptr, int32_t* len);
-    int32_t     (*get_image)(xi_pack_handle f, const char* key, xi_pack_image* out);
+    /* v13: get_image deleted (read the "xi/image" blob via xi.pack@4 get_blob) */
     int32_t     (*get_mp)(xi_pack_handle f, const char* key, const void** ptr, int32_t* len);
 
     /* lifetime */
     void (*retain)(xi_pack_handle f);
     void (*release)(xi_pack_handle f);
 
-    /* emit into host dispatch */
-    void (*emit_pack)(const char* emitter, xi_trigger_id id,
-                      xi_pack_handle f, int64_t ts);
+    /* emit into host dispatch; v13: returns XI_EMIT_* */
+    int32_t (*emit_pack)(const char* emitter, xi_trigger_id id,
+                         xi_pack_handle f, int64_t ts);
 
     /* ---- ADDITIVE TAIL (pre-cutover): the BOOL entry type ---- */
     void    (*builder_add_bool)(xi_pack_builder b, const char* key, int32_t v);
@@ -431,8 +434,8 @@ Contract points:
 
 - **Getters are fail-closed.** Every getter returns 1 on success and 0 when the
   key is absent **or** its stored tag differs from the requested type — no
-  silent coercion (an i64 `0`/`1` entry is *not* a bool). `str`/`bin`/`mp`/
-  `image` payloads are **borrowed** spans into the pack's slab / pool buffer,
+  silent coercion (an i64 `0`/`1` entry is *not* a bool). `str`/`bin`/`mp`
+  payloads are **borrowed** spans into the pack's slab / pool buffer,
   valid until the caller's last `release` of the handle. `key_at` returns a
   borrowed, **not NUL-terminated** span (keys live raw in the slab); `count` +
   `key_at` + `tag_at` are the generic-enumeration primitives a
@@ -444,7 +447,14 @@ Contract points:
 - **`emit_pack`** — a source hands a sealed pack to dispatch. The host takes
   its **own** ref for the async event, so the caller may `release` immediately
   after. `id == XI_TRIGGER_NULL` mints a fresh id; `ts == 0` stamps host-now.
-  No-op until a dispatch hook is installed. It stamps **nothing** — no
+  Returns (v13) `XI_EMIT_OK` (0) when at least one queue took the pack — with
+  `drop_oldest` an older frame may have made room; its drop is in its own
+  run_result — else why nothing took it: `XI_EMIT_NOT_READY` (no script, or the
+  project is being replaced), `XI_EMIT_UNROUTED` (no workflow subscribes this
+  source or its `$tag`), `XI_EMIT_QUEUE_FULL` (`drop_newest`, or a `block` lane
+  fed by its own run), `XI_EMIT_HELD` (a command holds dispatch),
+  `XI_EMIT_STOPPED` (the queue is stopping), `XI_EMIT_EINVAL` (null/dead pack).
+  The status costs nothing extra on the hot path. It stamps **nothing** — no
   `$src`/`$prov` (an emitted pack's entry set is the producer's contract; the
   door-hop stamp is described in
   [`../guides/write-a-plugin.md`](../guides/write-a-plugin.md) → "The pack door").
@@ -488,9 +498,8 @@ no blob plane (null-check and fall back to v1-only behavior). **The retired
 never-existed `@2` both answer **NULL forever** — spec 30 replaced the per-type
 supplement with one uniform **self-describing blob**. **Additive supplement, not
 a replacement**: resolve it *alongside* v1 — lifetime (`retain`/`release`),
-scalar entries, `emit_pack`, the generic `count`/`key_at`/`tag_at` walk, and the
-**image adapter slots** (`builder_add_image`/`builder_adopt_image`/`get_image`,
-now backed by `xi/image` blobs) all stay v1 verbs, and both vtables operate on
+scalar entries, `emit_pack` and the generic `count`/`key_at`/`tag_at` walk
+stay v1 verbs (the v1 image adapter slots were deleted at v13), and both vtables operate on
 the **same** builder/handle ids. SDK plumbing: `xi::Plugin::pack4_iface()`, the
 `PackIn`/`PackOut` blob verbs, and script-side `ScriptPack::get_blob` /
 `ScriptPackBuilder::add_blob`/`add_image_blob` null-check it for you.
@@ -539,22 +548,12 @@ What it adds over v1 (and why v1's shape could not express it):
   descriptor with any msgpack reader — its `"t"` key names the type. A v1-era
   generic walker sees `XI_PACK_TAG_BLOB` and skips the entry.
 - **`xi/image` is a convention type** carried in a blob's descriptor
-  (`{"t":"xi/image","w","h","c","dt"}`). The frozen v1 `builder_add_image` /
-  `builder_adopt_image` / `get_image` slots are **door adapters** over it:
-  add synthesizes the descriptor + mints/copies; `get_image` parses an
-  `xi/image` blob back into `xi_pack_image`. `builder_adopt_image` **copies** a
-  raw pixel handle into a headed blob (a raw buffer has no self-describing head,
-  so zero-copy is impossible — the adapter copies to keep the frozen slot honest
-  rather than drop the entry; new code uses `blob_mint` + DMA + `adopt_blob`).
-  `tag_of` an image entry now reports `XI_PACK_TAG_BLOB`, not the retired
-  `IMAGE` tag.
-
-  > **ABI v13 prerequisite complete.** Only v12 compatibility code and freeze
-  > tests use the three deprecated image slots. Each still warns once per process.
-  > Scripts use `ScriptPackBuilder::add_image` (u8) or `add_image_blob` (explicit
-  > dtype) and read `ScriptPack::image_blob`. Plugins use `PackOut::blob` or
-  > `blob_mint` plus `adopt_blob` and read `PackIn::image_blob`. These paths
-  > require `xi.pack@4`. The v12 ABI layout remains frozen.
+  (`{"t":"xi/image","w","h","c","dt"}`). `tag_of` an image entry reports
+  `XI_PACK_TAG_BLOB`. Scripts use `ScriptPackBuilder::add_image` (u8) or
+  `add_image_blob` (explicit dtype) and read `ScriptPack::image_blob`. Plugins
+  use `PackOut::blob` or `blob_mint` plus `adopt_blob` and read
+  `PackIn::image_blob`. (The v1 `builder_add_image` / `builder_adopt_image` /
+  `get_image` adapters over it were deleted at v13.)
 - **Ordinal-explicit iteration** — `entry_at(i)` (the whole directory row —
   borrowed non-NUL-terminated key span, `tag`, `external` storage flag — in
   **one** call per index; same insertion order as v1 `key_at`/`tag_at`). The
@@ -945,7 +944,17 @@ The script DLL's optional exports grew alongside the pack plane. Like every
 script thunk they are resolved by `GetProcAddress` and **optional** — an older
 script lacks them and the host degrades as noted (canonical list:
 `xi_script_loader.hpp`; the exporting side is generated by
-`xi_script_support.hpp` when the script uses the matching header):
+`xi_script_support.hpp` when the script uses the matching header).
+
+**Required since v13:** `int xi_script_abi_version(void)` returns the
+`XI_ABI_VERSION` the script was built against; the loader refuses a DLL without
+it or with another value ("recompile the script"). The force-included
+`xi_script_support.hpp` emits it; a hand-built script DLL writes
+`XI_SCRIPT_ABI_STAMP();` (`xi_script.hpp`). `xi_inspect_entry_tv(const
+xi_trigger_view*, int64_t frame)` and the workflow entries take a 64-bit frame
+(the legacy entry without a trigger view keeps `int`). `xi_script_exchange_instance`
+keeps a reply that does not fit and hands it out on a call with `cmd_json ==
+NULL`, like a plugin's exchange.
 
 | Export | Purpose | Absent ⇒ |
 |---|---|---|
@@ -955,7 +964,7 @@ script lacks them and the host degrades as noted (canonical list:
 | `xi_script_kv_get` / `xi_script_kv_set` | The kv channel (U2) — the script's sole cross-frame state store: the store crosses as **canonical-msgpack bytes with explicit lengths** — never NUL-terminated (msgpack contains NULs). `get` uses the grow-and-retry convention (bytes written, or `-needed`); `0` = the store is empty. | the script has no kv state store |
 | `xi_script_kv_schema_version` | The kv schema stamp (`XI_KV_SCHEMA(N)`). | schema treated as 0 |
 | `xi_script_kv_change` | Typed migration hook across a hot-reload (old bytes + schemas in, migrated bytes out, same `-needed` convention); declining (≤ 0) drops the prior store. | prior kv store dropped on schema mismatch |
-| `xi_script_workflows(void)` → `const xi_wf_table*` | The workflow table (P2b-1, `xi_workflow_abi.h`): one `xi_wf_desc {name, io[], n_io, fn}` per `XI_WORKFLOW`, each I/O row `{dir, type, key, default_json}` with the generic pack types (`image`/`json`/`str`/`i64`/`f64`/`bool`/`bytes`/`blob`). Emitted by `xi_workflow.hpp` itself (only scripts that include it). Validated ONCE at load, strictly (version, names, types, direction ∈ {in, out}, duplicate keys, no default on an output, an input default must be valid JSON of the declared kind, none for `image`/`blob`/`bytes`); an export that returns NULL is malformed (absent export ≠ null result). A malformed table, or a table with `main` **and** an `xi_inspect_entry[_tv]`, fails the load. The host activates exactly the validated snapshot (the export is not called again). A table with `main` is an entry on its own. Entry fn: `int32_t fn(const xi_trigger_view*, int32_t frame, xi_pack_handle* out)`, `*out` = a sealed reply the host owns. | the script is the single workflow `main` (its `xi_inspect_entry[_tv]`) |
+| `xi_script_workflows(void)` → `const xi_wf_table*` | The workflow table (P2b-1, `xi_workflow_abi.h`): one `xi_wf_desc {name, io[], n_io, fn}` per `XI_WORKFLOW`, each I/O row `{dir, type, key, default_json}` with the generic pack types (`image`/`json`/`str`/`i64`/`f64`/`bool`/`bytes`/`blob`). Emitted by `xi_workflow.hpp` itself (only scripts that include it). Validated ONCE at load, strictly (version, names, types, direction ∈ {in, out}, duplicate keys, no default on an output, an input default must be valid JSON of the declared kind, none for `image`/`blob`/`bytes`); an export that returns NULL is malformed (absent export ≠ null result). A malformed table, or a table with `main` **and** an `xi_inspect_entry[_tv]`, fails the load. The host activates exactly the validated snapshot (the export is not called again). A table with `main` is an entry on its own. Entry fn: `int32_t fn(const xi_trigger_view*, int64_t frame, xi_pack_handle* out)` (v13: 64-bit frame), `*out` = a sealed reply the host owns. | the script is the single workflow `main` (its `xi_inspect_entry[_tv]`) |
 | `xi_script_set_workflow_calls(const xi_wf_calls*)` | Host hands over the table behind `xi::workflow(..).call` / `call_async` (P2b-3, `xi_workflow_abi.h`): `call`, `start`, `get`, `ready`, `cancel`, `release`, the `XI_WF_CALL_*` outcome codes and the result struct (`out` passes one pack ref to the sink). Emitted by `xi_workflow.hpp`. Process-stable pointer; later members are appended under `version`. | calls return `XI_WF_CALL_NO_RUN` `no_workflow_calls` |
 | `xi_script_set_result_attach_callback` | Host wires `xi::result_attach(pack)` (`int32_t(xi_pack_handle)`: 1 = attached). Emitted by `xi_script_support.hpp`. | `result_attach` returns `false` |
 | `xi_script_omp_warmup(void (*install)(void))` | OpenMP pool warmup (B2) — exported only by `/openmp` builds; the host calls it right after `LoadLibraryExA` returns (never from static init: a parallel region in `DllMain` deadlocks on the loader lock). Pre-spawns the team and runs the host-supplied `install` (the host's SEH translator, which outlives the script DLL) on each pool worker, skipping thread 0. | no warmup; first parallel region spawns the team |

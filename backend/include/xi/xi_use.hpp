@@ -943,8 +943,10 @@ public:
         if (buf.size() < 64 * 1024) buf.resize(64 * 1024);
         int n = exchange_fn(name_.c_str(), cmd.c_str(), buf.data(), (int)buf.size());
         if (n == -1) { warn_use_miss_(host, name_.c_str()); return "{}"; }  // no such instance
-        if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1024);
-                     n = exchange_fn(name_.c_str(), cmd.c_str(), buf.data(), (int)buf.size()); }
+        // ABI v13: -size = the host kept the reply; take it with cmd == NULL (the
+        // command is not run again). -3 = refused (out of service).
+        if (n < 0 && n != -3) { buf.resize((size_t)(-(int64_t)n) + 1);
+                     n = exchange_fn(name_.c_str(), nullptr, buf.data(), (int)buf.size()); }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
 
@@ -1078,7 +1080,7 @@ inline UseProxy& use(const std::string& name) {
 //       }
 //   }
 //
-// This expands to the exported C entry `xi_inspect_entry_tv(const xi_trigger_view*, int)`
+// This expands to the exported C entry `xi_inspect_entry_tv(const xi_trigger_view*, int64_t)` (v13: int64)
 // that the host resolves in preference to the legacy `xi_inspect_entry(int)`.
 // The host fills the view and passes it explicitly; the macro builds a
 // self-contained xi::Trigger from it and hands it to the user body by const ref.
@@ -1089,10 +1091,10 @@ inline UseProxy& use(const std::string& name) {
 // continue to run through the ambient path (compat: the host falls back to the
 // old symbol when the new one is absent).
 #define XI_INSPECT_ENTRY(tvar, fvar)                                            \
-    static void xi_inspect_entry_impl_(const ::xi::Trigger&, int);             \
+    static void xi_inspect_entry_impl_(const ::xi::Trigger&, int64_t);         \
     XI_SCRIPT_EXPORT void xi_inspect_entry_tv(const ::xi_trigger_view* xi_tv_, \
-                                              int xi_frame_) {                 \
+                                              int64_t xi_frame_) {             \
         ::xi::Trigger tvar##_obj_(xi_tv_);                                     \
         xi_inspect_entry_impl_(tvar##_obj_, xi_frame_);                        \
     }                                                                          \
-    static void xi_inspect_entry_impl_(const ::xi::Trigger& tvar, int fvar)
+    static void xi_inspect_entry_impl_(const ::xi::Trigger& tvar, int64_t fvar)

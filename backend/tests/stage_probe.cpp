@@ -50,16 +50,18 @@ XI_EXPORT const void* xi_plugin_get_interface(const char* id, uint32_t version) 
 }
 
 // Ungated by the host: touches ONLY the staging marker, never g_active.
-XI_EXPORT int xi_plugin_prepare(void*, const char* /*def*/, const char* /*folder*/) {
+XI_EXPORT int xi_plugin_prepare(void*, const char* def, const char* /*folder*/) {
+    if (!def) return 0;   // v13: drop the staged def (nothing kept here)
     g_staged.fetch_add(1);
     g_prepare_done.store(1);
     return 0;
 }
 
 // Gated by the host: swaps staging → live.
-XI_EXPORT void xi_plugin_commit(void*) {
+XI_EXPORT int xi_plugin_commit(void*) {   // v13: returns a status
     g_active.store(g_staged.load());
     g_commit_done.store(1);
+    return 0;
 }
 
 XI_EXPORT int xi_plugin_get_def(void*, char* buf, int cap) {
