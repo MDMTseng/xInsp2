@@ -91,6 +91,14 @@ matches, `write_match(out, name, i, pose)` and `read_match(in, name, i)`
 use `pose/<name>/match/<i>/`. `match_count(in, name)` counts indices
 from 0 whose `ok` entry is present and stops at the first gap. All
 three take the plain pose name and reject a name with a slash.
+A consumer binds its pose with `bind(in, out, follow, target, &why)`.
+An empty `follow` returns the identity pose. Otherwise it returns the
+pose when its `target` equals the input image key. When the pose is
+missing it faults with `missing_input`. When it is malformed or not ok
+it faults with `kInvalidPose` (`invalid_pose`). When it belongs to
+another image it faults with `kTargetMismatch` (`target_mismatch`). It
+returns empty after a fault, and `why` gets the code for the overlay
+reason.
 `compose(l,r)`
 applies `r` first. `invert` returns an empty optional on failure.
 `apply` maps a point. `parse_roi` reads the object above. `transform`

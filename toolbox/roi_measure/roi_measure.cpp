@@ -125,20 +125,12 @@ public:
         }
         xi::pose::Affine map;
         std::optional<Roi> corrected;
+        auto p = xi::pose::bind(in,out,roi.follow,roi.target);
+        if (!p) return;                               // bind wrote the fault
         if (!roi.follow.empty()) {
-            auto p = xi::pose::read(in,roi.follow);
-            if (!p) {
-                auto prefix = "pose/"+roi.follow+"/";
-                out.fault(in.has((prefix+"ok").c_str()) ? "invalid_pose" : xi::contract::kMissingInput,
-                          prefix.c_str());
-                return;
-            }
             map = p->to_cur;
             corrected = xi::pose::transform(roi,*p);
-            if (!corrected) {
-                out.fault(p->target != roi.target ? "target_mismatch" : "invalid_roi",key);
-                return;
-            }
+            if (!corrected) { out.fault("invalid_roi",key); return; }
         }
         const auto& used = corrected ? *corrected : roi;
         if (!used.fits(im->width,im->height)) { out.fault("roi_out_of_bounds",key); return; }

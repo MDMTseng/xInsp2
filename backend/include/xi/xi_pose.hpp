@@ -1,6 +1,7 @@
 #pragma once
 // xi.pose/1 named pack entries and affine ROI geometry. Integer pixel centres, +y down.
 #include "xi_abi.hpp"
+#include "xi_contract.hpp"
 #include "xi_json.hpp"
 #include "xi_mp.hpp"
 #include <algorithm>
@@ -143,6 +144,42 @@ inline int match_count(const PackIn& in, const std::string& name) {
     int n = 0;
     while (in.has((detail::match_prefix(name, n) + "ok").c_str())) ++n;
     return n;
+}
+
+// Fault codes for a consumer that follows a pose (bind() writes them).
+inline constexpr const char* kInvalidPose    = "invalid_pose";     // ok present, pose malformed / not ok
+inline constexpr const char* kTargetMismatch = "target_mismatch";  // pose is for another image key
+
+// The block every pose consumer needs: bind the `follow` pose for an input
+// image `target`. Empty follow = fixed geometry: returns the identity pose
+// (target = target, ref empty, score 0) and writes nothing. Otherwise reads
+// pose/<follow>/ and returns it when its target equals `target`. On failure
+// it faults `out` and returns empty; `*why` (optional) gets the code, e.g. for
+// the overlay reason:
+//   missing pose      -> contract::kMissingInput, key "pose/<follow>/"
+//   malformed, ok!=1  -> kInvalidPose,            key "pose/<follow>/"
+//   other target      -> kTargetMismatch,         key = target
+// An invalid follow name (slash, NUL) counts as kInvalidPose.
+inline std::optional<Pose> bind(const PackIn& in, PackOut& out, std::string_view follow,
+                                std::string_view target, const char** why = nullptr) {
+    if (why) *why = nullptr;
+    if (follow.empty()) return Pose{Affine{}, std::string(target), {}, 0};
+    const std::string name(follow), prefix = "pose/" + name + "/";
+    auto fail = [&](const char* code, const std::string& key, std::string detail) -> std::optional<Pose> {
+        if (why) *why = code;
+        out.fault(code, key.c_str(), detail);
+        return {};
+    };
+    auto p = read(in, name);
+    if (!p) {
+        if (valid_name(name) && !in.has((prefix + "ok").c_str()))
+            return fail(contract::kMissingInput, prefix, "no pose '" + name + "'");
+        return fail(kInvalidPose, prefix, "pose '" + name + "' is malformed or not ok");
+    }
+    if (p->target != target)
+        return fail(kTargetMismatch, std::string(target),
+                    "pose '" + name + "' is for '" + p->target + "', not '" + std::string(target) + "'");
+    return p;
 }
 
 struct Bounds { double left, top, right, bottom; };

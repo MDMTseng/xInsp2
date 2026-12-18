@@ -89,6 +89,44 @@ int main() {
     CHECK(read(xi::PackIn(fi,h),"o") && read(xi::PackIn(fi,h),"o")->flipped());
     fi->release(h);
 
+    // bind(): the consumer block (read follow, check target, fault)
+    {
+        xi::PackOut src(fi);
+        CHECK(write(src,"part",p));                  // p.target == "cam2"
+        src.boolean("pose/bad/ok",true);             // ok present, rest missing
+        auto sh = src.seal();
+        xi::PackIn sin(fi,sh);
+        const char* why = "x";
+        xi::PackOut o1(fi);
+        auto fixed = bind(sin,o1,"","cam2",&why);
+        CHECK(fixed && !why && fixed->target == "cam2" && fixed->ref.empty());
+        CHECK(apply(fixed->to_cur,{3,4}).x == 3 && apply(fixed->to_cur,{3,4}).y == 4);
+        auto good = bind(sin,o1,"part","cam2",&why);
+        CHECK(good && !why && good->ref == "teach0");
+        auto h1 = o1.seal();
+        CHECK(!xi::PackIn(fi,h1).is_fault());
+        fi->release(h1);
+        struct Case { const char* follow; const char* target; const char* code; };
+        const Case cases[] = {{"missing","cam2",xi::contract::kMissingInput},
+                              {"bad","cam2",kInvalidPose},
+                              {"a/b","cam2",kInvalidPose},
+                              {"part","frame",kTargetMismatch}};
+        for (const Case& c : cases) {
+            xi::PackOut o(fi);
+            CHECK(!bind(sin,o,c.follow,c.target,&why));
+            CHECK(why && std::string(why) == c.code);
+            auto hh = o.seal();
+            CHECK(xi::PackIn(fi,hh).is_fault());
+            fi->release(hh);
+        }
+        xi::PackOut o2(fi);
+        CHECK(!bind(sin,o2,"missing","cam2"));       // why is optional
+        auto h2 = o2.seal();
+        CHECK(xi::PackIn(fi,h2).is_fault());
+        fi->release(h2);
+        fi->release(sh);
+    }
+
     xi::PackOut badm(fi);
     CHECK(!write_match(badm,"a/b",0,p));
     h = badm.seal();
