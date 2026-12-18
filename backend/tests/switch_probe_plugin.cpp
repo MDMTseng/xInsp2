@@ -69,6 +69,7 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         staged_ = c;
         staged_def_ = j;
+        if (overwrite_fail_ > 0) { --overwrite_fail_; return false; }   // slot overwritten, then fails
         return true;
     }
     bool commit() override {   // v13: a dropped commit says so
@@ -99,6 +100,7 @@ public:
         drop_commits_ = c["drop_commits"].as_int(drop_commits_);
         keep_on_fail_ = c["keep_on_fail"].as_bool(keep_on_fail_);
         refuse_drop_ = c["refuse_drop"].as_int(refuse_drop_);
+        overwrite_fail_ = c["overwrite_fail"].as_int(overwrite_fail_);   // the next N prepares
         if (c["teach"].valid()) teach_ = c["teach"].dump();
         if (c["t"].valid()) conf_.t = c["t"].dump();
         crash_ = c["crash_get_def"].as_bool(crash_);
@@ -137,7 +139,7 @@ private:
     std::optional<Conf> staged_;
     std::string staged_def_;
     std::string teach_, call_;
-    int reject_ = 0, drop_commits_ = 0, refuse_drop_ = 0, commits_ = 0;
+    int reject_ = 0, drop_commits_ = 0, refuse_drop_ = 0, commits_ = 0, overwrite_fail_ = 0;
     bool keep_on_fail_ = false;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;

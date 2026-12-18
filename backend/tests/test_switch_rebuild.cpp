@@ -284,6 +284,22 @@ int main() {
             CHECK(xi::Json::parse(a->get_def())["n"].as_int() == 1);
             a->drop_staged();
             CHECK(xi::assets::store().pin_count(sha) == 0);
+            // The replacement overwrites the slot with a second real blob, then fails: both
+            // pins survive a refused drop, both go on the acknowledged one, no commit hook ran.
+            { std::ofstream(dir / "b.bin", std::ios::binary) << "second asset bytes"; }
+            const std::string sha_b = xi::assets::store().import(dir / "b.bin").sha256();
+            const std::string with_b = R"J({"n":9,"x":{"$asset":"b.bin","sha256":")J" + sha_b + "\"}}";
+            const auto commits = [&] { return xi::Json::parse(a->exchange("{}"))["commits"].as_int(); };
+            const int commits0 = commits();
+            CHECK(a->prepare(with_asset, ""));
+            a->exchange(R"({"overwrite_fail":1,"refuse_drop":1})");
+            CHECK(!a->prepare(with_b, ""));
+            CHECK(xi::assets::store().pin_count(sha) == 1 && xi::assets::store().pin_count(sha_b) == 1);
+            a->commit();                                               // nothing eligible
+            CHECK(commits() == commits0 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
+            a->drop_staged();
+            CHECK(xi::assets::store().pin_count(sha) == 0 && xi::assets::store().pin_count(sha_b) == 0);
+            CHECK(commits() == commits0);
         }
         FreeLibrary(staged);
     } else CHECK(!"the staged probe");

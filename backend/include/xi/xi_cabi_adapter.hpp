@@ -687,6 +687,9 @@ public:
     bool prepare(const std::string& d, const std::string& folder) override {
         if (!prepare_fn_ || !inst_) return InstanceBase::prepare(d, folder);
         const std::string def = over_refused_(d);
+        // A replacement makes the earlier prepare ineligible at once, also when its assets
+        // turn out missing below (the service drops its record at the same point; Codex v13d).
+        prepared_.store(false, std::memory_order_release);
         assets::Hold hold;
         if (!hold_assets_(def, hold)) return false;
         ImagePool::OwnerGuard g(owner_id_);

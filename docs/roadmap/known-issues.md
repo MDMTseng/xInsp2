@@ -82,6 +82,30 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Correctness — latent / edge (real, but not currently reachable or needs a rare race)
 
+- **Staged defs: windows left open on purpose (ABI v13, Codex round 4, 2026-12-18).**
+  Plugins are trusted, so these are documented rather than fixed. The full fix is to
+  serialize def changes with processing (a deferred design topic).
+  Each item below is a narrow case of that.
+  - *A plugin crash during prepare/drop cleanup* (`xi_cabi_adapter.hpp`, prepare failure
+    path, `drop_after_failure_`, `drop_staged`). Trigger: the plugin faults (SEH or throw) in
+    `prepare` and again in the drop that follows, or in `drop_staged`. The order in which
+    the fault is recorded and the pins are released is not hardened: the instance can be
+    left Faulted with its pins still held until the next acknowledged drop.
+  - *An exchange racing an ungated prepare, or mutate-then-throw* (`exchange` in the
+    adapter). Trigger: a script exchange runs at the same moment as an (ungated)
+    `prepare`, or a command changes the live def and then throws. The def revision is not
+    bumped in that case, so a commit can go ahead on a prepare whose base moved.
+  - *The hold is lifted for a moment while a fault group is replaced after a drain timeout*
+    (`service_cmd_dispatch.cpp` coverage step, `service_dispatch.cpp` group replacement).
+    Trigger: `commit_group` times out draining, and a new partial failure replaces an
+    existing fault group. Between dropping the old group and recording the new one, a
+    frame can pass without the hold.
+  - *Watchdog first snapshot, same-millisecond deadlines* (`service_main.cpp`, the
+    overrun scan). Trigger: two calls arm the same slot within the same millisecond
+    around the watchdog's first snapshot. The scan can pair one call's deadline with the
+    other's generation and name the wrong output (it never trips a healthy frame: the
+    recheck still has to see the same deadline after the grace period).
+
 - ~~**OpenMP script load deadlocked with `"openmp_max_threads"` >= 2 (or -1)**~~
   **(FIXED 2026-12-12, branch `fix/omp-loader-lock-deadlock`).** The B2 pool
   warmup (a `#pragma omp parallel` in `xi_script_support.hpp`) ran from a

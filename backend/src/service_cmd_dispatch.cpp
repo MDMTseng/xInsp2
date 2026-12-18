@@ -411,7 +411,7 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
 
 // Script instances: the def last staged by prepare_one_, verified at commit.
 // Command thread only.
-struct ScriptPrepared { std::string def; xi::assets::Hold assets; };
+struct ScriptPrepared { std::string def; xi::assets::Hold assets; int64_t generation = 0; };   // generation: the script it was prepared on
 static std::unordered_map<std::string, ScriptPrepared> g_script_prepared;
 static std::set<std::string> g_script_superseded;   // see StagedDef::stale
 // Staged plugin instances: the same, with the instance it was staged on (a removed
@@ -537,6 +537,9 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             if (!(err = script_refused_text_(*iname)).empty()) return false;
             xi::assets::Hold assets;   // like a plugin instance: without its assets it is not asked
             if (!xi::assets::store().hold(def_str, assets, err)) return false;
+            // An earlier prepare is not eligible any more from here on: the replacement may
+            // overwrite the instance's slot and then fail (Codex v13d).
+            g_script_prepared.erase(name);
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().exchange_instance) {
                 // Script-side prepare enters plugin code — guard like the backend
@@ -552,7 +555,8 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                         // Remember what was staged: commit verifies the effective def
                         // against it (a script instance without a prepare/commit
                         // handler answers {} to both and changes nothing — review #2).
-                        g_script_prepared[name] = {def_str, std::move(assets)};
+                        g_script_prepared[name] = {def_str, std::move(assets),
+                                                   g_eng.script_generation.load(std::memory_order_relaxed)};
                         g_script_superseded.erase(name);
                         data.assign(buf.data(), (size_t)n);
                         return true;
@@ -701,7 +705,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 // fresh commit of the group, a set def that converges, or accept_partial_commit.
                 proved = st != g_staged_defs.end() && !stale;
                 PluginCallResult gr;
-                if (!stale)
+                if (proved)   // no eligible record: the hook is not called (it could apply an old slot)
                     gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
                                              "commit()", /*gate_quarantined=*/false, [&] { inst->commit(); });
                 if (gr.ok()) {   // a call of its own: a plugin that never could give its def still commits
@@ -715,7 +719,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", gr.seh_code);
                     r = em; ok = false;
                 } else if (gr.kind == PluginCallResult::Kind::Threw) {
-                    r = "{\"error\":\"" + gr.what + "\"}"; ok = false;
+                    r = "{\"error\":" + xi::json_escape(gr.what) + "}"; ok = false;
                 }
                 // get_def() worked before and does not now: nobody knows what is live.
                 if (ok && out[i].unreadable && before[i] && !same_def_(*before[i], "{}")) {
@@ -742,7 +746,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             } else {
                 // Script-side instances keep the exchange convention.
                 bool found = false;
-                std::optional<std::string> prepared_def;   // the fresh prepare this commit spends
+                std::optional<ScriptPrepared> attempt;   // the fresh prepare this commit spends (pins held to the end)
                 if (auto why = script_refused_text_(targets[i]); !why.empty()) {
                     r = "{\"error\":" + xi::json_escape(why) + "}";
                     found = true;
@@ -750,14 +754,17 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
                     out[i].warning = kStaleSuperseded;
                     proved = false;
-                } else if (auto pit = g_script_prepared.find(targets[i]); pit == g_script_prepared.end()) {
+                } else if (auto pit = g_script_prepared.find(targets[i]); pit == g_script_prepared.end() ||
+                           pit->second.generation != g_eng.script_generation.load(std::memory_order_relaxed)) {
+                    // (A prepare made on an earlier script load is never inherited by a reload.)
+                    if (pit != g_script_prepared.end()) g_script_prepared.erase(pit);
                     // Nothing freshly prepared: the commit hook is not called (it could apply an
                     // old slot), and a no-op proves nothing (Codex v13c).
                     if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
                     proved = false;
                 } else {
                 // The prepare is spent from here on, whatever the hook does.
-                prepared_def = std::move(pit->second.def);
+                attempt = std::move(pit->second);   // the record (and its pins) moves into this attempt
                 g_script_prepared.erase(pit);
                 std::lock_guard<std::mutex> lk(g_eng.script_mu);
                 if (g_eng.script().ok() && g_eng.script().exchange_instance) {
@@ -780,23 +787,24 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                         r = em; found = true;
                         xi::recover_seh_stack_or_die(e.code, "cmd script commit");
                     } catch (const std::exception& e) {
-                        r = std::string("{\"error\":\"") + e.what() + "\"}"; found = true;
+                        r = "{\"error\":" + xi::json_escape(e.what()) + "}"; found = true;
                     }
                 }
                 }
                 if (!ok && !found) r = "{\"error\":\"instance not found\"}";
                 // Review #2: a script commit "succeeds" for any reply, so verify the
                 // effective def is the one prepare staged. Only that proves the commit.
-                if (ok && prepared_def) {
-                    out[i].want = *prepared_def;
+                if (ok && attempt) {
+                    out[i].want = attempt->def;
                     auto eff = snapshot_def_(targets[i]);
-                    if (!eff || !same_def_(*eff, *prepared_def)) {
+                    if (!eff || !same_def_(*eff, attempt->def)) {
                         ok = false;
                         r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
                             "script instance handle the prepare/commit exchange commands?)\"}";
                     }
                 }
-                if (!prepared_def) proved = false;
+                if (!attempt) proved = false;
+                attempt.reset();   // pins go after the hook and the readback
             }
             const ConfigFault fault = config_fault_get_();
             // A no-op commit (nothing freshly prepared) applied nothing: it must not lift a

@@ -100,7 +100,10 @@ the commit's fault is the one reported. Staging is also dropped when the live de
 after the prepare (a `set_def`, a def-changing exchange, including one a script sent while
 something is staged): checked at commit, after the drain, from a revision the adapter
 keeps, independent of the config history. A `commit_group` target with nothing freshly
-prepared is a no-op: its hook is not called and its state (a quarantine too) stays. A `commit_group` proves a target only with a fresh prepare;
+prepared is a no-op: its hook is not called and its state (a quarantine too) stays. A replacement prepare cancels the earlier one as soon as
+it starts, before its assets are checked (in the adapter and in the host's record). A
+script instance's prepare belongs to the script load it was made on: after a reload it
+must be prepared again; its assets stay pinned through the commit hook and the readback. A `commit_group` proves a target only with a fresh prepare;
 the host no longer compares `get_def()` with the prepared def. Report in
 `get_def()` what `commit()` made live.
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const
