@@ -57,13 +57,12 @@ inline bool valid_name(std::string_view name) {
     return !name.empty() && name.find('/') == name.npos && name.find('\0') == name.npos;
 }
 
-// A Pose always represents success. Failures go through PackOut::fault.
-inline bool write(PackOut& out, const std::string& name, const Pose& p) {
-    if (!out.valid() || !valid_name(name) || !p.valid()) {
-        out.fault("invalid_pose","pose");
-        return false;
-    }
-    auto k = "pose/" + name + "/";
+namespace detail {
+inline std::string match_prefix(const std::string& name, int i) {
+    return "pose/" + name + "/match/" + std::to_string(i) + "/";
+}
+
+inline bool write_at(PackOut& out, const std::string& k, const Pose& p) {
     auto m = p.to_cur;
     mp::Writer w;
     w.array(6);
@@ -74,9 +73,7 @@ inline bool write(PackOut& out, const std::string& name, const Pose& p) {
     return true;
 }
 
-inline std::optional<Pose> read(const PackIn& in, const std::string& name) {
-    if (in.is_fault() || !valid_name(name)) return {};
-    auto k = "pose/" + name + "/";
+inline std::optional<Pose> read_at(const PackIn& in, const std::string& k) {
     if (!in.boolean((k+"ok").c_str()).value_or(false)) return {};
     auto target = in.str((k+"target").c_str());
     auto ref = in.str((k+"ref").c_str());
@@ -94,6 +91,47 @@ inline std::optional<Pose> read(const PackIn& in, const std::string& name) {
     Pose p{m,std::string(*target),std::string(*ref),*score};
     if (!r.at_end() || !p.valid()) return {};
     return p;
+}
+} // namespace detail
+
+// A Pose always represents success. Failures go through PackOut::fault.
+inline bool write(PackOut& out, const std::string& name, const Pose& p) {
+    if (!out.valid() || !valid_name(name) || !p.valid()) {
+        out.fault("invalid_pose","pose");
+        return false;
+    }
+    return detail::write_at(out, "pose/" + name + "/", p);
+}
+
+inline std::optional<Pose> read(const PackIn& in, const std::string& name) {
+    if (in.is_fault() || !valid_name(name)) return {};
+    return detail::read_at(in, "pose/" + name + "/");
+}
+
+// Several matches (docs/contracts/pose.md): match i lives under
+// pose/<name>/match/<i>/, i = 0..n-1. The matcher also writes the best one
+// under pose/<name>/ with write(). `name` is a plain name (valid_name).
+inline bool write_match(PackOut& out, const std::string& name, int i, const Pose& p) {
+    if (!out.valid() || !valid_name(name) || i < 0 || !p.valid()) {
+        out.fault("invalid_pose","pose");
+        return false;
+    }
+    return detail::write_at(out, detail::match_prefix(name, i), p);
+}
+
+inline std::optional<Pose> read_match(const PackIn& in, const std::string& name, int i) {
+    if (in.is_fault() || !valid_name(name) || i < 0) return {};
+    return detail::read_at(in, detail::match_prefix(name, i));
+}
+
+// Number of matches: indices 0,1,... whose `ok` entry is present, stopping at
+// the first gap. 0 on a fault, an invalid name or no matches. Read each with
+// read_match(), which still rejects a malformed or not-ok match.
+inline int match_count(const PackIn& in, const std::string& name) {
+    if (in.is_fault() || !valid_name(name)) return 0;
+    int n = 0;
+    while (in.has((detail::match_prefix(name, n) + "ok").c_str())) ++n;
+    return n;
 }
 
 struct Bounds { double left, top, right, bottom; };

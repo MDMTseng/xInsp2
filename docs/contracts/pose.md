@@ -38,7 +38,8 @@ Status: draft for CT review.
 `pose/<name>/match/<i>/`, with `i` from 0 to n-1 in its own order. Each
 match has the same five fields. It also writes the best match under the
 fixed name `pose/<name>/`. Consumers that need one pose read the fixed name.
-With no match, fault as above.
+With no match, fault as above. The SDK writes and reads a match with
+`write_match` and `read_match`, and `match_count` returns n (see below).
 
 **Angle.** A producer that reports an angle uses degrees. A positive
 angle turns from +X toward +Y, which is clockwise on screen. The pose
@@ -81,7 +82,12 @@ use a pose name such as `part`. Require the bound pose on every run.
 | `poly` | Flat `pts:[x0,y0,x1,y1,...]` of a simple polygon with nonzero area | Polygon with transformed vertices |
 
 The [header-only SDK](../../backend/include/xi/xi_pose.hpp) exposes
-`xi::pose::read` and `write` on PackIn and PackOut. `compose(l,r)`
+`xi::pose::read` and `write` on PackIn and PackOut. For several
+matches, `write_match(out, name, i, pose)` and `read_match(in, name, i)`
+use `pose/<name>/match/<i>/`. `match_count(in, name)` counts indices
+from 0 whose `ok` entry is present and stops at the first gap. All
+three take the plain pose name and reject a name with a slash.
+`compose(l,r)`
 applies `r` first. `invert` returns an empty optional on failure.
 `apply` maps a point. `parse_roi` reads the object above. `transform`
 checks the target and returns new geometry, leaving the template intact.

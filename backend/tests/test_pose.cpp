@@ -28,6 +28,46 @@ int main() {
     CHECK(other && other->target == "frame" && !read(in,"missing"));
     fi->release(h);
 
+    // several matches: pose/<name>/match/<i>/ next to the best one at pose/<name>/
+    xi::PackOut many(fi);
+    CHECK(write(many,"part",p));
+    CHECK(write_match(many,"part",0,p));
+    CHECK(write_match(many,"part",1,Pose{shift,"cam2","teach0",0.5}));
+    CHECK(write_match(many,"part",2,Pose{turn,"cam2","teach0",0.3}));
+    h = many.seal();
+    {
+        xi::PackIn mi(fi,h);
+        CHECK(match_count(mi,"part") == 3 && match_count(mi,"other") == 0);
+        CHECK(match_count(mi,"part/match") == 0);
+        auto m1 = read_match(mi,"part",1);
+        CHECK(m1 && m1->score == 0.5 && apply(m1->to_cur,{0,0}).x == 4);
+        CHECK(read_match(mi,"part",2) && !read_match(mi,"part",3) && !read_match(mi,"part",-1));
+        CHECK(!read_match(mi,"a/b",0) && !read(mi,"part/match/0"));
+        CHECK(read(mi,"part")->score == 0.8);
+    }
+    fi->release(h);
+    xi::PackOut gap(fi);
+    CHECK(write_match(gap,"g",0,p) && write_match(gap,"g",2,p));
+    gap.boolean("pose/h/match/0/ok",false);
+    h = gap.seal();
+    {
+        xi::PackIn gi(fi,h);
+        CHECK(match_count(gi,"g") == 1 && read_match(gi,"g",2));   // count stops at the gap
+        CHECK(match_count(gi,"h") == 1 && !read_match(gi,"h",0));  // present but not ok
+    }
+    fi->release(h);
+    xi::PackOut badm(fi);
+    CHECK(!write_match(badm,"a/b",0,p));
+    h = badm.seal();
+    CHECK(xi::PackIn(fi,h).is_fault() && match_count(xi::PackIn(fi,h),"g") == 0);
+    fi->release(h);
+    xi::PackOut faulted(fi);
+    CHECK(write_match(faulted,"g",0,p));
+    faulted.fault("no_match","cam2");
+    h = faulted.seal();
+    CHECK(match_count(xi::PackIn(fi,h),"g") == 0 && !read_match(xi::PackIn(fi,h),"g",0));
+    fi->release(h);
+
     xi::PackOut bad(fi);
     CHECK(write(bad,"part",p));
     bad.fault("no_blob","cam2");
