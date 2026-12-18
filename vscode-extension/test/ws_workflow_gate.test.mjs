@@ -42,7 +42,7 @@ public:
         staged_ = j["value"].as_int(0); latch_ = j["latch"].as_string(); fail_ = j["fail"].as_bool(false);
         return true;
     }
-    void commit() override {
+    bool commit() override {
         if (!latch_.empty()) {
             std::ofstream(latch_ + ".in") << "x";
             for (int i = 0; i < 6000 && !std::filesystem::exists(latch_ + ".go"); ++i)
@@ -50,6 +50,7 @@ public:
         }
         if (fail_) throw std::runtime_error("no");
         live_ = staged_;
+        return true;
     }
 private:
     std::atomic<int> live_{0};
@@ -136,11 +137,12 @@ public:
         return live_;
     }
     bool prepare(const std::string& d, const std::string&) override { staged_ = d; return true; }
-    void commit() override {
-        if (mode_ == "ignore") return;
+    bool commit() override {   // ABI v13: an ignored commit says so
+        if (mode_ == "ignore") return false;
         if (!staged_.empty()) live_ = staged_;
         staged_.clear();
         if (mode_ == "mute" || (mode_ == "once" && !did_)) throws_ = 2, did_ = true;
+        return true;
     }
     std::string exchange(const std::string& c) override { mode_ = xi::Json::parse(c)["mode"].as_string(); throws_ = 0, did_ = false; return "{}"; }
     void process(xi::PackIn&, xi::PackOut&) override {}
@@ -566,9 +568,9 @@ XI_INSPECT_ENTRY(t, frame) { (void)t; (void)frame; if (flag("stuck")) { mark("ru
         await s.cmd('set_instance_def', { name: 's', def: { v: 3, m: 1 } });
         before.f = readFileSync(file, 'utf8');
 
-        // #6: commit() does nothing; get_def() fails once; get_def() fails from then on.
+        // #6: commit() does nothing and says so (v13: returns false); get_def() fails once; get_def() fails from then on.
         await mode('ignore');
-        await fails(/did not (apply|change).*the previous def is live/, 'partial');
+        await fails(/(did not (apply|change)|commit\(\) failed).*the previous def is live/, 'partial');
         await mode('');
         await unchanged();
         const skipped = (await s.cmd('commit_group', { instances: ['s'] })).results[0];

@@ -70,7 +70,7 @@ test('project packages compile, report ABI refusal and shadow global plugins unt
         manifest(join(bad, 'tool'), 'plugin.json', { name: 'future_tool', build: 'cmake' });
         const prebuilt = join(project, 'packages', 'binary');
         manifest(prebuilt, 'package.json', {
-            name: 'binary', version: '1.0.0', abi: '12', plugins: ['golden'],
+            name: 'binary', version: '1.0.0', abi: '13', plugins: ['golden'],
             contracts: { produces: [], consumes: ['xi.package_probe/1'] }
         });
         manifest(join(prebuilt, 'golden'), 'plugin.json', {
@@ -79,14 +79,14 @@ test('project packages compile, report ABI refusal and shadow global plugins unt
         cpSync(join(base, '..', 'Release', 'golden_plugin.dll'), join(prebuilt, 'golden', 'golden_plugin.dll'));
         const global = join(base, 'global');
         manifest(join(global, 'zzz'), 'package.json', {
-            name: 'later', version: '1.0.0', abi: '12', plugins: ['tool']
+            name: 'later', version: '1.0.0', abi: '13', plugins: ['tool']
         });
         manifest(join(global, 'zzz', 'tool'), 'plugin.json', { name: 'package_probe', build: 'cmake' });
         manifest(join(global, 'loose'), 'plugin.json', {
             name: 'loose', contracts: { produces: ['xi.unused_probe/1'], consumes: [] }
         });
         manifest(join(global, 'aaa'), 'package.json', {
-            name: 'fallback', version: '1.0.0', abi: '12', plugins: ['tool']
+            name: 'fallback', version: '1.0.0', abi: '13', plugins: ['tool']
         });
         manifest(join(global, 'aaa', 'tool'), 'plugin.json', { name: 'package_probe', build: 'cmake' });
         await withBackend(async c => {
@@ -109,8 +109,8 @@ test('project packages compile, report ABI refusal and shadow global plugins unt
             assert.match(packages.find(p => p.name === 'fallback').errors[0], /duplicate plugin/);
             const refused = packages.find(p => p.name === 'future');
             assert.equal(refused.ok, false);
-            assert.match(refused.errors[0], />=99.*host ABI 12/);
-            assert.equal(logs.filter(l => l.level === 'error' && /future.*>=99.*host ABI 12/.test(l.msg)).length, 1);
+            assert.match(refused.errors[0], />=99.*host ABI 13/);
+            assert.equal(logs.filter(l => l.level === 'error' && /future.*>=99.*host ABI 13/.test(l.msg)).length, 1);
             await command('open_project', { path: other });
             const restored = await command('list_plugins');
             assert.equal(restored.data.find(p => p.name === 'package_probe')?.origin, 'global');
@@ -135,7 +135,7 @@ test('get_asset serves what a loaded package lists, by hash; a compiled plugin r
         writeFileSync(join(project, 'project.json'), JSON.stringify({ name: 'files', plugin_dirs: ['./packages'] }));
         const global = join(base, 'global');
         cpSync(join(pkg, 'plets'), join(global, 'shared', 'plets'), { recursive: true });
-        writeFileSync(join(global, 'shared', 'package.json'), JSON.stringify({ name: 'shared', version: '1.0.0', abi: '12', assets: ['plets/min_size/pluginlet.json'] }));
+        writeFileSync(join(global, 'shared', 'package.json'), JSON.stringify({ name: 'shared', version: '1.0.0', abi: '13', assets: ['plets/min_size/pluginlet.json'] }));
         await withBackend(async c => {
             const command = commands(c);
             const get = (name, args = {}) => command('get_asset', { package: 'example_pkg', name, ...args }).then((m) => m.data);

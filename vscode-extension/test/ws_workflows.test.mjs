@@ -261,7 +261,7 @@ test('plugin-free backend: output workflow, strict f64, bad_io metrics, malforme
             // #16: malformed hand-written tables are refused at load; the
             // previous script keeps running.
             const RAW = (row, ret = '&t') => ['#include <xi/xi.hpp>', '#include <xi/xi_workflow_abi.h>',
-                'static int32_t f_(const xi_trigger_view*, int32_t, xi_pack_handle* o) { *o = XI_PACK_NULL; return 0; }',
+                'static int32_t f_(const xi_trigger_view*, int64_t, xi_pack_handle* o) { *o = XI_PACK_NULL; return 0; }',
                 `static const xi_wf_io io_[] = { ${row} };`,
                 'static const xi_wf_desc d_[] = { { "main", io_, 1, 0, &f_ } };',
                 'static const xi_wf_table t{ XI_WF_TABLE_VERSION, 1, d_ };',
