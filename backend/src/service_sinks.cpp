@@ -506,6 +506,10 @@ int wd_arm(int64_t deadline) {   // decl in header
         int64_t expect = 0;
         if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, deadline)) return i;
     }
+    // Cold path: every slot busy. Count it and say so once; the call runs unwatched.
+    if (g_eng.wd_unwatched.fetch_add(1, std::memory_order_relaxed) == 0)
+        std::fprintf(stderr, "[xinsp2] WARNING: watchdog: all %d slots busy; a call runs unwatched "
+                             "(set_watchdog_ms reports how often: \"unwatched\")\n", WD_SLOTS);
     return -1;
 }
 WdSlot::WdSlot(int wd_ms) {

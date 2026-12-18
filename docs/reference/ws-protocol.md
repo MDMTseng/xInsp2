@@ -2005,7 +2005,7 @@ in full detail above. One-line purpose per entry; args follow the same
 
 | Command | Purpose |
 |---|---|
-| `set_watchdog_ms` `args: { "ms": N }` | Set the per-inspect wall-clock budget in ms (0 = disabled). Reply: `{ "ms": N, "trips": N }` — the same snapshot the retired status query used to return. |
+| `set_watchdog_ms` `args: { "ms": N }` | Set the per-inspect wall-clock budget in ms (0 = disabled). Reply: `{ "ms": N, "trips": N, "unwatched": N }` — `unwatched` counts calls that found all 256 watchdog slots busy and ran unwatched (2 per busy worker; a load with more than 128 workers warns at start). |
 
 #### Runtime tuning (live, mirrors `project.json` `runtime.*`)
 

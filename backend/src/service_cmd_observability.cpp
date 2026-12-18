@@ -122,7 +122,8 @@ void cmd_set_watchdog_ms_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* 
         if (ms > 600000) ms = 600000;     // 10-minute hard cap
         g_eng.watchdog_ms = ms;
         std::string out = "{\"ms\":" + std::to_string(ms);
-        out += ",\"trips\":" + std::to_string(g_eng.watchdog_trips.load()) + "}";
+        out += ",\"trips\":" + std::to_string(g_eng.watchdog_trips.load());
+        out += ",\"unwatched\":" + std::to_string(g_eng.wd_unwatched.load()) + "}";
         send_rsp_ok(srv, id, out);
 }
 

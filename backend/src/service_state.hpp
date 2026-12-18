@@ -93,7 +93,7 @@ namespace xi { namespace script { struct LoadedScript; } }
 namespace xi { namespace wf { struct WorkflowRt; struct Decl; } }   // P2b-1 (xi_workflow_table.hpp)
 
 // ---- Engine: the host's process-wide mutable state -------------------------
-static constexpr int WD_SLOTS = 64;   // max concurrent in-flight inspects tracked (Engine::wd_deadlines size)
+static constexpr int WD_SLOTS = 256;  // watched calls at once: 2 per busy worker (inspect + its output flush); lanes share them
 
 // Latest status per component (see set_status_internal). Defined here so Engine
 // can hold `std::map<std::string, StatusEntry> status;` by value.
@@ -198,6 +198,7 @@ struct Engine {
     std::atomic<int64_t> wd_deadlines[WD_SLOTS];
     char wd_sink[WD_SLOTS][64] = {};   // the output a slot is delivering to ("" = the inspect itself)
     std::atomic<int> watchdog_trips{0};
+    std::atomic<uint64_t> wd_unwatched{0};   // calls that found no free watchdog slot (ran unwatched)
     std::thread watchdog_thread;
     std::atomic<bool> watchdog_run{false};
     std::atomic<xi::ws::Server*> srv_for_bp{nullptr};
