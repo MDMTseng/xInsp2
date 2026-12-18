@@ -189,6 +189,15 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
             await s.ok('set_instance_def', { name: 'b', def: { v: 7 } });
             await up('now it took it');
         });
+        await t.test('a bare retry of the group without a prepare is no repair', async () => {
+            await both(1);
+            await breakIt();
+            // Nothing staged: both commits are no-ops and prove nothing (ABI v13 review #1/#2).
+            await s.cmd('commit_group', { instances: ['a', 'b'] });
+            await held('a has v 7, b has v 1');
+            await both(8);
+            await up('both have v 8');
+        });
         await t.test('a later commit of the whole group ends it', async () => {
             await both(1);
             await breakIt();

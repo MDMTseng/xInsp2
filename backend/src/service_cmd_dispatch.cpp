@@ -492,7 +492,9 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 xi::health().set_lifecycle(*iname, prior);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                if (ok && adapter && adapter->staged()) g_staged_defs[name] = {inst, def_str, nullptr};
+                // Every backend prepare is recorded (also an unstaged plugin, whose prepare is
+                // its set_def): a commit proves a def only with a fresh record (Codex v13 #2).
+                if (ok) g_staged_defs[name] = {inst, def_str, nullptr};
                 if (ok) return true;
                 if (adapter) err = adapter->asset_error();
                 if (!err.empty()) {   // the plugin was not asked: nothing changed
@@ -686,9 +688,10 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 const char* stale = st != g_staged_defs.end() ? st->second.stale : nullptr;
                 if (st != g_staged_defs.end() && !stale) out[i].want = st->second.def;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-                // Without a staged def to compare with, a commit() that returns proves
-                // nothing about a def that failed to apply earlier.
-                proved = !(adapter && adapter->staged()) || (st != g_staged_defs.end() && !stale);
+                // Only a fresh prepare proves anything. Without one (a bare retry after a partial
+                // commit) a commit() that returns is a no-op: the hold ends only when the live
+                // defs converge (config_fault_settle_, via the touch below).
+                proved = st != g_staged_defs.end() && !stale;
                 PluginCallResult gr;
                 if (!stale)
                     gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
@@ -785,6 +788,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             set_inst_state(targets[i], ok ? InstState::Active : InstState::Faulted,
                            ok ? "" : "commit failed");
             if (!proved) config_fault_put_(fault);   // nothing new went live: an earlier partial commit is not resolved
+            if (ok && !proved) config_fault_touch_(targets[i]);   // settle compares its live def
             out[i].ok = ok;
             out[i].proved = proved;
             out[i].result = r;
