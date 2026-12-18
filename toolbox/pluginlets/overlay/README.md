@@ -83,6 +83,22 @@ view_.publish_lazy([&] {                    // runs only while a viewer is subsc
   view_.publish_values(extras.data(), extras.size());
   ```
 
+For the usual case (the input image plus an overlay), use
+`LiveView::publish_overlay<Overlay>(in, im, key, build)`. It passes the
+image's blob handle for zero copy, forwards `$origin`, and calls `build`
+only while a viewer is subscribed. It returns false and skips the frame
+when another publish is in progress.
+`publish_overlay_values<Overlay>(build)` is the version for a failed run
+with no image, using `publish_values`.
+
+```cpp
+view_.publish_overlay<xi::pluginlet::Overlay>(in, *im, key, [&](auto& o) {
+    o.src("my_plugin", name()).layer("results", "Results")
+     .target(xi::pluginlet::LiveView::kImage, im->width, im->height);
+    o.rect("7", "bbox", "results", x, y, w, h).st(pass);
+});
+```
+
 ### Demand gate and cost
 
 There are two ways to build only when someone watches:

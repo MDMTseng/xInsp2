@@ -46,6 +46,7 @@
 #include <xi/xi_binary_sink.hpp>   // capture expose's broadcast (run-tag section)
 #include <xi/xi_mp.hpp>
 #include "../../pluginlets/live-view/live_view.hpp"
+#include "../../pluginlets/overlay/overlay.hpp"
 
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for make_instance below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
@@ -250,8 +251,39 @@ int main() {
         CHECK(watched.publish(img));                       // same pixels, sent again
         CHECK(!frame.empty() && has("crop"));
         CHECK(watched.stats().derived == 2);
+        // publish_overlay_values: builds the overlay only while watched
+        frame.clear();
+        int built = 0;
+        CHECK(watched.publish_overlay_values<xi::pluginlet::Overlay>([&](auto& o) {
+            ++built; o.status(xi::pluginlet::St::na, "camera timeout");
+        }));
+        CHECK(built == 1 && has("camera timeout"));
+        // publish_overlay: input image from a pack + overlay, $origin forwarded
+        frame.clear();
+        {
+            xi::PackOut po(pk, xi::pack_v4_iface());
+            const std::vector<uint8_t> px(32 * 16, 77);
+            auto d = xi::u8_image_desc(32, 16, 1);
+            CHECK(po.blob("cam", d.data(), int32_t(d.size()), px.data(), int64_t(px.size())));
+            po.str("$origin", "cam-A");
+            auto ph = po.seal();
+            xi::PackIn pin(pk, ph, xi::pack_v4_iface());
+            auto im = pin.image_blob("cam");
+            CHECK(im.has_value());
+            if (im) {
+                CHECK(watched.publish_overlay<xi::pluginlet::Overlay>(pin, *im, "cam", [&](auto& o) {
+                    o.layer("r", "R").target(xi::pluginlet::LiveView::kImage, 32, 16);
+                    o.rect("1", "bbox", "r", 1, 1, 4, 4);
+                }));
+                CHECK(has("cam-A") && has("plet/xi.overlay/draw") && has("crop"));
+            }
+            pk->release(ph);
+        }
         xi::binary_sink() = nullptr;
         CHECK(!view.publish_values(ex, 1));                // unsubscribed: dropped
+        built = 0;
+        CHECK(!view.publish_overlay_values<xi::pluginlet::Overlay>([&](auto&) { ++built; }));
+        CHECK(built == 0);
     }
 
     SECTION("full path: a subscribed push is encoded ONCE and stored in expose");

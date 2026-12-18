@@ -38,6 +38,7 @@
 //
 #include <xi/xi_reactive.hpp>
 #include <xi/xi_abi.h>
+#include <xi/xi_abi.hpp>            // PackIn (publish_overlay)
 #include <xi/xi_image.hpp>
 #include <xi/xi_image_blob_io.hpp>
 #include "../../expose/src/xex1_encode.hpp"
@@ -47,6 +48,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -159,9 +162,13 @@ public:
     // while a viewer is subscribed; not deduped (one small frame per call).
     // Returns true when the frame went to the sink.
     bool publish_values(const Extra* extras, size_t n_extras) {
-        cell_.invalidate();
-        snapshot_ = demand_();
-        if (!snapshot_.viewers || !pk_) return false;
+        std::lock_guard lock(mu_);
+        if (!values_demanded_()) return false;
+        return send_values_(extras, n_extras);
+    }
+
+private:
+    bool send_values_(const Extra* extras, size_t n_extras) {
         std::vector<xex1::V3Entry> entries;
         for (size_t i = 0; i < n_extras; ++i) {
             const Extra& x = extras[i];
@@ -174,6 +181,57 @@ public:
         if (entries.empty()) return false;
         sink_(xex1::encode_frame_v3(channel_, ++seq_, entries));
         return true;
+    }
+    bool values_demanded_() {
+        cell_.invalidate();
+        snapshot_ = demand_();
+        return snapshot_.viewers && pk_;
+    }
+
+public:
+    // The usual preview in one call: input image `key` of `in` (zero copy via its
+    // xi/image blob handle; `im` = in.image_blob(key)), the pack's $origin, and
+    // an overlay built only while a viewer is subscribed. Ov is the overlay
+    // type the HOST picks (xi::pluginlet::Overlay — the plets never include each
+    // other); it needs a default ctor and live_view_extras<Extra>().
+    //
+    //   view_.publish_overlay<Overlay>(in, *im, key, [&](Overlay& o) {
+    //       o.src("my_plugin", name()).layer("results", "Results")
+    //        .target(LiveView::kImage, im->width, im->height);
+    //       o.rect(...);
+    //   });
+    //
+    // Thread-safe: a call that finds another publish in progress drops this
+    // frame (returns false) instead of waiting, as the preview is best-effort.
+    template <class Ov, class Build>
+    bool publish_overlay(const PackIn& in, const ImageBlobView& im, std::string_view key, Build build) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) return false;
+        std::optional<Ov> ov;
+        std::vector<Extra> extras;
+        return publish_lazy([&] {
+            auto& o = ov.emplace();
+            build(o);
+            extras = o.template live_view_extras<Extra>();
+            const std::string k(key);
+            auto blob = in.blob(k.c_str());
+            return Input{Image::view(im.width, im.height, im.channels, im.payload.data()),
+                         blob ? blob->handle : XI_IMAGE_NULL, {}, nullptr,
+                         in.str("$origin").value_or(""), extras.data(), extras.size()};
+        });
+    }
+
+    // A failed run with no image: build the overlay (e.g. status(St::ng, "why"),
+    // no shapes) and send it alone through publish_values(). Builds nothing and
+    // returns false when nobody is subscribed.
+    template <class Ov, class Build>
+    bool publish_overlay_values(Build build) {
+        std::lock_guard lock(mu_);
+        if (!values_demanded_()) return false;
+        Ov o;
+        build(o);
+        auto extras = o.template live_view_extras<Extra>();
+        return send_values_(extras.data(), extras.size());
     }
 
     uint64_t hashes() const { return hashes_; }
@@ -370,6 +428,7 @@ private:
     uint64_t          hashes_ = 0, seq_ = 0;
     Viewport          vp_;
     Derived<Frame>    cell_;
+    std::mutex        mu_;   // publish_overlay / publish_values
 };
 
 } // namespace xi::pluginlet

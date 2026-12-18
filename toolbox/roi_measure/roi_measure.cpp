@@ -46,17 +46,11 @@ void outline(Overlay& o, const Roi& r, const char* layer) {
 class RoiMeasure : public xi::Plugin {
     mutable std::mutex config_mu_;
     std::shared_ptr<const Settings> settings_;
-    std::mutex view_mu_;
     LiveView view_;
 
     void preview(const xi::PackIn& in, const xi::ImageBlobView& im, const Settings& s,
                  const Roi& used, xi::pose::Affine m) {
-        std::unique_lock lock(view_mu_,std::try_to_lock);
-        if (!lock) return;
-        std::optional<Overlay> overlay;
-        std::vector<LiveView::Extra> extras;
-        view_.publish_lazy([&] {
-            auto& o = overlay.emplace();
+        view_.publish_overlay<Overlay>(in,im,s.roi.target,[&](Overlay& o) {
             double map[] = {m.a,m.b,m.c,m.d,m.e,m.f};
             o.src("roi_measure",name()).status(xi::pluginlet::St::ok)
              .setting("target",s.roi.target).setting("follow",s.roi.follow)
@@ -66,12 +60,6 @@ class RoiMeasure : public xi::Plugin {
             outline(o,used,"results");
             o.target(LiveView::kImage,im.width,im.height).space("template",LiveView::kImage,map);
             outline(o,s.roi,"settings");
-            extras = o.live_view_extras<LiveView::Extra>();
-            auto blob = in.blob(s.roi.target.c_str());
-            return LiveView::Input{
-                xi::Image::view(im.width,im.height,1,im.payload.data()),
-                blob ? blob->handle : XI_IMAGE_NULL,{},nullptr,in.str("$origin").value_or(""),
-                extras.data(),extras.size()};
         });
     }
 public:
