@@ -115,6 +115,7 @@ function(xinsp2_add_plugin_test target_name)
         ${XINSP2_INCLUDE}
         ${XINSP2_VENDOR}
         ${XINSP2_VENDOR}/yyjson
+        ${XINSP2_ROOT}/sdk/testing      # xi_plugin_harness.hpp
         ${OpenCV_INCLUDE_DIRS})
     target_link_libraries(${target_name} PRIVATE ${OpenCV_LIBS})
     set_target_properties(${target_name} PROPERTIES
