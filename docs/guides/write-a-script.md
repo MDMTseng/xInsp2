@@ -150,7 +150,8 @@ void xi_inspect_entry(int frame) {
 ```
 
 `XI_INSPECT_ENTRY(t, frame)` expands to the exported entry
-`xi_inspect_entry_tv(const xi_trigger_view*, int)` and builds a **self-contained**
+`xi_inspect_entry_tv(const xi_trigger_view*, int64_t)` (`frame` is `int64_t` since
+ABI v13) and builds a **self-contained**
 `xi::Trigger t` from a host-filled view — the event's pack handle + image handles +
 the host API to resolve them all travel *in the argument*, with **no ambient
 `thread_local` seam**. Two concrete wins over `xi::current_trigger()`:
