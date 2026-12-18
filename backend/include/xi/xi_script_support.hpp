@@ -200,12 +200,15 @@ XI_SCRIPT_EXPORT int xi_script_get_instance_def(const char* name, char* buf, int
 }
 
 // ABI v13: a reply that does not fit is kept and -size returned; the host takes it
-// with cmd_json == NULL, so the command runs once.
+// with cmd_json == NULL on the same thread, so the command runs once. One pending
+// reply per thread: a new command drops an unfetched one; cmd_json == NULL with
+// rsp_buf == NULL drops it.
 XI_SCRIPT_EXPORT int xi_script_exchange_instance(const char* name, const char* cmd_json,
                                                   char* rsp_buf, int rsp_buflen) {
     static thread_local std::string kept, kept_for;
     if (!name) return -1;
     if (!cmd_json) {
+        if (!rsp_buf || rsp_buflen <= 0) { kept.clear(); kept.shrink_to_fit(); kept_for.clear(); return 0; }
         if (kept_for != name) return -1;
         int needed = (int)kept.size();
         if (rsp_buflen < needed + 1) return -needed;
@@ -214,6 +217,7 @@ XI_SCRIPT_EXPORT int xi_script_exchange_instance(const char* name, const char* c
         kept.clear(); kept.shrink_to_fit(); kept_for.clear();
         return needed;
     }
+    kept.clear(); kept_for.clear();   // a new command drops an unfetched reply
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
     std::string rsp = inst->exchange(cmd_json);

@@ -117,9 +117,11 @@ using xi::seh_translator;   // MSVC-only; the portable installer is xi::install_
 // process_fn ABI slot is fed nullptr in set_use_callbacks.
 
 // ABI v13: a reply too big for the script's buffer is kept here, -size returned, and the
-// script fetches it with cmd == NULL. The command runs once.
+// script fetches it on the same thread with cmd == NULL. The command runs once. One
+// pending reply per thread: a new command drops it; cmd == NULL with rsp == NULL drops it.
 static thread_local std::string t_kept_reply_, t_kept_for_;
 static int take_kept_reply_(const char* name, char* rsp, int rsplen) {
+    if (!rsp || rsplen <= 0) { t_kept_reply_.clear(); t_kept_reply_.shrink_to_fit(); t_kept_for_.clear(); return 0; }
     if (t_kept_for_ != name) return -1;
     const int need = (int)t_kept_reply_.size();
     if (rsplen < need + 1) return -need;
@@ -133,6 +135,7 @@ static int use_exchange_cb(const char* name, const char* cmd,
     try {
         if (!name) return -1;
         if (!cmd) return take_kept_reply_(name, rsp, rsplen);
+        t_kept_reply_.clear(); t_kept_for_.clear();   // a new command drops an unfetched reply
         auto inst = xi::InstanceRegistry::instance().find(name);
         if (!inst) return -1;
         if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get()); a && a->refused()) return -3;

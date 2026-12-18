@@ -1030,8 +1030,9 @@ void xi_plugin_destroy(void* inst) {                                           \
 /* door published by XI_PLUGIN_PACK_DOOR (below).                                 */ \
 extern "C" XI_EXPORT                                               \
 /* ABI v13: a reply that does not fit is KEPT and -size is returned; the host */ \
-/* then calls again with cmd == NULL and a big enough buffer to take it. The   */ \
-/* command runs once.                                                           */ \
+/* then calls again ON THE SAME THREAD with cmd == NULL and a big enough       */ \
+/* buffer to take it. The command runs once. One pending reply per thread: a   */ \
+/* new command drops an unfetched one; cmd == NULL with rsp == NULL drops it.  */ \
 int xi_plugin_exchange(void* inst, const char* cmd,                            \
                        char* rsp, int rsplen) {                                \
     auto* self = static_cast<ClassName*>(inst);                                \
@@ -1039,6 +1040,10 @@ int xi_plugin_exchange(void* inst, const char* cmd,                            \
     thread_local void* kept_for_ = nullptr;                                    \
     try {                                                                      \
         if (!cmd) {                                                            \
+            if (!rsp || rsplen <= 0) {   /* the host gave up: drop it */       \
+                kept_.clear(); kept_.shrink_to_fit(); kept_for_ = nullptr;     \
+                return 0;                                                      \
+            }                                                                  \
             if (kept_for_ != inst) return 0;                                   \
             int n = (int)kept_.size();                                         \
             if (rsplen < n + 1) return -n;                                     \
@@ -1047,6 +1052,7 @@ int xi_plugin_exchange(void* inst, const char* cmd,                            \
             kept_.clear(); kept_.shrink_to_fit(); kept_for_ = nullptr;         \
             return n;                                                          \
         }                                                                      \
+        kept_.clear(); kept_for_ = nullptr;   /* a new command drops an unfetched reply */ \
         std::string r = self->exchange(cmd);                                   \
         int n = (int)r.size();                                                 \
         if (rsplen < n + 1) { kept_ = std::move(r); kept_for_ = inst; return -n; } \

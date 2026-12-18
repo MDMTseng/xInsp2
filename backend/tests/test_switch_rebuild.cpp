@@ -61,6 +61,26 @@ int main() {
         CHECK(big.load() == 1);
         CHECK(a->exchange(R"({"big":10})").size() == 20 && big.load() == 2);
     }
+    {   // ABI v13 retained-reply rules, on the raw export: one pending reply per thread,
+        // a new command drops it, (NULL, NULL, 0) drops it, another thread cannot take it.
+        auto ex = reinterpret_cast<xi_plugin_exchange_fn>(GetProcAddress(dll, "xi_plugin_exchange"));
+        void* inst = create(&host, "raw");
+        char small[64];
+        static char large[300000];
+        const char* big = R"({"big":1000})";
+        CHECK(ex(inst, big, small, (int)sizeof small) == -1010);
+        CHECK(ex(inst, "{}", small, (int)sizeof small) > 0);              // a new command...
+        CHECK(ex(inst, nullptr, large, (int)sizeof large) == 0);          // ...dropped the old reply
+        CHECK(ex(inst, big, small, (int)sizeof small) == -1010);
+        CHECK(ex(inst, nullptr, nullptr, 0) == 0);                        // abandoned: dropped
+        CHECK(ex(inst, nullptr, large, (int)sizeof large) == 0);
+        CHECK(ex(inst, big, small, (int)sizeof small) == -1010);
+        int other = -1;
+        std::thread([&] { other = ex(inst, nullptr, large, (int)sizeof large); }).join();
+        CHECK(other == 0);                                                // not that thread's reply
+        CHECK(ex(inst, nullptr, large, (int)sizeof large) == 1010);       // still here
+        reinterpret_cast<xi_plugin_destroy_fn>(GetProcAddress(dll, "xi_plugin_destroy"))(inst);
+    }
     const std::string on = R"({"n":1,"auto_enable":true})";
     xi::CAbiInstanceAdapter::DefSpan span;
     {

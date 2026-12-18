@@ -594,7 +594,11 @@ public:
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
         // ABI v13: -(exact content size) = the plugin KEPT the reply; fetch it with cmd == NULL
         // (the command is not run a second time). Alloc n+1: content + the trailing NUL.
-        if (n < 0) { buf.resize((size_t)(-(int64_t)n) + 1); n = exchange_fn_(inst_, nullptr, buf.data(), (int)buf.size()); }
+        if (n < 0) {
+            try { buf.resize((size_t)(-(int64_t)n) + 1); }
+            catch (...) { exchange_fn_(inst_, nullptr, nullptr, 0); throw; }   // drop the kept reply
+            n = exchange_fn_(inst_, nullptr, buf.data(), (int)buf.size());
+        }
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         if (span) {
             span->after = def_in_call_();

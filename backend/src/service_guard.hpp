@@ -186,7 +186,11 @@ inline int script_grow_retry(Buf& buf, bool minus_one_is_terminal, Fn&& fn) {
     };
     int n = call(false);
     if (n < 0 && !(minus_one_is_terminal && n == -1)) {
-        buf.resize((size_t)(-(int64_t)n) + 1024);
+        try { buf.resize((size_t)(-(int64_t)n) + 1024); }
+        catch (...) {   // an exchange kept its reply: drop it (cmd NULL, no buffer)
+            if constexpr (std::is_invocable_v<Fn&, char*, int, bool>) (void)fn(nullptr, 0, true);
+            throw;
+        }
         n = call(true);
     }
     return n;

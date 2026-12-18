@@ -211,7 +211,12 @@ UI button clicks and `xi::use("name").exchange(...)`. Return `> 0` = bytes
 written (excl. NUL); `< 0` = buffer too small, `|value|` = bytes needed. Since
 v13 the plugin **keeps** that reply and the host calls again with `cmd == NULL`
 and a big enough buffer to take it, so the command runs once (`XI_PLUGIN_IMPL`
-does this; a hand-written export returns 0 for a `NULL` cmd it has nothing for). Convention: return the post-command `get_def()` so a UI/script gets a
+does this; a hand-written export returns 0 for a `NULL` cmd it has nothing for).
+Rules for the kept reply: it belongs to the calling **thread**, and the fetch
+comes next on that thread. One reply is pending per thread: a new command drops
+an unfetched one. `exchange(inst, NULL, NULL, 0)` drops it (the host calls this
+when it cannot allocate the buffer). A fetch on another thread gets 0. The same
+rules hold for `xi_script_exchange_instance` and the script's `xi::use(name).exchange`. Convention: return the post-command `get_def()` so a UI/script gets a
 single mutate-and-observe round-trip. For the unknown-command fallthrough use
 `xi::Plugin::exchange_unknown_command(name)` → `{"error":"unknown_command",
 "command":"<name>"}` (a misspelled command otherwise looks like a successful

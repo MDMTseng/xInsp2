@@ -945,8 +945,11 @@ public:
         if (n == -1) { warn_use_miss_(host, name_.c_str()); return "{}"; }  // no such instance
         // ABI v13: -size = the host kept the reply; take it with cmd == NULL (the
         // command is not run again). -3 = refused (out of service).
-        if (n < 0 && n != -3) { buf.resize((size_t)(-(int64_t)n) + 1);
-                     n = exchange_fn(name_.c_str(), nullptr, buf.data(), (int)buf.size()); }
+        if (n < 0 && n != -3) {
+            try { buf.resize((size_t)(-(int64_t)n) + 1); }
+            catch (...) { exchange_fn(name_.c_str(), nullptr, nullptr, 0); throw; }   // drop the kept reply
+            n = exchange_fn(name_.c_str(), nullptr, buf.data(), (int)buf.size());
+        }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
 
