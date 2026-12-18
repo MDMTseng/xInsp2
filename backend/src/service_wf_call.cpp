@@ -151,7 +151,7 @@ void invoke_(const Target& t, xi_pack_handle in, const RunContext& caller, const
         xi::wf::CallDrain calls(wf_call_pool_(), &ctx.wf_node);
         std::string bad = xi::wf::check_inputs(in != XI_PACK_NULL ? packs.pack(in) : nullptr, *t.decl);
         if (bad.empty()) {
-            t.decl->fn(&view, (int32_t)ctx.run_id, &o.out);
+            t.decl->fn(&view, (int64_t)ctx.run_id, &o.out);
             bad = xi::wf::check_outputs(o.out != XI_PACK_NULL ? packs.pack(o.out) : nullptr, *t.decl);
             // A callee that saw the cancel and returned early left outputs unset: that
             // is the cancellation. So is the end of one that declares no outputs, since
