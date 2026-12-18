@@ -40,7 +40,9 @@ view_.publish_overlay<xi::pluginlet::Overlay>(in, key, [&](auto& o) {
 });
 ```
 
-It returns false when nobody watches, when `key` is not a u8 image, or
+A 4-channel (RGBA) image is previewed as RGB, because JPEG has no alpha.
+It returns false when nobody watches, when `key` is not a u8 image with
+1, 3 or 4 channels, or
 when another publish holds live-view's lock (the frame is dropped, never
 waited for; see THREADING in `live_view.hpp`). `publish_lazy` with
 `live_view_extras<T>()` stays as the low-level path.

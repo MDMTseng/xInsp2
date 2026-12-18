@@ -643,7 +643,11 @@ XI_TEST(measures_followed_roi) {
 
 `out.json()` renders the scalar entries as one flat JSON object for
 logging or substring checks. `h.exchange(inst, cmd)` and `h.get_def(inst)`
-return strings. The header includes host headers, so use it only in test
+return strings, with the buffer grown to the size the plugin reports.
+For a staged plugin (`XI_PLUGIN_STAGED`), `h.staged()` says whether the
+DLL exports prepare and commit. `h.prepare(inst, def)`, `h.commit(inst)`
+and `h.drop(inst)` return the ABI value (0 = ok, `Harness::kNotStaged`
+when the DLL has no such export). Only one Harness may exist per process. The header includes host headers, so use it only in test
 executables. `toolbox/roi_measure/tests/roi_measure_test.cpp` is a
 complete example.
 

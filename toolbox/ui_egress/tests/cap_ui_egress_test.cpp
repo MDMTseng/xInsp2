@@ -282,6 +282,29 @@ int main() {
             pk->release(ph);
         }
         {
+            // RGBA (4 channels): previewed as RGB (alpha dropped into a copy);
+            // gray+alpha (2 channels) is refused before anything is built
+            frame.clear();
+            xi::PackOut po(pk, xi::pack_v4_iface());
+            std::vector<uint8_t> rgba(16 * 8 * 4);
+            for (size_t i = 0; i < rgba.size(); i += 4) { rgba[i] = 200; rgba[i + 1] = 100; rgba[i + 2] = 50; rgba[i + 3] = 0; }
+            const std::vector<uint8_t> ga(16 * 8 * 2, 90);
+            auto d4 = xi::u8_image_desc(16, 8, 4), d2 = xi::u8_image_desc(16, 8, 2);
+            CHECK(po.blob("rgba", d4.data(), int32_t(d4.size()), rgba.data(), int64_t(rgba.size())));
+            CHECK(po.blob("ga", d2.data(), int32_t(d2.size()), ga.data(), int64_t(ga.size())));
+            auto ph = po.seal();
+            xi::PackIn pin(pk, ph, xi::pack_v4_iface());
+            CHECK(watched.publish_overlay<xi::pluginlet::Overlay>(pin, "rgba", [&](auto& o) {
+                o.layer("r", "R").target(xi::pluginlet::LiveView::kImage, 16, 8);
+            }));
+            CHECK(has("crop") && has("plet/xi.overlay/meta"));
+            frame.clear();
+            int nb = 0;
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "ga", [&](auto&) { ++nb; }));
+            CHECK(nb == 0 && frame.empty());
+            pk->release(ph);
+        }
+        {
             // a non-u8 blob is refused (never viewed as u8 or adopted into the encoder)
             frame.clear();
             xi::PackOut po(pk, xi::pack_v4_iface());

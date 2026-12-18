@@ -148,7 +148,9 @@ public:
     // overlay built only while a viewer is subscribed. Ov is the overlay type
     // the HOST picks (xi::pluginlet::Overlay — the plets never include each
     // other); it needs a default ctor and live_view_extras<Extra>(). Returns
-    // false when not watched, busy, or `key` is not a u8 image.
+    // false when not watched, busy, or `key` is not a u8 image with 1, 3 or 4
+    // channels. A 4-channel (RGBA) image is previewed as RGB: alpha is dropped
+    // into a copy (only while watched), since JPEG has no alpha.
     //
     //   view_.publish_overlay<Overlay>(in, key, [&](Overlay& o) {
     //       o.src("my_plugin", name()).layer("results", "Results")
@@ -161,17 +163,25 @@ public:
         if (!lock) { ++busy_drops_; return false; }
         std::optional<Ov> ov;
         std::vector<Extra> extras;
+        Image rgb;                                               // RGBA -> RGB copy
         const std::string k(key);
         return publish_lazy_locked_([&] {
             auto im = in.image_blob(k.c_str());
             if (!im || im->dt != "u8") return Input{};          // nothing to show
+            const int c = im->channels;
+            if (c != 1 && c != 3 && c != 4) return Input{};
             auto& o = ov.emplace();
             build(o);
             extras = o.template live_view_extras<Extra>();
+            const std::string_view origin = in.str("$origin").value_or("");
+            if (c == 4) {
+                rgb = rgba_to_rgb_(im->width, im->height, im->payload.data());
+                return Input{rgb, XI_IMAGE_NULL, {}, nullptr, origin, extras.data(), extras.size()};
+            }
             auto blob = in.blob(k.c_str());
-            return Input{Image::view(im->width, im->height, im->channels, im->payload.data()),
+            return Input{Image::view(im->width, im->height, c, im->payload.data()),
                          blob ? blob->handle : XI_IMAGE_NULL, {}, nullptr,
-                         in.str("$origin").value_or(""), extras.data(), extras.size()};
+                         origin, extras.data(), extras.size()};
         });
     }
 
@@ -232,6 +242,15 @@ private:
         pending_ = &input;
         struct Reset { const Input*& p; ~Reset() { p = nullptr; } } reset{pending_};
         return cell_.refresh(h).served();
+    }
+    static Image rgba_to_rgb_(int w, int h, const uint8_t* src) {
+        Image dst(w, h, 3);
+        uint8_t* d = dst.write();
+        const size_t n = size_t(w) * size_t(h);
+        for (size_t i = 0; i < n; ++i) {
+            d[3 * i] = src[4 * i]; d[3 * i + 1] = src[4 * i + 1]; d[3 * i + 2] = src[4 * i + 2];
+        }
+        return dst;
     }
     bool send_values_(const Extra* extras, size_t n_extras) {
         std::vector<xex1::V3Entry> entries;

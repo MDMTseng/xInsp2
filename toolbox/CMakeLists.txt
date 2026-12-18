@@ -725,6 +725,14 @@ target_compile_definitions(roi_measure_test PRIVATE
     ROI_MEASURE_DLL_PATH="$<TARGET_FILE:roi_measure>")
 add_dependencies(roi_measure_test roi_measure)
 add_test(NAME roi_measure_test COMMAND roi_measure_test)
+# The SDK harness on a staged plugin (prepare/commit/drop wrappers).
+add_executable(harness_staged_test ../sdk/testing/tests/harness_staged_test.cpp)
+target_include_directories(harness_staged_test PRIVATE
+    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${XINSP2_TESTING_DIR})
+target_compile_definitions(harness_staged_test PRIVATE
+    STAGED_DLL_PATH="$<TARGET_FILE:config_swap_probe>")
+add_dependencies(harness_staged_test config_swap_probe)
+add_test(NAME harness_staged_test COMMAND harness_staged_test)
 
 # polaris2 CORE-CODEC EVICTION (stage 1) — the HOST's read_image_file
 # (backend/src/xi_image_io.cpp, linked in so its static installer runs)

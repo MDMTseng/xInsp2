@@ -22,6 +22,10 @@
 //   ... h.ui.frames                           // XEX1 bytes sent to xi.ui.sink
 //   h.destroy(inst);
 //
+// Staged plugins (XI_PLUGIN_STAGED): h.staged() says whether the DLL exports
+// prepare/commit; h.prepare(inst, def) stages, h.commit(inst) makes it live,
+// h.drop(inst) discards what is staged. Each returns the ABI value (0 = ok).
+//
 // Limits: ONE Harness per process (the fake cap plane is a plain C callback
 // table); a second one exits(2). exchange/get_def start with a 64 KiB buffer
 // and grow to the size the plugin reports. The DLL is unloaded on destruction.
@@ -134,6 +138,8 @@ public:
         set_def_  = (xi_plugin_set_def_fn)GetProcAddress(dll, "xi_plugin_set_def");
         get_def_  = (xi_plugin_get_def_fn)GetProcAddress(dll, "xi_plugin_get_def");
         exchange_ = (xi_plugin_exchange_fn)GetProcAddress(dll, "xi_plugin_exchange");
+        prepare_  = (xi_plugin_prepare_fn)GetProcAddress(dll, "xi_plugin_prepare");
+        commit_   = (xi_plugin_commit_fn)GetProcAddress(dll, "xi_plugin_commit");
         auto gi = (xi_plugin_get_interface_fn)GetProcAddress(dll, "xi_plugin_get_interface");
         door_ = gi ? static_cast<const xi_pack_proc_v1*>(gi("xi.pack", 1)) : nullptr;
         if (!create_ || !destroy_ || !door_) die_("missing xi_plugin_create/destroy or the xi.pack@1 door in", dll_path);
@@ -154,6 +160,16 @@ public:
     void  destroy(void* inst) { destroy_(inst); }
     // The plugin's set_def return value: 0 = accepted, negative = refused.
     int set_def(void* inst, const std::string& json) { return set_def_ ? set_def_(inst, json.c_str()) : -1; }
+    // Staged config swap (ABI v7/v13). Not staged (no exports): returns kNotStaged.
+    static constexpr int kNotStaged = -100;
+    bool staged() const { return prepare_ && commit_; }
+    int prepare(void* inst, const std::string& def, const std::string& folder = "") {
+        return prepare_ ? prepare_(inst, def.c_str(), folder.c_str()) : kNotStaged;
+    }
+    int commit(void* inst) { return commit_ ? commit_(inst) : kNotStaged; }
+    // Discard the staged def (the host does this when a later change replaces it).
+    int drop(void* inst) { return prepare_ ? prepare_(inst, nullptr, nullptr) : kNotStaged; }
+
     std::string get_def(void* inst) {
         if (!get_def_) return {};
         return grow_([&](char* b, int n) { return get_def_(inst, b, n); });
@@ -232,6 +248,8 @@ private:
     xi_plugin_set_def_fn  set_def_ = nullptr;
     xi_plugin_get_def_fn  get_def_ = nullptr;
     xi_plugin_exchange_fn exchange_ = nullptr;
+    xi_plugin_prepare_fn  prepare_ = nullptr;
+    xi_plugin_commit_fn   commit_ = nullptr;
     const xi_pack_proc_v1* door_ = nullptr;
 };
 

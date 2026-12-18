@@ -707,7 +707,9 @@ Precise wording so the baselines aren't over-read:
   `sdk/testing/xi_plugin_harness.hpp`. It covers a fixed and a pose-following ROI,
   the `xi::pose::bind` faults, the preview frame only while watched, and a fault's
   `na` + reason frame with no image. Live-view locking, `publish_overlay` and
-  `publish_values` are covered by ctest `cap_ui_egress_test`.
+  `publish_values` are covered by ctest `cap_ui_egress_test` (including RGBA previews).
+  ctest `harness_staged_test` runs the harness's prepare / commit / drop wrappers
+  on `config_swap_probe`.
 - **Step library, unit level (Step Map P0)** — ctest `xi_step`
   (`backend/tests/test_xi_step.cpp`, built `/openmp`) for `xi_step.hpp` and its
   `xi.trace/1` encoder: the **shared fixtures** (every `compile: true` case in
