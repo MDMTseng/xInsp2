@@ -18,8 +18,8 @@ int main() {
     // --- Image: allocate, write a pixel, read it back (raw buffer only) ---
     xi::Image img(4, 3, 1);                    // 4x3 gray, heap-backed
     if (img.empty() || img.data() == nullptr) return 1;
-    img.data()[0]              = 200;          // write via raw pointer
-    img.data()[img.stride()]   = 55;           // row 1, col 0
+    img.write()[0]             = 200;          // write via raw pointer
+    img.write()[img.stride()]  = 55;           // row 1, col 0
     const uint8_t px = img.data()[0];          // read a pixel
     if (px != 200) return 2;
     if (img.width != 4 || img.height != 3 || img.channels != 1) return 3;

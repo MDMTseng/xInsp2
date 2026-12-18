@@ -30,7 +30,7 @@ static xi::Param<int>    product{"product", 0, {0, 1}};
 
 static xi::Image gray(int seed) {
     xi::Image im(32, 24, 1);
-    uint8_t* p = im.data();
+    uint8_t* p = im.write();
     for (int i = 0; i < 32 * 24; ++i) p[i] = (uint8_t)(i * 3 + seed * 37);
     return im;
 }

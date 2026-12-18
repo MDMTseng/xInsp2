@@ -12,7 +12,7 @@
 
 int main() {
     xi::Image src(8, 8, 1);
-    src.data()[0] = 255;
+    src.write()[0] = 255;
 
     cv::Mat m = xi::as_cv_mat(src);           // zero-copy view
     cv::Mat blurred;

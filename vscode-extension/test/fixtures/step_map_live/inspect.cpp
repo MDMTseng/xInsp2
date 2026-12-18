@@ -19,7 +19,7 @@ struct Slot { const char* label; double score; std::vector<double> parts; };
 
 static xi::Image synth(int w, int h, int seed) {
     xi::Image im(w, h, 1);
-    uint8_t* p = im.data();
+    uint8_t* p = im.write();
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             const double cx = x - w * (0.35 + 0.1 * seed), cy = y - h * 0.5;
