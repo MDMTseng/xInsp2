@@ -24,6 +24,7 @@
 #include "xi_machine_override.hpp"  // the machine_only keys a rebuilt instance keeps
 #include "xi_seh.hpp"           // seh_exception: a plugin's hardware fault, rethrown here
 #include "xi_workflow_table.hpp"  // P2b-1 use-trace index
+#include "xi_kept_reply.hpp"      // fetch_kept_reply (ABI v13 exchange)
 
 #include <atomic>
 #include <condition_variable>
@@ -601,11 +602,10 @@ public:
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
         // ABI v13: -(exact content size) = the plugin KEPT the reply; fetch it with cmd == NULL
         // (the command is not run a second time). Alloc n+1: content + the trailing NUL.
-        if (n < 0) {
-            try { buf.resize((size_t)(-(int64_t)n) + 1); }
-            catch (...) { exchange_fn_(inst_, nullptr, nullptr, 0); throw; }   // drop the kept reply
-            n = exchange_fn_(inst_, nullptr, buf.data(), (int)buf.size());
-        }
+        if (n < 0)
+            n = detail::fetch_kept_reply(buf, n, 1,
+                [&](char* b, int len) { return exchange_fn_(inst_, nullptr, b, len); },
+                [&] { exchange_fn_(inst_, nullptr, nullptr, 0); });
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
         if (watch) {
             const auto now = def_in_call_();
@@ -688,7 +688,7 @@ public:
         if (!prepare_fn_ || !inst_) return InstanceBase::prepare(d, folder);
         const std::string def = over_refused_(d);
         // A replacement makes the earlier prepare ineligible at once, also when its assets
-        // turn out missing below (the service drops its record at the same point; Codex v13d).
+        // turn out missing below (the service drops its record at the same point).
         prepared_.store(false, std::memory_order_release);
         assets::Hold hold;
         if (!hold_assets_(def, hold)) return false;
@@ -697,7 +697,7 @@ public:
         // prepare runs ungated, next to process().
         const uint64_t rev = def_rev_.load(std::memory_order_acquire);
         // A replacement prepare may overwrite the plugin's slot before it fails: what was
-        // staged before is not eligible any more from here on (Codex v13c).
+        // staged before is not eligible any more from here on.
         prepared_.store(false, std::memory_order_release);
         const bool ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0;
         if (ok) {   // nothing is live yet: the committed def stays what it is

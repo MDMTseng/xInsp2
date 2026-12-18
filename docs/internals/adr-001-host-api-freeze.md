@@ -71,3 +71,13 @@ the specific v11→v12 refusal is covered only by the min-compat arithmetic, not
 a dedicated stale DLL; `golden_plugin.cpp`'s header comment still says "v11".)
 
 The freeze rule is unchanged from v12 onward.
+
+## Addendum — breaking bumps may change an interface in place (v13, 2026-12)
+
+Rule 2 holds within an ABI major. A **breaking bump** — one that raises
+`XI_ABI_MIN_COMPAT`, so every older plugin is refused at load — may also change a
+published interface in place, as long as the change is recorded in the ABI changelog
+(the bump table in `docs/reference/c-abi.md`). No loaded plugin can then see the old
+layout. v13 did this to `xi.pack@1`: three image slots removed (25 → 22 entries) and
+`emit_pack` now returns `int32_t`. The layout guards (`static_assert`s in `xi_abi.h`,
+`test_abi_freeze.cpp`) were re-snapshot in the same commit.

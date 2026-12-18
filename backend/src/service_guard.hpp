@@ -19,6 +19,7 @@
 #include "service_cmds.hpp"
 
 #include <xi/xi_seh.hpp>   // seh_exception + recover_seh_stack_or_die (used inline by the templates below)
+#include <xi/xi_kept_reply.hpp>   // fetch_kept_reply
 #include <type_traits>
 
 using xi::seh_exception;
@@ -185,14 +186,12 @@ inline int script_grow_retry(Buf& buf, bool minus_one_is_terminal, Fn&& fn) {
         else { (void)again; return fn(buf.data(), (int)buf.size()); }
     };
     int n = call(false);
-    if (n < 0 && !(minus_one_is_terminal && n == -1)) {
-        try { buf.resize((size_t)(-(int64_t)n) + 1024); }
-        catch (...) {   // an exchange kept its reply: drop it (cmd NULL, no buffer)
-            if constexpr (std::is_invocable_v<Fn&, char*, int, bool>) (void)fn(nullptr, 0, true);
-            throw;
-        }
-        n = call(true);
-    }
+    if (n < 0 && !(minus_one_is_terminal && n == -1))
+        n = xi::detail::fetch_kept_reply(buf, n, 1024,
+            [&](char*, int) { return call(true); },
+            [&] {   // an exchange kept its reply: drop it (cmd NULL, no buffer)
+                if constexpr (std::is_invocable_v<Fn&, char*, int, bool>) (void)fn(nullptr, 0, true);
+            });
     return n;
 }
 

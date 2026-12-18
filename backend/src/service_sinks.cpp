@@ -310,22 +310,12 @@ static int stage_or_push_(const char* name, xi_pack_handle pack) {
 // ABI v13: a reply too big for the script's buffer is kept here, -size returned, and the
 // script fetches it on the same thread with cmd == NULL. The command runs once. One
 // pending reply per thread: a new command drops it; cmd == NULL with rsp == NULL drops it.
-static thread_local std::string t_kept_reply_, t_kept_for_;
-static int take_kept_reply_(const char* name, char* rsp, int rsplen) {
-    if (!rsp || rsplen <= 0) { t_kept_reply_.clear(); t_kept_reply_.shrink_to_fit(); t_kept_for_.clear(); return 0; }
-    if (t_kept_for_ != name) return -1;
-    const int need = (int)t_kept_reply_.size();
-    if (rsplen < need + 1) return -need;
-    std::memcpy(rsp, t_kept_reply_.data(), t_kept_reply_.size());
-    rsp[t_kept_reply_.size()] = 0;
-    t_kept_reply_.clear(); t_kept_reply_.shrink_to_fit(); t_kept_for_.clear();
-    return need;
-}
+static thread_local xi::detail::KeptReply<std::string> t_kept_;   // xi_kept_reply.hpp
 int use_exchange_cb(const char* name, const char* cmd,
                            char* rsp, int rsplen) {
     if (!name) return -1;
-    if (!cmd) return take_kept_reply_(name, rsp, rsplen);
-    t_kept_reply_.clear(); t_kept_for_.clear();   // a new command drops an unfetched reply
+    if (!cmd) return t_kept_.take(name, rsp, rsplen, /*miss=*/-1);
+    t_kept_.forget();   // a new command drops an unfetched reply
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) { wf_note_missing_(name, false); return -1; }
     // Item-14 gates live on the C-ABI adapter; a non-adapter instance has no
@@ -339,11 +329,7 @@ int use_exchange_cb(const char* name, const char* cmd,
     auto r = guarded_plugin_call(name, adapter, inst->plugin_name(), "exchange()",
                                  /*gate_quarantined=*/true, [&] {
         std::string result = adapter ? adapter->exchange_from_script(cmd, wake) : inst->exchange(cmd);
-        int need = (int)result.size();
-        if (rsplen < need + 1) { n = -need; t_kept_reply_ = std::move(result); t_kept_for_ = name; return; }
-        std::memcpy(rsp, result.data(), result.size());
-        rsp[result.size()] = 0;
-        n = need;
+        n = t_kept_.deliver(std::move(result), name, rsp, rsplen);
     });
     if (r.kind == PluginCallResult::Kind::Quarantined) return -3;
     // Recorded by control_tick_, at once: no file work on this thread.
@@ -505,7 +491,7 @@ int wd_arm(int64_t deadline) {   // decl in header
         int64_t expect = 0;
         // Claim with a placeholder (-1, never "overran"), publish the new generation, and
         // only then expose the deadline: the watchdog never sees an armed deadline paired
-        // with the previous call's generation (Codex v13c).
+        // with the previous call's generation.
         if (g_eng.wd_deadlines[i].compare_exchange_strong(expect, -1)) {
             g_eng.wd_sink[i].store(0, std::memory_order_relaxed);
             g_eng.wd_gen[i].fetch_add(1, std::memory_order_acq_rel);

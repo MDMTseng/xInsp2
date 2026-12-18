@@ -99,6 +99,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_jpeg_cap.hpp` | delegate a preview JPEG encode to the "xi.jpeg.encode" capability (the xi.imgcodec lib plugin), the ENCODE half of the polaris2 CORE-CODEC EVICTION. |
 | `xi_json.hpp` | RAII C++ wrapper around yyjson for plugin internals. |
 | `xi_json_escape.hpp` | the ONE JSON string-escape primitive. |
+| `xi_kept_reply.hpp` | the ONE implementation of the ABI v13 kept-reply protocol, shared by the SDK (XI_PLUGIN_IMPL, script support) and the host (sinks, runner, adapter). |
 | `xi_kv.hpp` | cross-frame script state, post-Record shape (U2 decision, docs/new_gen/16-script-state-shape.md). |
 | `xi_last_words.hpp` | what a watchdog has to say, on a thread of its own. |
 | `xi_log_sink.hpp` | indirection so a plugin/script host_api->log() can reach the backend's operator-visible log channel (WS log + recent-errors ring) without xi_core depending on the backend. |

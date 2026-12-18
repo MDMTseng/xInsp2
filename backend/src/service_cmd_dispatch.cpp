@@ -348,7 +348,7 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
                     record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after);
                     // A verified def change makes a def staged before it obsolete — read from the two
                     // snapshots, not from the history (which may be off). The adapter's revision
-                    // check at commit covers the other ways a def moves (Codex v13b).
+                    // check at commit covers the other ways a def moves.
                     if (defs.before && defs.after && !same_def_(*defs.before, *defs.after)) staged_def_superseded_(*iname);
                     // What an operator switched off is on disk before he hears that it is off.
                     if (std::string why; !adapter->sticky().empty() && !g_eng.plugin_mgr().keep_switch(*iname, defs.after, why)) {
@@ -490,7 +490,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             if (!xi::health().lifecycle_of(*iname, prior)) prior = xi::Lifecycle::Starting;
             xi::health().set_lifecycle(*iname, xi::Lifecycle::Warming);
             // The record of an earlier prepare goes before the hook: a replacement that fails
-            // half way may already have overwritten the plugin's slot (Codex v13c).
+            // half way may already have overwritten the plugin's slot.
             g_staged_defs.erase(name);
             auto r = guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(),
                                          "prepare()", /*gate_quarantined=*/false, [&] {
@@ -501,7 +501,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 // Every backend prepare is recorded (also an unstaged plugin, whose prepare is
-                // its set_def): a commit proves a def only with a fresh record (Codex v13 #2).
+                // its set_def): a commit proves a def only with a fresh record.
                 if (ok) g_staged_defs[name] = {inst, def_str, nullptr};
                 if (ok) return true;
                 if (adapter) err = adapter->asset_error();
@@ -538,7 +538,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             xi::assets::Hold assets;   // like a plugin instance: without its assets it is not asked
             if (!xi::assets::store().hold(def_str, assets, err)) return false;
             // An earlier prepare is not eligible any more from here on: the replacement may
-            // overwrite the instance's slot and then fail (Codex v13d).
+            // overwrite the instance's slot and then fail.
             g_script_prepared.erase(name);
             std::lock_guard<std::mutex> lk(g_eng.script_mu);
             if (g_eng.script().ok() && g_eng.script().exchange_instance) {
@@ -759,7 +759,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     // (A prepare made on an earlier script load is never inherited by a reload.)
                     if (pit != g_script_prepared.end()) g_script_prepared.erase(pit);
                     // Nothing freshly prepared: the commit hook is not called (it could apply an
-                    // old slot), and a no-op proves nothing (Codex v13c).
+                    // old slot), and a no-op proves nothing.
                     if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
                     proved = false;
                 } else {
@@ -808,7 +808,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
             }
             const ConfigFault fault = config_fault_get_();
             // A no-op commit (nothing freshly prepared) applied nothing: it must not lift a
-            // quarantine (on_fault=refuse) nor any other Faulted state (Codex v13c).
+            // quarantine (on_fault=refuse) nor any other Faulted state.
             if (!ok) set_inst_state(targets[i], InstState::Faulted, "commit failed");
             else if (proved) set_inst_state(targets[i], InstState::Active);
             if (!proved) config_fault_put_(fault);   // nothing new went live: an earlier partial commit is not resolved

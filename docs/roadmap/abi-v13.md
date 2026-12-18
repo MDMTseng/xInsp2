@@ -1,10 +1,12 @@
 # ABI v13 migration checklist
 
-**Host side done on branch `feat/abi-v13`** (host, `toolbox/`, `sdk/`, tests).
+**Shipped on `polaris2_main` at `2204d114`** (host, `toolbox/`, `sdk/`, tests), built and
+verified there: Release + Debug, backend ctest 108/108, toolbox 23/23, ws suites green.
 The external `../plugins` port is the next step; until it lands those plugins
 are refused by a v13 host. Porting notes: [`../guides/upgrade.md`](../guides/upgrade.md#abi-v13).
 
-Evidence below refers to `e5440b62`. Bare header names are relative to
+Evidence below was written at `e5440b62`; its line numbers have drifted since (search by
+name). Bare header names are relative to
 `backend/include/xi/`. The [current ABI reference](../reference/c-abi.md)
 describes the shipping contract.
 

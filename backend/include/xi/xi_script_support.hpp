@@ -26,6 +26,7 @@
 #include "xi_script.hpp"
 #include "xi_kv.hpp"      // U2: xi::kv() thunk bodies (xi_script_kv_* exports below)
 #include "xi_json_escape.hpp"  // the ONE JSON string-escape primitive (esc forwarder)
+#include "xi_kept_reply.hpp"   // the ONE kept-reply protocol (ABI v13 exchange)
 #include "xi_seh.hpp"     // B2 warmup installs the SEH translator on the omp pool
 
 #include <cstdio>
@@ -205,27 +206,13 @@ XI_SCRIPT_EXPORT int xi_script_get_instance_def(const char* name, char* buf, int
 // rsp_buf == NULL drops it.
 XI_SCRIPT_EXPORT int xi_script_exchange_instance(const char* name, const char* cmd_json,
                                                   char* rsp_buf, int rsp_buflen) {
-    static thread_local std::string kept, kept_for;
+    static thread_local xi::detail::KeptReply<std::string> kept;   // xi_kept_reply.hpp
     if (!name) return -1;
-    if (!cmd_json) {
-        if (!rsp_buf || rsp_buflen <= 0) { kept.clear(); kept.shrink_to_fit(); kept_for.clear(); return 0; }
-        if (kept_for != name) return -1;
-        int needed = (int)kept.size();
-        if (rsp_buflen < needed + 1) return -needed;
-        std::memcpy(rsp_buf, kept.data(), kept.size());
-        rsp_buf[kept.size()] = 0;
-        kept.clear(); kept.shrink_to_fit(); kept_for.clear();
-        return needed;
-    }
-    kept.clear(); kept_for.clear();   // a new command drops an unfetched reply
+    if (!cmd_json) return kept.take(name, rsp_buf, rsp_buflen, /*miss=*/-1);
+    kept.forget();   // a new command drops an unfetched reply
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) return -1;
-    std::string rsp = inst->exchange(cmd_json);
-    int needed = (int)rsp.size();
-    if (rsp_buflen < needed + 1) { kept = std::move(rsp); kept_for = name; return -needed; }
-    std::memcpy(rsp_buf, rsp.data(), rsp.size());
-    rsp_buf[rsp.size()] = 0;
-    return needed;
+    return kept.deliver(inst->exchange(cmd_json), name, rsp_buf, rsp_buflen);
 }
 
 // --- xi::use() callback storage ---

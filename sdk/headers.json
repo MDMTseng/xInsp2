@@ -13,6 +13,7 @@
     "xi_image_dt.hpp",
     "xi_json.hpp",
     "xi_json_escape.hpp",
+    "xi_kept_reply.hpp",
     "xi_mp.hpp",
     "xi_mp_build.hpp",
     "xi_pack_contract.hpp",

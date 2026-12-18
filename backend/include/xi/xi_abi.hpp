@@ -35,6 +35,8 @@
 #include "xi_image.hpp"
 #include "xi_image_blob.hpp"     // xi::ImageBlobView + read_image_blob (xi/image consumer)
 #include "xi_json_escape.hpp"    // the ONE JSON string-escape primitive (std-only leaf)
+#include "xi_kept_reply.hpp"
+#include <type_traits>     // the ONE kept-reply protocol (ABI v13 exchange)
 #include "xi_pack_contract.hpp"  // reserved $-keys + fault/provenance helpers (U1, doc 15)
 #include "xi_seh.hpp"            // seh_exception: a hardware fault as the host translates it
 
@@ -782,7 +784,7 @@ public:
     // did: the host calls it after a failed commit and when a later change made the
     // staged def obsolete; it keeps the def's assets pinned until true. A plugin
     // that overrides prepare()/commit() (XI_PLUGIN_STAGED) must override it: the
-    // default says "not dropped".
+    // default says "not dropped", and XI_PLUGIN_STAGED refuses to compile without it.
     virtual bool prepare(const std::string& def, const std::string& folder) {
         (void)folder; return set_def(def);
     }
@@ -1039,29 +1041,11 @@ extern "C" XI_EXPORT                                               \
 int xi_plugin_exchange(void* inst, const char* cmd,                            \
                        char* rsp, int rsplen) {                                \
     auto* self = static_cast<ClassName*>(inst);                                \
-    thread_local std::string kept_;                                            \
-    thread_local void* kept_for_ = nullptr;                                    \
+    thread_local xi::detail::KeptReply<void*> kept_;   /* xi_kept_reply.hpp */ \
     try {                                                                      \
-        if (!cmd) {                                                            \
-            if (!rsp || rsplen <= 0) {   /* the host gave up: drop it */       \
-                kept_.clear(); kept_.shrink_to_fit(); kept_for_ = nullptr;     \
-                return 0;                                                      \
-            }                                                                  \
-            if (kept_for_ != inst) return 0;                                   \
-            int n = (int)kept_.size();                                         \
-            if (rsplen < n + 1) return -n;                                     \
-            std::memcpy(rsp, kept_.data(), kept_.size());                      \
-            rsp[kept_.size()] = 0;                                             \
-            kept_.clear(); kept_.shrink_to_fit(); kept_for_ = nullptr;         \
-            return n;                                                          \
-        }                                                                      \
-        kept_.clear(); kept_for_ = nullptr;   /* a new command drops an unfetched reply */ \
-        std::string r = self->exchange(cmd);                                   \
-        int n = (int)r.size();                                                 \
-        if (rsplen < n + 1) { kept_ = std::move(r); kept_for_ = inst; return -n; } \
-        std::memcpy(rsp, r.data(), r.size());                                  \
-        rsp[r.size()] = 0;                                                     \
-        return n;                                                              \
+        if (!cmd) return kept_.take(inst, rsp, rsplen, /*miss=*/0);            \
+        kept_.forget();   /* a new command drops an unfetched reply */         \
+        return kept_.deliver(self->exchange(cmd), inst, rsp, rsplen);          \
     } XI_PLUGIN_CATCH_("exchange()")                                           \
     return 0; /* safe sentinel: empty response, host won't re-grow the buf */  \
 }                                                                              \
@@ -1113,6 +1097,10 @@ int xi_plugin_take_fault(uint32_t* code, char* what, int len) {                \
 // plugin that doesn't export these (didn't use this macro) is driven through the
 // host's gated set_def fallback instead, which is always safe.
 #define XI_PLUGIN_STAGED(ClassName)                                            \
+static_assert(!std::is_same_v<decltype(&ClassName::drop_staged), bool (xi::Plugin::*)()>, \
+              #ClassName " uses XI_PLUGIN_STAGED: it must override drop_staged() " \
+              "(forget what prepare() staged, return true; the default says "      \
+              "\"not dropped\" and keeps the staged def's assets pinned).");      \
 extern "C" XI_EXPORT                                               \
 int xi_plugin_prepare(void* inst, const char* def_json, const char* folder) {  \
     try {                                                                      \

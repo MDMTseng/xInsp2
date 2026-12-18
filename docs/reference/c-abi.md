@@ -90,7 +90,7 @@ Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlug
 `commit()` returns `bool` (export: `int`, 0 = live; v13). `false`, an exception or a
 crash fails the commit; the reply carries the commit's own fault. The host then calls
 `xi_plugin_prepare(inst, NULL, NULL)` (SDK: `bool drop_staged()`, which a staged plugin
-**must** override — the default answers "not dropped") so the plugin forgets the staged
+**must** override — the default answers "not dropped", and `XI_PLUGIN_STAGED` fails to compile without the override) so the plugin forgets the staged
 def; the def's assets stay pinned until that returns 0. The host never calls the commit
 hook again until a fresh `prepare` succeeded: a commit spends its prepare before the
 hook runs. A replacement `prepare` makes the earlier one ineligible before it starts; if it
@@ -106,6 +106,16 @@ script instance's prepare belongs to the script load it was made on: after a rel
 must be prepared again; its assets stay pinned through the commit hook and the readback. A `commit_group` proves a target only with a fresh prepare;
 the host no longer compares `get_def()` with the prepared def. Report in
 `get_def()` what `commit()` made live.
+
+**Hot-path cost (flagged).** While a prepare waits for its commit — from
+`prepare_instance` until `commit_group`, possibly minutes — every script
+`use(name).exchange()` on *that* instance makes two extra `get_def()` calls (before and
+after) and one string compare, to tell whether the exchange moved the live def. Both are
+needed: comparing only with the def at prepare would count a plugin that normalizes its
+def as "moved" and make every commit fail. Other instances, and an instance with nothing
+staged, pay nothing. The run watchdog adds, per inspect, one atomic CAS and three
+atomic stores to arm a slot, and per staged delivery one atomic store of an interned
+output-name id (a `thread_local` string compare on a repeated name).
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const
 T>>` that `process()` reads lock-free, `prepare()` builds a new one, `commit()`
 swaps the pointer. A plugin that omits these falls back to gated `set_def`
@@ -1121,7 +1131,7 @@ There is no longer a C++-ABI fallback. The loader resolves the manifest's
 `void* (const xi_host_api*, const char*)`, wrapping the result in a
 `CAbiInstanceAdapter` (`xi_pm_load.hpp`, `make_adapter_guarded_`); the old
 `xi::InstanceBase* xi_plugin_create(const char*)` shape would also fail the
-`xi_plugin_abi_version` ≥ 12 gate. Use `XI_PLUGIN_IMPL`.
+`xi_plugin_abi_version` ≥ 13 gate (`XI_ABI_MIN_COMPAT`). Use `XI_PLUGIN_IMPL`.
 
 ## See also
 

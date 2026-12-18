@@ -229,8 +229,9 @@ static inline int xi_trigger_id_is_null(xi_trigger_id a) {
 /* Segregated capability interfaces (ABI v10+, core_fix_plan.md §11-12).*/
 /* Each is a SMALL, INDEPENDENTLY-FROZEN struct of function pointers,    */
 /* resolved by id+version through xi_host_api::get_interface (below).   */
-/* A published (id, vN) is frozen forever — any change ships as vN+1,   */
-/* never an in-place edit (mirrors the xi_host_api@9 freeze).           */
+/* A published (id, vN) is frozen within an ABI major — a change ships */
+/* as vN+1. Only a breaking bump (XI_ABI_MIN_COMPAT raised) may change  */
+/* an interface in place, recorded in the c-abi.md changelog (ADR-001). */
 /* ------------------------------------------------------------------ */
 
 /* xi.preview@1 — the JPEG-encode-with-host-cache capability, carved as the
@@ -618,9 +619,9 @@ typedef struct xi_pack_v5 {
 #if defined(__cplusplus)
 #include <cstddef>
 static_assert(sizeof(xi_pack_v1) == 22 * sizeof(void*),  /* v13: 25 - 3 image slots */
-              "xi_pack_v1 layout changed: @1 is frozen forever. A verb must be "
-              "APPENDED (and only pre-cutover) or shipped as a new xi.pack@N; "
-              "update this count only for an intentional additive tail.");
+              "xi_pack_v1 layout changed: @1 is frozen within an ABI major. Ship a "
+              "new xi.pack@N, or change it in place only in a breaking bump "
+              "(XI_ABI_MIN_COMPAT raised) recorded in the c-abi.md changelog.");
 static_assert(offsetof(xi_pack_v1, get_bool) == 21 * sizeof(void*),
               "xi_pack_v1.get_bool is no longer the last field — a verb was "
               "inserted mid-struct, rewiring every compiled pack plugin's vtable.");

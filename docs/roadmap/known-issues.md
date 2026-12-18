@@ -82,7 +82,7 @@ load-bearing contract that lives only in a comment/convention.
 
 ## Correctness — latent / edge (real, but not currently reachable or needs a rare race)
 
-- **Staged defs: windows left open on purpose (ABI v13, Codex round 4, 2026-12-18).**
+- **Staged defs: windows left open on purpose (ABI v13, 2026-12-18).**
   Plugins are trusted, so these are documented rather than fixed. The full fix is to
   serialize def changes with processing (a deferred design topic).
   Each item below is a narrow case of that.

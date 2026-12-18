@@ -950,7 +950,7 @@ Every plugin C-ABI export runs in a specific **lifecycle state**, on a specific
 contract is exactly what produced the parallel-region context bugs (a worker thread
 the plugin spawns does *not* inherit the host's thread-local image-pool owner).
 This section **is** that contract, source-verified against `xi_abi.h` and
-`xi_cabi_adapter.hpp` (line numbers below are as of ABI v12).
+`xi_cabi_adapter.hpp` (line numbers below were taken at ABI v12 and have drifted; search by name).
 
 **The states an instance moves through:**
 

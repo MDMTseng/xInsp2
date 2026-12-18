@@ -28,6 +28,7 @@
 #include "xi_image.hpp"
 #include "xi_image_blob_io.hpp"     // xi::ImageBlobView + read_image_blob (xi/image consumer)
 #include "xi_script.hpp"   // XI_SCRIPT_EXPORT (A4 entry export macro)
+#include "xi_kept_reply.hpp"   // fetch_kept_reply (ABI v13 exchange)
 
 #include <chrono>
 #include <cstdio>
@@ -945,11 +946,10 @@ public:
         if (n == -1) { warn_use_miss_(host, name_.c_str()); return "{}"; }  // no such instance
         // ABI v13: -size = the host kept the reply; take it with cmd == NULL (the
         // command is not run again). -3 = refused (out of service).
-        if (n < 0 && n != -3) {
-            try { buf.resize((size_t)(-(int64_t)n) + 1); }
-            catch (...) { exchange_fn(name_.c_str(), nullptr, nullptr, 0); throw; }   // drop the kept reply
-            n = exchange_fn(name_.c_str(), nullptr, buf.data(), (int)buf.size());
-        }
+        if (n < 0 && n != -3)
+            n = detail::fetch_kept_reply(buf, n, 1,
+                [&](char* b, int len) { return exchange_fn(name_.c_str(), nullptr, b, len); },
+                [&] { exchange_fn(name_.c_str(), nullptr, nullptr, 0); });
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
 

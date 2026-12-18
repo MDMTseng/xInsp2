@@ -1,0 +1,65 @@
+#pragma once
+// xi_kept_reply.hpp — the ONE implementation of the ABI v13 kept-reply protocol, shared
+// by the SDK (XI_PLUGIN_IMPL, script support) and the host (sinks, runner, adapter).
+//
+// Protocol (an exchange whose reply does not fit the caller's buffer):
+//   * the producer keeps the reply and returns -(content size); the command ran once;
+//   * the caller calls again ON THE SAME THREAD with cmd == NULL and a buffer of at
+//     least size + 1 to take it;
+//   * cmd == NULL with rsp == NULL (or len <= 0) drops it; a new command drops it too;
+//   * one pending reply per thread.
+// What "nothing kept for this key" returns differs per surface and is the caller's
+// choice (`miss`): -1 on the script/host surfaces (= instance not found), 0 for a
+// plugin export (an empty reply).
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+
+namespace xi::detail {
+
+// Producer side. Key = what the reply belongs to (an instance name or pointer).
+template <class Key>
+struct KeptReply {
+    std::string reply;
+    Key key{};
+    bool has = false;
+
+    // cmd == NULL: take the kept reply (or drop it when rsp is NULL / len <= 0).
+    template <class K>   // anything comparable with Key (a name as const char*: no copy)
+    int take(const K& k, char* rsp, int len, int miss) {
+        if (!rsp || len <= 0) { drop(); return 0; }
+        if (!has || !(key == k)) return miss;
+        const int need = (int)reply.size();
+        if (len < need + 1) return -need;
+        std::memcpy(rsp, reply.data(), reply.size());
+        rsp[reply.size()] = 0;
+        drop();
+        return need;
+    }
+    // A new command: an unfetched reply is dropped (capacity kept for the next one).
+    void forget() { reply.clear(); has = false; key = Key{}; }
+    void drop() { forget(); reply.shrink_to_fit(); }
+    // Hand a fresh reply out, or keep it and return -size when it does not fit.
+    template <class K>
+    int deliver(std::string&& r, const K& k, char* rsp, int len) {
+        const int need = (int)r.size();
+        if (len < need + 1) { reply = std::move(r); key = k; has = true; return -need; }
+        std::memcpy(rsp, r.data(), r.size());
+        rsp[r.size()] = 0;
+        return need;
+    }
+};
+
+// Consumer side: `n` < 0 came back from the first call (a kept reply of -n bytes).
+// Grows `buf` to -n + slack and fetches it with fetch(buf, len) (a cmd == NULL call).
+// If the buffer cannot grow, drop() tells the producer to forget the reply.
+// The resize widens through int64 first: -INT_MIN is UB.
+template <class Buf, class Fetch, class Drop>
+inline int fetch_kept_reply(Buf& buf, int n, size_t slack, Fetch&& fetch, Drop&& drop) {
+    try { buf.resize((size_t)(-(int64_t)n) + slack); }
+    catch (...) { drop(); throw; }
+    return fetch(buf.data(), (int)buf.size());
+}
+
+} // namespace xi::detail
