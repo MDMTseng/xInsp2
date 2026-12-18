@@ -1581,7 +1581,7 @@ int main(int argc, char** argv) {
     // This thread only decides and ends the process. It logs nothing, allocates nothing and
     // takes no lock: the wedged code may hold it (xi_last_words.hpp).
     enum { WdOverran = 1, WdFinished, WdTrip };
-    static char wd_who[sizeof g_eng.wd_sink[0]] = {};   // written before WdTrip is told
+    static char wd_who[sizeof g_eng.wd_sink[0] / sizeof g_eng.wd_sink[0][0]] = {};   // written before WdTrip is told
     auto& wd_words = xi::LastWords::start([](int what) {
         if (what == WdOverran) {
             std::fprintf(stderr, "[xinsp2] watchdog: inspect overran %dms — grace period before hard trip\n", g_eng.watchdog_ms.load());
@@ -1643,8 +1643,12 @@ int main(int argc, char** argv) {
             bool still_stuck = false;
             for (int i = 0; i < WD_SLOTS; ++i) {
                 if (wd_snap[i] != 0 && g_eng.wd_deadlines[i].load() == wd_snap[i]) {
+                    // Which output, when it is not the inspect. Re-check the deadline after the
+                    // copy: a slot that finished and was reused meanwhile gives a mixed name.
+                    for (size_t k = 0; k + 1 < sizeof wd_who; ++k)
+                        wd_who[k] = g_eng.wd_sink[i][k].load(std::memory_order_relaxed);
+                    if (g_eng.wd_deadlines[i].load() != wd_snap[i]) { wd_who[0] = 0; continue; }
                     still_stuck = true;
-                    std::memcpy(wd_who, g_eng.wd_sink[i], sizeof wd_who - 1);   // which output, when it is not the inspect
                     break;
                 }
             }

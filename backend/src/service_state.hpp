@@ -196,7 +196,9 @@ struct Engine {
     xi::InflightRuns inflight;   // detached plugin notices (service_seat.cpp), never an inspection
     std::atomic<int> watchdog_ms{0};
     std::atomic<int64_t> wd_deadlines[WD_SLOTS];
-    char wd_sink[WD_SLOTS][64] = {};   // the output a slot is delivering to ("" = the inspect itself)
+    // The output a slot is delivering to ("" = the inspect itself). Relaxed per-byte
+    // atomics: the watchdog thread reads it while a worker writes it (no lock, no UB).
+    std::atomic<char> wd_sink[WD_SLOTS][64] = {};
     std::atomic<int> watchdog_trips{0};
     std::atomic<uint64_t> wd_unwatched{0};   // calls that found no free watchdog slot (ran unwatched)
     std::thread watchdog_thread;

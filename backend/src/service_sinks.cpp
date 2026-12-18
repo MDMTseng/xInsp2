@@ -712,7 +712,7 @@ void flush_staged_emits_() {   // decl in header
     struct Budget : WdSlot {
         using WdSlot::WdSlot;
         // Whoever gets the slot next is not delivering.
-        ~Budget() { if (slot >= 0) g_eng.wd_sink[slot][0] = 0; }
+        ~Budget() { if (slot >= 0) g_eng.wd_sink[slot][0].store(0, std::memory_order_relaxed); }
     } wd(g_eng.watchdog_ms.load());
     // Move out first so g_staged is empty BEFORE any release: a throw mid-flush must
     // not let StagedEmitGuard re-release an item we already freed (worst case: a leak
@@ -732,7 +732,13 @@ void flush_staged_emits_() {   // decl in header
         // use_push_pack_inline_ owns the SEH boundary + fault policy; a failure
         // needs no ref rebalance here because the door BORROWS the handle either
         // way. release_trigger_event_ drops our staged ref on every path.
-        if (wd.slot >= 0) xi::crash::set(g_eng.wd_sink[wd.slot], sizeof g_eng.wd_sink[0], it.target.c_str());
+        if (wd.slot >= 0) {   // byte by byte, NUL-terminated (the watchdog may read it now)
+            auto& d = g_eng.wd_sink[wd.slot];
+            constexpr size_t cap = sizeof d / sizeof d[0];
+            size_t k = 0;
+            for (const char* p = it.target.c_str(); *p && k + 1 < cap; ++p, ++k) d[k].store(*p, std::memory_order_relaxed);
+            d[k].store(0, std::memory_order_relaxed);
+        }
         if (it.rec.pack != XI_PACK_NULL && use_push_pack_inline_(it.target.c_str(), it.rec.pack) < 0)
             note_undelivered_(it.target.c_str());
         release_trigger_event_(it.rec);   // drops our staged pack ref on every path
