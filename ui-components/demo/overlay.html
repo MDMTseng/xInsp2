@@ -11,7 +11,8 @@
     Query: theme=light|dark, legend=1, ngOnly=1, labels=on|off, interactive=1,
     ng=1 (demo only: marks blobs with area < 3000 px as NG to exercise verdict styling),
     fail=ng|na (demo only: a failed run - no shapes, meta.status + meta.reason),
-    noimg=1 (with fail: the frame LiveView::publish_values sends - no image, no draw).
+    noimg=1 (with fail: the frame LiveView::publish_values sends - no image, no draw),
+    corners=<r> (demo only: one `points` prim, ring markers of radius r px, on every box corner).
   -->
   <style>
     :root { --page:#f3f4f6; --xi-bg:#ffffff; --xi-fg:#1f2937; --xi-muted:#6b7280; --xi-border:#d1d5db; }
@@ -39,6 +40,14 @@
       const prims = frame.values["plet/xi.overlay/draw"][0].prims;
       const area = new Map(prims.filter((p) => p.v).map((p) => [p.id, p.v.area]));
       for (const p of prims) if (area.get(p.id) < 3000) p.st = "ng";
+    }
+    if (q.get("corners")) {
+      const draw = frame.values["plet/xi.overlay/draw"][0];
+      const pts = [];
+      for (const p of draw.prims) if (p.k === "rect")
+        pts.push(p.x, p.y, p.x + p.w, p.y, p.x + p.w, p.y + p.h, p.x, p.y + p.h);
+      draw.prims.push({ k: "points", id: "corners", role: "corner", layer: draw.prims[0].layer,
+        pts, mk: "ring", r: Number(q.get("corners")) });
     }
     if (q.get("fail")) {
       frame.values["plet/xi.overlay/meta"].status = q.get("fail");

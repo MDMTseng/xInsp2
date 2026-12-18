@@ -54,6 +54,7 @@ export interface PrimBase {
 /** Coordinates: target pixels at full resolution; integer = pixel CENTRE. */
 export type Prim =
   | (PrimBase & { k: "point"; x: number; y: number; mk?: "dot" | "cross" | "x" | "ring"; r?: number })
+  /** r = marker radius in screen px, one for all points (default 3; point: 5) */
   | (PrimBase & { k: "points"; pts: number[]; mk?: "dot" | "cross" | "x" | "ring"; r?: number })
   | (PrimBase & { k: "line"; x0: number; y0: number; x1: number; y1: number; arrow?: boolean })
   | (PrimBase & { k: "polyline"; pts: number[]; closed: boolean })

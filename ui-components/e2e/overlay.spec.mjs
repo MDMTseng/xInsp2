@@ -74,6 +74,19 @@ const FAILED = [
   ["noimg-ng-light-wide", 1100, "theme=light&legend=1&fail=ng&noimg=1"],
   ["noimg-na-dark-narrow", 360, "theme=dark&legend=1&fail=na&noimg=1"],
 ];
+// points with a marker size: ring r=6 on every box corner (lens_calib-style).
+for (const [name, width, query] of [["corners-r6-light", 1100, "theme=light&legend=1&corners=6"],
+                                    ["corners-r6-dark", 1100, "theme=dark&legend=1&corners=6"],
+                                    ["corners-r6-dark-narrow", 360, "theme=dark&legend=1&corners=6"]]) {
+  test(`overlay ${name}`, async ({ page }) => {
+    const layer = await open(page, width, query);
+    expect(Number(await layer.getAttribute("data-drawn"))).toBe(15);   // 14 + the points prim
+    const rings = await layer.evaluate((el) => el.describe().roles.find((r) => r.id === "corner")?.count);
+    expect(rings).toBe(1);
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+  });
+}
+
 for (const [name, width, query] of FAILED) {
   test(`overlay ${name}`, async ({ page }) => {
     const layer = await open(page, width, query);

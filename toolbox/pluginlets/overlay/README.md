@@ -54,6 +54,11 @@ view_.publish_lazy([&] {                    // runs only while a viewer is subsc
   canonical msgpack). `write(pk, builder)` adds them to a pack builder.
   `live_view_extras<T>()` adapts them for live-view. The host chooses the
   type, so the two plets never include each other.
+* `point(..., marker, r)` and `points(..., marker, r)` take an optional
+  marker radius `r` in screen pixels, one for all points of a `points`
+  prim. 0 keeps the viewer default (5 for `point`, 3 for `points`). Use
+  it for markers that must stand out, such as calibration corners:
+  `o.points("corners", "corner", "results", xy, n, xi::pluginlet::mk::ring, 6)`.
 * Limits are 4096 prims and 100000 points. The builder simplifies a
   polyline at 0.5 px before dropping it, clips ids to 32 bytes and labels
   to 64 bytes on UTF-8 boundaries, rounds coordinates to 0.01 px and drops

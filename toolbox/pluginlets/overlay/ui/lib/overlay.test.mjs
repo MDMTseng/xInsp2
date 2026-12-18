@@ -88,6 +88,17 @@ test("ops: a marker is capped to ~40% of its object's box (never dominates a sma
   assert.deepEqual(r(2), [4, 5, 5]);
 });
 
+test("ops: points marker size r in screen px (default 3), same at any zoom", () => {
+  const o = overlayFromFrame(frame([
+    P({ k: "points", id: "a", pts: [1, 1, 2, 2], mk: "ring", r: 6 }),
+    P({ k: "points", id: "b", pts: [3, 3], mk: "cross" }),
+    P({ k: "points", id: "c", pts: [4, 4], r: "big" }),
+  ]));
+  const r = (scale) => overlayOps(o, "img", {}, { scale }).ops.filter((x) => x.op === "marker").map((x) => [x.mk, x.r]);
+  assert.deepEqual(r(1), [["ring", 6], ["ring", 6], ["cross", 3], ["dot", 3]]);
+  assert.deepEqual(r(4), r(1));
+});
+
 test("ops: rrect corners and text anchor", () => {
   const o = overlayFromFrame(frame([
     P({ k: "rrect", cx: 10, cy: 10, w: 4, h: 2, a: Math.PI / 2 }),

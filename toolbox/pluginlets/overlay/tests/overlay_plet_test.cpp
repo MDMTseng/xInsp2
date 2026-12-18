@@ -253,6 +253,23 @@ int main() {
         CHECK(ov.finish()[2].value.size() > n);
     }
 
+    SECTION("points marker size r (screen px); default omits r");
+    {
+        Overlay ov;
+        ov.layer("c", "Corners").target("img", 100, 100);
+        const double xy[] = {10, 10, 20, 10, 10, 20};
+        ov.points("a", "corner", "c", xy, 3, xi::pluginlet::mk::ring, 6);
+        ov.points("b", "corner", "c", xy, 3, xi::pluginlet::mk::cross);
+        ov.points("c", "corner", "c", xy, 3, nullptr, std::nan(""));
+        Node draw = decode(ov.finish()[2].value);
+        const auto& prims = draw.arr[0].get("prims")->arr;
+        CHECK(prims.size() == 3);
+        CHECK(prims[0].get("r") && prims[0].get("r")->num() == 6 && prims[0].get("mk")->s == "ring");
+        CHECK(prims[0].get("pts")->arr.size() == 6);
+        CHECK(prims[1].get("r") == nullptr && prims[1].get("mk")->s == "cross");
+        CHECK(prims[2].get("r") == nullptr && prims[2].get("mk") == nullptr);
+    }
+
     SECTION("failed run: status + one-line reason, no shapes");
     {
         Overlay ov;

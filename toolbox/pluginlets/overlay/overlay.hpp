@@ -239,12 +239,14 @@ public:
         if (p) { p->g[0] = rnd(x); p->g[1] = rnd(y); p->g[2] = r; if (marker) p->mkr = marker; }
         return {this, p};
     }
-    // xy = flat [x0,y0,x1,y1,...], n = number of POINTS.
+    // xy = flat [x0,y0,x1,y1,...], n = number of POINTS. r = marker radius in
+    // SCREEN px (0 = viewer default: 3 for points, 5 for point), the same for
+    // every point of the prim.
     template <class T>
     Prim points(std::string_view id, std::string_view role, std::string_view layer,
-                const T* xy, size_t n, const char* marker = nullptr) {
+                const T* xy, size_t n, const char* marker = nullptr, double r = 0) {
         P* p = add_path_(K::points, id, role, layer, xy, n, false);
-        if (p && marker) p->mkr = marker;
+        if (p) { if (marker) p->mkr = marker; if (std::isfinite(r) && r > 0) p->g[2] = r; }
         return {this, p};
     }
     Prim line(std::string_view id, std::string_view role, std::string_view layer,
@@ -489,7 +491,7 @@ private:
         uint32_t geo = 0;
         switch (p.kind) {
             case K::point:    geo = 2 + !p.mkr.empty() + (p.g[2] > 0); break;
-            case K::points:   geo = 1 + !p.mkr.empty(); break;
+            case K::points:   geo = 1 + !p.mkr.empty() + (p.g[2] > 0); break;
             case K::line:     geo = 4 + p.flag; break;
             case K::polyline: geo = 2; break;
             case K::rect:     geo = 4; break;
@@ -533,6 +535,7 @@ private:
             case K::points:
                 pts();
                 if (!p.mkr.empty()) { w.key("mk"); w.str(p.mkr); }
+                if (p.g[2] > 0) f("r", p.g[2]);
                 break;
             case K::line:
                 f("x0", p.g[0]); f("y0", p.g[1]); f("x1", p.g[2]); f("y1", p.g[3]);

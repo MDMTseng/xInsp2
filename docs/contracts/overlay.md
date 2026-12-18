@@ -66,7 +66,7 @@ centroid that share a table row and selection. Optional fields are
 
 | Kind | Geometry (question mark means optional) |
 |---|---|
-| `point`, `points` | `x,y` or flat `pts:[x,y,...]`, `mk?` (dot, cross, x, ring), `r?` |
+| `point`, `points` | `x,y` or flat `pts:[x,y,...]`, `mk?` (dot, cross, x, ring), `r?` marker radius in screen pixels (default 5 for `point`, 3 for `points`) |
 | `line` | `x0,y0,x1,y1,arrow?` |
 | `polyline` | Flat `pts`, `closed` |
 | `rect` | Top-left `x,y,w,h` |
