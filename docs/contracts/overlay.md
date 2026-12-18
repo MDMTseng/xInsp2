@@ -92,6 +92,18 @@ rounds coordinates to 0.01 px and drops non-finite geometry. It clips
 `id` to 32 UTF-8 bytes and `label` and `text` to 64 each at character
 boundaries. Dropped primitives and points are counted in `meta.trunc`.
 
+## Base plugins (first batch)
+
+Status: draft for CT review.
+
+Base plugins draw results only as `xi.overlay/1` shapes. They do not
+output a `result` image with shapes painted on it. Build the shapes
+only when someone is watching, as the builder's demand gate does.
+
+When a run fails, send no shapes. Set `meta.status` to `ng` or `na`
+and put one line with the reason in `meta.reason`, a string. The
+viewer shows that line in place of the shapes.
+
 ## Transport and current gaps
 
 Both `LiveView::Input::extras` and [ui_egress](../../toolbox/ui_egress/README.md)

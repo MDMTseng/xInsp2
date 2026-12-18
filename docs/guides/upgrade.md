@@ -88,3 +88,15 @@ warns at load. Remove them. A package `"abi"` range must admit 13 (`">=13 <14"`)
 | Sources and outputs remember their switch; a source tells the host whether it is on. | Adopt `auto_start`, `switched_off` and `xi.source@1`: [plugin conventions](./plugin-conventions.md#switches). |
 | Short sleeps | As for scripts. |
 | `xi::OutputSwitch::push()` returns a `bool`. An output that is enabled but did not deliver used to answer "taken". | `if (!out_.push(cmd, send_)) out.fault("not_delivered", "plc");` in `process()`. The compiler warns where the result is ignored. See [outputs](./plugin-conventions.md#output-enabled--disabled). |
+
+## Pose keys to xi.pose/1
+
+Status: draft for CT review.
+
+The pose_register plugin is retired. Its flat keys `pose_x`, `pose_y`,
+`pose_angle` (live) and `ref_x`, `ref_y`, `ref_angle` (taught) become one
+[xi.pose/1](../contracts/pose.md) pose. Build both as rigid maps
+`M = T(x,y) · R(angle)`, with the angle in degrees from +X toward +Y.
+Then `to_cur = M_live · invert(M_ref)`. Use `xi::pose::compose` and
+`xi::pose::invert` from `xi_pose.hpp`. Missing live keys mean a fault,
+not identity.

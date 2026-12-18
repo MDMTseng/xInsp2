@@ -13,6 +13,7 @@ coexist. Consumers bind the name, independent of the locator instance.
 | `ref` | string | Nonempty template identifier assigned by the producer |
 | `score` | f64 | Finite quality value, scale defined by producer |
 | `ok` | bool | True on success |
+| `flipped` | bool, optional | True when the match is mirrored |
 
 The array `[a,b,c,d,e,f]` is row-major, with the same convention as
 [overlay space.to_parent](overlay.md#coordinates-and-grouping).
@@ -28,6 +29,38 @@ When joining outputs, propagate failure before copying any entries.
 Pair each pose with the image from the same run and verify that
 `target` matches exactly. Re-teaching with a different template may
 require new ROIs, even if the image key is unchanged.
+
+## Matchers and conventions
+
+Status: draft for CT review.
+
+**Several matches.** A matcher writes each match under
+`pose/<name>/match/<i>/`, with `i` from 0 to n-1 in its own order. Each
+match has the same five fields. It also writes the best match under the
+fixed name `pose/<name>/`. Consumers that need one pose read the fixed name.
+With no match, fault as above.
+
+**Angle.** A producer that reports an angle uses degrees. A positive
+angle turns from +X toward +Y, which is clockwise on screen. The pose
+itself is always `to_cur`; the angle only helps build it.
+
+**Origin.** Template coordinates are pixels of the taught template
+image. `(0,0)` is the centre of its top-left pixel. A matcher that finds
+the template centre `(tcx,tcy)` at `(x,y)` with angle `θ` and scale `s`
+builds `to_cur = T(x,y) · R(θ) · S(s) · T(-tcx,-tcy)`.
+
+Example. The template is 100 by 60, so `(tcx,tcy) = (49.5, 29.5)`. A match
+is at `(320, 240)` with θ = 90 degrees and s = 1. Then
+`to_cur = [0,-1,349.5, 1,0,190.5]`. The template corner `(0,0)` maps to
+`(349.5, 190.5)`. The template centre maps to `(320, 240)`.
+
+**Flipped matches.** A mirrored match is allowed. Its `to_cur` has a
+negative determinant. Add the optional field `flipped` (bool, true when
+mirrored). Readers that ignore it still get correct points from `to_cur`.
+
+**pose_register** is retired. Its old keys `pose_x`, `pose_y`,
+`pose_angle` and `ref_*` are replaced by this contract. See
+[upgrade](../guides/upgrade.md#pose-keys-to-xipose1) for the conversion.
 
 ## ROI definition
 
