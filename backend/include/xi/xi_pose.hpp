@@ -47,6 +47,9 @@ struct Pose {
     Affine to_cur;
     std::string target, ref;
     double score = 0;
+    // Mirrored match. to_cur is the source of truth (docs/contracts/pose.md):
+    // flipped = det(to_cur) < 0. write() emits `flipped:true` from it.
+    bool flipped() const { return to_cur.a*to_cur.e - to_cur.b*to_cur.d < 0; }
     bool valid() const {
         return !target.empty() && target.find('\0') == target.npos && !ref.empty()
             && std::isfinite(score) && invert(to_cur).has_value();
@@ -70,6 +73,7 @@ inline bool write_at(PackOut& out, const std::string& k, const Pose& p) {
     out.mp((k+"to_cur").c_str(), w.bytes().data(), w.bytes().size())
        .str((k+"target").c_str(),p.target).str((k+"ref").c_str(),p.ref)
        .f64((k+"score").c_str(),p.score).boolean((k+"ok").c_str(),true);
+    if (p.flipped()) out.boolean((k+"flipped").c_str(),true);
     return true;
 }
 
@@ -90,6 +94,13 @@ inline std::optional<Pose> read_at(const PackIn& in, const std::string& k) {
     }
     Pose p{m,std::string(*target),std::string(*ref),*score};
     if (!r.at_end() || !p.valid()) return {};
+    // Optional `flipped`: absent is fine (to_cur decides); present must be a
+    // bool that agrees with det(to_cur).
+    auto fk = k + "flipped";
+    if (in.has(fk.c_str())) {
+        auto f = in.boolean(fk.c_str());
+        if (!f || *f != p.flipped()) return {};
+    }
     return p;
 }
 } // namespace detail

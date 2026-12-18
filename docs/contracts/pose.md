@@ -58,6 +58,10 @@ is at `(320, 240)` with θ = 90 degrees and s = 1. Then
 **Flipped matches.** A mirrored match is allowed. Its `to_cur` has a
 negative determinant. Add the optional field `flipped` (bool, true when
 mirrored). Readers that ignore it still get correct points from `to_cur`.
+`to_cur` is the source of truth. The SDK's `Pose::flipped()` returns
+`det(to_cur) < 0`. `write` and `write_match` add `flipped:true` for such a
+pose and omit the field otherwise. `read` and `read_match` accept a
+missing field but reject a `flipped` value that disagrees with `to_cur`.
 
 **pose_register** is retired. Its old keys `pose_x`, `pose_y`,
 `pose_angle` and `ref_*` are replaced by this contract. See

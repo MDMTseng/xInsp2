@@ -56,6 +56,39 @@ int main() {
         CHECK(match_count(gi,"h") == 1 && !read_match(gi,"h",0));  // present but not ok
     }
     fi->release(h);
+    // flipped: derived from det(to_cur) < 0, written as flipped:true, checked on read
+    Affine mirror{-1,0,10,0,1,0};
+    const Pose mp_{mirror,"frame","r",1};
+    xi::PackOut fl(fi);
+    CHECK(mp_.flipped() && !p.flipped());
+    CHECK(write(fl,"m",mp_) && write_match(fl,"m",0,mp_));
+    CHECK(write(fl,"n",p));
+    h = fl.seal();
+    {
+        xi::PackIn f(fi,h);
+        CHECK(f.boolean("pose/m/flipped").value_or(false) && f.boolean("pose/m/match/0/flipped").value_or(false));
+        CHECK(!f.has("pose/n/flipped"));
+        CHECK(read(f,"m") && read(f,"m")->flipped() && read_match(f,"m",0)->flipped());
+        CHECK(read(f,"n") && !read(f,"n")->flipped());
+    }
+    fi->release(h);
+    xi::PackOut lie(fi);                          // flipped disagrees with to_cur -> rejected
+    CHECK(write(lie,"n",p));
+    lie.boolean("pose/n/flipped",true);
+    h = lie.seal();
+    CHECK(!read(xi::PackIn(fi,h),"n"));
+    fi->release(h);
+    xi::PackOut old(fi);                          // mirrored without the field: still read
+    {
+        xi::mp::Writer w; w.array(6);
+        for (double v : {-1.,0.,10.,0.,1.,0.}) w.float_(v);
+        old.mp("pose/o/to_cur",w.bytes().data(),w.bytes().size()).str("pose/o/target","frame")
+           .str("pose/o/ref","r").f64("pose/o/score",1).boolean("pose/o/ok",true);
+    }
+    h = old.seal();
+    CHECK(read(xi::PackIn(fi,h),"o") && read(xi::PackIn(fi,h),"o")->flipped());
+    fi->release(h);
+
     xi::PackOut badm(fi);
     CHECK(!write_match(badm,"a/b",0,p));
     h = badm.seal();
