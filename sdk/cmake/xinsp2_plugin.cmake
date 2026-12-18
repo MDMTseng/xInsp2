@@ -28,6 +28,7 @@ endif()
 set(XINSP2_INCLUDE ${XINSP2_ROOT}/backend/include)
 set(XINSP2_VENDOR  ${XINSP2_ROOT}/backend/vendor)
 set(XINSP2_YYJSON  ${XINSP2_VENDOR}/yyjson/yyjson.c)
+include(${XINSP2_ROOT}/sdk/testing/harness.cmake)   # XINSP2_TESTING_DIR
 
 include(${CMAKE_CURRENT_LIST_DIR}/xi_header_deps.cmake)
 
@@ -115,6 +116,7 @@ function(xinsp2_add_plugin_test target_name)
         ${XINSP2_INCLUDE}
         ${XINSP2_VENDOR}
         ${XINSP2_VENDOR}/yyjson
+        ${XINSP2_TESTING_DIR}           # xi_plugin_harness.hpp
         ${OpenCV_INCLUDE_DIRS})
     target_link_libraries(${target_name} PRIVATE ${OpenCV_LIBS})
     set_target_properties(${target_name} PROPERTIES

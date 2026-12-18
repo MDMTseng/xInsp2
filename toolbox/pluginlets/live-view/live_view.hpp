@@ -13,7 +13,8 @@
 //     #include <live-view/live_view.hpp>
 //     xi::pluginlet::LiveView view_{host, "ui/" + name};   // in the ctor
 //     ...
-//     view_.publish(painted_image);                        // per processed frame
+//     view_.publish_overlay<Overlay>(in, key, build);      // per processed frame
+//     view_.publish_overlay_values<Overlay>(build);        // failed run: no image
 //
 // It owns the whole fiddly protocol its UI half (live_view.ui.ts) speaks — the
 // author never touches a channel string, a subscription probe, or a viewport
@@ -37,6 +38,7 @@
 //
 #include <xi/xi_reactive.hpp>
 #include <xi/xi_abi.h>
+#include <xi/xi_abi.hpp>            // PackIn (publish_overlay)
 #include <xi/xi_image.hpp>
 #include <xi/xi_image_blob_io.hpp>
 #include "../../expose/src/xex1_encode.hpp"
@@ -46,6 +48,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -117,13 +122,101 @@ public:
     };
     static constexpr const char* kImage = live_view_keys::kImage;
 
+    // THREADING. Every publish entry point (publish, publish_lazy,
+    // publish_overlay, publish_values, publish_overlay_values) takes one
+    // internal lock with try_lock: a call that finds another publish in
+    // progress DROPS its frame, returns false and counts it in busy_drops().
+    // process() never waits behind a JPEG encode, and $seq is assigned and the
+    // frame sunk under that lock, so frames never go out older-after-newer.
+    // A dropped failed-run frame is recovered by the next publish.
+
+    // One-liner for a ready image. Prefer publish_overlay for plugin previews.
     bool publish(const Image& img) {
         return publish_lazy([&] { return Input{img}; });
     }
 
-    // Construct views and look up optional UI metadata only on demand.
+    // Low-level: construct views and look up optional UI metadata only on demand.
     template<class Source>
     bool publish_lazy(Source source) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        return publish_lazy_locked_(source);
+    }
+
+    // THE way to publish a plugin preview: input image `key` of `in` (an
+    // xi/image u8 blob, zero copy via its handle), the pack's $origin, and an
+    // overlay built only while a viewer is subscribed. Ov is the overlay type
+    // the HOST picks (xi::pluginlet::Overlay — the plets never include each
+    // other); it needs a default ctor and live_view_extras<Extra>(). Returns
+    // false when not watched, busy, or `key` is not a u8 image with 1, 3 or 4
+    // channels. A 4-channel (RGBA) image is previewed as RGB: alpha is dropped
+    // into a copy (only while watched), since JPEG has no alpha.
+    //
+    //   view_.publish_overlay<Overlay>(in, key, [&](Overlay& o) {
+    //       o.src("my_plugin", name()).layer("results", "Results")
+    //        .target(LiveView::kImage, w, h);
+    //       o.rect(...);
+    //   });
+    template <class Ov, class Build>
+    bool publish_overlay(const PackIn& in, std::string_view key, Build build) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        std::optional<Ov> ov;
+        std::vector<Extra> extras;
+        Image rgb;                                               // RGBA -> RGB copy
+        const std::string k(key);
+        return publish_lazy_locked_([&] {
+            auto im = in.image_blob(k.c_str());
+            if (!im || im->dt != "u8") return Input{};          // nothing to show
+            const int c = im->channels;
+            if (c != 1 && c != 3 && c != 4) return Input{};
+            auto& o = ov.emplace();
+            build(o);
+            extras = o.template live_view_extras<Extra>();
+            const std::string_view origin = in.str("$origin").value_or("");
+            if (c == 4) {
+                rgb = rgba_to_rgb_(im->width, im->height, im->payload.data());
+                return Input{rgb, XI_IMAGE_NULL, {}, nullptr, origin, extras.data(), extras.size()};
+            }
+            auto blob = in.blob(k.c_str());
+            return Input{Image::view(im->width, im->height, c, im->payload.data()),
+                         blob ? blob->handle : XI_IMAGE_NULL, {}, nullptr,
+                         origin, extras.data(), extras.size()};
+        });
+    }
+
+    // THE way to show a failed run (no image): build the overlay, typically
+    // o.status(St::na, "why") and no shapes, and send it alone. Builds nothing
+    // when nobody is subscribed. See publish_values for what the frame does.
+    template <class Ov, class Build>
+    bool publish_overlay_values(Build build) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        if (!values_demanded_()) return false;
+        Ov o;
+        build(o);
+        auto extras = o.template live_view_extras<Extra>();
+        return send_values_(extras.data(), extras.size());
+    }
+
+    // Low-level: a frame with NO image, only `extras`. Same channel and $seq
+    // counter as publish(); it invalidates the image dedup so the next publish()
+    // resends even unchanged pixels. Sent only while a viewer is subscribed;
+    // not deduped (one small frame per call). The viewer shows no earlier
+    // pixels for it. True when the frame went to the sink.
+    bool publish_values(const Extra* extras, size_t n_extras) {
+        std::unique_lock lock(mu_, std::try_to_lock);
+        if (!lock) { ++busy_drops_; return false; }
+        if (!values_demanded_()) return false;
+        return send_values_(extras, n_extras);
+    }
+
+    // Frames dropped because another publish held the lock.
+    uint64_t busy_drops() const { return busy_drops_.load(std::memory_order_relaxed); }
+
+private:
+    template<class Source>
+    bool publish_lazy_locked_(Source&& source) {
         snapshot_ = demand_();
         if (!snapshot_.viewers) {
             cell_.invalidate();  // resend unchanged pixels after suspension
@@ -150,7 +243,36 @@ public:
         struct Reset { const Input*& p; ~Reset() { p = nullptr; } } reset{pending_};
         return cell_.refresh(h).served();
     }
+    static Image rgba_to_rgb_(int w, int h, const uint8_t* src) {
+        Image dst(w, h, 3);
+        uint8_t* d = dst.write();
+        const size_t n = size_t(w) * size_t(h);
+        for (size_t i = 0; i < n; ++i) {
+            d[3 * i] = src[4 * i]; d[3 * i + 1] = src[4 * i + 1]; d[3 * i + 2] = src[4 * i + 2];
+        }
+        return dst;
+    }
+    bool send_values_(const Extra* extras, size_t n_extras) {
+        std::vector<xex1::V3Entry> entries;
+        for (size_t i = 0; i < n_extras; ++i) {
+            const Extra& x = extras[i];
+            if (!x.value) continue;
+            auto& e = entries.emplace_back();
+            e.key = x.key;
+            e.tag = x.tag;
+            e.value = *x.value;
+        }
+        if (entries.empty()) return false;
+        sink_(xex1::encode_frame_v3(channel_, ++seq_, entries));
+        return true;
+    }
+    bool values_demanded_() {
+        cell_.invalidate();
+        snapshot_ = demand_();
+        return snapshot_.viewers && pk_;
+    }
 
+public:
     uint64_t hashes() const { return hashes_; }
     const Derived<Frame>::Stats& stats() const { return cell_.stats(); }
     const Viewport&              viewport() const { return vp_; }
@@ -345,6 +467,8 @@ private:
     uint64_t          hashes_ = 0, seq_ = 0;
     Viewport          vp_;
     Derived<Frame>    cell_;
+    std::mutex        mu_;   // every publish path, try_lock (see THREADING)
+    std::atomic<uint64_t> busy_drops_{0};
 };
 
 } // namespace xi::pluginlet

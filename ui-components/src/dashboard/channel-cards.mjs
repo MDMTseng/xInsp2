@@ -177,9 +177,13 @@ export function projection({ w, h, crop, scale }, width, height) {
   return { x, y, cw, ch, w: w || x + cw, h: h || y + ch };
 }
 
+// Box aspect for an image-less frame before any image was seen (4:3).
+const NO_IMAGE_BOX = Object.freeze({ w: 4, h: 3 });
+
 export class ImageCard extends ChannelCard {
   async render(frameIn, rev) {
     const { images = [], values } = frameIn;
+    const ov = this.config?.overlay === false ? null : overlayFromFrame(frameIn);
     const key = this.binding.key;
     const im = key ? images.find(i => i.key === key)
       : images.find(i => i.key === (values.$key || "img") && i.preview)
@@ -188,6 +192,7 @@ export class ImageCard extends ChannelCard {
         || images.find(i => i.key === (values.$key || "img")) || images[0];
     const jpeg = im?.preview?.data ?? im?.jpeg ?? values[key || "frame"];
     const canvas = node("canvas");
+    let noImage = false;
     canvas.setAttribute("aria-label", this.config?.title || this.binding.channel);
     const ctx = canvas.getContext("2d");
     if (jpeg instanceof Uint8Array) {
@@ -209,15 +214,28 @@ export class ImageCard extends ChannelCard {
         img.data[p+3] = c === 4 ? pixels[i+3] : 255;
       }
       ctx.putImageData(img, 0, 0);
+    } else if (ov?.meta.reason) {
+      // A failed run sent no image (LiveView::publish_values): an empty box with
+      // the overlay's reason line, in the last image's shape so the card does
+      // not jump. No previous pixels are implied.
+      const g = groupFor(ov, key);
+      const box = values.w ? values : this.lastBox || g || NO_IMAGE_BOX;
+      canvas.width = box.w; canvas.height = box.h;
+      noImage = true;
     } else return this.message("card.empty");
-    const { x, y, cw, ch, w, h } = projection(values, canvas.width, canvas.height);
+    const { x, y, cw, ch, w, h } = projection(noImage ? {} : values, canvas.width, canvas.height);
+    if (!noImage) this.lastBox = { w, h };
     const box = node("div");
     box.style.cssText = "position:relative;flex:1;min-height:0;width:100%;container-type:size";
     const frame = node("div");
     frame.style.cssText = `position:absolute;inset:0;margin:auto;aspect-ratio:${w}/${h};width:min(100cqw,${100*w/h}cqh);overflow:hidden`;
     canvas.style.cssText = `position:absolute;left:${100*x/w}%;top:${100*y/h}%;width:${100*cw/w}%;height:${100*ch/h}%;object-fit:fill`;
+    if (noImage) {
+      frame.dataset.noImage = "";
+      frame.style.background = "var(--xi-card-noimage-bg, color-mix(in srgb, var(--xi-fg, #1f2937) 10%, transparent))";
+    }
     frame.append(canvas); box.append(frame);
-    const layer = this.overlayLayer(frameIn, im?.key ?? key ?? "frame");
+    const layer = this.overlayLayer(ov, im?.key ?? key ?? "frame");
     if (layer) frame.append(layer);
     // The legend sits in the card chrome above the image, never over prims.
     const col = node("div");
@@ -231,12 +249,12 @@ export class ImageCard extends ChannelCard {
   // drawn by the overlay plet's <xi-overlay-layer> over the full-image box. The
   // element is reused across frames so legend toggles (layers, NG only, labels)
   // persist. config.overlay: false disables; {legend, interactive, options}.
-  overlayLayer(frame, target) {
+  // A failed run sends no shapes but a meta.reason line: mount for that too.
+  overlayLayer(ov, target) {
     const cfg = this.config?.overlay;
     if (cfg === false) return null;
-    const ov = overlayFromFrame(frame);
     const group = ov && groupFor(ov, target);
-    if (!group) return null;
+    if (!group && !ov?.meta.reason) return null;
     let el = this.overlayEl;
     if (!el) {
       el = this.overlayEl = document.createElement("xi-overlay-layer");
@@ -247,7 +265,7 @@ export class ImageCard extends ChannelCard {
       if (cfg?.interactive) el.setAttribute("interactive", "");
       if (cfg?.options) el.options = cfg.options;
     }
-    el.target = group.target;
+    el.target = group ? group.target : target;
     el.overlay = ov;
     return el;
   }

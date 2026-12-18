@@ -54,6 +54,7 @@ export interface PrimBase {
 /** Coordinates: target pixels at full resolution; integer = pixel CENTRE. */
 export type Prim =
   | (PrimBase & { k: "point"; x: number; y: number; mk?: "dot" | "cross" | "x" | "ring"; r?: number })
+  /** r = marker radius in screen px, one for all points (default 3; point: 5) */
   | (PrimBase & { k: "points"; pts: number[]; mk?: "dot" | "cross" | "x" | "ring"; r?: number })
   | (PrimBase & { k: "line"; x0: number; y0: number; x1: number; y1: number; arrow?: boolean })
   | (PrimBase & { k: "polyline"; pts: number[]; closed: boolean })
@@ -86,6 +87,8 @@ export interface Meta {
   settings?: Record<string, number | string | boolean>;
   units?: Record<string, string>;
   status?: St;
+  /** one line saying why, with any status (a fault: status na, no shapes) */
+  reason?: string;
   /** z-order = array order; debug layers start hidden */
   layers: { id: string; label: string; debug?: boolean }[];
   roles?: Record<string, { label: string; style?: Style }>;
@@ -131,6 +134,8 @@ export const OverlayLimits = {
   points: 100000,
   idBytes: 32,
   labelBytes: 64,
+  /** meta.reason (overlay.hpp overlay_keys::kMaxReason) */
+  reasonBytes: 160,
   simplifyPx: 0.5,
   roundPx: 0.01,
 } as const;

@@ -703,6 +703,20 @@ Precise wording so the baselines aren't over-read:
   `toolbox/pluginlets/overlay/ui/lib/overlay.test.mjs` +
   `ui/widgets/xi-overlay-layer.test.mjs` (in ui-components `npm test`); browser render
   + screenshots: `ui-components/e2e/overlay.spec.mjs` (`OVERLAY_SCREENS=<dir>`).
+- **roi_measure** — ctest `roi_measure_test`, built on the SDK harness
+  `sdk/testing/xi_plugin_harness.hpp`. It covers a fixed and a pose-following ROI,
+  the `xi::pose::bind` faults, the preview frame only while watched, and a fault's
+  `na` + reason frame with no image. Live-view locking, `publish_overlay` and
+  `publish_values` are covered by ctest `cap_ui_egress_test` (including RGBA previews).
+  ctest `harness_staged_test` runs the harness's prepare / commit / drop wrappers
+  on `config_swap_probe`.
+- **OpenMP plugin unload** — `sdk/testing/tests/omp_probe` runs OpenMP work, built three
+  ways: OpenMP in the plugin, only in a linked static library, only in a third-party
+  DLL. ctests `harness_omp_test`, `harness_omp_static_test` and `harness_omp_dll_test`
+  unload each while its OpenMP workers are alive and must exit 0 with the runtime
+  still loaded. `qa/qa_omp_unload` does the same through a
+  backend project reopen and close, then a clean shutdown. Both crash without the
+  runtime pin in `xi_abi.hpp`.
 - **Step library, unit level (Step Map P0)** — ctest `xi_step`
   (`backend/tests/test_xi_step.cpp`, built `/openmp`) for `xi_step.hpp` and its
   `xi.trace/1` encoder: the **shared fixtures** (every `compile: true` case in

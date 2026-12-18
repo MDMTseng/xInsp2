@@ -46,17 +46,11 @@ void outline(Overlay& o, const Roi& r, const char* layer) {
 class RoiMeasure : public xi::Plugin {
     mutable std::mutex config_mu_;
     std::shared_ptr<const Settings> settings_;
-    std::mutex view_mu_;
     LiveView view_;
 
     void preview(const xi::PackIn& in, const xi::ImageBlobView& im, const Settings& s,
                  const Roi& used, xi::pose::Affine m) {
-        std::unique_lock lock(view_mu_,std::try_to_lock);
-        if (!lock) return;
-        std::optional<Overlay> overlay;
-        std::vector<LiveView::Extra> extras;
-        view_.publish_lazy([&] {
-            auto& o = overlay.emplace();
+        view_.publish_overlay<Overlay>(in,s.roi.target,[&](Overlay& o) {
             double map[] = {m.a,m.b,m.c,m.d,m.e,m.f};
             o.src("roi_measure",name()).status(xi::pluginlet::St::ok)
              .setting("target",s.roi.target).setting("follow",s.roi.follow)
@@ -66,12 +60,6 @@ class RoiMeasure : public xi::Plugin {
             outline(o,used,"results");
             o.target(LiveView::kImage,im.width,im.height).space("template",LiveView::kImage,map);
             outline(o,s.roi,"settings");
-            extras = o.live_view_extras<LiveView::Extra>();
-            auto blob = in.blob(s.roi.target.c_str());
-            return LiveView::Input{
-                xi::Image::view(im.width,im.height,1,im.payload.data()),
-                blob ? blob->handle : XI_IMAGE_NULL,{},nullptr,in.str("$origin").value_or(""),
-                extras.data(),extras.size()};
         });
     }
 public:
@@ -108,40 +96,48 @@ public:
         return panel.get_def();
     }
 
+    // A fault: the pack fault plus, for a viewer, status na and one line saying
+    // why (no shapes, no image), so it never keeps showing the last good frame.
+    void fail(xi::PackOut& out, const char* code, const char* key, const std::string& why) {
+        out.fault(code,key,why);
+        shown_fault(why);
+    }
+    void shown_fault(const std::string& why) {
+        try {
+            view_.publish_overlay_values<Overlay>([&](Overlay& o) {
+                o.src("roi_measure",name()).status(xi::pluginlet::St::na,why);
+            });
+        } catch (...) {}
+    }
+
     void process(xi::PackIn& in, xi::PackOut& out) override {
         std::shared_ptr<const Settings> s;
         {
             std::lock_guard lock(config_mu_);
             s = settings_;
         }
-        if (!s) { out.fault("missing_roi","roi"); return; }
+        if (!s) { fail(out,"missing_roi","roi","no ROI is set"); return; }
         const auto& roi = s->roi;
         auto key = roi.target.c_str();
         auto im = in.image_blob(key);
         if (!im || im->channels != 1 || im->dt != "u8") {
-            out.fault(in.has(key) ? xi::contract::kWrongType : xi::contract::kMissingInput,
-                      key,"expected monochrome u8");
+            fail(out,in.has(key) ? xi::contract::kWrongType : xi::contract::kMissingInput,key,
+                 in.has(key) ? "image '"+roi.target+"' is not monochrome u8"
+                             : "no image '"+roi.target+"'");
             return;
         }
         xi::pose::Affine map;
         std::optional<Roi> corrected;
+        std::string why;
+        auto p = xi::pose::bind(in,out,roi.follow,roi.target,nullptr,&why);
+        if (!p) { shown_fault(why); return; }         // bind wrote the pack fault
         if (!roi.follow.empty()) {
-            auto p = xi::pose::read(in,roi.follow);
-            if (!p) {
-                auto prefix = "pose/"+roi.follow+"/";
-                out.fault(in.has((prefix+"ok").c_str()) ? "invalid_pose" : xi::contract::kMissingInput,
-                          prefix.c_str());
-                return;
-            }
             map = p->to_cur;
             corrected = xi::pose::transform(roi,*p);
-            if (!corrected) {
-                out.fault(p->target != roi.target ? "target_mismatch" : "invalid_roi",key);
-                return;
-            }
+            if (!corrected) { fail(out,"invalid_roi",key,"the ROI cannot follow pose '"+roi.follow+"'"); return; }
         }
         const auto& used = corrected ? *corrected : roi;
-        if (!used.fits(im->width,im->height)) { out.fault("roi_out_of_bounds",key); return; }
+        if (!used.fits(im->width,im->height)) { fail(out,"roi_out_of_bounds",key,"the ROI lies outside the image"); return; }
         const auto b = used.bounds;
         int low = 255, high = 0;
         uint64_t sum = 0, count = 0;
@@ -156,7 +152,7 @@ public:
                 ++count;
             }
         }
-        if (!count) { out.fault("empty_roi",key); return; }
+        if (!count) { fail(out,"empty_roi",key,"the ROI covers no pixel centre"); return; }
         double mean = double(sum)/double(count);
         out.f64("mean",mean).f64("min",low).f64("max",high);
         xi::ReportOut report(out);

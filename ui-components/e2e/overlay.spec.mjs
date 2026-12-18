@@ -64,6 +64,74 @@ for (const [name, width, query] of STATES) {
   });
 }
 
+// A failed run: no shapes, one meta.reason line inside the image box.
+const FAILED = [
+  ["reason-ng-light-wide", 1100, "theme=light&legend=1&fail=ng"],
+  ["reason-ng-dark-wide", 1100, "theme=dark&legend=1&fail=ng"],
+  ["reason-na-light-narrow", 360, "theme=light&legend=1&fail=na"],
+  ["reason-na-dark-narrow", 360, "theme=dark&legend=1&fail=na"],
+  ["reason-na-dark-wide", 1100, "theme=dark&legend=1&fail=na"],
+  ["noimg-ng-light-wide", 1100, "theme=light&legend=1&fail=ng&noimg=1"],
+  ["noimg-na-dark-narrow", 360, "theme=dark&legend=1&fail=na&noimg=1"],
+];
+// points with a marker size: ring r=6 on every box corner (lens_calib-style).
+for (const [name, width, query] of [["corners-r6-light", 1100, "theme=light&legend=1&corners=6"],
+                                    ["corners-r6-dark", 1100, "theme=dark&legend=1&corners=6"],
+                                    ["corners-r6-dark-narrow", 360, "theme=dark&legend=1&corners=6"]]) {
+  test(`overlay ${name}`, async ({ page }) => {
+    const layer = await open(page, width, query);
+    expect(Number(await layer.getAttribute("data-drawn"))).toBe(15);   // 14 + the points prim
+    const rings = await layer.evaluate((el) => el.describe().roles.find((r) => r.id === "corner")?.count);
+    expect(rings).toBe(1);
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+  });
+}
+
+// The live-view widget itself (not the HMI card): an image-less fault frame
+// clears the earlier pixels and the overlay layer shows the reason.
+for (const [name, width, query] of [["lv-noimg-na-light", 1100, "theme=light&lv=1&fail=na&noimg=1"],
+                                    ["lv-noimg-na-dark", 1100, "theme=dark&lv=1&fail=na&noimg=1"],
+                                    ["lv-noimg-na-dark-narrow", 360, "theme=dark&lv=1&fail=na&noimg=1"]]) {
+  test(`overlay ${name}`, async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`${site.url}/ui-components/demo/overlay.html?${query}`);
+    await page.waitForFunction(() => window.__ready === true);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    expect(errors).toEqual([]);
+    const lv = page.locator(".lv");
+    await expect(lv).toHaveAttribute("data-no-image", "");
+    const ink = await lv.evaluate((el) => {
+      const c = el.querySelector(":scope > canvas"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+      let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++;
+      return n;
+    });
+    expect(ink).toBe(0);                                  // no earlier pixels
+    const why = page.locator("xi-overlay-layer").locator(".reason");
+    await expect(why).toBeVisible();
+    await expect(why.locator("b")).toHaveText("NA");
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+  });
+}
+
+for (const [name, width, query] of FAILED) {
+  test(`overlay ${name}`, async ({ page }) => {
+    const layer = await open(page, width, query);
+    expect(Number(await layer.getAttribute("data-drawn"))).toBe(0);
+    const why = layer.locator(".reason");
+    await expect(why).toBeVisible();
+    await expect(why.locator("b")).toHaveText(query.includes("fail=ng") ? "NG" : "NA");
+    const box = await layer.boundingBox(), r = await why.boundingBox();
+    expect(r.height).toBeLessThan(30);                       // one line
+    expect(r.x).toBeGreaterThanOrEqual(box.x);
+    expect(r.x + r.width).toBeLessThanOrEqual(box.x + box.width + 0.5);
+    expect(r.y + r.height).toBeLessThanOrEqual(box.y + box.height + 0.5);
+    expect(await why.getAttribute("title")).toBeTruthy();
+    if (SHOTS) await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: true });
+  });
+}
+
 test("legend toggles and click-to-pick", async ({ page }) => {
   const layer = await open(page, 1100, "theme=light&legend=1&interactive=1");
   await page.locator("xi-overlay-legend button", { hasText: "Labels" }).click();

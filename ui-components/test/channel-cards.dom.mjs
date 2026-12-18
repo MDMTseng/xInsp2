@@ -108,6 +108,30 @@ test("image card draws the xi.overlay/1 layer for its image entry and keeps it a
     assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "same element, options kept");
     assert.equal(layer.options.ngOnly, true);
     assert.equal(layer.describe().status.ng, 1);
+    // a failed run: no shapes, meta.status + meta.reason -> the layer shows the line
+    const failed = frame("ng");
+    failed.values["plet/xi.overlay/meta"] = { status: "ng", reason: "no blob above 40 px" };
+    failed.values["plet/xi.overlay/draw"] = [];
+    await el.render(failed, el.revision);
+    assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "mounted for a reason-only frame");
+    layer.paintNow();
+    const why = layer.shadowRoot.querySelector(".reason");
+    assert.equal(why.hidden, false);
+    assert.equal(why.title, "no blob above 40 px");
+    // LiveView::publish_values: the same failure with NO image -> an empty box + the line
+    await el.render({ seq: 2, images: [], values: {
+      "plet/xi.overlay/$v": 1, "plet/xi.overlay/meta": { status: "na", reason: "camera timeout" } } }, el.revision);
+    assert.equal(el.body.querySelector("xi-overlay-layer"), layer, "layer kept for an image-less frame");
+    assert.ok(el.body.querySelector("[data-no-image]"), "empty box, no stale pixels");
+    assert.equal(el.body.querySelector("[data-no-image]").style.aspectRatio.replace(/\s/g, ""), "4/2",
+      "the empty box keeps the last image's shape");
+    layer.paintNow();
+    assert.equal(why.hidden, false);
+    assert.equal(why.title, "camera timeout");
+    assert.equal(why.dataset.st, "na");
+    // image-less frame without a reason stays the plain empty message
+    await el.render({ seq: 3, images: [], values: { other: 1 } }, el.revision);
+    assert.equal(el.body.querySelector("xi-overlay-layer"), null);
     // a frame without overlay entries, or config.overlay:false, mounts nothing
     const plain = frame("ok"); delete plain.values["plet/xi.overlay/$v"];
     await el.render(plain, el.revision);

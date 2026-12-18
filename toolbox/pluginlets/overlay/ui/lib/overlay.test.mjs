@@ -8,7 +8,7 @@ import path from "node:path";
 import {
   OVERLAY_KEYS, overlayFromFrame, overlayOps, drawOps, describe, hitTest, visiblePrims,
   registerDrawHook, unregisterDrawHook, screenToImage, mapper, DEFAULT_PALETTE, strokeFor,
-  normalizeOptions, labelWidth, LABEL_H,
+  normalizeOptions, labelWidth, LABEL_H, REASON_BYTES,
 } from "./overlay.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -29,6 +29,9 @@ const P = (o) => ({ id: "1", role: "bbox", layer: "res", ...o });
 test("key strings match contract.ts and overlay.hpp", () => {
   const ts = readFileSync(path.join(PLET, "contract.ts"), "utf8");
   const hpp = readFileSync(path.join(PLET, "overlay.hpp"), "utf8");
+  // one value for the longest reason in all three homes
+  assert.ok(hpp.includes(`kMaxReason = ${REASON_BYTES};`), "overlay.hpp kMaxReason");
+  assert.ok(ts.includes(`reasonBytes: ${REASON_BYTES},`), "contract.ts reasonBytes");
   for (const [k, v] of Object.entries(OVERLAY_KEYS)) {
     assert.ok(ts.includes(`${k}: "${v}"`), `contract.ts ${k}`);
     assert.ok(hpp.includes(`"${v}"`), `overlay.hpp ${v}`);
@@ -86,6 +89,17 @@ test("ops: a marker is capped to ~40% of its object's box (never dominates a sma
   const r = (scale) => overlayOps(o, "img", {}, { scale }).ops.filter((x) => x.op === "marker").map((x) => x.r);
   assert.deepEqual(r(1), [2, 5, 5]);          // 10 px box -> 2*r <= 4 px; big box keeps 5; no box keeps 5
   assert.deepEqual(r(2), [4, 5, 5]);
+});
+
+test("ops: points marker size r in screen px (default 3), same at any zoom", () => {
+  const o = overlayFromFrame(frame([
+    P({ k: "points", id: "a", pts: [1, 1, 2, 2], mk: "ring", r: 6 }),
+    P({ k: "points", id: "b", pts: [3, 3], mk: "cross" }),
+    P({ k: "points", id: "c", pts: [4, 4], r: "big" }),
+  ]));
+  const r = (scale) => overlayOps(o, "img", {}, { scale }).ops.filter((x) => x.op === "marker").map((x) => [x.mk, x.r]);
+  assert.deepEqual(r(1), [["ring", 6], ["ring", 6], ["cross", 3], ["dot", 3]]);
+  assert.deepEqual(r(4), r(1));
 });
 
 test("ops: rrect corners and text anchor", () => {
@@ -249,6 +263,27 @@ test("describe: layers, roles, objects (worst verdict), status, settings", () =>
   assert.deepEqual(d.status, { ok: 1, ng: 1, na: 0 });
   assert.deepEqual(d.settings, { threshold: 128 });
   assert.equal(d.w, 100);
+});
+
+test("describe: failed run carries verdict + one-line reason (no shapes)", () => {
+  const values = { "plet/xi.overlay/$v": 1,
+    "plet/xi.overlay/meta": { status: "na", reason: "  no match\n above 0.60 " },
+    "plet/xi.overlay/draw": [] };
+  const d = describe(overlayFromFrame(values));
+  assert.equal(d.metaStatus, "na");
+  assert.equal(d.reason, "no match above 0.60");
+  assert.equal(d.objects.length, 0);
+  for (const bad of [undefined, 7, "   "]) {
+    const o = overlayFromFrame({ ...values, "plet/xi.overlay/meta": { status: "ng", reason: bad } });
+    assert.equal(describe(o).reason, null);
+  }
+  assert.equal(describe(overlayFromFrame(frame([]))).metaStatus, null);
+  // control chars / line separators -> spaces; clipped to REASON_BYTES at a code point
+  const long = describe(overlayFromFrame({ ...values,
+    "plet/xi.overlay/meta": { status: "na", reason: "a\u0007b\u2028c " + "é".repeat(200) } })).reason;
+  assert.ok(long.startsWith("a b c é"));
+  assert.ok(new TextEncoder().encode(long).length <= REASON_BYTES);
+  assert.ok(!long.includes("\ufffd"));
 });
 
 test("drawOps paints halo then stroke, labels as pills", () => {

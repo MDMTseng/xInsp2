@@ -46,11 +46,13 @@
 #include <xi/xi_binary_sink.hpp>   // capture expose's broadcast (run-tag section)
 #include <xi/xi_mp.hpp>
 #include "../../pluginlets/live-view/live_view.hpp"
+#include "../../pluginlets/overlay/overlay.hpp"
 
 // LoadLibraryA/GetProcAddress/HMODULE/GetLastError for make_instance below:
 // real <windows.h> on Windows, dlopen/dlsym shim on POSIX (same names).
 #include <xi/xi_dynlib.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -227,8 +229,117 @@ int main() {
         frame.clear();
         CHECK(watched.publish(img));
         CHECK(frame.empty());
-        xi::binary_sink() = nullptr;
         CHECK(watched.hashes() == 2 && watched.stats().derived == 1 && watched.stats().deduped == 1);
+
+        // publish_values: a failed run -> a frame with only the extras (no image),
+        // next seq, and the next unchanged image is RESENT (dedup invalidated).
+        xi::mp::Writer mw;
+        mw.map(2); mw.key("status"); mw.str("ng"); mw.key("reason"); mw.str("no blob above 40 px");
+        const std::vector<uint8_t> meta = mw.take();
+        const xi::pluginlet::LiveView::Extra ex[] = {{"plet/xi.overlay/meta", XI_PACK_TAG_MP, &meta},
+                                                     {"skipped", XI_PACK_TAG_MP, nullptr}};
+        auto has = [&](std::string_view s) {
+            return std::search(frame.begin(), frame.end(), s.begin(), s.end()) != frame.end();
+        };
+        CHECK(watched.publish_values(ex, 2));
+        CHECK(frame.size() > 4 && std::memcmp(frame.data(), "XEX1", 4) == 0);
+        CHECK(has("plet/xi.overlay/meta") && has("no blob above 40 px"));
+        CHECK(!has("jpeg") && !has("skipped") && !has("crop"));
+        frame.clear();
+        CHECK(!watched.publish_values(ex + 1, 1));        // nothing to send
+        CHECK(frame.empty());
+        CHECK(watched.publish(img));                       // same pixels, sent again
+        CHECK(!frame.empty() && has("crop"));
+        CHECK(watched.stats().derived == 2);
+        // publish_overlay_values: builds the overlay only while watched
+        frame.clear();
+        int built = 0;
+        CHECK(watched.publish_overlay_values<xi::pluginlet::Overlay>([&](auto& o) {
+            ++built; o.status(xi::pluginlet::St::na, "camera timeout");
+        }));
+        CHECK(built == 1 && has("camera timeout"));
+        // publish_overlay: input image from a pack + overlay, $origin forwarded
+        frame.clear();
+        {
+            xi::PackOut po(pk, xi::pack_v4_iface());
+            const std::vector<uint8_t> px(32 * 16, 77);
+            auto d = xi::u8_image_desc(32, 16, 1);
+            CHECK(po.blob("cam", d.data(), int32_t(d.size()), px.data(), int64_t(px.size())));
+            po.str("$origin", "cam-A");
+            auto ph = po.seal();
+            xi::PackIn pin(pk, ph, xi::pack_v4_iface());
+            CHECK(watched.publish_overlay<xi::pluginlet::Overlay>(pin, "cam", [&](auto& o) {
+                o.layer("r", "R").target(xi::pluginlet::LiveView::kImage, 32, 16);
+                o.rect("1", "bbox", "r", 1, 1, 4, 4);
+            }));
+            CHECK(has("cam-A") && has("plet/xi.overlay/draw") && has("crop"));
+            // not an image / missing key: nothing built, nothing sent
+            frame.clear();
+            int nb = 0;
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "$origin", [&](auto&) { ++nb; }));
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "nope", [&](auto&) { ++nb; }));
+            CHECK(nb == 0 && frame.empty());
+            pk->release(ph);
+        }
+        {
+            // RGBA (4 channels): previewed as RGB (alpha dropped into a copy);
+            // gray+alpha (2 channels) is refused before anything is built
+            frame.clear();
+            xi::PackOut po(pk, xi::pack_v4_iface());
+            std::vector<uint8_t> rgba(16 * 8 * 4);
+            for (size_t i = 0; i < rgba.size(); i += 4) { rgba[i] = 200; rgba[i + 1] = 100; rgba[i + 2] = 50; rgba[i + 3] = 0; }
+            const std::vector<uint8_t> ga(16 * 8 * 2, 90);
+            auto d4 = xi::u8_image_desc(16, 8, 4), d2 = xi::u8_image_desc(16, 8, 2);
+            CHECK(po.blob("rgba", d4.data(), int32_t(d4.size()), rgba.data(), int64_t(rgba.size())));
+            CHECK(po.blob("ga", d2.data(), int32_t(d2.size()), ga.data(), int64_t(ga.size())));
+            auto ph = po.seal();
+            xi::PackIn pin(pk, ph, xi::pack_v4_iface());
+            CHECK(watched.publish_overlay<xi::pluginlet::Overlay>(pin, "rgba", [&](auto& o) {
+                o.layer("r", "R").target(xi::pluginlet::LiveView::kImage, 16, 8);
+            }));
+            CHECK(has("crop") && has("plet/xi.overlay/meta"));
+            frame.clear();
+            int nb = 0;
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "ga", [&](auto&) { ++nb; }));
+            CHECK(nb == 0 && frame.empty());
+            pk->release(ph);
+        }
+        {
+            // a non-u8 blob is refused (never viewed as u8 or adopted into the encoder)
+            frame.clear();
+            xi::PackOut po(pk, xi::pack_v4_iface());
+            const std::vector<uint16_t> px16(8 * 8, 1000);
+            xi::mp::Writer d;
+            d.map(5); d.key("t"); d.str("xi/image"); d.key("w"); d.int_(8); d.key("h"); d.int_(8); d.key("c"); d.int_(1);
+            d.key("dt"); d.str("u16");
+            auto desc = d.take();
+            CHECK(po.blob("cam16", desc.data(), int32_t(desc.size()), px16.data(), int64_t(px16.size() * 2)));
+            auto ph = po.seal();
+            xi::PackIn pin(pk, ph, xi::pack_v4_iface());
+            int nb = 0;
+            CHECK(!watched.publish_overlay<xi::pluginlet::Overlay>(pin, "cam16", [&](auto&) { ++nb; }));
+            CHECK(nb == 0 && frame.empty());
+            pk->release(ph);
+        }
+        // THREADING: another lane publishing meanwhile never waits; it drops + counts
+        {
+            const uint64_t before = watched.busy_drops();
+            bool other_sent = true, other_img = true;
+            CHECK(watched.publish_overlay_values<xi::pluginlet::Overlay>([&](auto& o) {
+                std::thread lane([&] {
+                    other_sent = watched.publish_values(ex, 1);
+                    other_img = watched.publish(img);
+                });
+                lane.join();                               // would deadlock if it blocked
+                o.status(xi::pluginlet::St::na, "busy test");
+            }));
+            CHECK(!other_sent && !other_img && watched.busy_drops() == before + 2);
+        }
+        xi::binary_sink() = nullptr;
+        CHECK(!view.publish_values(ex, 1));                // unsubscribed: dropped
+        built = 0;
+        CHECK(!view.publish_overlay_values<xi::pluginlet::Overlay>([&](auto&) { ++built; }));
+        CHECK(built == 0);
     }
 
     SECTION("full path: a subscribed push is encoded ONCE and stored in expose");

@@ -6,7 +6,7 @@
 // xi::pluginlet::Overlay builds the three UI-pack entries
 //
 //     plet/xi.overlay/$v    i64 1
-//     plet/xi.overlay/meta  nested canonical msgpack {src,settings,units,status,layers,roles,trunc?}
+//     plet/xi.overlay/meta  nested canonical msgpack {src,settings,units,status,reason?,layers,roles,trunc?}
 //     plet/xi.overlay/draw  nested canonical msgpack [{target,w,h,space?,prims:[...]}]
 //
 // that describe result geometry for a sibling image in the SAME UI pack. It is
@@ -56,6 +56,9 @@ namespace overlay_keys {
     inline constexpr const char* kMeta    = "plet/xi.overlay/meta";
     inline constexpr const char* kDraw    = "plet/xi.overlay/draw";
     inline constexpr int64_t     kV       = 1;
+    // Longest meta.reason in UTF-8 bytes. Mirrored as OverlayLimits.reasonBytes
+    // in contract.ts and REASON_BYTES in ui/lib/overlay.mjs (a test checks).
+    inline constexpr size_t kMaxReason = 160;
     // xi.ui.sink probe reply key (same probe live-view uses).
     inline constexpr const char* kSubscribed = "subscribed";
 }
@@ -82,6 +85,7 @@ public:
         size_t max_points = 100000;
         size_t max_id     = 32;
         size_t max_label  = 64;
+        size_t max_reason = overlay_keys::kMaxReason;   // meta.reason, UTF-8 bytes
         double simplify   = 0.5;   // Douglas-Peucker tolerance (px) before dropping
     };
     // One finished pack entry (tag = XI_PACK_TAG_*; value = canonical msgpack).
@@ -178,7 +182,31 @@ public:
         if (active_) { src_plugin_ = plugin; src_instance_ = instance; }
         return *this;
     }
-    Overlay& status(St s) { if (active_) status_ = s; return *this; }
+    // Overall status; clears any earlier reason.
+    Overlay& status(St s) { if (active_) { status_ = s; reason_.clear(); } return *this; }
+    // Status plus ONE line saying why (meta.reason), shown by the viewer. Any
+    // status may carry one. A run that could not compute (a fault) uses St::na
+    // and sends no shapes; St::ng is only for a reject the plugin computed.
+    // Control characters and U+2028/2029 become spaces, the line is trimmed and
+    // clipped to Limits::max_reason bytes. A blank reason sets none.
+    Overlay& status(St s, std::string_view reason) {
+        if (!active_) return *this;
+        status(s);
+        std::string r(reason);
+        for (size_t i = 0; i < r.size(); ++i) {
+            const auto c = static_cast<unsigned char>(r[i]);
+            if (c < 0x20 || c == 0x7F) r[i] = ' ';
+            else if (c == 0xE2 && i + 2 < r.size() && static_cast<unsigned char>(r[i + 1]) == 0x80 &&
+                     (static_cast<unsigned char>(r[i + 2]) == 0xA8 || static_cast<unsigned char>(r[i + 2]) == 0xA9))
+                r.replace(i, 3, " ");
+        }
+        const size_t b = r.find_first_not_of(' ');
+        if (b == std::string::npos) return *this;
+        const size_t e = r.find_last_not_of(' ');
+        reason_ = clip(std::string_view(r).substr(b, e - b + 1), lim_.max_reason);
+        while (!reason_.empty() && reason_.back() == ' ') reason_.pop_back();
+        return *this;
+    }
     Overlay& setting(std::string_view k, double d)  { if (active_) settings_.push_back({std::string(k), 1, d, 0, {}}); return *this; }
     Overlay& setting(std::string_view k, int64_t i) { if (active_) settings_.push_back({std::string(k), 0, 0, i, {}}); return *this; }
     Overlay& setting(std::string_view k, int i)     { return setting(k, (int64_t)i); }
@@ -228,12 +256,14 @@ public:
         if (p) { p->g[0] = rnd(x); p->g[1] = rnd(y); p->g[2] = r; if (marker) p->mkr = marker; }
         return {this, p};
     }
-    // xy = flat [x0,y0,x1,y1,...], n = number of POINTS.
+    // xy = flat [x0,y0,x1,y1,...], n = number of POINTS. r = marker radius in
+    // SCREEN px (0 = viewer default: 3 for points, 5 for point), the same for
+    // every point of the prim.
     template <class T>
     Prim points(std::string_view id, std::string_view role, std::string_view layer,
-                const T* xy, size_t n, const char* marker = nullptr) {
+                const T* xy, size_t n, const char* marker = nullptr, double r = 0) {
         P* p = add_path_(K::points, id, role, layer, xy, n, false);
-        if (p && marker) p->mkr = marker;
+        if (p) { if (marker) p->mkr = marker; if (std::isfinite(r) && r > 0) p->g[2] = r; }
         return {this, p};
     }
     Prim line(std::string_view id, std::string_view role, std::string_view layer,
@@ -431,7 +461,7 @@ private:
         const bool has_src = !src_plugin_.empty() || !src_instance_.empty();
         const bool has_trunc = trunc_.prims || trunc_.points;
         w.map(1u + has_src + !settings_.empty() + !units_.empty() + (status_ != St::none) +
-              !roles_.empty() + has_trunc);
+              !reason_.empty() + !roles_.empty() + has_trunc);
         if (has_src) {
             w.key("src"); w.map(2);
             w.key("plugin"); w.str(src_plugin_);
@@ -446,6 +476,7 @@ private:
             for (const auto& [k, u] : units_) { w.key(k); w.str(u); }
         }
         if (status_ != St::none) { w.key("status"); w.str(st_name(status_)); }
+        if (!reason_.empty()) { w.key("reason"); w.str(reason_); }
         w.key("layers"); w.array((uint32_t)layers_.size());
         for (const auto& l : layers_) {
             w.map(2u + l.debug);
@@ -477,7 +508,7 @@ private:
         uint32_t geo = 0;
         switch (p.kind) {
             case K::point:    geo = 2 + !p.mkr.empty() + (p.g[2] > 0); break;
-            case K::points:   geo = 1 + !p.mkr.empty(); break;
+            case K::points:   geo = 1 + !p.mkr.empty() + (p.g[2] > 0); break;
             case K::line:     geo = 4 + p.flag; break;
             case K::polyline: geo = 2; break;
             case K::rect:     geo = 4; break;
@@ -521,6 +552,7 @@ private:
             case K::points:
                 pts();
                 if (!p.mkr.empty()) { w.key("mk"); w.str(p.mkr); }
+                if (p.g[2] > 0) f("r", p.g[2]);
                 break;
             case K::line:
                 f("x0", p.g[0]); f("y0", p.g[1]); f("x1", p.g[2]); f("y1", p.g[3]);
@@ -578,6 +610,7 @@ private:
     size_t n_prims_ = 0, n_points_ = 0;
     Trunc trunc_;
     St status_ = St::none;
+    std::string reason_;
     std::string src_plugin_, src_instance_;
     std::vector<Val> settings_;
     std::vector<std::pair<std::string, std::string>> units_;

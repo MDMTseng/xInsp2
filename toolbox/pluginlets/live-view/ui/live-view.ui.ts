@@ -23,8 +23,10 @@ import {
 
 /** How the widget reaches expose. The webui supplies one backed by its WS. */
 export interface LiveViewTransport {
-  /** Pass images.img.preview.data and values from the same decoded XEX1 frame. */
-  onFrame(channel: string, cb: (jpeg: Uint8Array, projection?: Projection) => void): () => void;
+  /** Pass images.img.preview.data and values from the same decoded XEX1 frame.
+   *  A frame without an image (LiveView::publish_values, e.g. a failed run) is
+   *  passed as jpeg = null: the widget clears its pixels (contract.ts). */
+  onFrame(channel: string, cb: (jpeg: Uint8Array | null, projection?: Projection) => void): () => void;
   /** Send the widget's latest viewport upstream (contract.ts ViewportMessage). */
   send(msg: ViewportMessage): void;
 }
@@ -77,8 +79,16 @@ export function mountLiveView(
   // Draw a decoded JPEG frame. The native half already cropped+scaled to the
   // viewport, so the frame IS the viewport — stretch it to fill the canvas.
   let generation = 0;
-  const drawFrame = (jpeg: Uint8Array, projection?: Projection) => {
+  const drawFrame = (jpeg: Uint8Array | null, projection?: Projection) => {
     const id = ++generation;
+    if (!jpeg) {
+      // An image-less frame: show no earlier pixels. The canvas keeps its size
+      // (and the viewport), so the next image lands where the last one was.
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      el.dataset.noImage = "";
+      return;
+    }
+    delete el.dataset.noImage;
     const blob = new Blob([jpeg], { type: "image/jpeg" });
     const url = URL.createObjectURL(blob);
     const img = new Image();

@@ -60,7 +60,11 @@ from delivered size divided by `scale`. A full image fills the fitted area.
 When the frame also carries [xi.overlay/1](../contracts/overlay.md)
 entries with a draw group whose `target` names the shown image, the card
 draws them with the overlay pluginlet's `<xi-overlay-layer>` over the
-fitted area. Set the card config `overlay` to `false` to hide it, or to
+fitted area. A failed run's frame with no shapes but a `meta.reason`
+also mounts the layer, which shows that line. A frame with no image
+and a `meta.reason` (a fault, `LiveView::publish_overlay_values`) shows an
+empty box with the line, never the previous pixels. The box keeps the
+last image's shape. Set the card config `overlay` to `false` to hide it, or to
 `{"legend":true,"interactive":true,"options":{"ngOnly":true}}` to show
 the toggle bar above the image (never over it), enable click selection
 and set initial options. The card

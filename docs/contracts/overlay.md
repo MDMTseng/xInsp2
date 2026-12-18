@@ -66,7 +66,7 @@ centroid that share a table row and selection. Optional fields are
 
 | Kind | Geometry (question mark means optional) |
 |---|---|
-| `point`, `points` | `x,y` or flat `pts:[x,y,...]`, `mk?` (dot, cross, x, ring), `r?` |
+| `point`, `points` | `x,y` or flat `pts:[x,y,...]`, `mk?` (dot, cross, x, ring), `r?` marker radius in screen pixels (default 5 for `point`, 3 for `points`) |
 | `line` | `x0,y0,x1,y1,arrow?` |
 | `polyline` | Flat `pts`, `closed` |
 | `rect` | Top-left `x,y,w,h` |
@@ -82,7 +82,8 @@ from current definition geometry, separate from the measured result.
 ## Metadata and limits
 
 `meta` carries `src:{plugin,instance}`, a flat `settings` snapshot from
-the run, `units` by value key, overall `status`, `layers` in drawing
+the run, `units` by value key, overall `status`, an optional one-line
+`reason` (see below), `layers` in drawing
 order (`id,label,debug?`), and `roles` by role id (`label,style?`).
 When dropping data include `trunc:{prims,points}` counts.
 
@@ -91,6 +92,26 @@ simplifies a polyline at 0.5 px (Douglas-Peucker) before dropping it,
 rounds coordinates to 0.01 px and drops non-finite geometry. It clips
 `id` to 32 UTF-8 bytes and `label` and `text` to 64 each at character
 boundaries. Dropped primitives and points are counted in `meta.trunc`.
+
+## Base plugins (first batch)
+
+Status: draft for CT review.
+
+Base plugins draw results only as `xi.overlay/1` shapes. They do not
+output a `result` image with shapes painted on it. Build the shapes
+only when someone is watching, as the builder's demand gate does.
+
+Any `meta.status` may carry `meta.reason`, one line of text that the
+viewer shows. A run that could not compute (a [fault](fault.md): input
+missing, pose missing, camera timeout) sends no shapes, sets
+`meta.status` to `na` and gives the reason. A fault is never `ng`.
+`ng` is only for a reject the plugin computed. The reason is at most
+160 UTF-8 bytes, without control characters. The native builder and the
+viewer both enforce this. With the native builder, call
+`status(St::na, why)` and send the overlay alone with
+`LiveView::publish_overlay_values`. Such a frame has no image. The HMI
+image card and the live-view widget then show no earlier pixels, and
+the overlay layer shows the line.
 
 ## Transport and current gaps
 

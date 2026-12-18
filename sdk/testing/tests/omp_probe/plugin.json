@@ -1,0 +1,10 @@
+{
+  "name": "omp_probe",
+  "description": "Test plugin built with OpenMP: runs a parallel region in process() and on {\"command\":\"spin\"}",
+  "dll": "xi-omp_probe.dll",
+  "factory": "xi_plugin_create",
+  "external": false,
+  "optional": [ { "iface": "xi.pack", "min": 1 } ],
+  "has_ui": false,
+  "manifest": { "inputs": [], "outputs": [] }
+}

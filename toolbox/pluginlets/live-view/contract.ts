@@ -33,6 +33,14 @@ export interface Projection {
   scale: number;
 }
 
+/* A frame on the channel may carry NO image: LiveView::publish_values (and
+ *  publish_overlay_values) send only values, e.g. a failed run's overlay with
+ *  meta.status + meta.reason. It has no `img` entry and no Projection. A viewer
+ *  must then show no earlier pixels (clear, keep its size), and the overlay
+ *  layer on the same frame shows the reason. The next image frame is always
+ *  resent in full (the native dedup is invalidated). The UI widget receives
+ *  such a frame as jpeg = null (LiveViewTransport.onFrame). */
+
 /** Serialize a viewport to the "x,y,w,h" CSV the native half parses. */
 export function encodeViewport(v: Viewport): string {
   return `${v.x | 0},${v.y | 0},${v.w | 0},${v.h | 0}`;

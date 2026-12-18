@@ -26,21 +26,26 @@ Include the header the same way `blob_analysis` does
 (`#include "../pluginlets/overlay/overlay.hpp"`) or as
 `<overlay/overlay.hpp>` through `xi_use_pluginlet`.
 
+Publish the overlay with live-view's `publish_overlay`, the one way for a
+plugin preview. It passes the input image by its blob handle (zero copy),
+forwards `$origin`, and calls `build` only while a viewer is subscribed:
+
 ```cpp
-std::optional<xi::pluginlet::Overlay> ov;
-std::vector<xi::pluginlet::LiveView::Extra> extras;
-view_.publish_lazy([&] {                    // runs only while a viewer is subscribed
-    auto& o = ov.emplace();
+view_.publish_overlay<xi::pluginlet::Overlay>(in, key, [&](auto& o) {
     o.src("my_plugin", name()).setting("threshold", t)
      .layer("results", "Results").role("bbox", "Bounds")
      .target(xi::pluginlet::LiveView::kImage, w, h);
     o.rect("7", "bbox", "results", x0 - 0.5, y0 - 0.5, x1 - x0 + 1, y1 - y0 + 1)
      .st(pass).v("area", area).label("#7");
-    extras = o.live_view_extras<xi::pluginlet::LiveView::Extra>();
-    return xi::pluginlet::LiveView::Input{img, handle, {}, nullptr, origin,
-                                          extras.data(), extras.size()};
 });
 ```
+
+A 4-channel (RGBA) image is previewed as RGB, because JPEG has no alpha.
+It returns false when nobody watches, when `key` is not a u8 image with
+1, 3 or 4 channels, or
+when another publish holds live-view's lock (the frame is dropped, never
+waited for; see THREADING in `live_view.hpp`). `publish_lazy` with
+`live_view_extras<T>()` stays as the low-level path.
 
 * Prim calls take an object id, a role and a layer, then the geometry.
   Use one id for every prim of one result object. The returned handle
@@ -54,10 +59,38 @@ view_.publish_lazy([&] {                    // runs only while a viewer is subsc
   canonical msgpack). `write(pk, builder)` adds them to a pack builder.
   `live_view_extras<T>()` adapts them for live-view. The host chooses the
   type, so the two plets never include each other.
+* `point(..., marker, r)` and `points(..., marker, r)` take an optional
+  marker radius `r` in screen pixels, one for all points of a `points`
+  prim. 0 keeps the viewer default (5 for `point`, 3 for `points`). Use
+  it for markers that must stand out, such as calibration corners:
+  `o.points("corners", "corner", "results", xy, n, xi::pluginlet::mk::ring, 6)`.
 * Limits are 4096 prims and 100000 points. The builder simplifies a
   polyline at 0.5 px before dropping it, clips ids to 32 bytes and labels
   to 64 bytes on UTF-8 boundaries, rounds coordinates to 0.01 px and drops
   non-finite geometry. Drops are counted in `meta.trunc`.
+* `status(St, "why")` sets `meta.status` and a one-line `meta.reason`;
+  any status may carry one. `status(St)` alone clears it. Control
+  characters become spaces, the line is trimmed and clipped to
+  `Limits::max_reason` (the limit is in
+  [overlay.md](../../../docs/contracts/overlay.md#base-plugins-first-batch)).
+* A run that could not compute (a fault: missing input, missing pose,
+  camera timeout) uses `St::na`, never `St::ng`. A fault is not a verdict
+  ([architecture-roles](../../../docs/architecture-roles.md)). Use `St::ng`
+  only for a reject the plugin itself computed. A fault sends no image
+  and no shapes, so use `publish_overlay_values`. Nothing is built while
+  nobody watches, and the next `publish_overlay` resends the image even
+  when the pixels did not change:
+
+  ```cpp
+  out.fault(code, key, why);
+  view_.publish_overlay_values<xi::pluginlet::Overlay>([&](auto& o) {
+      o.src("my_plugin", name()).status(xi::pluginlet::St::na, why);
+  });
+  ```
+
+  The HMI image card and the live-view widget show no earlier pixels for
+  it, and the overlay layer shows the line. `publish_values(extras, n)` is
+  the low-level form.
 
 ### Demand gate and cost
 
@@ -96,7 +129,9 @@ by about 30 %.
 * `hitTest(o, target, x, y, options, view)` returns the topmost visible
   object id at an image point, or null.
 * `describe(o, target, options)` returns the layers, roles, objects with
-  their worst verdict, status counts, settings and unsupported count.
+  their worst verdict, status counts, settings and unsupported count,
+  plus `verdict` (`meta.status`) and `reason` (`meta.reason` as one
+  trimmed line, or null).
 * `registerDrawHook(kind, fn)` adds a custom kind (tier 1.5). Hooks are
   bundled at build time and cannot replace built-in kinds.
 
@@ -126,6 +161,10 @@ and NG only. Below 520 px it collapses to the summary chip. With the
 An in-image legend can cover prims, so a host with chrome should place
 `<xi-overlay-legend>` outside the image and set `legend.layer = layer`.
 The layer then renders its chips there. The HMI image card does this.
+When `meta.reason` is set the layer shows it as one line at the bottom
+left of the image, after a bold `NG` or `NA` tag. A long line ends in an
+ellipsis and the full text is in the tooltip. The HMI image card mounts
+the layer for such a frame even when it has no draw group.
 Point markers are capped to about 40 % of their object's box (shorter
 screen side), so a cross never dominates a small blob.
 `mountOverlayLayer(host, opts)` wraps the element. It returns `null` when

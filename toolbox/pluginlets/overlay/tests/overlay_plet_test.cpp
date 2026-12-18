@@ -253,6 +253,55 @@ int main() {
         CHECK(ov.finish()[2].value.size() > n);
     }
 
+    SECTION("points marker size r (screen px); default omits r");
+    {
+        Overlay ov;
+        ov.layer("c", "Corners").target("img", 100, 100);
+        const double xy[] = {10, 10, 20, 10, 10, 20};
+        ov.points("a", "corner", "c", xy, 3, xi::pluginlet::mk::ring, 6);
+        ov.points("b", "corner", "c", xy, 3, xi::pluginlet::mk::cross);
+        ov.points("c", "corner", "c", xy, 3, nullptr, std::nan(""));
+        Node draw = decode(ov.finish()[2].value);
+        const auto& prims = draw.arr[0].get("prims")->arr;
+        CHECK(prims.size() == 3);
+        CHECK(prims[0].get("r") && prims[0].get("r")->num() == 6 && prims[0].get("mk")->s == "ring");
+        CHECK(prims[0].get("pts")->arr.size() == 6);
+        CHECK(prims[1].get("r") == nullptr && prims[1].get("mk")->s == "cross");
+        CHECK(prims[2].get("r") == nullptr && prims[2].get("mk") == nullptr);
+    }
+
+    SECTION("failed run: status + one-line reason, no shapes");
+    {
+        Overlay ov;
+        ov.layer("results", "Results").status(St::na, "no match\r\nabove\t0.60");
+        const auto& e = ov.finish();
+        Node meta = decode(e[1].value);
+        CHECK(meta.get("status")->s == "na");
+        CHECK(meta.get("reason") && meta.get("reason")->s == "no match  above 0.60");
+        CHECK(decode(e[2].value).arr.empty());
+        // plain status() keeps no reason key; an empty reason writes none
+        Overlay a; a.status(St::ng);
+        CHECK(decode(a.finish()[1].value).get("reason") == nullptr);
+        Overlay b; b.status(St::ng, "");
+        CHECK(decode(b.finish()[1].value).get("reason") == nullptr);
+        Overlay blank; blank.status(St::na, " \t\x1b\x7f ");          // all control/space
+        CHECK(decode(blank.finish()[1].value).get("reason") == nullptr);
+        Overlay sep; sep.status(St::na, "  a\xE2\x80\xA8" "b\x0b" " c  ");   // U+2028, VT, trim
+        CHECK(decode(sep.finish()[1].value).get("reason")->s == "a b  c");
+        // status(St) clears an earlier reason
+        Overlay again; again.status(St::ng, "x").status(St::ok);
+        Node am = decode(again.finish()[1].value);
+        CHECK(am.get("reason") == nullptr && am.get("status")->s == "ok");
+        CHECK(Overlay::Limits{}.max_reason == xi::pluginlet::overlay_keys::kMaxReason);
+        // clipped at a code-point boundary
+        Overlay::Limits lim; lim.max_reason = 4;
+        Overlay c{true, lim}; c.status(St::ng, "ab\xC3\xA9\xC3\xA9");   // "abéé"
+        CHECK(decode(c.finish()[1].value).get("reason")->s == "ab\xC3\xA9");
+        // inactive: nothing recorded
+        Overlay off{false}; off.status(St::ng, "x");
+        CHECK(off.finish().empty());
+    }
+
     SECTION("limits: prim/point budget, trunc counts, UTF-8 clip, simplify, non-finite");
     {
         Overlay::Limits lim;

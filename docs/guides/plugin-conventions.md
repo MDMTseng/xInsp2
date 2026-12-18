@@ -228,6 +228,10 @@ without it the row says "state unknown".
    In multi-image packs select the same key in both definitions. A pose
    for `frame` cannot correct an ROI on `cam2`. The
    [example script](../../toolbox/roi_measure/example/inspect.cpp) shows the join.
+   In the consumer, `xi::pose::bind(in, out, follow, target)` reads the
+   pose, checks its target and writes the standard fault.
+   A consumer that needs every match, not only the best one, loops
+   `xi::pose::read_match(in, name, i)` for `i < match_count(in, name)`.
 
 ### Edit the ROI on the image
 

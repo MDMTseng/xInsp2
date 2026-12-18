@@ -1043,7 +1043,20 @@ These hold regardless of plugin type (T0–T3) and mirror the script-side rules 
    `prepare` must write only the staging slot and `process` must read only live
    state. The canonical lock-free shape (atomic `shared_ptr<const Config>`) gives you
    this for free.
-5. **Reentrancy is about `process`-vs-`process`, not config swaps.** The `CallScope`
+5. **OpenMP and unloading.** The host unloads plugin DLLs on project close or
+   reopen and on `rebuild_plugins`. OpenMP worker threads outlive the parallel
+   region. If the unload drops the last reference to the OpenMP runtime
+   (`vcomp140.dll`, `libomp`), those threads run unmapped code and the process
+   crashes. The SDK handles this for you, however the OpenMP gets in: your own
+   code, a static library you link, or a third-party DLL. `XI_PLUGIN_IMPL` pins
+   every known OpenMP runtime that is loaded (vcomp, libomp, libiomp5) at the
+   first `xi_plugin_create`. `XI_PLUGIN_PACK_DOOR` pins again once after the
+   first `process()`, which covers a library that loads its runtime on first
+   use. A pinned runtime stays loaded for the life of the process, while your
+   DLL still unloads. You need no code and no `OMP_WAIT_POLICY` setting. A
+   runtime with an unknown module name is pinned only when the file with
+   `XI_PLUGIN_IMPL` is itself compiled with OpenMP.
+6. **Reentrancy is about `process`-vs-`process`, not config swaps.** The `CallScope`
    gate already serializes config ops (`set_def` / `commit`) against `process` for a
    non-reentrant instance; opting into `reentrant=true` is what makes N `process`
    calls overlap, and then shared mutable state is your responsibility.

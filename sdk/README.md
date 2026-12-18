@@ -524,7 +524,8 @@ sdk/
 │   ├── expert/         ← Layer 2: + source worker (xi::spawn_worker) emitting via emit() + UI
 │   └── _shared/        ← reusable HTML snippets (image_viewer_widget.html)
 ├── cmake/              ← xinsp2_plugin.cmake (xinsp2_add_plugin helper)
-├── testing/            ← run_ui_test.mjs + helpers.cjs (UI/E2E harness), lint_plugin_ui.mjs
+├── testing/            ← run_ui_test.mjs + helpers.cjs (UI/E2E harness), lint_plugin_ui.mjs,
+│                          xi_plugin_harness.hpp (native test host for one plugin DLL)
 ├── host_mock/          ← standalone host mock for native plugin tests
 └── examples/
     ├── hello/          ← 1 file, no state, no UI — the "hello world"
@@ -607,6 +608,48 @@ include dir (`${XINSP2_ROOT}/backend/include`); `add_test(...)` wires it
 into ctest. Use `XI_EXPECT(cond)` / `XI_EXPECT_EQ(a, b)`; keep one instance
 per test (construct → probe → destroy in the test body); clean up any files
 / env vars a test touches so runs stay independent.
+
+### Testing the built DLL (`xi_plugin_harness.hpp`)
+
+To test the DLL the way the host runs it, through the `xi.pack@1` door,
+use `xi::testing::Harness` from `sdk/testing/xi_plugin_harness.hpp`.
+`xinsp2_add_plugin_test` puts that folder on the include path. The
+harness loads the DLL with the real image pool and pack ABI and checks
+the ABI version. It also fakes the `xi.cap` plane: `xi.ui.sink` records
+every published UI frame in `h.ui.frames` and answers the subscription
+probe from `h.ui.subscribed`, and `xi.jpeg.encode` returns a stand-in
+JPEG.
+
+```cpp
+#include <xi_plugin_harness.hpp>
+#include <xi/xi_pose.hpp>
+#include <xi/xi_test.hpp>
+
+XI_TEST(measures_followed_roi) {
+    static xi::testing::Harness h(MY_PLUGIN_DLL);   // one per process
+    void* inst = h.create("m0");
+    XI_EXPECT_EQ(h.set_def(inst, R"({"roi":{...}})"), 0);   // 0 = accepted
+    auto in = h.input();                                  // an xi::PackOut
+    xi::testing::add_image(in, "cam2", w, ht, 1, px.data());
+    xi::pose::write(in, "part", pose);                    // any PackOut writer
+    auto out = h.run(inst, in);                           // owns the result
+    XI_EXPECT_EQ(out.fault(), "");                        // $fault code or ""
+    XI_EXPECT(out.in().f64("mean").value_or(0) > 100);
+    h.ui.subscribed = true;                               // a viewer watches now
+    // ... run again, then inspect h.ui.frames (raw XEX1 bytes)
+    h.destroy(inst);
+}
+```
+
+`out.json()` renders the scalar entries as one flat JSON object for
+logging or substring checks. `h.exchange(inst, cmd)` and `h.get_def(inst)`
+return strings, with the buffer grown to the size the plugin reports.
+For a staged plugin (`XI_PLUGIN_STAGED`), `h.staged()` says whether the
+DLL exports prepare and commit. `h.prepare(inst, def)`, `h.commit(inst)`
+and `h.drop(inst)` return the ABI value (0 = ok, `Harness::kNotStaged`
+when the DLL has no such export). Only one Harness may exist per process. The header includes host headers, so use it only in test
+executables. `toolbox/roi_measure/tests/roi_measure_test.cpp` is a
+complete example.
 
 ---
 
