@@ -63,6 +63,7 @@ public:
     bool prepare(const std::string& j, const std::string&) override {
         auto d = xi::Json::parse(j); next_ = d["v"].as_int(0); fail_ = d["fail"].as_bool(false); return true;
     }
+    bool drop_staged() override { return true; }   // XI_PLUGIN_STAGED requires it
     bool commit() override { if (fail_) throw std::runtime_error("no"); v_ = next_; return true; }
     std::string exchange(const std::string& c) override {
         const auto cmd = xi::Json::parse(c)["command"].as_string();

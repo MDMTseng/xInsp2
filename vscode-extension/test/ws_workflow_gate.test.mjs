@@ -42,6 +42,7 @@ public:
         staged_ = j["value"].as_int(0); latch_ = j["latch"].as_string(); fail_ = j["fail"].as_bool(false);
         return true;
     }
+    bool drop_staged() override { return true; }   // XI_PLUGIN_STAGED requires it
     bool commit() override {
         if (!latch_.empty()) {
             std::ofstream(latch_ + ".in") << "x";
@@ -137,6 +138,7 @@ public:
         return live_;
     }
     bool prepare(const std::string& d, const std::string&) override { staged_ = d; return true; }
+    bool drop_staged() override { return true; }   // XI_PLUGIN_STAGED requires it
     bool commit() override {   // ABI v13: an ignored commit says so
         if (mode_ == "ignore") return false;
         if (!staged_.empty()) live_ = staged_;
