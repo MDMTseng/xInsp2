@@ -116,6 +116,10 @@ After a backend crash + auto-respawn:
 
 ### Symptom: a plugin fault on `det0` (`run_error`, `get_state` `crash_count` climbing)
 
+A crash in `set_def` counts too, whichever command gave the def (`set_instance_def`,
+a machine override, a `load_project` recipe): the crash count climbs, `on_fault`
+applies and the instance state turns `Faulted`.
+
 - Open the plugin's source. Check the bounds on inputs you read from
   the pack door's `xi::PackIn` (often a missing image entry or wrong
   dimensions — prefer the optional-returning reads and `fault()` over

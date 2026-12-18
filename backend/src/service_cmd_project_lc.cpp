@@ -437,11 +437,12 @@ void cmd_load_project_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* par
                             instance_warnings.push_back(std::string(iname) + ": " + perr);
                         } else {
                             wanted = plan.apply;
-                            const bool ok = xi::set_def_quiet(*inst, plan.apply);
+                            // The shared fault boundary: a crash in set_def is counted, the
+                            // on_fault policy runs and the state row follows (it used to be a
+                            // bare catch here: known-issues "def change written once per command").
+                            std::string why;
+                            const bool ok = override_guarded_set_def_(iname, plan.apply, why);
                             override_finish_plan_(iname, plan, ok);
-                            auto* ad = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-                            std::string why = ad && !ok ? ad->asset_error() : std::string();
-                            if (ad && !ok && why.empty()) why = ad->unconfirmed();
                             if (!ok) instance_warnings.push_back(std::string(iname) + ": " + (why.empty() ? "set_def failed" : why));
                             else applied = true;
                         }

@@ -32,7 +32,10 @@
 
 namespace ov = xi::override_;
 
-// set_def through the one plugin fault boundary. `err` gets the failure text.
+// set_def through the one plugin fault boundary — THE way a def change is applied to a
+// plugin instance outside set_instance_def (machine override, load_project recipe): a
+// crash is counted and the on_fault policy runs, the instance state follows, and a def
+// staged before becomes obsolete. `err` gets the failure text.
 bool override_guarded_set_def_(const std::string& name, const std::string& def, std::string& err) {
     auto inst = xi::InstanceRegistry::instance().find(name);
     if (!inst) { err = "instance not found: " + name; return false; }
@@ -42,7 +45,7 @@ bool override_guarded_set_def_(const std::string& name, const std::string& def, 
                                  /*gate_quarantined=*/false, [&] { ok = inst->set_def(def); });
     switch (r.kind) {
     case PluginCallResult::Kind::Ok:
-        if (ok) { set_inst_state(name, InstState::Active); return true; }
+        if (ok) { staged_def_superseded_(name); set_inst_state(name, InstState::Active); return true; }
         if (adapter) err = adapter->asset_error();
         if (!err.empty()) {   // not asked: it keeps the def it has
             if (adapter->refused()) set_inst_state(name, InstState::Faulted, err);

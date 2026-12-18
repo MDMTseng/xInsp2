@@ -63,6 +63,7 @@ public:
         auto d = xi::Json::parse(j);
         std::this_thread::sleep_for(std::chrono::milliseconds(d["ms"].as_int(0)));
         if (d["v"].as_int(0) < 0) return false;
+        if (d["crash"].as_bool(false)) { volatile int* p = nullptr; *p = 1; }
         if (!stubborn_) v_ = d["v"].as_int(v_);
         log_ = d["log"].as_int(log_);
         return true;
@@ -213,6 +214,15 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
             await breakIt();
             await both(8);
             await up('both have v 8');
+        });
+        await t.test('load_project: a set_def that crashes is counted like any other', async () => {
+            await both(1);
+            const r = await s.cmd('load_project', recipe('crash.json', { a: { v: 1 }, b: { v: 1, crash: true } }));
+            assert.equal(r.ok, false);
+            const row = (await s.ok('get_health')).components.find((c) => c.kind === 'instance' && c.name === 'b');
+            assert.ok(row && row.crash_count >= 1, JSON.stringify(row));
+            await s.ok('load_project', recipe('fine.json', { a: { v: 1 }, b: { v: 1 } }));
+            await both(1);
         });
         await t.test('load_project: no run sees a part of it', async () => {
             await both(1);
