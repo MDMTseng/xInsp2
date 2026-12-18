@@ -344,7 +344,9 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
                 if (track && adapter) {
-                    record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after);
+                    // A verified def change makes a def staged before it obsolete (Codex v13 #4).
+                    if (record_transition_(principal, *iname, "exchange_instance", defs.before, defs.after))
+                        staged_def_superseded_(*iname);
                     // What an operator switched off is on disk before he hears that it is off.
                     if (std::string why; !adapter->sticky().empty() && !g_eng.plugin_mgr().keep_switch(*iname, defs.after, why)) {
                         send_rsp_err(srv, id, "'" + *iname + "' did it, but whether it is switched off could not be recorded: after a "

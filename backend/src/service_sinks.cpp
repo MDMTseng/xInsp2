@@ -139,6 +139,8 @@ void control_tick_() {
         std::string err;
         xi::quiet_plugin_call(*a, "get_def()", [&] { def = a->read_def(); return true; });
         g_eng.plugin_mgr().keep_switch(a->name(), def, err);   // logs
+        // A script switched it: its live def moved, so a def staged before is obsolete.
+        staged_def_superseded_(a->name());
     }
     for (auto& inst : all) {
         auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());

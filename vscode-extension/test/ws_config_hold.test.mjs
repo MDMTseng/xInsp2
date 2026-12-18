@@ -76,6 +76,7 @@ public:
     std::string exchange(const std::string& c) override {
         auto d = xi::Json::parse(c);
         blind_ = d["blind"].as_bool(blind_); stubborn_ = d["stubborn"].as_bool(stubborn_);
+        if (d["set_v"].valid()) v_ = d["set_v"].as_int(v_);   // a def change by a command
         return "{}";
     }
 private:
@@ -197,6 +198,15 @@ XI_WORKFLOW(other) { (void)wf; v_of("idle"); while (!std::filesystem::exists("${
             await held('a has v 7, b has v 1');
             await both(8);
             await up('both have v 8');
+        });
+        await t.test('a def changed by a command makes the staged one obsolete', async () => {
+            await both(1);
+            await s.ok('prepare_instance', { name: 'a', def: { v: 5 } });
+            await ex(s, 'a', { set_v: 9 });
+            const r = (await s.cmd('commit_group', { instances: ['a'] })).results[0];
+            assert.match(r.warning ?? '', /replaced by a later change/);
+            assert.equal(JSON.parse(typeof r.result === 'string' ? r.result : JSON.stringify(r.result)).v, 9);
+            await both(1);
         });
         await t.test('a later commit of the whole group ends it', async () => {
             await both(1);
