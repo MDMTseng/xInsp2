@@ -1498,6 +1498,11 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_override_model.py
                 $<TARGET_FILE:xinsp_backend> $<TARGET_FILE:switch_probe_plugin> $<TARGET_FILE:switch_probe_staged> --seeds 1-12)
     set_tests_properties(ws_override_model PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    # A live edit between a rollback's prepare and its commit wins (DefChannel).
+    add_test(NAME ws_rollback_overtaken
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_rollback_overtaken.py
+                $<TARGET_FILE:xinsp_backend> $<TARGET_FILE:switch_probe_staged>)
+    set_tests_properties(ws_rollback_overtaken PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_test(NAME ws_event_journal
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ws_event_journal.py
                 $<TARGET_FILE:xinsp_backend>)

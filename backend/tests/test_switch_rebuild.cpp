@@ -318,6 +318,20 @@ int main() {
         }
         FreeLibrary(staged);
     } else CHECK(!"the staged probe");
+    {   // A prepare that throws (a std exception, then a non-std one) leaves the channel Idle,
+        // never stuck in Preparing; the next prepare and commit work.
+        auto a = make();
+        CHECK(a->set_def(R"({"n":1})"));
+        for (int kind : {1, 2}) {
+            a->exchange("{\"set_throw\":" + std::to_string(kind) + "}");
+            bool threw = false;
+            try { (void)a->prepare(R"({"n":2})", ""); } catch (...) { threw = true; }
+            CHECK(threw && a->channel().state() == xi::DefChannel::State::Idle && !a->holds_staged());
+            CHECK(a->prepare(R"({"n":3})", ""));
+            a->commit();
+            CHECK(a->last_commit() == xi::DefChannel::Take::Ok && xi::Json::parse(a->get_def())["n"].as_int() == 3);
+        }
+    }
     {   // Commands, reads of the accepted def and reinits from several threads.
         auto a = make();
         CHECK(a->set_def(on));

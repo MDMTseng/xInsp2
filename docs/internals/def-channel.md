@@ -37,4 +37,7 @@ Script instances are unstaged: `prepare_instance` applies the def at once under 
 workflow barrier and the channel holds it Staged; `commit_group` proves it.
 
 Hot path: `process()` never touches the channel. Tests: `test_def_channel` (the table and
-an exchange-vs-prepare stress), `test_switch_rebuild`, `ws_config_history`.
+an exchange-vs-prepare stress), `test_switch_rebuild` (also a prepare that throws, std
+and not std: the channel ends Idle), `ws_config_history`, `ws_rollback_overtaken` (a live
+edit between a rollback's prepare and commit stays live; the rollback answers not done),
+`readonly_commands_*` (toolbox: a readonly command leaves `get_def()` unchanged).

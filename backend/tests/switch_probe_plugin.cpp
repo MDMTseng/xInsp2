@@ -44,6 +44,7 @@ public:
     }
     void process(xi::PackIn&, xi::PackOut&) override { latch_(); }
     bool set_def(const std::string& j) override {
+        if (const int t = std::exchange(set_throw_, 0)) { if (t == 1) throw std::runtime_error("set_def threw"); throw 42; }
         if (reject_ > 0) { --reject_; return false; }
         const auto d = xi::Json::parse(j);
         Conf c = conf_;
@@ -64,6 +65,7 @@ public:
     }
 #ifdef PROBE_STAGED
     bool prepare(const std::string& j, const std::string&) override {
+        if (slow_prepare_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow_prepare_ms_));
         Conf c = conf_;
         if (!read_(xi::Json::parse(j), c)) return false;
         std::lock_guard<std::mutex> g(mu_);
@@ -101,6 +103,8 @@ public:
         keep_on_fail_ = c["keep_on_fail"].as_bool(keep_on_fail_);
         refuse_drop_ = c["refuse_drop"].as_int(refuse_drop_);
         overwrite_fail_ = c["overwrite_fail"].as_int(overwrite_fail_);   // the next N prepares
+        slow_prepare_ms_ = c["slow_prepare_ms"].as_int(slow_prepare_ms_);   // every prepare sleeps this long
+        set_throw_ = c["set_throw"].as_int(set_throw_);   // next set_def throws: 1 std, 2 not std
         if (c["teach"].valid()) teach_ = c["teach"].dump();
         if (c["t"].valid()) conf_.t = c["t"].dump();
         crash_ = c["crash_get_def"].as_bool(crash_);
@@ -139,7 +143,7 @@ private:
     std::optional<Conf> staged_;
     std::string staged_def_;
     std::string teach_, call_;
-    int reject_ = 0, drop_commits_ = 0, refuse_drop_ = 0, commits_ = 0, overwrite_fail_ = 0;
+    int reject_ = 0, drop_commits_ = 0, refuse_drop_ = 0, commits_ = 0, overwrite_fail_ = 0, slow_prepare_ms_ = 0, set_throw_ = 0;
     bool keep_on_fail_ = false;
     bool crash_ = false;
     xi::OutputSwitch<int> out_;
