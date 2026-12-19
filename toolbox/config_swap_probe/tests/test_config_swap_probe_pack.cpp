@@ -113,6 +113,8 @@ static LoadedPlugin load_plugin(const char* path, const char* name,
     lp.get_iface = reinterpret_cast<xi_plugin_get_interface_fn>(GetProcAddress(lp.dll, "xi_plugin_get_interface"));
     if (lp.inst)
         lp.adapter = std::make_unique<xi::CAbiInstanceAdapter>(name, name, lp.dll, lp.inst);
+        // As the plugin manager does from plugin.json: get_status never makes a staged def stale.
+        lp.adapter->set_readonly_commands({"get_status"});
     return lp;
 }
 

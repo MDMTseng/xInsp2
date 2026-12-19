@@ -681,7 +681,8 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                                                           "commit()", /*gate_quarantined=*/false, [&] { inst->commit(); });
                 const auto take = adapter ? adapter->last_commit() : xi::DefChannel::Take::NotStaged;
                 proved = gr.ok() && take == xi::DefChannel::Take::Ok;
-                if (!proved) out[i].want.reset();
+                if (take != xi::DefChannel::Take::Ok) out[i].want.reset();   // (a failed hook keeps it: a
+                                                                             // later set def may converge to it)
                 const StaleReason* stale = gr.ok() && adapter ? stale_reason_(take, adapter->channel().why()) : nullptr;
                 if (gr.ok()) {   // a call of its own: a plugin that never could give its def still commits
                     auto d = read_def_(inst);
