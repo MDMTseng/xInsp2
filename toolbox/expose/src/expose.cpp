@@ -498,10 +498,9 @@ public:
 
     std::string get_def() const override {
         std::lock_guard<std::mutex> lk(mu_);
-        auto names = xi::Json::array();
-        for (auto& [name, ch] : channels_) { (void)ch; names.push(name); }
-        return xi::Json::object().set("count", (int)channels_.size())
-            .set("channels", names)
+        // The def is configuration only: which channels hold a frame is viewer state
+        // (list_channels says it), so a readonly subscribe / unsubscribe never changes it.
+        return xi::Json::object()
             .set("frame_wire_v3", wire_v3_)
             // E2 preview knobs + live state (read-only introspection).
             .set("preview_compress", preview_compress_)

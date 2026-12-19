@@ -294,18 +294,10 @@ load-bearing contract that lives only in a comment/convention.
   `xi_yyjson_abi` export was deleted at v12 (`backend/include/xi/xi_abi.hpp:959`),
   `json_fallback` is parsed but vestigial (`backend/include/xi/xi_cabi_adapter.hpp:46-52,105`),
   and the test file was deleted in `ca30c58` (2026-07-04). Nothing left to guard.
-- **Frame hint `int` wraps at 2^31 frames** (~248 days @ 100 fps, ~25 days @ 1 kfps)
-  — **still open.** Both script-entry ABIs still take `int frame`: v2
-  `xi_inspect_entry_tv(const xi_trigger_view*, int frame)` (authored via
-  `XI_INSPECT_ENTRY(t, frame)`, `backend/include/xi/xi_use.hpp:1052`) and legacy v1
-  `xi_inspect_entry(int64_t frame)` (`backend/include/xi/xi_script.hpp`); the crash
-  breadcrumb `last_frame` is `int` too (`backend/include/xi/xi_crash_dump.hpp:87`).
-  Diagnostic only — the wire `run_id` and the breadcrumb `last_run_id` are int64 and
-  correct. Widen with the next script-entry ABI change (a new symbol, since the
-  entry is versioned by symbol presence).
-
-## Bounded-in-practice (audited 2026-06-27 tax-when-unused sweep — left as-is)
-
+- ~~**Frame hint `int` wraps at 2^31 frames**~~ **(FIXED in v13 / `feat/def-channel`.)**
+  `xi_inspect_entry_tv`, the workflow entries and the legacy `xi_inspect_entry` all take
+  `int64_t`; the legacy prototype is force-included, so an `int` definition fails to
+  compile.
 - **`TriggerBus::source_last_emit_mono_us_` has no age-based eviction**
   (`backend/include/xi/xi_trigger_bus.hpp:185,244-255`). A map keyed by emitter
   source name, stamped every emit. It can't be TTL-evicted because its whole purpose

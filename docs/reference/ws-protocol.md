@@ -1290,8 +1290,11 @@ instance: no `on_fault: "reinit"` comes between the command and the snapshot. Th
 such exchange (control plane, never per frame), so list polling/status commands
 in `readonly_commands`. Script-declared instances declare no readonly commands and
 are always bracketed. While a def is staged on an instance (`prepare_instance` waiting
-for its `commit_group`), any exchange command not in `readonly_commands` makes it
-obsolete: the commit then answers `stale: "superseded"`. Script instances are unstaged:
+for its `commit_group`), anything that may change the live def makes it obsolete: a
+`set_instance_def`, a recipe, a rollback, a fault reinit, or an exchange whose top-level
+`command` is not in the plugin's `readonly_commands` (an unknown command counts as a
+change; the check is made on every attempt, also one that fails or throws). The commit
+then answers `stale: "superseded"`, and nothing staged before a script reload survives it. Script instances are unstaged:
 `prepare_instance` applies the def at once (under the workflow barrier) and
 `commit_group` proves it.
 

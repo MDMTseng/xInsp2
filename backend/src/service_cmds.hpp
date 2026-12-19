@@ -201,6 +201,10 @@ void cmd_reset_dispatch_stats_(xi::ws::Server& srv, int64_t id, const xp::Parsed
 // set_instance_def / clear_override replaced the def that an earlier prepare_instance
 // staged: the next commit_group must not put that one live (service_cmd_dispatch.cpp).
 void staged_def_superseded_(const std::string& instance);
+// A script instance's setter is about to run: its channel's live_seq moves (service_cmd_dispatch.cpp).
+void script_def_changing_(const std::string& instance);
+// The script was unloaded or swapped: every script channel goes (nothing staged survives).
+void script_chans_clear_();
 
 // ---- config choke point (production-ready-core.md §2.2/§2.3; service_main.cpp) ----
 // EVERY def mutation funnels through apply_config_change_. It writes one `config`

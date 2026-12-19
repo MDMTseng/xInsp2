@@ -67,6 +67,7 @@ bool plugin_marks_readonly_(const std::string& instance, const std::string& comm
     if (command.empty()) return false;
     auto inst = xi::InstanceRegistry::instance().find(instance);
     if (!inst) return false;   // script-declared instances declare nothing → control-only
+    if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) return a->is_readonly(command);   // one snapshot
     auto* pi = g_eng.plugin_mgr().find_plugin(inst->plugin_name());
     if (!pi) return false;
     for (auto& c : pi->readonly_commands)

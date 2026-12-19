@@ -416,7 +416,7 @@ async function run() {
 #include <vector>
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     // Synthetic frame with two bright blobs (a single-shot cmd:run carries no
     // camera frame — current_trigger() is inactive).
     const int W = 320, H = 240;

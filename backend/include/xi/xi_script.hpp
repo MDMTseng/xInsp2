@@ -8,7 +8,7 @@
 // order of preference):
 //
 //   Script-entry ABI v2 (A4, PREFERRED — explicit trigger, no ambient seam):
-//     extern "C" void xi_inspect_entry_tv(const xi_trigger_view* tv, int frame);
+//     extern "C" void xi_inspect_entry_tv(const xi_trigger_view* tv, int64_t frame);
 //   authored via the blessed macro in <xi/xi_use.hpp>:
 //     XI_INSPECT_ENTRY(t, frame) { ... use t ... }
 //   The host FILLS a self-contained xi_trigger_view (image handles + meta doc +

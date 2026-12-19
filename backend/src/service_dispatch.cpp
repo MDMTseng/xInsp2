@@ -945,7 +945,9 @@ void config_fault_touch_(const std::string& instance) {
 // One update: groups the proved `targets` cover end, `add` (a new partial failure) starts,
 // and the hold bit is written once — it never drops for a moment between the two.
 void config_fault_covered_(const std::set<std::string>& targets, std::optional<FaultGroup> add) {
-    auto& gs = g_fault.groups;
+    // The new state is built first (pinning may throw) and published in one step: a
+    // throw leaves the old groups and the hold as they were.
+    auto gs = g_fault.groups;
     const size_t n = gs.size();
     gs.erase(std::remove_if(gs.begin(), gs.end(), [&](const FaultGroup& g) {
         return !g.targets.empty() &&
@@ -954,6 +956,7 @@ void config_fault_covered_(const std::set<std::string>& targets, std::optional<F
     const bool ended = gs.size() != n && gs.empty() && !add;
     if (add) { pin_group_(*add); gs.push_back(std::move(*add)); }
     if (ended) g_fault = {};
+    else g_fault.groups = std::move(gs);
     hold_set_(kHoldFault, !g_fault.groups.empty());
     if (!ended) return;
     set_status_internal("@commit", "ok");

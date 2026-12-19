@@ -25,6 +25,7 @@
 #include "xi_seh.hpp"           // seh_exception: a plugin's hardware fault, rethrown here
 #include "xi_workflow_table.hpp"  // P2b-1 use-trace index
 #include "xi_def_channel.hpp"     // DefChannel: the one owner of staging
+#include "xi_protocol.hpp"        // get_string_field: the top-level "command" of an exchange
 #include "xi_kept_reply.hpp"      // fetch_kept_reply (ABI v13 exchange)
 
 #include <atomic>
@@ -687,20 +688,25 @@ public:
     bool prepare(const std::string& d, const std::string& folder) override {
         if (!inst_) return false;
         const uint64_t base = chan_.begin_prepare();   // what was staged goes now
+        // Whatever leaves this function without staging (false, any exception, SEH
+        // translated) leaves the channel Idle: never stuck in Preparing.
+        struct Settle {
+            DefChannel& c; bool done = false;
+            ~Settle() { if (!done) c.idle(DefChannel::Why::Failed); }
+        } settle{chan_};
         if (!prepare_fn_) {   // unstaged: prepare = set_def, live at once; commit proves it
-            if (!InstanceBase::prepare(d, folder)) { chan_.idle(DefChannel::Why::Failed); return false; }
+            if (!InstanceBase::prepare(d, folder)) return false;
             chan_.staged({d, std::nullopt, {}, chan_.live_seq()});
-            return true;
+            return settle.done = true;
         }
         const std::string def = over_refused_(d);
         assets::Hold hold;
-        if (!hold_assets_(def, hold)) { chan_.idle(DefChannel::Why::None); return false; }
+        if (!hold_assets_(def, hold)) { chan_.idle(DefChannel::Why::None); return settle.done = true, false; }
         ImagePool::OwnerGuard g(owner_id_);
-        bool ok = false;
-        try { ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0; }
-        catch (...) { chan_.idle(DefChannel::Why::Failed); throw; }   // crash: the caller's fault boundary
-        if (ok) { chan_.staged({def, std::nullopt, std::move(hold), base}); return true; }
-        chan_.idle(DefChannel::Why::Failed);
+        if (prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0) {
+            chan_.staged({def, std::nullopt, std::move(hold), base});
+            return settle.done = true;
+        }
         raise_plugin_fault(take_fault_fn_);
         return false;
     }
@@ -714,13 +720,15 @@ public:
 #ifndef NDEBUG
         LcGate lc(this, "commit"); if (!lc.ok()) return;
 #endif
+        ImagePool::OwnerGuard g(owner_id_);
+        // Eligibility is decided inside the admission boundary: no exchange (also a
+        // "$conn..." notice on a worker) can enter between the decision and the hook.
+        CallScope cs(this);
         DefChannel::Entry e;
         last_commit_ = chan_.take_for_commit(e);
         if (last_commit_ == DefChannel::Take::NotStaged) return;
         if (last_commit_ == DefChannel::Take::Stale) { tell_drop_(); return; }
         if (!commit_fn_) { chan_.end_commit(true); last_project_ = std::move(e.project); return; }   // unstaged: live since its prepare
-        ImagePool::OwnerGuard g(owner_id_);
-        CallScope cs(this);
         int rc = -1;
         try { rc = commit_fn_(inst_); }
         catch (...) { chan_.end_commit(false); throw; }   // a crash: the caller's fault boundary
@@ -752,20 +760,25 @@ public:
     void drop_if_stale() { if (chan_.stale()) drop_staged(DefChannel::Why::Superseded); }
     bool holds_staged() const { return chan_.holds(); }
     DefChannel& channel() { return chan_; }
-private:
-    bool is_readonly_(const std::string& cmd_json) const {
-        if (readonly_.empty()) return false;
-        const std::string c = exchange_command_name(cmd_json);
-        for (auto& r : readonly_) if (r == c) return true;
+    // Is `command` readonly for this instance? The ONE answer (seat auth, history
+    // bracketing and staging all ask here): the instance's own snapshot of plugin.json
+    // readonly_commands, plus the core's "$conn..." notices. Unknown = it may change the def.
+    bool is_readonly(const std::string& command) const {
+        if (command.rfind("$conn", 0) == 0) return true;
+        if (command.empty()) return false;
+        for (auto& r : readonly_) if (r == command) return true;
         return false;
     }
-    // Tell the plugin to forget its slot. Its answer is not needed (B1): a fault here is
-    // logged and recorded like any other, nothing else is called.
+private:
+    bool is_readonly_(const std::string& cmd_json) const {   // top-level "command" only
+        return is_readonly(proto::get_string_field(cmd_json, "command").value_or(std::string()));
+    }
+    // Tell the plugin to forget its slot. Its answer is not needed (B1). A fault (throw or
+    // SEH) propagates to the caller's fault boundary (guarded_plugin_call) like any other.
     void tell_drop_() {
         if (!prepare_fn_ || !inst_) return;
         ImagePool::OwnerGuard g(owner_id_);
-        try { if (prepare_fn_(inst_, nullptr, nullptr) != 0) raise_plugin_fault(take_fault_fn_); }
-        catch (const std::exception& e) { std::fprintf(stderr, "[xinsp2] '%s': dropping the staged def: %s\n", name_.c_str(), e.what()); }
+        if (prepare_fn_(inst_, nullptr, nullptr) != 0) raise_plugin_fault(take_fault_fn_);
     }
 public:
     // plugin.json readonly_commands: exchanges that never change the def.
@@ -979,6 +992,9 @@ public:
         }
         void* old = inst_;
         inst_ = fresh;                             // swap BEFORE destroying old
+        // The new object has an empty staging slot: nothing staged on the old one may commit.
+        chan_.bump();
+        chan_.idle(DefChannel::Why::Superseded);
         object_.fetch_add(1, std::memory_order_acq_rel);
         // A1/A2 (redteam doc 21): the cap funnel runs the provider handler with
         // no CallScope, so a concurrent cap handler may still be executing against

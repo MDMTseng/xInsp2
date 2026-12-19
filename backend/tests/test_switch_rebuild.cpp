@@ -260,6 +260,21 @@ int main() {
             a->exchange(R"({"command":"peek"})");
             a->commit();
             CHECK(a->last_commit() == xi::DefChannel::Take::Ok && xi::Json::parse(a->get_def())["n"].as_int() == 12);
+            // A "$conn..." notice (the core's own, on a worker) is readonly; an unknown command
+            // or a nested "command" key that is not top-level is not.
+            CHECK(a->prepare(R"({"n":16})", ""));
+            a->exchange(R"({"command":"$conn_closed","conn":3})");
+            a->commit();
+            CHECK(a->last_commit() == xi::DefChannel::Take::Ok);
+            CHECK(a->prepare(R"({"n":17})", ""));
+            a->exchange(R"({"x":{"command":"peek"},"n":18})");
+            a->commit();
+            CHECK(a->last_commit() == xi::DefChannel::Take::Stale);
+            // An in-place reinit replaces the object (empty slot): nothing staged on the old one commits.
+            a->arm_reinit(make2, &host, {}, {});
+            CHECK(a->prepare(R"({"n":19})", "") && a->reinit());
+            a->commit();
+            CHECK(a->last_commit() != xi::DefChannel::Take::Ok && !a->holds_staged());
             // set_def while staged: obsolete.
             CHECK(a->prepare(R"({"n":14})", "") && a->set_def(R"({"n":15})"));
             a->commit();

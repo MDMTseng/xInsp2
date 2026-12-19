@@ -290,6 +290,9 @@ std::string script_refused_text_(const std::string& name) {
     return it == g_eng.script_refused.end() ? std::string() : "instance '" + name + "' does not run: " + it->second + "; set its def";
 }
 int script_set_def_(const std::string& name, const std::string& def) {
+    // Every attempt, before the call: a setter that changes the def and then fails or
+    // throws has still made what was staged obsolete (the shared setter boundary).
+    script_def_changing_(name);
     const int rc = g_eng.script().set_instance_def(name.c_str(), def.c_str());
     if (rc == 0) script_refused_(name, {});
     return rc;

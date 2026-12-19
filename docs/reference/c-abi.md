@@ -1005,7 +1005,8 @@ it or with another value ("recompile the script"). The force-included
 `xi_script_support.hpp` emits it; a hand-built script DLL writes
 `XI_SCRIPT_ABI_STAMP();` (`xi_script.hpp`). `xi_inspect_entry_tv(const
 xi_trigger_view*, int64_t frame)` and the workflow entries take a 64-bit frame
-(the legacy entry without a trigger view keeps `int`). `xi_script_exchange_instance`
+(also the legacy entry without a trigger view, `xi_inspect_entry(int64_t)`; it is declared
+in the force-included `xi_script_support.hpp`, so an `int` definition fails to compile). `xi_script_exchange_instance`
 keeps a reply that does not fit and hands it out on a call with `cmd_json ==
 NULL`, like a plugin's exchange.
 

@@ -238,9 +238,10 @@ XI_WORKFLOW(top_insp,
   (`<instance>:dependency_missing`) until the trace is rebuilt (next script swap
   or project open); a new instance with the old name does not inherit the old
   relation.
-- **Runner.** `xinsp-runner` drives the legacy `xi_inspect_entry(int64_t)` only; a
-  valid `XI_WORKFLOW(main)` / `XI_INSPECT_ENTRY` script is refused there with
-  `unsupported_in_runner` (run it on the backend), not `compile_error`.
+- **Runner.** `xinsp-runner` drives `xi_inspect_entry(int64_t)` and `XI_INSPECT_ENTRY`
+  (with an empty trigger view: the runner has no sources); a valid `XI_WORKFLOW(main)`
+  script is refused there with `unsupported_in_runner` (run it on the backend), not
+  `compile_error`.
 
 ### Calling a workflow — `call` / `call_async`
 

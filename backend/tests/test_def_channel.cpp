@@ -38,8 +38,6 @@ int main() {
         const uint64_t s0 = c.live_seq();
         c.after_exchange([] { return false; });   // Idle: nothing
         CHECK(c.live_seq() == s0);
-        CHECK(xi::exchange_command_name(R"({"command": "peek","x":1})") == "peek");
-        CHECK(xi::exchange_command_name(R"({"n":1})").empty());
     }
     {   // stress: exchanges racing prepares. A prepare whose window an exchange overlapped
         // must never commit Ok.

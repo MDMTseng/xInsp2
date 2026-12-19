@@ -370,6 +370,7 @@ void cmd_compile_and_load_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
             // publication happens-before via g_eng.script_mu, which every run
             // also holds when it snapshots the script + generation.
             g_eng.script_generation.fetch_add(1, std::memory_order_relaxed);
+            script_chans_clear_();   // a new load: nothing staged on the old one survives
             // P2b-1: the new script's workflow table (run-side `main` decl swaps
             // under the same script_mu every run snapshots it under).
             workflows_swap_locked_(g_eng.script());
@@ -649,6 +650,7 @@ bool unload_script_for_project_switch_() {
             workflows_swap_locked_(g_eng.script());   // -> legacy `main` only, no table decls
         }
     }
+    if (had) script_chans_clear_();   // nothing staged on the unloaded script survives
     if (had) std::fprintf(stderr, "[xinsp2] project switch: unloaded the previous project's script\n");
     // P2b-3: nothing may still show that script's status — including a failed
     // compile that never loaded (had == false).

@@ -131,14 +131,4 @@ private:
     Why why_ = Why::None;          // mu_
 };
 
-// `"command":"<name>"` of an exchange (cold path: only while something is staged).
-inline std::string exchange_command_name(const std::string& cmd_json) {
-    const auto k = cmd_json.find("\"command\"");
-    if (k == std::string::npos) return {};
-    auto q = cmd_json.find('"', cmd_json.find(':', k + 9));
-    if (q == std::string::npos) return {};
-    const auto e = cmd_json.find('"', q + 1);
-    return e == std::string::npos ? std::string() : cmd_json.substr(q + 1, e - q - 1);
-}
-
 } // namespace xi

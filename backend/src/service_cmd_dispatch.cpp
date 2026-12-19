@@ -283,6 +283,7 @@ static xi::DefChannel& script_chan_(const std::string& name);   // below
 // Is `command` declared read-only by the backend instance's plugin (plugin.json
 // readonly_commands)? Host-internal "$conn..." commands are the core's own.
 static bool exchange_readonly_(const std::shared_ptr<xi::InstanceBase>& inst, const std::string& command) {
+    if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) return a->is_readonly(command);   // one snapshot
     if (command.rfind("$conn", 0) == 0) return true;
     if (command.empty()) return false;
     auto* pi = g_eng.plugin_mgr().find_plugin(inst->plugin_name());
@@ -439,11 +440,18 @@ static const StaleReason* stale_reason_(xi::DefChannel::Take t, xi::DefChannel::
     }
 }
 
+void script_def_changing_(const std::string& instance) { script_chan_(instance).bump(); }
+void script_chans_clear_() { g_script_chans.clear(); }
+
 // The live def of `instance` changed outside a commit: what was staged on it is obsolete.
 // A plugin is told to drop it now (its pins go).
 void staged_def_superseded_(const std::string& instance) {
     if (auto inst = xi::InstanceRegistry::instance().find(instance)) {
-        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) { a->channel().bump(); a->drop_if_stale(); }
+        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) {
+            a->channel().bump();
+            (void)guarded_plugin_call(instance.c_str(), a, inst->plugin_name(), "drop staged def",
+                                      /*gate_quarantined=*/false, [&] { a->drop_if_stale(); });
+        }
     } else {
         script_chan_(instance).bump();
     }
@@ -607,7 +615,11 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         xi::assets::Hold warm;   // looked up (and hashed, once) before any workflow is held
         std::string no_asset;
         (void)xi::assets::store().hold(def_str, warm, no_asset);
-        if (!adapter || !adapter->staged()) {   // unstaged: the def goes live now (also a script instance)
+        if (!inst) {
+            // A script instance: the def goes live now, and the workflow trace has no index
+            // for script instances, so a scoped hold cannot know its users: drain all.
+            guard = quiesce_dispatch_for_lifecycle_op_("prepare_instance", &srv);
+        } else if (!adapter || !adapter->staged()) {   // unstaged plugin: the def goes live now
             std::vector<std::string> one{*iname};
             const auto h = barrier.hold(one, {}, /*from_trace=*/false, err);
             if (h == WorkflowBarrier::Hold::Failed) return send_rsp_err(srv, id, "prepare_instance: " + err);
@@ -1045,7 +1057,10 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         bool plan_written = false;
         const auto layer = [&] { return plan.write ? "both" : "project"; };
         // Undo what the rollback did outside the live slot.
-        auto unstage = [&] { if (staged) adapter->drop_staged(xi::DefChannel::Why::Rollback); };
+        auto unstage = [&] {
+            if (staged) (void)guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(), "drop staged def",
+                                                  /*gate_quarantined=*/false, [&] { adapter->drop_staged(xi::DefChannel::Why::Rollback); });
+        };
         auto restore_override = [&](std::string& e) {
             if (!plan_written || override_finish_plan_(*iname, plan, false)) return true;
             e += "; the machine override file could not be put back";
@@ -1086,11 +1101,19 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
                 outs[0].ok = false;
                 outs[0].result = std::string("{\"error\":\"") + why + "\"}";
             };
-            if (outs[0].ok && outs[0].unreadable) bad("the def could not be read back; whether the rollback applied is unknown");
+            // A live edit that came in between (the commit found the staged def stale) wins:
+            // the rollback did not happen and that edit stays live, nothing is put back.
+            const bool overtaken = outs[0].ok && !outs[0].proved;
+            if (overtaken) bad("a change of the def came in between: the rollback did not apply; that change stays live");
+            else if (outs[0].ok && outs[0].unreadable) bad("the def could not be read back; whether the rollback applied is unknown");
             else if (outs[0].ok && same_def_(*before[0], outs[0].result) &&
                      check_commit_(*def, std::nullopt, outs[0].result) != CommitCheck::Applied)
                 bad("the effective def did not change and is not the requested generation");
-            if (!outs[0].ok) {
+            if (overtaken) {
+                unstage();
+                config_fault_put_(fault);
+                undone = true;
+            } else if (!outs[0].ok) {
                 bool back = is_before();
                 if (!back && prepare_one_(*iname, complete_def_(*iname, *before[0], read_def_(inst).value_or("{}")), std::nullopt, data, err)) {
                     commit_targets_(targets, before, principal, "rollback", nullptr, /*record=*/false);

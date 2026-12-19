@@ -733,6 +733,18 @@ target_compile_definitions(harness_staged_test PRIVATE
     STAGED_DLL_PATH="$<TARGET_FILE:config_swap_probe>")
 add_dependencies(harness_staged_test config_swap_probe)
 add_test(NAME harness_staged_test COMMAND harness_staged_test)
+# Every plugin.json readonly command leaves get_def() unchanged (the host trusts the list:
+# staging, history bracketing, observer seats). One process per plugin (one harness each).
+add_executable(readonly_commands_test ../sdk/testing/tests/readonly_commands_test.cpp)
+target_include_directories(readonly_commands_test PRIVATE
+    ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${XINSP2_TESTING_DIR})
+foreach(_ro config_swap_probe control_probe expose folder_source health_probe mock_camera record_save synced_stereo template_probe)
+    if(TARGET ${_ro})
+        add_dependencies(readonly_commands_test ${_ro})
+        add_test(NAME readonly_commands_${_ro} COMMAND readonly_commands_test
+                 $<TARGET_FILE:${_ro}> ${CMAKE_CURRENT_SOURCE_DIR}/${_ro}/plugin.json)
+    endif()
+endforeach()
 
 # OpenMP plugin unload (SDK pin in xi_abi.hpp). omp_probe runs OpenMP work and
 # is unloaded with worker threads alive; harness_omp_test must exit 0. Three
