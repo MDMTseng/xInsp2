@@ -1017,11 +1017,12 @@ inline int take_plugin_fault(uint32_t* code, char* what, int len) {
 //   * xi_plugin_create pins every known OpenMP runtime already loaded in the
 //     process (by module name), and, when this TU is built with OpenMP, the
 //     runtime omp_get_max_threads lives in (catches an unknown runtime name);
-//   * the pack door pins again once, after the first process() returns (for a
-//     runtime a library loads lazily on first use).
+//   * xi_plugin_destroy pins again when the last instance of this DLL goes, i.e.
+//     right before the host can unload it: that catches a runtime first loaded
+//     later (lazily by a library, in an exchange, in any call).
 // A pinned runtime stays loaded for the life of the process (a few hundred KB);
-// the plugin DLL itself still unloads. Per frame the cost is one relaxed atomic
-// load. Not having OpenMP costs a few failed module lookups, once.
+// the plugin DLL itself still unloads. No per-frame cost: one atomic per create /
+// destroy. Not having OpenMP costs a few failed module lookups per teardown.
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) int __stdcall GetModuleHandleExW(
     unsigned long dwFlags, const wchar_t* lpModuleName, struct HINSTANCE__** phModule);
@@ -1064,16 +1065,18 @@ inline int pin_loaded_openmp_runtimes() {
 #endif
     return n;
 }
-// Once per plugin DLL: at the first create, and after the first process().
+// Picks the zero-argument `bool f()` of an overload set and names the class that
+// declares it (XI_PLUGIN_STAGED: does the plugin override drop_staged()?).
+template <class X> constexpr auto zero_arg_member(bool (X::*p)()) { return p; }
+// Live instances of THIS plugin DLL (each DLL has its own copy of this inline var).
+inline std::atomic<int>& plugin_instances() { static std::atomic<int> n{0}; return n; }
+// At the first create (once per DLL), and at every teardown of the last instance.
 inline void pin_openmp_on_create() {
     static const int once = pin_loaded_openmp_runtimes();
     (void)once;
 }
-inline void pin_openmp_after_first_process() {
-    static std::atomic<bool> done{false};
-    if (done.load(std::memory_order_relaxed)) return;
-    pin_loaded_openmp_runtimes();
-    done.store(true, std::memory_order_relaxed);
+inline void pin_openmp_on_last_destroy() {
+    if (plugin_instances().fetch_sub(1, std::memory_order_acq_rel) == 1) pin_loaded_openmp_runtimes();
 }
 } // namespace xi::detail
 
@@ -1082,7 +1085,11 @@ inline void pin_openmp_after_first_process() {
 extern "C" XI_EXPORT                                               \
 void* xi_plugin_create(const xi_host_api* host, const char* name) {            \
     ::xi::detail::pin_openmp_on_create();                                      \
-    try { return new ClassName(host, name); }                                   \
+    try {                                                                      \
+        void* p = new ClassName(host, name);                                    \
+        ::xi::detail::plugin_instances().fetch_add(1, std::memory_order_acq_rel); \
+        return p;                                                              \
+    }                                                                          \
     XI_PLUGIN_CATCH_("create()")                                               \
     return nullptr; /* fail-loud: the host logs a skipped instance either way */ \
 }                                                                              \
@@ -1092,6 +1099,7 @@ void xi_plugin_destroy(void* inst) {                                           \
     /* A destructor throwing across the C ABI is UB — swallow it in-plugin. */  \
     try { delete static_cast<ClassName*>(inst); }                               \
     XI_PLUGIN_CATCH_("destructor")                                             \
+    if (inst) ::xi::detail::pin_openmp_on_last_destroy();   /* before any unload */ \
 }                                                                              \
                                                                                \
 /* B2 defense-in-depth: every per-call export catches C++ exceptions HERE, in   */ \
@@ -1168,7 +1176,8 @@ int xi_plugin_take_fault(uint32_t* code, char* what, int len) {                \
 // plugin that doesn't export these (didn't use this macro) is driven through the
 // host's gated set_def fallback instead, which is always safe.
 #define XI_PLUGIN_STAGED(ClassName)                                            \
-static_assert(!std::is_same_v<decltype(&ClassName::drop_staged), bool (xi::Plugin::*)()>, \
+static_assert(!std::is_same_v<decltype(::xi::detail::zero_arg_member(&ClassName::drop_staged)), \
+                             bool (xi::Plugin::*)()>,                          \
               #ClassName " uses XI_PLUGIN_STAGED: it must override drop_staged() " \
               "(forget what prepare() staged, return true; the default says "      \
               "\"not dropped\" and keeps the staged def's assets pinned).");      \
@@ -1202,9 +1211,7 @@ extern "C" xi_pack_handle xi__frame_proc_##ClassName(void* inst,              \
                                                       xi_pack_handle in) {    \
     auto* self = static_cast<ClassName*>(inst);                                \
     try {                                                                      \
-        xi_pack_handle out = self->pack_door_abi(in);                          \
-        ::xi::detail::pin_openmp_after_first_process();                        \
-        return out;                                                            \
+        return self->pack_door_abi(in);                                        \
     }                                                                          \
     XI_PLUGIN_CATCH_("pack-door process()")                                    \
     return XI_PACK_NULL; /* hard failure sentinel (a CONTRACT failure is a    \

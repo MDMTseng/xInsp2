@@ -184,7 +184,15 @@ public:
     }
     std::string exchange(void* inst, const std::string& cmd) {
         if (!exchange_) return {};
-        return grow_([&](char* b, int n) { return exchange_(inst, cmd.c_str(), b, n); });
+        // The command runs once: a reply that does not fit is kept by the plugin and
+        // fetched with cmd == NULL (xi_kept_reply.hpp), never by running it again.
+        std::vector<char> buf(xi::detail::kExchangeInitialCap);
+        int n = exchange_(inst, cmd.c_str(), buf.data(), int(buf.size()));
+        if (n < 0)
+            n = xi::detail::fetch_kept_reply(buf, n, xi::detail::kKeptReplyHeadroom,
+                [&](char* b, int len) { return exchange_(inst, nullptr, b, len); },
+                [&] { exchange_(inst, nullptr, nullptr, 0); });
+        return n > 0 ? std::string(buf.data(), size_t(n)) : std::string();
     }
 
     PackOut input() const { return PackOut(fi, fi4); }
@@ -232,8 +240,9 @@ private:
         if (std::strcmp(id, "xi.cap") == 0 && v == 1) return &cap;
         return real_iface_() ? real_iface_()(id, v) : nullptr;
     }
-    // The ABI answers -n when the buffer is too small (n = bytes needed).
-    static constexpr int kFirstBuffer = 64 * 1024;
+    // get_def answers -n when the buffer is too small (n = bytes needed); it has no
+    // side effects, so it is simply asked again.
+    static constexpr int kFirstBuffer = (int)xi::detail::kExchangeInitialCap;
     template <class Fn>
     static std::string grow_(Fn fn) {
         std::vector<char> buf(kFirstBuffer);

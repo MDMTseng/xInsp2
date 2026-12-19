@@ -14,7 +14,9 @@ extern "C" OMP_SPIN_API int omp_probe_spin();
 class OmpProbe : public xi::Plugin {
 public:
     using xi::Plugin::Plugin;
-    void process(xi::PackIn&, xi::PackOut& out) override { out.i64("threads", omp_probe_spin()); }
+    void process(xi::PackIn& in, xi::PackOut& out) override {   // "skip": no OpenMP in this call
+        out.i64("threads", in.i64_or("skip", 0) ? 0 : omp_probe_spin());
+    }
     std::string exchange(const std::string& cmd) override {
         if (cmd.find("\"spin\"") != std::string::npos)
             return "{\"threads\":" + std::to_string(omp_probe_spin()) + "}";

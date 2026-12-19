@@ -28,6 +28,11 @@ inline constexpr size_t kRerunHeadroom     = 1024;
 // this cap -1..XI_USE_MIN_CODE are never sizes, always XI_USE_* codes.
 static_assert(kExchangeInitialCap > (size_t)(-(XI_USE_MIN_CODE)) + 1,
               "a kept reply's -size must not overlap the XI_USE_* codes");
+static_assert(XI_USE_MIN_CODE <= XI_USE_ENOENT && XI_USE_MIN_CODE <= XI_USE_ECRASHED &&
+              XI_USE_MIN_CODE <= XI_USE_EQUARANTINED && XI_USE_MIN_CODE <= XI_USE_ENODOOR &&
+              XI_USE_MIN_CODE <= XI_USE_ESINK && XI_USE_MIN_CODE <= XI_USE_EOFFTHREAD &&
+              XI_USE_MIN_CODE <= XI_USE_EHELD && XI_USE_MIN_CODE <= XI_USE_ENOTTAKEN,
+              "XI_USE_MIN_CODE must be the lowest XI_USE_* code");
 
 // Producer side. Key = what the reply belongs to (an instance name or pointer).
 template <class Key>

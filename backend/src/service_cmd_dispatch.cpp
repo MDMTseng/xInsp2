@@ -423,16 +423,22 @@ static std::set<std::string> g_script_superseded;   // see StagedDef::stale
 struct StagedDef {
     std::weak_ptr<xi::InstanceBase> inst;
     std::string def;
-    const char* stale = nullptr;
+    const struct StaleReason* stale = nullptr;
     std::optional<std::string> project;   // the project layer once it is live (a machine override applies)
 };
 static std::unordered_map<std::string, StagedDef> g_staged_defs;
-static constexpr const char* kStaleSuperseded =
-    "nothing was committed: the prepared def was replaced by a later change; prepare it again";
-static constexpr const char* kStaleFailed =
-    "nothing was committed: the last commit of this def failed; prepare it again";
-static constexpr const char* kStaleRollback =
-    "nothing was committed: what is staged comes from a failed rollback; prepare a def first";
+// Why a staged def must not go live: `code` is the reply's machine-readable "stale",
+// `text` its "warning".
+struct StaleReason { const char* code; const char* text; };
+static constexpr StaleReason kStaleSupersededR{"superseded",
+    "nothing was committed: the prepared def was replaced by a later change; prepare it again"};
+static constexpr StaleReason kStaleFailedR{"failed",
+    "nothing was committed: the last commit of this def failed; prepare it again"};
+static constexpr StaleReason kStaleRollbackR{"rollback",
+    "nothing was committed: what is staged comes from a failed rollback; prepare a def first"};
+static constexpr const StaleReason* kStaleSuperseded = &kStaleSupersededR;
+static constexpr const StaleReason* kStaleFailed = &kStaleFailedR;
+static constexpr const StaleReason* kStaleRollback = &kStaleRollbackR;
 // ABI v13: the plugin forgets its staged def. A fault here is logged, not fatal: the
 // host never commits a stale entry anyway.
 static void drop_plugin_staging_(const std::shared_ptr<xi::InstanceBase>& inst) {
@@ -663,6 +669,7 @@ struct CommitOutcome {
     bool recorded = false;
     std::optional<std::string> after;   // effective def after the commit (ok only)
     std::string warning;                // live, but not exactly the prepared def
+    const StaleReason* stale = nullptr; // nothing new went live: why (also in `warning`)
     std::optional<std::string> want;    // what was prepared for it, when that is known
     bool proved = true;                 // the prepared def went live, as far as anybody can tell
     bool unreadable = false;            // backend instance: get_def() gave nothing after the commit
@@ -697,7 +704,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     g_staged_defs.erase(st);
                     st = g_staged_defs.end();
                 }
-                const char* stale = st != g_staged_defs.end() ? st->second.stale : nullptr;
+                const StaleReason* stale = st != g_staged_defs.end() ? st->second.stale : nullptr;
                 if (st != g_staged_defs.end() && !stale) out[i].want = st->second.def;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
                 // Only a fresh prepare proves anything. Without one (a bare retry after a partial
@@ -734,7 +741,7 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     r = "{\"error\":" + xi::json_escape(why) + "}";
                 }
                 if (stale) {   // stays marked until the next prepare
-                    if (ok) out[i].warning = stale;
+                    if (ok) { out[i].warning = stale->text; out[i].stale = stale; }
                 } else if (st != g_staged_defs.end()) {
                     // ABI v13: commit() returns a status (a failure arrived above as Threw),
                     // so the effective def is no longer compared with the prepared one.
@@ -752,7 +759,8 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     found = true;
                 } else if (g_script_superseded.count(targets[i])) {
                     if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
-                    out[i].warning = kStaleSuperseded;
+                    out[i].warning = kStaleSuperseded->text;
+                    out[i].stale = kStaleSuperseded;
                     proved = false;
                 } else if (auto pit = g_script_prepared.find(targets[i]); pit == g_script_prepared.end() ||
                            pit->second.generation != g_eng.script_generation.load(std::memory_order_relaxed)) {
@@ -879,9 +887,7 @@ static void finish_commit_(xi::ws::Server& srv, int64_t id, DispatchPoolGuard& g
             results += ",\"result\":"; results += outs[i].result.empty() ? "null" : outs[i].result;
             if (!outs[i].warning.empty()) { results += ",\"warning\":"; xp::json_escape_into(results, outs[i].warning); }
             // A machine-readable reason next to the text (clients match this, not the words).
-            if (const auto& w = outs[i].warning; w == kStaleSuperseded) results += ",\"stale\":\"superseded\"";
-            else if (w == kStaleFailed) results += ",\"stale\":\"failed\"";
-            else if (w == kStaleRollback) results += ",\"stale\":\"rollback\"";
+            if (outs[i].stale) { results += ",\"stale\":"; xp::json_escape_into(results, outs[i].stale->code); }
             results += "}";
             if (!outs[i].ok) any_fail = true;
         }

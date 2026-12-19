@@ -156,7 +156,7 @@ load-bearing contract that lives only in a comment/convention.
   started from run/lane threads get fresh, untranslated workers (crash_dump
   path), which is one more reason the raw-`#pragma omp` guard steers authors to
   `xi::parallel_for`.
-- **OpenMP runtime is pinned only by the SCRIPT loader** (open, low; found in the
+- ~~**OpenMP runtime is pinned only by the SCRIPT loader**~~ **(FIXED 2026-12-19 in the SDK: `XI_PLUGIN_IMPL` pins every known OpenMP runtime at the first `xi_plugin_create` and when the last instance is destroyed, right before an unload; `xi_abi.hpp`, tests `harness_omp_*`, `qa_omp_unload`.)** (was open, low; found in the
   2026-12-12 review of `fix/omp-loader-lock-deadlock`). A cmake-mode plugin
   (`"build":"cmake"`) built with `/openmp` can be the only holder of
   `vcomp140.dll` when no OpenMP script is loaded. `rebuild_plugins` / plugin unload

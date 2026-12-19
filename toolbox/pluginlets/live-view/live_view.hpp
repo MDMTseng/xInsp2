@@ -91,7 +91,7 @@ public:
           cell_(channel_,
                 [this] { return snapshot_; },
                 [this](Frame& out) { return project_(out); },
-                [this](const Frame& f) { sink_(f); }) {
+                [this](const Frame& f) { (void)sink_(f); }) {
         if (host && host->get_interface) {
             cap_ = static_cast<const xi_cap_v1*>(host->get_interface("xi.cap", 1));
             blobs_ = static_cast<const xi_pack_v4*>(host->get_interface("xi.pack", 4));
@@ -263,8 +263,7 @@ private:
             e.value = *x.value;
         }
         if (entries.empty()) return false;
-        sink_(xex1::encode_frame_v3(channel_, ++seq_, entries));
-        return true;
+        return sink_(xex1::encode_frame_v3(channel_, ++seq_, entries));
     }
     bool values_demanded_() {
         cell_.invalidate();
@@ -273,9 +272,10 @@ private:
     }
 
 public:
-    uint64_t hashes() const { return hashes_; }
-    const Derived<Frame>::Stats& stats() const { return cell_.stats(); }
-    const Viewport&              viewport() const { return vp_; }
+    // Snapshots by value, under the publish mutex (a publish may run on another thread).
+    uint64_t hashes() const { std::lock_guard lock(mu_); return hashes_; }
+    Derived<Frame>::Stats stats() const { std::lock_guard lock(mu_); return cell_.stats(); }
+    Viewport viewport() const { std::lock_guard lock(mu_); return vp_; }
 
 private:
     // demand: expose answers {subscribed, viewport?} for this channel. Absent
@@ -388,16 +388,19 @@ private:
     }
 
     // sink: hand the encoded bytes to expose's byte-blind transport.
-    void sink_(const Frame& f) {
-        if (!cap_ || !pk_ || f.empty()) return;
+    // True when the sink took the frame (the call succeeded and did not answer a fault).
+    bool sink_(const Frame& f) {
+        if (!cap_ || !pk_ || f.empty()) return false;
         xi_pack_builder b = pk_->builder_new();
         pk_->builder_add_str(b, pack_contract::kChannel, channel_.c_str(), (int32_t)channel_.size());
         pk_->builder_add_bin(b, "frame", f.data(), (int32_t)f.size());
         xi_pack_handle req = pk_->builder_seal(b);
         xi_pack_handle rsp = XI_PACK_NULL;
-        cap_->call("xi.ui.sink", req, &rsp);
+        const int32_t rc = cap_->call("xi.ui.sink", req, &rsp);
         pk_->release(req);
+        const bool taken = rc == XI_CAP_OK && !(rsp != XI_PACK_NULL && pack_contract::is_fault(pk_, rsp));
         if (rsp != XI_PACK_NULL) pk_->release(rsp);
+        return taken;
     }
 
     // "x,y,w,h" i32 CSV -> Viewport. Malformed => invalid (full frame).
@@ -467,7 +470,7 @@ private:
     uint64_t          hashes_ = 0, seq_ = 0;
     Viewport          vp_;
     Derived<Frame>    cell_;
-    std::mutex        mu_;   // every publish path, try_lock (see THREADING)
+    mutable std::mutex mu_;   // every publish path, try_lock (see THREADING); accessors lock it
     std::atomic<uint64_t> busy_drops_{0};
 };
 

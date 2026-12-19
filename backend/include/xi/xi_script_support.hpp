@@ -207,11 +207,11 @@ XI_SCRIPT_EXPORT int xi_script_get_instance_def(const char* name, char* buf, int
 XI_SCRIPT_EXPORT int xi_script_exchange_instance(const char* name, const char* cmd_json,
                                                   char* rsp_buf, int rsp_buflen) {
     static thread_local xi::detail::KeptReply<std::string> kept;   // xi_kept_reply.hpp
-    if (!name) return -1;
+    if (!name) return XI_USE_ENOENT;
     if (!cmd_json) return kept.take(name, rsp_buf, rsp_buflen);
     kept.forget();   // a new command drops an unfetched reply
     auto inst = xi::InstanceRegistry::instance().find(name);
-    if (!inst) return -1;
+    if (!inst) return XI_USE_ENOENT;
     return kept.deliver(inst->exchange(cmd_json), name, rsp_buf, rsp_buflen);
 }
 

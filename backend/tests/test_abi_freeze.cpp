@@ -89,8 +89,8 @@ XI_FREEZE_FIELD(emit_binary,    88,  void    (*)(const void*, int32_t));
 // [v13: compress_image (was @96) DELETED — xi.preview@1 is the encoder.]
 
 // ---- the capability-query door (core_fix_plan.md §12 Phase 1) ----------------
-// get_interface remains the last field, now at offset 104 (= XI_ABI_EXPECTED_SIZE
-// - sizeof(void*)). compress_image is the last non-door field at 96. Future
+// get_interface remains the last field, now at offset 96 (= XI_ABI_EXPECTED_SIZE
+// - sizeof(void*)). emit_binary is the last non-door field at 88. Future
 // capabilities are carved as frozen interfaces behind this door, NOT appended here.
 XI_FREEZE_FIELD(get_interface, 96, const void* (*)(const char*, uint32_t));
 static_assert(offsetof(xi_host_api, get_interface) == 96,
@@ -101,7 +101,8 @@ static_assert(offsetof(xi_host_api, get_interface) == 96,
 
 // ---- Carved capability interfaces — frozen per-interface signatures ---------
 // ADDITIVE (does NOT touch the host-api pins above). Each published (id, vN) is
-// frozen FOREVER: a change ships as vN+1, never an in-place edit. These pins make
+// frozen within an ABI major: a change ships as vN+1. Only a breaking bump (MIN_COMPAT
+// raised) may edit one in place, recorded in c-abi.md (ADR-001 addendum). These pins make
 // any reorder/retype of a carved interface a COMPILE error.
 #define XI_FREEZE_IFACE(type, field, off, ...)                                   \
     static_assert(offsetof(type, field) == (off),                               \
@@ -149,7 +150,7 @@ XI_FREEZE_IFACE(xi_log_v1, log,        0, void (*)(int32_t, const char*));
 XI_FREEZE_IFACE(xi_log_v1, set_status, 8, void (*)(const char*, const char*));
 
 // xi.pack@1 (HOST door) — the v3-slab data plane's keyed-buffer vtable =
-// 22 entries (v13 deleted the three image slots and made emit_pack return a status). FROZEN FOREVER: the builder_add_bool/get_bool tail was the last
+// 22 entries (v13 deleted the three image slots and made emit_pack return a status). Frozen within the major (v13 edited it in place, ADR-001): the builder_add_bool/get_bool tail was the last
 // pre-cutover append; all later growth ships as xi.pack@4 below (the @3 tensor
 // door was deleted with zero consumers — spec 30). The header
 // carries a size + last-field static_assert too (belt); this pins every field.

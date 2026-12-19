@@ -463,7 +463,9 @@ enum {
 #define XI_USE_EOFFTHREAD   -6   /* push() off the dispatch thread */
 #define XI_USE_EHELD        -7   /* held: a commit failed half way, or dispatch is stopping */
 #define XI_USE_ENOTTAKEN    -8   /* the door answered with a fault: it did not take the pack */
-#define XI_USE_MIN_CODE     -8
+/* The lowest code: ALWAYS the last one above. A new code goes below it and moves
+ * this bound with it, or xi::use().exchange() reads the code as a kept size. */
+#define XI_USE_MIN_CODE     XI_USE_ENOTTAKEN
 
 /* xi.pack@1 (HOST door) — the Pack value-type ABI. Build a pack, read a
  * sealed one, manage its refcount, and emit it into host dispatch. Every
