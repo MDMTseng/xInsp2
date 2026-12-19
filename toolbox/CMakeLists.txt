@@ -738,7 +738,8 @@ add_test(NAME harness_staged_test COMMAND harness_staged_test)
 add_executable(readonly_commands_test ../sdk/testing/tests/readonly_commands_test.cpp)
 target_include_directories(readonly_commands_test PRIVATE
     ${XI_INCLUDE} ${XI_VENDOR} ${XI_VENDOR}/yyjson ${XINSP2_TESTING_DIR})
-foreach(_ro config_swap_probe control_probe expose folder_source health_probe mock_camera record_save synced_stereo template_probe)
+# (synced_stereo is left out: it has no xi.pack@1 door, which the harness needs.)
+foreach(_ro config_swap_probe control_probe expose folder_source health_probe mock_camera record_save template_probe)
     if(TARGET ${_ro})
         add_dependencies(readonly_commands_test ${_ro})
         add_test(NAME readonly_commands_${_ro} COMMAND readonly_commands_test

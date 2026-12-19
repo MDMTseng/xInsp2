@@ -44,3 +44,6 @@ docs/reference/c-abi.md::retired ambient-TLS: c-abi run_ctx_callbacks row names 
 # --- docs/archive/** --------------------------------------------------------
 # (No archived page is in the scanned blessed set today; if archived pages are
 # ever added under docs/guides or docs/reference, allow-list them here by path.)
+
+# --- c-abi.md: the script DLL contract names the legacy entry's signature on purpose
+docs/reference/c-abi.md::also the legacy entry without a trigger view: the C-ABI reference states the legacy entry's int64_t signature (it is still loaded)
