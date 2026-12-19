@@ -178,7 +178,7 @@ struct FaultGroup {
 struct ConfigFault { std::vector<FaultGroup> groups; std::set<std::string> touched; };
 void config_fault_add_(FaultGroup g);
 // Every one of `targets` took a new def in one operation: what was held for them is over.
-void config_fault_covered_(const std::set<std::string>& targets);
+void config_fault_covered_(const std::set<std::string>& targets, std::optional<FaultGroup> add = std::nullopt);
 // Dispatch is held from here on: drop what is queued, tell health and the journal.
 void dispatch_held_(const char* reason);
 ConfigFault config_fault_get_();

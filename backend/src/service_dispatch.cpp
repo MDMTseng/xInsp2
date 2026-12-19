@@ -926,15 +926,14 @@ void config_fault_put_(const ConfigFault& f) {
     hold_set_(kHoldFault, !g_fault.groups.empty());
 }
 ConfigFault config_fault_get_() { return g_fault; }
-void config_fault_add_(FaultGroup g) {
+static void pin_group_(FaultGroup& g) {
     xi::assets::Hold hold;
     for (auto& [n, t] : g.targets)
         for (auto* d : {&t.before, &t.want})
             if (*d) for (auto& r : xi::assets::refs_of(**d)) hold.push_back(xi::assets::store().pin(r.sha256));
     if (!hold.empty()) g.assets = std::make_shared<const xi::assets::Hold>(std::move(hold));
-    g_fault.groups.push_back(std::move(g));
-    hold_set_(kHoldFault, true);
 }
+void config_fault_add_(FaultGroup g) { config_fault_covered_({}, std::move(g)); }
 void config_fault_clear_() { config_fault_put_({}); }
 void config_fault_project_gone_() {
     config_fault_clear_();
@@ -943,15 +942,20 @@ void config_fault_project_gone_() {
 void config_fault_touch_(const std::string& instance) {
     if (config_fault_()) g_fault.touched.insert(instance);
 }
-void config_fault_covered_(const std::set<std::string>& targets) {
+// One update: groups the proved `targets` cover end, `add` (a new partial failure) starts,
+// and the hold bit is written once — it never drops for a moment between the two.
+void config_fault_covered_(const std::set<std::string>& targets, std::optional<FaultGroup> add) {
     auto& gs = g_fault.groups;
     const size_t n = gs.size();
     gs.erase(std::remove_if(gs.begin(), gs.end(), [&](const FaultGroup& g) {
         return !g.targets.empty() &&
                std::all_of(g.targets.begin(), g.targets.end(), [&](auto& t) { return targets.count(t.first) != 0; });
     }), gs.end());
-    if (gs.size() == n || !gs.empty()) return;
-    config_fault_clear_();
+    const bool ended = gs.size() != n && gs.empty() && !add;
+    if (add) { pin_group_(*add); gs.push_back(std::move(*add)); }
+    if (ended) g_fault = {};
+    hold_set_(kHoldFault, !g_fault.groups.empty());
+    if (!ended) return;
     set_status_internal("@commit", "ok");
     std::fprintf(stderr, "[xinsp2] the partly committed group was configured again as a whole\n");
 }
