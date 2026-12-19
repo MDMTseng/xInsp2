@@ -8,7 +8,7 @@
 static xi::Param<int> thresh{"thresh", 50, {0, 255}};
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) {
+void xi_inspect_entry(int64_t /*frame*/) {
     // No work needed — the param value is read via list_params. Touch it so
     // the variable is "used" and the registry slot is live.
     (void)(int)thresh;

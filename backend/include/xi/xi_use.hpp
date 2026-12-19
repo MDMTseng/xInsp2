@@ -44,7 +44,7 @@
 
 // ─── A4: explicit-trigger entry (parameterize the entry signature) ──────────
 //
-// The legacy entry `xi_inspect_entry(int frame)` reads the current trigger from
+// The legacy entry `xi_inspect_entry(int64_t frame)` reads the current trigger from
 // an AMBIENT thread_local (via the g_trigger_*_fn_ thunks). That seam is the
 // root of Problem A (core_fix_plan-2026-07 §1): a worker thread that calls
 // current_trigger() reads a nullptr thread_local and silently gets nothing.
@@ -460,7 +460,7 @@ private:
 
 // xi::Trigger — read-only view of the current inspection event.
 //
-//   void xi_inspect_entry(int frame) {
+//   void xi_inspect_entry(int64_t frame) {
 //       auto t = xi::current_trigger();
 //       if (t.is_active()) {
 //           auto img = t.image("cam_left");          // correlated frames
@@ -1091,13 +1091,13 @@ inline UseProxy& use(const std::string& name) {
 //   }
 //
 // This expands to the exported C entry `xi_inspect_entry_tv(const xi_trigger_view*, int64_t)` (v13: int64)
-// that the host resolves in preference to the legacy `xi_inspect_entry(int)`.
+// that the host resolves in preference to the legacy `xi_inspect_entry(int64_t)`.
 // The host fills the view and passes it explicitly; the macro builds a
 // self-contained xi::Trigger from it and hands it to the user body by const ref.
 // There is NO ambient thread_local seam on this path — `t` is valid on any
 // thread and safe to capture by value into parallel regions.
 //
-// Legacy scripts that keep `void xi_inspect_entry(int frame)` are unaffected and
+// Legacy scripts that keep `void xi_inspect_entry(int64_t frame)` are unaffected and
 // continue to run through the ambient path (compat: the host falls back to the
 // old symbol when the new one is absent).
 #define XI_INSPECT_ENTRY(tvar, fvar)                                            \

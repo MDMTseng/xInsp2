@@ -51,7 +51,7 @@ async function withBackend(fn) {
 test('project.json groups/default_group/runtime + instance group survive a save', async () => {
     const proj = tmpProject('xi_persist_');
     writeFileSync(join(proj, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(join(proj, 'project.json'), JSON.stringify({
         name: 'persist_demo',
         script: 'inspect.cpp',
@@ -109,7 +109,7 @@ test('save_project_locked preserves top-level keys owned by another writer', asy
     // (params, and extension-written fields like auto_respawn / watchdog_ms).
     const proj = tmpProject('xi_merge_');
     writeFileSync(join(proj, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(join(proj, 'project.json'), JSON.stringify({
         name: 'merge_demo',
         script: 'inspect.cpp',
@@ -143,7 +143,7 @@ test('save_project_locked preserves top-level keys owned by another writer', asy
 test('remove_instance (keep folder) persists — instance does not resurrect on reopen', async () => {
     const proj = tmpProject('xi_rmkeep_');
     writeFileSync(join(proj, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(join(proj, 'project.json'),
         JSON.stringify({ name: 'rmkeep', script: 'inspect.cpp' }));
 
@@ -181,7 +181,7 @@ test('instance lifecycle state migrates on rename and survives a no-op rename', 
     // (was a self-delete via rename_inst_state(from==to)).
     const proj = tmpProject('xi_state_');
     writeFileSync(join(proj, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(join(proj, 'project.json'),
         JSON.stringify({ name: 'st', script: 'inspect.cpp' }));
 
@@ -226,7 +226,7 @@ test('instance lifecycle state migrates on rename and survives a no-op rename', 
 test('create_instance rejects path-escaping names (no filesystem escape)', async () => {
     const proj = tmpProject('xi_secname_');
     writeFileSync(join(proj, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(join(proj, 'project.json'),
         JSON.stringify({ name: 'sec', script: 'inspect.cpp' }));
     await withBackend(async (c) => {

@@ -20,7 +20,7 @@
 // Usage:
 //   #include <xi/xi.hpp>
 //   #include <xi/xi_result.hpp>
-//   void xi_inspect_entry(int frame) {
+//   void xi_inspect_entry(int64_t frame) {
 //       if (defect) xi::ng(2, "edge chip > 0.3mm");   // code -2
 //       else        xi::ok(1, "clean");               // code +1
 //   }

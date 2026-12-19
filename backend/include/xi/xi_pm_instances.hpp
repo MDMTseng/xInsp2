@@ -140,6 +140,7 @@ inline InstanceInfo* PluginManager::create_instance(const QuiesceToken& /*quiesc
         adapter->set_on_fault(ii.on_fault);
         adapter->set_fault_streak(ii.fault_streak);
         adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);
+        adapter->set_readonly_commands(pi.readonly_commands);   // exchanges that never make a staged def stale
         ii.instance = std::move(adapter);
     }
     InstanceRegistry::instance().add(ii.instance);
@@ -345,6 +346,7 @@ inline PluginManager::RenameResult PluginManager::rename_instance(const QuiesceT
     adapter->set_on_fault(ii.on_fault);
     adapter->set_fault_streak(ii.fault_streak);   // P2a
     adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);
+    adapter->set_readonly_commands(pi.readonly_commands);   // exchanges that never make a staged def stale
     ii.instance = std::move(adapter);
     // Carry the host-tracked lifecycle state across the rename in the SAME
     // locked op as the registries (old_name != new_name is guaranteed above).

@@ -79,7 +79,7 @@ test('ordered sink: use(sink).push() delivered in frame order under N>1', { time
     writeFileSync(join(dir, 'inspect.cpp'),
         '#include <xi/xi.hpp>\n#include <xi/xi_use.hpp>\n#include <xi/xi_script_pack.hpp>\n' +
         '#include <thread>\n#include <chrono>\n' +
-        'XI_SCRIPT_EXPORT\nvoid xi_inspect_entry(int frame) {\n' +
+        'XI_SCRIPT_EXPORT\nvoid xi_inspect_entry(int64_t frame) {\n' +
         '    int ms = 4 + ((frame * 7) % 11) * 3;   // 4..34ms, non-monotonic\n' +
         '    std::this_thread::sleep_for(std::chrono::milliseconds(ms));\n' +
         '    xi::ScriptPackBuilder b;\n' +

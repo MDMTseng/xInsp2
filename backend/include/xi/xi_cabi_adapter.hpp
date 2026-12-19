@@ -24,6 +24,7 @@
 #include "xi_machine_override.hpp"  // the machine_only keys a rebuilt instance keeps
 #include "xi_seh.hpp"           // seh_exception: a plugin's hardware fault, rethrown here
 #include "xi_workflow_table.hpp"  // P2b-1 use-trace index
+#include "xi_def_channel.hpp"     // DefChannel: the one owner of staging
 #include "xi_kept_reply.hpp"      // fetch_kept_reply (ABI v13 exchange)
 
 #include <atomic>
@@ -403,7 +404,8 @@ public:
                 "leaking the instance and keeping the '%s' DLL loaded\n",
                 name_.c_str(), plugin_name_.c_str());
             module_.leak();   // what it opened through xi.asset@1 stays pinned: it may still read it
-            for (auto* h : {&live_assets_, &staged_assets_}) new assets::Hold(std::move(*h));
+            new assets::Hold(std::move(live_assets_));
+            chan_.leak();
             ImagePool::forget_health_token(owner_id_);
             ImagePool::sweep_caps_for(owner_id_);
             return;
@@ -528,7 +530,7 @@ public:
         if (!hold_assets_(j, hold)) return false;
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
-        def_rev_.fetch_add(1, std::memory_order_acq_rel);   // a def staged before is obsolete
+        chan_.bump();   // a def staged before is obsolete
         if (set_def_fn_(inst_, j.c_str()) == 0) return confirm_(j, hold, /*told=*/true);
         raise_plugin_fault(take_fault_fn_);
         return false;
@@ -577,9 +579,14 @@ public:
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
         struct Moved {   // also when it crashes
-            CAbiInstanceAdapter* a; bool* wake;
-            ~Moved() { if (wake && !a->sticky_.empty()) *wake = a->note_switch_used(); }
-        } moved{this, wake};
+            CAbiInstanceAdapter* a; bool* wake; const std::string& cmd;
+            ~Moved() {
+                if (wake && !a->sticky_.empty()) *wake = a->note_switch_used();
+                // A non-readonly command while something is staged makes it obsolete; also
+                // one that changed the def and then threw. Idle: one atomic load.
+                a->chan_.after_exchange([&] { return a->is_readonly_(cmd); });
+            }
+        } moved{this, wake, cmd_json};
         // B6 (burr audit): per-thread scratch instead of a fresh 64 KiB vector
         // per call — steady-state exchange() calls stop allocating (grow-only,
         // never shrunk). RE-ENTRANCY VERDICT: safe. exchange() is entered only
@@ -591,12 +598,6 @@ public:
         // clobbered under our own stack frame. If such a door is ever added,
         // this needs a TLS depth counter falling back to a local vector.
         if (span) span->before = def_in_call_();
-        // Something is staged and this command is not tracked (a script's): did it move the
-        // live def? Then the staged def is obsolete; one that cannot be read counts as moved.
-        // Only while a prepare waits for its commit (cold), never on the plain path.
-        const bool watch = !span && prepared_.load(std::memory_order_acquire);
-        std::optional<std::string> watched;
-        if (watch) watched = def_in_call_();
         thread_local std::vector<char> buf;
         if (buf.size() < detail::kExchangeInitialCap) buf.resize(detail::kExchangeInitialCap);
         int n = exchange_fn_(inst_, cmd_json.c_str(), buf.data(), (int)buf.size());
@@ -607,16 +608,10 @@ public:
                 [&](char* b, int len) { return exchange_fn_(inst_, nullptr, b, len); },
                 [&] { exchange_fn_(inst_, nullptr, nullptr, 0); });
         if (n <= 0) raise_plugin_fault(take_fault_fn_);   // an empty reply may hide a caught crash
-        if (watch) {
-            const auto now = def_in_call_();
-            if (!watched || !now || *watched != *now) def_rev_.fetch_add(1, std::memory_order_acq_rel);
-        }
         if (span) {
             span->after = def_in_call_();
-            if (span->before && span->after && *span->before != *span->after) {
-                def_rev_.fetch_add(1, std::memory_order_acq_rel);   // a def staged before is obsolete
+            if (span->before && span->after && *span->before != *span->after)
                 (void)keep_committed_(*span->after, {});
-            }
         }
         return (n > 0) ? std::string(buf.data(), (size_t)n) : "{}";
     }
@@ -684,145 +679,97 @@ public:
     // tier-1 fallback where prepare() is an immediate set_def.
     bool staged() const { return prepare_fn_ != nullptr && commit_fn_ != nullptr; }
 
+    // Prepare, commit and drop go through the instance's DefChannel (xi_def_channel.hpp),
+    // the one owner of what is staged. Fault rule (B1): a hook that fails, throws or
+    // crashes is recorded, the channel goes Idle (its pins go), no further plugin call is
+    // made, and the instance's on_fault policy applies; commit is never called without a
+    // fresh prepare, which overwrites the slot, so a dirty slot cannot go live.
     bool prepare(const std::string& d, const std::string& folder) override {
-        if (!prepare_fn_ || !inst_) return InstanceBase::prepare(d, folder);
-        const std::string def = over_refused_(d);
-        // A replacement makes the earlier prepare ineligible at once, also when its assets
-        // turn out missing below (the service drops its record at the same point).
-        prepared_.store(false, std::memory_order_release);
-        assets::Hold hold;
-        if (!hold_assets_(def, hold)) return false;
-        ImagePool::OwnerGuard g(owner_id_);
-        // To tell at commit whether the live def moved meanwhile. No plugin call here:
-        // prepare runs ungated, next to process().
-        const uint64_t rev = def_rev_.load(std::memory_order_acquire);
-        // A replacement prepare may overwrite the plugin's slot before it fails: what was
-        // staged before is not eligible any more from here on.
-        prepared_.store(false, std::memory_order_release);
-        const bool ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0;
-        if (ok) {   // nothing is live yet: the committed def stays what it is
-            std::lock_guard<std::mutex> lk(def_mu_);
-            rev_at_prepare_ = rev;
-            staged_def_ = def;
-            std::swap(staged_assets_, hold);   // the old pins go: the slot holds this def now
-            prepared_.store(true, std::memory_order_release);
+        if (!inst_) return false;
+        const uint64_t base = chan_.begin_prepare();   // what was staged goes now
+        if (!prepare_fn_) {   // unstaged: prepare = set_def, live at once; commit proves it
+            if (!InstanceBase::prepare(d, folder)) { chan_.idle(DefChannel::Why::Failed); return false; }
+            chan_.staged({d, std::nullopt, {}, chan_.live_seq()});
             return true;
         }
-        // Failed half way, maybe: the slot can name the old def's assets or the new ones. Keep
-        // both pinned until the plugin acknowledges a drop; report the prepare's own fault.
-        uint32_t code = 0;
-        char what[240] = {};
-        const int kind = take_fault_fn_ ? take_fault_fn_(&code, what, (int)sizeof what) : XI_PLUGIN_FAULT_NONE;
-        {
-            std::lock_guard<std::mutex> lk(def_mu_);
-            for (auto& p : hold) staged_assets_.push_back(std::move(p));
-            if (staged_def_.empty()) staged_def_ = def;   // something is (maybe) staged
-        }
-        drop_after_failure_("prepare");
-        if (kind == XI_PLUGIN_FAULT_HARDWARE) throw seh_exception(code);
-        if (kind == XI_PLUGIN_FAULT_THREW) throw std::runtime_error(what);
+        const std::string def = over_refused_(d);
+        assets::Hold hold;
+        if (!hold_assets_(def, hold)) { chan_.idle(DefChannel::Why::None); return false; }
+        ImagePool::OwnerGuard g(owner_id_);
+        bool ok = false;
+        try { ok = prepare_fn_(inst_, def.c_str(), folder.c_str()) == 0; }
+        catch (...) { chan_.idle(DefChannel::Why::Failed); throw; }   // crash: the caller's fault boundary
+        if (ok) { chan_.staged({def, std::nullopt, std::move(hold), base}); return true; }
+        chan_.idle(DefChannel::Why::Failed);
+        raise_plugin_fault(take_fault_fn_);
         return false;
     }
 
-    // After a failed prepare/commit: ask the plugin to drop its staging. Guarded: a fault in
-    // the drop is logged and never replaces the caller's fault; a stack overflow is
-    // recovered before anything else runs. Pins go only on an acknowledged drop.
-    void drop_after_failure_(const char* after) {
-        bool dropped = false;
-        unsigned seh = 0;
-        try {
-            dropped = prepare_fn_(inst_, nullptr, nullptr) == 0;
-            if (!dropped) {
-                if (const auto t = take_plugin_fault_text(take_fault_fn_); !t.empty())
-                    std::fprintf(stderr, "[xinsp2] '%s': dropping the staged def after a failed %s: %s\n",
-                                 name_.c_str(), after, t.c_str());
-            }
-        } catch (const seh_exception& e) {
-            seh = e.code;
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[xinsp2] '%s': dropping the staged def after a failed %s threw: %s\n",
-                         name_.c_str(), after, e.what());
-        } catch (...) {}
-        if (seh) {
-            std::fprintf(stderr, "[xinsp2] '%s': dropping the staged def after a failed %s crashed: 0x%08X\n",
-                         name_.c_str(), after, seh);
-            recover_seh_stack_or_die(seh, "staged drop");   // outside the catch: the stack is unwound
-        }
-        if (dropped) drop_staged_state_();
-    }
-
-    // commit swaps staging → live. Gated (CallScope): a lone commit while the
-    // pipeline runs is serialized vs process() for a non-reentrant plugin; under
-    // a host commit_group the dispatch is already drained, so it's uncontended.
-    // No export → no-op (a plugin with no double-slot already swapped in set_def).
-    // Nothing successfully prepared since the last commit/drop → no-op as well: the
-    // plugin's commit hook is never called for a def the host did not stage.
+    // commit: the staged entry goes live, or nothing happens. last_commit() says which.
+    // Gated (CallScope) at the drained barrier. Stale: the plugin is told to drop its slot.
     void commit() override {
-        if (!commit_fn_ || !inst_) return;
-        // Consumed before the hook: whatever happens below, this prepare is spent.
-        if (!prepared_.exchange(false, std::memory_order_acq_rel)) return;
+        last_commit_ = DefChannel::Take::NotStaged;
+        last_project_.reset();
+        if (!inst_) return;
 #ifndef NDEBUG
         LcGate lc(this, "commit"); if (!lc.ok()) return;
 #endif
+        DefChannel::Entry e;
+        last_commit_ = chan_.take_for_commit(e);
+        if (last_commit_ == DefChannel::Take::NotStaged) return;
+        if (last_commit_ == DefChannel::Take::Stale) { tell_drop_(); return; }
+        if (!commit_fn_) { chan_.end_commit(true); last_project_ = std::move(e.project); return; }   // unstaged: live since its prepare
         ImagePool::OwnerGuard g(owner_id_);
         CallScope cs(this);
-        // Did the live def move after the prepare (a set_def, a def-changing exchange, also
-        // one a script sent)? Then the staged def is obsolete: drop it, never commit it.
-        // Checked here, after the drain, independent of the config history.
-        uint64_t rev0;
-        { std::lock_guard<std::mutex> lk(def_mu_); rev0 = rev_at_prepare_; }
-        if (def_rev_.load(std::memory_order_acquire) != rev0) {
-            drop_after_failure_("commit");
-            throw std::runtime_error("nothing was committed: the live def changed after the prepare; prepare again");
-        }
         int rc = -1;
-        unsigned seh = 0;
-        std::exception_ptr primary;   // the commit's own fault stays the one reported
         try { rc = commit_fn_(inst_); }
-        catch (const seh_exception& e) { seh = e.code; primary = std::current_exception(); }   // a /EHsc plugin
-        catch (...) { primary = std::current_exception(); }
-        if (seh) recover_seh_stack_or_die(seh, "commit");   // before any other plugin call
-        if (rc != 0 || primary) {   // v13: commit returns a status
+        catch (...) { chan_.end_commit(false); throw; }   // a crash: the caller's fault boundary
+        if (rc != 0) {
+            chan_.end_commit(false);
             uint32_t code = 0;
             char what[240] = {};
-            const int kind = primary || !take_fault_fn_ ? XI_PLUGIN_FAULT_NONE
-                                                        : take_fault_fn_(&code, what, (int)sizeof what);
-            // The plugin may still hold the def it failed to commit: tell it to drop it.
-            // Its assets stay pinned until it says it did; it is never committed later.
-            drop_after_failure_("commit");
-            if (primary) std::rethrow_exception(primary);
+            const int kind = take_fault_fn_ ? take_fault_fn_(&code, what, (int)sizeof what) : XI_PLUGIN_FAULT_NONE;
             if (kind == XI_PLUGIN_FAULT_HARDWARE) throw seh_exception(code);
             if (kind == XI_PLUGIN_FAULT_THREW) throw std::runtime_error(what);
-            throw std::runtime_error(holds_staged() ? "commit() failed and the plugin did not drop the staged def"
-                                                    : "commit() failed: the staged def is not live");
+            throw std::runtime_error("commit() failed: the staged def is not live");
         }
-        assets::Hold h;
-        std::string def;
-        { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); std::swap(def, staged_def_); }
-        (void)confirm_(def, h, /*told=*/false);   // refused() and unconfirmed() say what came of it
+        chan_.end_commit(true);
+        last_project_ = std::move(e.project);
+        (void)confirm_(e.def, e.hold, /*told=*/false);   // refused() and unconfirmed() say what came of it
     }
+    DefChannel::Take last_commit() const { return last_commit_; }
+    // The project layer of the def the last commit made live (a machine override applies).
+    const std::optional<std::string>& last_project() const { return last_project_; }
 
-    // ABI v13: tell the plugin to forget what prepare() staged (prepare(inst, NULL, NULL)).
-    // Ungated like prepare(): it touches the staging slot only.
-    // The pins go only when the plugin acknowledges (returns 0); either way the def is
-    // never committed (prepared_ falls).
-    void drop_staged() {
+    // Forget what is staged: the channel goes Idle, the plugin is told (prepare(NULL, NULL);
+    // its answer is not needed). `why` is what a later commit reports.
+    void drop_staged(DefChannel::Why why = DefChannel::Why::None) {
+        const bool had = chan_.holds();
+        chan_.idle(why);
+        if (had) tell_drop_();
+    }
+    // A staged def that a later change made obsolete: dropped now (its pins go).
+    void drop_if_stale() { if (chan_.stale()) drop_staged(DefChannel::Why::Superseded); }
+    bool holds_staged() const { return chan_.holds(); }
+    DefChannel& channel() { return chan_; }
+private:
+    bool is_readonly_(const std::string& cmd_json) const {
+        if (readonly_.empty()) return false;
+        const std::string c = exchange_command_name(cmd_json);
+        for (auto& r : readonly_) if (r == c) return true;
+        return false;
+    }
+    // Tell the plugin to forget its slot. Its answer is not needed (B1): a fault here is
+    // logged and recorded like any other, nothing else is called.
+    void tell_drop_() {
         if (!prepare_fn_ || !inst_) return;
         ImagePool::OwnerGuard g(owner_id_);
-        prepared_.store(false, std::memory_order_release);
-        if (prepare_fn_(inst_, nullptr, nullptr) != 0) {
-            raise_plugin_fault(take_fault_fn_);
-            throw std::runtime_error("the plugin did not drop its staged def");
-        }
-        drop_staged_state_();
+        try { if (prepare_fn_(inst_, nullptr, nullptr) != 0) raise_plugin_fault(take_fault_fn_); }
+        catch (const std::exception& e) { std::fprintf(stderr, "[xinsp2] '%s': dropping the staged def: %s\n", name_.c_str(), e.what()); }
     }
-    // Is a staged def (and its asset pins) still held? Tests / diagnostics.
-    bool holds_staged() const { std::lock_guard<std::mutex> lk(def_mu_); return !staged_def_.empty(); }
-    void drop_staged_state_() {
-        assets::Hold h;
-        { std::lock_guard<std::mutex> lk(def_mu_); std::swap(h, staged_assets_); staged_def_.clear(); }
-        prepared_.store(false, std::memory_order_release);
-    }
+public:
+    // plugin.json readonly_commands: exchanges that never change the def.
+    void set_readonly_commands(std::vector<std::string> c) { readonly_ = std::move(c); }
 
     void* raw_instance() const { return inst_; }
     // What the plugin runs, as it said itself right after it took its last def ("" = none yet):
@@ -1284,15 +1231,16 @@ private:
     const xi_host_api*     reinit_host_ = nullptr;       // armed by the PM
     bool                   restore_ok_ = true;                // last reinit() restored committed_def_
     mutable std::mutex     def_mu_;                      // the defs and holds below
-    std::string            committed_def_, staged_def_;
+    std::string            committed_def_;
     std::string            asset_error_, refused_def_, refused_why_, unconfirmed_;
     std::atomic<bool>      unconfirmed_news_{false};
     std::string            default_def_ = "{}";          // set once, by arm_reinit()
-    assets::Hold           live_assets_, staged_assets_;
+    assets::Hold           live_assets_;
     std::atomic<bool>      refused_{false};              // see refuse_until_set()
-    std::atomic<bool>      prepared_{false};             // a prepare() waits for its commit()
-    std::atomic<uint64_t>  def_rev_{0};                  // bumped when the live def changes outside a commit
-    uint64_t               rev_at_prepare_ = 0;          // def_mu_: def_rev_ when the staged def was prepared
+    DefChannel             chan_;                        // the one owner of staging (xi_def_channel.hpp)
+    DefChannel::Take       last_commit_ = DefChannel::Take::NotStaged;   // command thread
+    std::optional<std::string> last_project_;            // command thread
+    std::vector<std::string> readonly_;                  // plugin.json readonly_commands
     std::vector<std::string> machine_only_, sticky_, not_config_;     // armed by the PM
     // A1/A2 reinit gate: cap calls take it SHARED, reinit's destroy takes it
     // EXCLUSIVE (see cap_reinit_gate()).

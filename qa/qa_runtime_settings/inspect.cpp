@@ -4,4 +4,4 @@
 #include <xi/xi.hpp>
 #include <xi/xi_result.hpp>
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) { xi::ok(1, "tick"); }
+void xi_inspect_entry(int64_t /*frame*/) { xi::ok(1, "tick"); }

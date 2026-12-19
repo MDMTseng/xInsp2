@@ -197,7 +197,7 @@ def main() -> int:
     # inspect by run_id), so the body just needs the anti-correlated sleep that
     # scrambles completion order.
     SLOW_VAR = ("#include <xi/xi.hpp>\n#include <thread>\n#include <chrono>\n"
-                "XI_SCRIPT_EXPORT void xi_inspect_entry(int frame){"
+                "XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t frame){"
                 " std::this_thread::sleep_for(std::chrono::milliseconds(frame%2==0?60:8)); }\n")
 
     def order_run(sub, result_order, port):

@@ -75,6 +75,7 @@ First sentence of each file's top comment (its responsibility).
 | `xi_control.hpp` | plugin-side helpers over xi.control@1 (issue backend commands) and xi.events@1 (subscribe to the host event journal). |
 | `xi_crash_dump.hpp` | minidump + crash-report forensics for the compute core. |
 | `xi_cv.hpp` | OpenCV convenience helpers with xInsp2's RGB convention baked in. |
+| `xi_def_channel.hpp` | the ONE owner of an instance's staging state (prepare / commit). |
 | `xi_deploy.hpp` | the manifest of an exported bundle, `deploy.json` (xi.deploy/1, docs/contracts/deploy.md): what files it has, and whether they are still those. |
 | `xi_dynlib.hpp` | cross-platform dynamic-module loader shim. |
 | `xi_emit_gate.hpp` | ordered-emit gate for the dispatch lanes. |

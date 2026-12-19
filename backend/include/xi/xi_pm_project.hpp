@@ -977,7 +977,8 @@ inline bool PluginManager::open_project(const QuiesceToken& /*quiesced: proof th
                         adapter->adopt_owner_id(owner.release());
                         adapter->set_on_fault(ii.on_fault);             // item 14
                         adapter->set_fault_streak(ii.fault_streak);     // P2a
-                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);        // enable in-place reinit
+                        adapter->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);
+                        adapter->set_readonly_commands(pi.readonly_commands);   // exchanges that never make a staged def stale
                         ii.instance = std::move(adapter);
                         created = true;
                     }

@@ -446,8 +446,6 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         assert st["calls"] == calls + 2 and st["torn"] == 0 and st["value"] == 1, st
 
         # Script instance with the default exchange (#2, #12, #15).
-        r = cmd(ws, "exchange_instance", name="knob", cmd=dict(command="prepare", **{"def": {"value": 9}}))
-        assert not r["ok"] and "reserved" in r["error"], r
         ok(ws, "exchange_instance", name="knob", cmd=dict(command="noop"))
         t.step("knob", "exchange_instance", changes=0)
         ga = ok(ws, "set_instance_def", name="knob", **{"def": {"value": 3}})["def_gen"]
@@ -457,15 +455,16 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
         rb = ok(ws, "rollback", instance="knob", to_gen=ga)
         t.step("knob", "rollback", rb["def_gen"])
         assert ok(ws, "get_instance_def", name="knob")["value"] == 3
-        # prepare/commit through a script instance that ignores them: the commit is
-        # verified against the staged def and fails honestly (no generation).
-        ok(ws, "prepare_instance", name="knob", **{"def": {"value": 9}})
-        t.step("knob", "prepare_instance", changes=0)
-        cg = cmd(ws, "commit_group", instances=["knob"])
-        assert not cg["ok"] and "did not apply" in json.dumps(cg), cg
-        recs = configs(ws)
-        assert recs[-1]["ok"] is False and recs[-1]["target"] == "knob"
-        t.n_cfg = len(recs)
+        # Script instances are unstaged: prepare applies the def at once (one record), and
+        # the commit proves it without another change.
+        gp = ok(ws, "prepare_instance", name="knob", **{"def": {"value": 9}})["def_gen"]
+        t.step("knob", "prepare_instance", gp)
+        assert ok(ws, "get_instance_def", name="knob")["value"] == 9
+        cg = ok(ws, "commit_group", instances=["knob"])
+        assert cg["results"][0]["ok"] and "stale" not in cg["results"][0], cg
+        t.step("knob", "commit_group", changes=0)
+        rb = ok(ws, "rollback", instance="knob", to_gen=ga)
+        t.step("knob", "rollback", rb["def_gen"])
         assert ok(ws, "get_instance_def", name="knob")["value"] == 3
         # Recompile replays the rolled-back def, not the pre-rollback cache (#12).
         c = ok(ws, "compile_and_load", path=str(proj2 / "inspect.cpp"))

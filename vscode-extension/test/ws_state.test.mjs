@@ -22,7 +22,7 @@ const KV_SCRIPT = `#include <xi/xi.hpp>
 XI_KV_SCHEMA(1);
 xi::Param<int> threshold{"threshold", 128, {0, 255}};
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int) {
+void xi_inspect_entry(int64_t) {
     long long n = xi::kv().get_i64("run_count", 0) + 1;
     xi::kv().set_i64("run_count", n);
     xi::result((int)n, "kv_carry");

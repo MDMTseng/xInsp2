@@ -106,7 +106,7 @@ test('list_instances shows created instance', { timeout: 10000 }, async () => {
 // ---------------------------------------------------------------
 // 4b. create_project's starter inspect.cpp uses the current entry form and
 //     compiles + runs as written (it used to emit the retired
-//     `void xi_inspect_entry(int frame)` form)
+//     `void xi_inspect_entry(int64_t frame)` form)
 // ---------------------------------------------------------------
 test('create_project starter inspect.cpp compiles and runs', { timeout: 180000 }, async () => {
     await withBackend(async (c) => {

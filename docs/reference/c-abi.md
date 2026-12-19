@@ -88,34 +88,28 @@ Override `prepare()` / `commit()` on your class and add `XI_PLUGIN_STAGED(MyPlug
 `commit()` then **atomically swaps** staging → live; the host calls it **gated**
 (serialized vs `process()`, and under `commit_group` after draining dispatch).
 `commit()` returns `bool` (export: `int`, 0 = live; v13). `false`, an exception or a
-crash fails the commit; the reply carries the commit's own fault. The host then calls
-`xi_plugin_prepare(inst, NULL, NULL)` (SDK: `bool drop_staged()`, which a staged plugin
-**must** override — the default answers "not dropped", and `XI_PLUGIN_STAGED` fails to compile without the override) so the plugin forgets the staged
-def; the def's assets stay pinned until that returns 0. The host never calls the commit
-hook again until a fresh `prepare` succeeded: a commit spends its prepare before the
-hook runs. A replacement `prepare` makes the earlier one ineligible before it starts; if it
-fails, the host asks for a drop and keeps the assets of both defs pinned until the plugin
-acknowledges. A crash in `commit()` (also from a `/EHsc` plugin) or in the drop is caught;
-the commit's fault is the one reported. Staging is also dropped when the live def changed
-after the prepare (a `set_def`, a def-changing exchange, including one a script sent while
-something is staged): checked at commit, after the drain, from a revision the adapter
-keeps, independent of the config history. A `commit_group` target with nothing freshly
-prepared is a no-op: its hook is not called and its state (a quarantine too) stays. A replacement prepare cancels the earlier one as soon as
-it starts, before its assets are checked (in the adapter and in the host's record). A
-script instance's prepare belongs to the script load it was made on: after a reload it
-must be prepared again; its assets stay pinned through the commit hook and the readback. A `commit_group` proves a target only with a fresh prepare;
-the host no longer compares `get_def()` with the prepared def. Report in
-`get_def()` what `commit()` made live.
+crash fails the commit; the reply carries the commit's own fault.
 
-**Hot-path cost (flagged).** While a prepare waits for its commit — from
-`prepare_instance` until `commit_group`, possibly minutes — every script
-`use(name).exchange()` on *that* instance makes two extra `get_def()` calls (before and
-after) and one string compare, to tell whether the exchange moved the live def. Both are
-needed: comparing only with the def at prepare would count a plugin that normalizes its
-def as "moved" and make every commit fail. Other instances, and an instance with nothing
-staged, pay nothing. The run watchdog adds, per inspect, one atomic CAS and three
-atomic stores to arm a slot, and per staged delivery one atomic store of an interned
-output-name id (a `thread_local` string compare on a repeated name).
+**One owner of staging: the instance's `DefChannel`** (`xi_def_channel.hpp`,
+[internals/def-channel.md](../internals/def-channel.md)). States Idle → Preparing → Staged →
+Committing → Idle. A prepare first drops what was staged (with its pins); a commit takes
+a staged def only while it is still eligible (nothing changed the live def since its
+prepare: a `set_def`, a rollback, an exchange command not in `readonly_commands`), so a
+spent, replaced, failed or obsolete prepare is never committed, and a `commit_group`
+target with nothing eligible is a no-op that proves nothing (its state, a quarantine too,
+stays). Fault rule: if `prepare` or `commit` fails, throws or crashes, the fault is
+recorded, the channel goes Idle and its pins go, no further plugin call is made, and the
+instance's `on_fault` applies. An obsolete staged def is dropped with
+`xi_plugin_prepare(inst, NULL, NULL)` (SDK: `drop_staged()`, which `XI_PLUGIN_STAGED`
+requires the plugin to override); its answer is not needed. Report in `get_def()` what
+`commit()` made live; the host does not compare it with the prepared def.
+
+**Hot-path cost.** `process()` never touches the channel. An exchange on an instance
+with nothing staged costs one atomic load; while something is staged, a scan for the
+command name and a compare against the short `readonly_commands` list. The run watchdog
+adds, per inspect, one atomic CAS and three atomic stores to arm a slot, and per staged
+delivery one atomic store of an interned output-name id.
+
 Canonical pattern: hold the live config in a `std::atomic<std::shared_ptr<const
 T>>` that `process()` reads lock-free, `prepare()` builds a new one, `commit()`
 swaps the pointer. A plugin that omits these falls back to gated `set_def`

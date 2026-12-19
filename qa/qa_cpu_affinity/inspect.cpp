@@ -14,7 +14,7 @@
 #endif
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) {
+void xi_inspect_entry(int64_t /*frame*/) {
     auto t = xi::current_trigger();
     if (!t.is_active()) return;
 

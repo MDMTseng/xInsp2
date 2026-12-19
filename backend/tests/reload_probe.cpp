@@ -30,7 +30,7 @@ static std::atomic<long long>* g_sink = nullptr;   // process-global counter (bo
 extern "C" {
 
 // The one mandatory export (load_script fails without it).
-XI_EXPORT void xi_inspect_entry(int frame) {
+XI_EXPORT void xi_inspect_entry(int64_t frame) {
     // Touch the module's own code+data. A call into a freed image faults here;
     // a reused page yields a wrong magic → abort. Either is a caught race.
     if (g_magic != 0xABCDABCDu) std::abort();

@@ -27,7 +27,7 @@ const INLINE_SCRIPT = `#include <xi/xi.hpp>
 xi::Param<int> user_amp{"user_amp", 5, {0, 100}};
 xi::Param<int> user_bias{"user_bias", 0, {0, 100}};
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     xi::result(frame * (int)user_amp + (int)user_bias, "inline_script_v1");
 }
 `;

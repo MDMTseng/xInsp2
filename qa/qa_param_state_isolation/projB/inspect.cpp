@@ -10,6 +10,6 @@
 static xi::Param<int> thresh{"thresh", 50, {0, 255}};
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) {
+void xi_inspect_entry(int64_t /*frame*/) {
     (void)(int)thresh;
 }

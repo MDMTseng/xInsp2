@@ -48,7 +48,7 @@ test('plugin_dirs_compile cl.exe-compiles an external source plugin', async () =
 
     mkdirSync(proj, { recursive: true });
     writeFileSync(join(proj, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(join(proj, 'project.json'), JSON.stringify({
         name: 'tbx_test',
         script: 'inspect.cpp',

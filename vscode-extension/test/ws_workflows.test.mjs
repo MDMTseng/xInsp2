@@ -287,7 +287,7 @@ test('plugin-free backend: output workflow, strict f64, bad_io metrics, malforme
 
 function groupProject(dir, overflow, order) {
     mkdirSync(dir, { recursive: true });
-    writeFileSync(resolve(dir, 'inspect.cpp'), '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int){}\n');
+    writeFileSync(resolve(dir, 'inspect.cpp'), '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT void xi_inspect_entry(int64_t){}\n');
     writeFileSync(resolve(dir, 'project.json'), JSON.stringify({
         name: 'wfpar', script: 'inspect.cpp',
         parallelism: {

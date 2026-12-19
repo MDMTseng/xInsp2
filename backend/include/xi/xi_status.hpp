@@ -12,7 +12,7 @@
 // Usage:
 //   #include <xi/xi.hpp>
 //   #include <xi/xi_status.hpp>
-//   void xi_inspect_entry(int frame) {
+//   void xi_inspect_entry(int64_t frame) {
 //       xi::status("inspecting frame " + std::to_string(frame));
 //       ...
 //       xi::status("idle");

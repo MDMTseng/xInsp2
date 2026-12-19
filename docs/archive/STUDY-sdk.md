@@ -114,7 +114,7 @@ Instances and plugins **do not reload**; only the script reloads. Instances surv
 
 | Primitive | Signature | File:Line | Purpose |
 |---|---|---|---|
-| `xi_inspect_entry(int frame)` | `XI_SCRIPT_EXPORT void xi_inspect_entry(int frame);` | `xi_script_support.hpp:*` | Entry point. Frame count starts at 0; increments per `cmd:run`. Required export (marked with `XI_SCRIPT_EXPORT`). |
+| `xi_inspect_entry(int64_t frame)` | `XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t frame);` | `xi_script_support.hpp:*` | Entry point. Frame count starts at 0; increments per `cmd:run`. Required export (marked with `XI_SCRIPT_EXPORT`). |
 | `xi::current_trigger()` | `Trigger current_trigger();` | `xi_use.hpp:101–200` | Read event metadata (multi-camera). Check `is_active()` in continuous mode. |
 | `xi::Trigger` | `class Trigger { is_active(); id() / id_string(); timestamp_us(); dequeued_at_us(); image(name); sources(); has_source(name); meta(); }` | `xi_use.hpp:101–200` | Event view — frame, metadata doc, trigger id. |
 | `xi::state()` | `Record& state();` | `xi_state.hpp:*` | Persistent JSON dict, survives hot-reload + restart. |

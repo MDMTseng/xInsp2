@@ -22,7 +22,7 @@
 
 - `put_asset` is allowed in production and audited: teaching a template again is tuning.
 - "The same" is proven by verdicts **and** by the config hash of every def behind each result.
-- `xinsp-runner.exe` is not extended. It stays a CI tool for the legacy `xi_inspect_entry(int)`;
+- `xinsp-runner.exe` is not extended. It stays a CI tool for the legacy `xi_inspect_entry(int64_t)`;
   retire it together with that entry.
 
 ## Open

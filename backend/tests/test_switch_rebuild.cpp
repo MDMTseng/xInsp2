@@ -230,76 +230,76 @@ int main() {
             a->commit();
             CHECK(a->unconfirmed().find("gone.bin") != std::string::npos && xi::Json::parse(a->committed_def())["n"].as_int() == 3 && refs(*a) == 0);
         }
-        {   // ABI v13: a failed commit asks the plugin to drop the staged def. The pins (and the
-            // staged def) go only when it says it did; either way that def is never committed.
+        {   // DefChannel + the fault rule (B1): a failed commit ends the staging at once (pins
+            // go, no further plugin call); that def is never committed later.
             auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc", "switch_probe", staged, make2(&host, "plc"));
             auto commits = [&] { return xi::Json::parse(a->exchange("{}"))["commits"].as_int(); };
             CHECK(a->set_def(R"({"n":1})"));
-            a->exchange(R"({"drop_commits":1,"keep_on_fail":true})");
+            a->exchange(R"({"drop_commits":1,"keep_on_fail":true,"refuse_drop":1})");
             CHECK(a->prepare(R"({"n":7})", "") && a->holds_staged());
             bool threw = false;
             try { a->commit(); } catch (const std::exception&) { threw = true; }
-            CHECK(threw && !a->holds_staged() && commits() == 1);       // dropped: pins released
-            a->commit();                                                 // nothing prepared: no hook
+            CHECK(threw && !a->holds_staged() && commits() == 1);
+            CHECK(a->channel().why() == xi::DefChannel::Why::Failed);
+            a->commit();                                                 // nothing staged: no hook
+            CHECK(a->last_commit() == xi::DefChannel::Take::NotStaged);
             CHECK(commits() == 1 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
-
-            a->exchange(R"({"drop_commits":1,"refuse_drop":1})");
-            CHECK(a->prepare(R"({"n":8})", "") && a->holds_staged());
-            threw = false;
-            std::string why;
-            try { a->commit(); } catch (const std::exception& e) { threw = true; why = e.what(); }
-            CHECK(threw && a->holds_staged() && why.find("did not drop") != std::string::npos);   // still pinned
-            a->commit();                                                 // never committed later
-            CHECK(commits() == 2 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
-            a->drop_staged();                                            // acknowledged now: released
-            CHECK(!a->holds_staged());
             CHECK(a->prepare(R"({"n":9})", ""));                        // a fresh prepare commits again
             a->commit();
-            CHECK(commits() == 3 && xi::Json::parse(a->get_def())["n"].as_int() == 9);
+            CHECK(a->last_commit() == xi::DefChannel::Take::Ok);
+            CHECK(commits() == 2 && xi::Json::parse(a->get_def())["n"].as_int() == 9);
+            // A non-readonly exchange while staged makes the staged def obsolete.
+            CHECK(a->prepare(R"({"n":10})", ""));
+            a->exchange(R"({"n":11})");
+            a->commit();
+            CHECK(a->last_commit() == xi::DefChannel::Take::Stale && !a->holds_staged());
+            CHECK(commits() == 2 && xi::Json::parse(a->get_def())["n"].as_int() == 11);
+            // A readonly one does not.
+            a->set_readonly_commands({"peek"});
+            CHECK(a->prepare(R"({"n":12})", ""));
+            a->exchange(R"({"command":"peek"})");
+            a->commit();
+            CHECK(a->last_commit() == xi::DefChannel::Take::Ok && xi::Json::parse(a->get_def())["n"].as_int() == 12);
+            // set_def while staged: obsolete.
+            CHECK(a->prepare(R"({"n":14})", "") && a->set_def(R"({"n":15})"));
+            a->commit();
+            CHECK(a->last_commit() == xi::DefChannel::Take::Stale && xi::Json::parse(a->get_def())["n"].as_int() == 15);
         }
-        {   // The same with a real asset in the staged def: the store keeps the blob pinned
-            // through a refused drop and releases it after the plugin acknowledges one.
+        {   // Pins follow the channel: held while staged, gone when it goes Idle (a failed
+            // commit, a replacement prepare that fails, a drop).
             namespace fs = std::filesystem;
             const fs::path dir = fs::temp_directory_path() / "xi_switch_rebuild_assets";
             fs::remove_all(dir);
             xi::assets::store().open(dir / "store");
             fs::create_directories(dir);
             { std::ofstream(dir / "a.bin", std::ios::binary) << "staged asset bytes"; }
+            { std::ofstream(dir / "b.bin", std::ios::binary) << "second asset bytes"; }
             const std::string sha = xi::assets::store().import(dir / "a.bin").sha256();
+            const std::string sha_b = xi::assets::store().import(dir / "b.bin").sha256();
             const std::string with_asset = R"J({"n":8,"x":{"$asset":"a.bin","sha256":")J" + sha + "\"}}";
+            const std::string with_b = R"J({"n":9,"x":{"$asset":"b.bin","sha256":")J" + sha_b + "\"}}";
             auto a = std::make_unique<xi::CAbiInstanceAdapter>("plc2", "switch_probe", staged, make2(&host, "plc2"));
+            const auto commits = [&] { return xi::Json::parse(a->exchange("{}"))["commits"].as_int(); };
             CHECK(a->set_def(R"({"n":1})"));
             a->exchange(R"({"drop_commits":1,"keep_on_fail":true,"refuse_drop":1})");
             CHECK(a->prepare(with_asset, "") && xi::assets::store().pin_count(sha) == 1);
             bool threw = false;
             try { a->commit(); } catch (const std::exception&) { threw = true; }
-            CHECK(threw && xi::assets::store().pin_count(sha) == 1);   // drop refused: still pinned
-            a->drop_staged();                                          // acknowledged
-            CHECK(xi::assets::store().pin_count(sha) == 0);
-            // A replacement prepare that fails keeps the old pins until a drop is acknowledged.
+            CHECK(threw && xi::assets::store().pin_count(sha) == 0);
             CHECK(a->prepare(with_asset, "") && xi::assets::store().pin_count(sha) == 1);
-            a->exchange(R"({"refuse_drop":1})");   // n = 13 is refused by prepare
-            CHECK(!a->prepare(R"({"n":13})", "") && xi::assets::store().pin_count(sha) == 1);
+            CHECK(!a->prepare(R"({"n":13})", "") && xi::assets::store().pin_count(sha) == 0);   // n = 13 refused
             a->commit();                                               // nothing eligible: no hook
-            CHECK(xi::Json::parse(a->get_def())["n"].as_int() == 1);
-            a->drop_staged();
-            CHECK(xi::assets::store().pin_count(sha) == 0);
-            // The replacement overwrites the slot with a second real blob, then fails: both
-            // pins survive a refused drop, both go on the acknowledged one, no commit hook ran.
-            { std::ofstream(dir / "b.bin", std::ios::binary) << "second asset bytes"; }
-            const std::string sha_b = xi::assets::store().import(dir / "b.bin").sha256();
-            const std::string with_b = R"J({"n":9,"x":{"$asset":"b.bin","sha256":")J" + sha_b + "\"}}";
-            const auto commits = [&] { return xi::Json::parse(a->exchange("{}"))["commits"].as_int(); };
+            CHECK(a->last_commit() == xi::DefChannel::Take::NotStaged && xi::Json::parse(a->get_def())["n"].as_int() == 1);
             const int commits0 = commits();
             CHECK(a->prepare(with_asset, ""));
-            a->exchange(R"({"overwrite_fail":1,"refuse_drop":1})");
-            CHECK(!a->prepare(with_b, ""));
-            CHECK(xi::assets::store().pin_count(sha) == 1 && xi::assets::store().pin_count(sha_b) == 1);
-            a->commit();                                               // nothing eligible
-            CHECK(commits() == commits0 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
-            a->drop_staged();
+            a->exchange(R"({"overwrite_fail":1})");
+            CHECK(!a->prepare(with_b, ""));                            // overwrites the slot, then fails
             CHECK(xi::assets::store().pin_count(sha) == 0 && xi::assets::store().pin_count(sha_b) == 0);
-            CHECK(commits() == commits0);
+            a->commit();
+            CHECK(commits() == commits0 && xi::Json::parse(a->get_def())["n"].as_int() == 1);
+            CHECK(a->prepare(with_b, "") && xi::assets::store().pin_count(sha_b) == 1);
+            a->drop_staged();
+            CHECK(xi::assets::store().pin_count(sha_b) == 0 && !a->holds_staged());
         }
         FreeLibrary(staged);
     } else CHECK(!"the staged probe");

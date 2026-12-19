@@ -219,7 +219,7 @@ the exit code.)
   `README.md`, and the generated-project `inspect.cpp` template in the VS Code
   extension. It enforces the tokens it re-verifies as genuinely gone against
   `backend/include/xi` each run — `VAR(` / `EMIT(` (macros removed from the SDK
-  headers), the legacy `xi_inspect_entry(int)` entry (the current entry is the
+  headers), the legacy `xi_inspect_entry(int64_t)` entry (the current entry is the
   `XI_INSPECT_ENTRY(t, frame)` macro), the v12 THE CUT vocabulary (`xi::Record`,
   `xi::state(`, `xi::imread(`, `emit_record`, `t.meta(`, `TypedPack`,
   `PackSchema`, the removed soft-cancel and ambient-TLS names) and the five WS

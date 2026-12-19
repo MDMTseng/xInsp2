@@ -55,7 +55,7 @@ const script = join(projDir, 'inspection.cpp');
 writeFileSync(script, `
 #include <xi/xi.hpp>
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     (void)frame;
     volatile long long sink = 0;
     while (true) sink = sink + 1;   // never returns, never checks cancel

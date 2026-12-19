@@ -11,7 +11,7 @@
 #include <xi/xi_script_pack.hpp>
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     // Mark that we entered (channel "qa") — then wedge forever, so the run never
     // completes and the per-worker watchdog must hard-trip. Pack-only: expose is
     // a sink, so we push a script-built pack (the retired process(Record) leg).

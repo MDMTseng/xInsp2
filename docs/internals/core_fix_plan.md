@@ -17,7 +17,7 @@ tracks only what is **still open**.
   **A4 explicit-trigger entry** (`xi_inspect_entry_tv(const xi_trigger_view*, int)` +
   the `XI_INSPECT_ENTRY(t, frame)` macro — the host passes a self-contained trigger,
   the ambient thread_local seam is gone from the user contract; legacy
-  `xi_inspect_entry(int)` still supported), B1 `xi::parallel_for`, B2 load-time OMP
+  `xi_inspect_entry(int64_t)` still supported), B1 `xi::parallel_for`, B2 load-time OMP
   warmup, C1/C2/C3 owner propagation (`test_parallel_safety`, `xi_parallel.hpp`,
   owner thunks).
 - **Part II** — core minimization + host-API evolution: Phases 0–4, i.e. freeze guard +
@@ -38,7 +38,7 @@ tracks only what is **still open**.
     successor is the `contract/` decl + codegen system, see
     [`typed-io.md`](typed-io.md)).
   - **A4** — explicit-trigger entry `xi_inspect_entry_tv` + `XI_INSPECT_ENTRY(t, frame)`
-    (`7e4c48d`; legacy `xi_inspect_entry(int)` still supported).
+    (`7e4c48d`; legacy `xi_inspect_entry(int64_t)` still supported).
 - **2026-07-11 contraction (this branch):**
   - **A4 finished** (`a293cfe`) — per-run identity (run_id / frame_path / verdict
     routing) moved off ambient thread_local onto ONE explicit host-side
@@ -73,7 +73,7 @@ tracks only what is **still open**.
 - **A4 in-repo example migration** — the SDK entry, host wiring, loader, and compat
   fallback all landed and are proven (`test_parallel_safety` A4 cases + a real
   force-include compile of a migrated script exporting `xi_inspect_entry_tv`). Older
-  scripts were **intentionally left on the legacy `xi_inspect_entry(int)` path**
+  scripts were **intentionally left on the legacy `xi_inspect_entry(int64_t)` path**
   — the loader still falls back to it (`xi_script_loader.hpp:143-166`), so bulk
   migration is churn, not a fix. (At this writing, 29 `.cpp` files under `qa/`
   still use the legacy entry — e.g. `qa/crash_tests/*` — and 24 use

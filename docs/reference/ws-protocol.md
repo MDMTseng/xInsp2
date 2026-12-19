@@ -1289,9 +1289,11 @@ A command NOT listed in `readonly_commands` may change the def, so the core read
 instance: no `on_fault: "reinit"` comes between the command and the snapshot. That costs two `get_def` calls per
 such exchange (control plane, never per frame), so list polling/status commands
 in `readonly_commands`. Script-declared instances declare no readonly commands and
-are always bracketed. On script instances the commands `prepare` and `commit` are
-reserved for the core's orchestration and refused here; use `prepare_instance` /
-`commit_group` / `rollback`.
+are always bracketed. While a def is staged on an instance (`prepare_instance` waiting
+for its `commit_group`), any exchange command not in `readonly_commands` makes it
+obsolete: the commit then answers `stale: "superseded"`. Script instances are unstaged:
+`prepare_instance` applies the def at once (under the workflow barrier) and
+`commit_group` proves it.
 
 ### `machine_info`
 `args: {}` → `data: {machine_dir, principal, role}`. The absolute machine directory

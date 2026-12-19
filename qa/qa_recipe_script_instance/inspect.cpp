@@ -48,7 +48,7 @@ std::shared_ptr<Scaler> make_plugin_instance<Scaler>(std::string_view name) {
 static xi::Instance<Scaler> scaler{"scaler"};
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     // Touch the instance so it stays live; no wire output needed.
     scaler->exchange("{}");
     (void)frame;

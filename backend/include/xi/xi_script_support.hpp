@@ -27,6 +27,10 @@
 #include "xi_kv.hpp"      // U2: xi::kv() thunk bodies (xi_script_kv_* exports below)
 #include "xi_json_escape.hpp"  // the ONE JSON string-escape primitive (esc forwarder)
 #include "xi_kept_reply.hpp"   // the ONE kept-reply protocol (ABI v13 exchange)
+
+// The legacy entry, declared here (force-included) so a script that still defines it with
+// an `int` frame fails to compile instead of being cut at 2^31 runs (v13: int64_t).
+XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t frame);
 #include "xi_seh.hpp"     // B2 warmup installs the SEH translator on the omp pool
 
 #include <cstdio>

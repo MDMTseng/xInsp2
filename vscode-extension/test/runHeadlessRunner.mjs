@@ -59,7 +59,7 @@ writeFileSync(scriptPath, `
 #include <xi/xi.hpp>
 #include <xi/xi_use.hpp>
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     // Push model: read the pushed frame from the current trigger (no grab()).
     auto img = xi::current_trigger().image("cam0");
     VAR(frame_num, frame);

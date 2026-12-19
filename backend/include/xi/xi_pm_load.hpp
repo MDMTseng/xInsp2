@@ -52,6 +52,7 @@ inline std::shared_ptr<CAbiInstanceAdapter> PluginManager::make_adapter_guarded_
         inst_name, plugin_name, pi.handle, raw, pi.reentrant, max_concurrency, pi.is_sink);
     inst->adopt_owner_id(owner.release());
     inst->set_on_fault(on_fault);            // item 14: carry the per-instance policy
+    inst->set_readonly_commands(pi.readonly_commands);   // exchanges that never make a staged def stale
     inst->arm_reinit(pi.c_factory, &host, pi.machine_only, pi.sticky, pi.runtime);   // enable in-place reinit on this DLL
     return inst;
 }

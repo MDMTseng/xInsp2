@@ -27,7 +27,7 @@ writeFileSync(scriptA, `
 #include <xi/xi_result.hpp>
 xi::Param<int> marker{"version_marker", 111, {0, 999}};
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     xi::result(1000 + (int)marker, "ALPHA");
 }
 `);
@@ -38,7 +38,7 @@ writeFileSync(scriptB, `
 #include <xi/xi_result.hpp>
 xi::Param<int> new_param{"beta_param", 222, {0, 999}};
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     xi::result(2000 + (int)new_param, "BRAVO");
 }
 `);
@@ -135,7 +135,7 @@ test('xi::kv() state persists across A→B reload with different scripts', { tim
 #include <xi/xi_result.hpp>
 XI_KV_SCHEMA(1);
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     long long count = xi::kv().get_i64("reload_count", 0) + 1;
     xi::kv().set_i64("reload_count", count);
     xi::kv().set_str("last_version", "C");
@@ -150,7 +150,7 @@ void xi_inspect_entry(int frame) {
 #include <xi/xi_result.hpp>
 XI_KV_SCHEMA(1);
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     std::string prev = xi::kv().get_str("last_version", "none");
     long long count = xi::kv().get_i64("reload_count", 0) + 1;
     xi::kv().set_i64("reload_count", count);

@@ -10,7 +10,7 @@
 #include <xi/xi_script_pack.hpp>
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     xi::ScriptPackBuilder ib;
     ib.add_i64("frame", frame);
     auto out = xi::use("healer").process(ib.seal());   // drive healer's xi.pack@1 door

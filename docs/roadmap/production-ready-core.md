@@ -866,7 +866,7 @@ P2b-2: each workflow's own lane); the top-level `xi.health/1` state is not drive
 unhealthy used instance already drives it); `used_by` changes surface in
 `get_health` and `workflow_state`, not as `instance_state` records; a detached
 `spawn_worker`'s `use()` calls are not traced; the headless runner drives only the
-legacy `xi_inspect_entry(int)` and refuses other scripts with
+legacy `xi_inspect_entry(int64_t)` and refuses other scripts with
 `unsupported_in_runner`.
 
 **P2b-1 review fixes** (skeptical review of the merge): `wf_seq` contract made

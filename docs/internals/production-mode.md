@@ -56,5 +56,5 @@ the thread.
 **The mode is not kept.** A dev backend that restarts is in dev mode again, unless it is started
 with `--mode=production`. A bundle is always in production mode.
 
-**`xinsp-runner.exe`** is not part of this. It drives the legacy `xi_inspect_entry(int)` only and
+**`xinsp-runner.exe`** is not part of this. It drives the legacy `xi_inspect_entry(int64_t)` only and
 stays a test and CI tool. The backend is the one runtime.

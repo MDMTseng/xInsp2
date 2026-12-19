@@ -142,7 +142,7 @@ XI_INSPECT_ENTRY(t, frame) {          // `t` is a xi::Trigger, `frame` is int
 ```cpp
 // LEGACY (still supported forever): the trigger is ambient thread-local.
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     auto t = xi::current_trigger();   // reads the ambient thread_local
     if (!t.is_active()) return;
     // ... inspect ...
@@ -167,7 +167,7 @@ the host API to resolve them all travel *in the argument*, with **no ambient
 A script exports **exactly one** of the two — the loader resolves
 `xi_inspect_entry_tv` in preference to `xi_inspect_entry`, and falls back to the
 legacy symbol when the new one is absent, so old scripts run untouched. Everywhere
-below that shows `void xi_inspect_entry(int)` + `xi::current_trigger()` is the
+below that shows `void xi_inspect_entry(int64_t)` + `xi::current_trigger()` is the
 legacy form; the `XI_INSPECT_ENTRY(t, frame) { … }` form is a drop-in swap where
 `t` replaces the `current_trigger()` call.
 
@@ -238,7 +238,7 @@ XI_WORKFLOW(top_insp,
   (`<instance>:dependency_missing`) until the trace is rebuilt (next script swap
   or project open); a new instance with the old name does not inherit the old
   relation.
-- **Runner.** `xinsp-runner` drives the legacy `xi_inspect_entry(int)` only; a
+- **Runner.** `xinsp-runner` drives the legacy `xi_inspect_entry(int64_t)` only; a
   valid `XI_WORKFLOW(main)` / `XI_INSPECT_ENTRY` script is refused there with
   `unsupported_in_runner` (run it on the backend), not `compile_error`.
 
@@ -1684,7 +1684,7 @@ fires C3861, *identifier not found*). Port the script: delete the
 whatever the UI should see through the `expose` plugin (a pack + `"$channel"` +
 `xi::use("expose").push(pack)`).
 
-The legacy entry signature `XI_SCRIPT_EXPORT void xi_inspect_entry(int frame)`
+The legacy entry signature `XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t frame)`
 paired with `xi::current_trigger()` also still works (the host falls back to it
 when the `XI_INSPECT_ENTRY`-generated symbol is absent) — see
 [The entry point](#the-entry-point--xi_inspect_entry-preferred-vs-the-legacy-signature)

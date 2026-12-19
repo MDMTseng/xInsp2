@@ -21,7 +21,7 @@ static int user_double(int x) { return x * 2; }
 ASYNC_WRAP(user_double)
 
 extern "C" __declspec(dllexport)
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     auto raw    = frame;
     auto scaled = raw * static_cast<int>(user_amp);
 

@@ -75,7 +75,7 @@ test('drop counters survive a reload and go to 0 only by reset_dispatch_stats (P
     }, null, 2));
     writeFileSync(join(dir, 'inspect.cpp'),
         '#include <xi/xi.hpp>\n#include <thread>\n#include <chrono>\n' +
-        'XI_SCRIPT_EXPORT\nvoid xi_inspect_entry(int frame) {\n' +
+        'XI_SCRIPT_EXPORT\nvoid xi_inspect_entry(int64_t frame) {\n' +
         '    std::this_thread::sleep_for(std::chrono::milliseconds(80));\n}\n');
 
     await withBackend(async (c) => {

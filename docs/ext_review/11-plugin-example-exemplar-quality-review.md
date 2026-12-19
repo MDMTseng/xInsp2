@@ -112,7 +112,7 @@ Yet the script examples are saturated with it. A count over `qa/**/inspect.cpp`:
 Representative rot, `blob_tracker/inspect.cpp:121-197`:
 
 ```cpp
-void xi_inspect_entry(int /*frame*/) {
+void xi_inspect_entry(int64_t /*frame*/) {
     ...
     VAR(input,      frame);          // VAR removed in v9 — will not compile
     VAR(frame_path, fpath);
@@ -144,7 +144,7 @@ Treat this as the `qa/`-tree twin of the Bucket-A scaffold fix. Two tiers:
 
 1. **Mechanical migration** of every `VAR(name, expr)` to
    `xi::use("expose").process(xi::Record().set("$channel", "name")…)` (numbers/strings)
-   or `.image("name", img)` (images), and every `void xi_inspect_entry(int)` to
+   or `.image("name", img)` (images), and every `void xi_inspect_entry(int64_t)` to
    `XI_INSPECT_ENTRY(t, frame)`. `parallel_inspect_demo` is the reference.
 2. Or, if these examples are **historical** and not meant to compile, move them to
    `docs/archive/` and delete the README repo-map reference to
@@ -323,7 +323,7 @@ explicitly:
 - Add a CI job that JIT-compiles every advertised `qa/**/inspect.cpp`
   against the current backend, so this cannot regress.
 - Fix `sdk/README.md:281-282` (and the `xi_use.hpp:143-150, 276-284` header
-  comments) which still show `VAR(...)` / `void xi_inspect_entry(int)`.
+  comments) which still show `VAR(...)` / `void xi_inspect_entry(int64_t)`.
 
 ### Phase 2 — Fix the most-copied plugins (P1)
 - Rewrite `mock_camera`, `blob_analysis`, `data_output` `exchange`/`set_def` in

@@ -7,7 +7,7 @@
 // `#pragma omp parallel` warmup and LoadLibraryExA never returned.
 #include <omp.h>
 
-XI_SCRIPT_EXPORT void xi_inspect_entry(int) {}
+XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t) {}
 
 // Probes read by the test after load: the ICV the load-time cap set, and the
 // size of a real parallel team (both on the loading thread).

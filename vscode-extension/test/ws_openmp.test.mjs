@@ -42,7 +42,7 @@ const SCRIPT = `#include <xi/xi.hpp>
 #include <atomic>
 #include <string>
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int){
+void xi_inspect_entry(int64_t){
 #ifdef _OPENMP
   const int omp_macro = 1;
 #else

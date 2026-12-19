@@ -9,7 +9,7 @@ new project. Readers copy those verbatim. When the SDK RETIRES a concept — a
 macro deleted from the headers, an entry signature demoted to a compat fallback —
 the examples do NOT stop compiling loudly; they just teach an API that no longer
 exists. That is exactly how a generated `inspect.cpp` template kept teaching the
-removed `VAR`/`EMIT` macros and the legacy `void xi_inspect_entry(int)` entry long
+removed `VAR`/`EMIT` macros and the legacy `void xi_inspect_entry(int64_t)` entry long
 after the headers moved to `XI_INSPECT_ENTRY(t, frame)` — nothing FAILED, so only
 manual review caught it.
 
@@ -54,11 +54,11 @@ ALLOW_FILE = ROOT / "tools" / ".retired-terms-allow"
 #                     Docs/STUDY call it a "removed no-op"; a copied VAR(x, expr)
 #                     no longer publishes anything and the macro itself is absent.
 #   EMIT(           — same: no #define EMIT anywhere in the SDK headers.
-#   xi_inspect_entry(int
+#   xi_inspect_entry(int64_t
 #                   — the LEGACY free-function entry. The current entry is the
 #                     XI_INSPECT_ENTRY(t, frame) macro (xi_use.hpp), which exports
 #                     xi_inspect_entry_tv(const xi_trigger_view*, int). The bare
-#                     `void xi_inspect_entry(int)` form is the demoted compat
+#                     `void xi_inspect_entry(int64_t)` form is the demoted compat
 #                     fallback — not what a new script should be taught to type.
 #
 # REJECTED (checked and NOT retired — deliberately NOT enforced):
@@ -72,7 +72,7 @@ ALLOW_FILE = ROOT / "tools" / ".retired-terms-allow"
 RETIRED = {
     "VAR(":  (re.compile(r"\bVAR\s*\("),  "the VAR macro was removed from the SDK headers (no #define VAR); a copied VAR(...) no longer compiles/publishes"),
     "EMIT(": (re.compile(r"\bEMIT\s*\("), "the EMIT macro was removed from the SDK headers (no #define EMIT)"),
-    "xi_inspect_entry(int": (re.compile(r"\bxi_inspect_entry\s*\(\s*int"), "legacy free-function entry; the current entry is the XI_INSPECT_ENTRY(t, frame) macro"),
+    "xi_inspect_entry(int64_t": (re.compile(r"\bxi_inspect_entry\s*\(\s*int"), "legacy free-function entry; the current entry is the XI_INSPECT_ENTRY(t, frame) macro"),
     # --- THE CUT (v12) — the Record data plane and its satellites ------------
     "xi::Record": (re.compile(r"\bxi::Record\b"), "the Record data plane was deleted at THE CUT (v12); scripts read t.pack() (ScriptPack) and build with xi::ScriptPackBuilder, plugins speak the xi.pack@1 door (PackIn/PackOut)"),
     "xi::state(": (re.compile(r"xi::state\s*\("), "xi::state() was deleted at THE CUT (v12, docs/new_gen/16); xi::kv() is the only cross-frame state channel"),
@@ -154,7 +154,7 @@ def _validate_retired(headers_text: str, service_text: str) -> list[str]:
     # The current macro must still be XI_INSPECT_ENTRY for the legacy signature to
     # be the "retired" one; if that macro vanished our claim is stale.
     if "#define XI_INSPECT_ENTRY" not in headers_text:
-        problems.append("xi_inspect_entry(int — XI_INSPECT_ENTRY macro no longer defined; re-check what the current entry is")
+        problems.append("xi_inspect_entry(int64_t — XI_INSPECT_ENTRY macro no longer defined; re-check what the current entry is")
 
     # --- THE CUT (v12) claims. Each predicate is STRUCTURAL (a declaration /
     # definition / dispatch-table shape), never a bare substring, because the

@@ -66,7 +66,7 @@ test('F5: a second live backend opening the same project is warned', { timeout: 
     writeFileSync(join(dir, 'project.json'),
         JSON.stringify({ name: 'f5_lock', script: 'inspect.cpp', params: [], instances: [] }, null, 2));
     writeFileSync(join(dir, 'inspect.cpp'),
-        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT\nvoid xi_inspect_entry(int frame) {}\n');
+        '#include <xi/xi.hpp>\nXI_SCRIPT_EXPORT\nvoid xi_inspect_entry(int64_t frame) {}\n');
 
     const A = await spawnBackend();
     const B = await spawnBackend();

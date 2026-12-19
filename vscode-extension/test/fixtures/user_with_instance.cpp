@@ -42,7 +42,7 @@ static xi::Instance<Scaler> scaler{"my_scaler"};
 static xi::Param<int> base{"base_val", 10, {1, 100}};
 
 extern "C" __declspec(dllexport)
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     auto input = frame * static_cast<int>(base);
 
     // Output wiring (xi::use("expose").push(pack)) is not needed by the WS tests;

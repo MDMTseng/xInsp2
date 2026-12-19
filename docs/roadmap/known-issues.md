@@ -104,29 +104,15 @@ load-bearing contract that lives only in a comment/convention.
     compile time; the legacy `int` entry still wraps at 2^31 runs.
   - `test_switch_rebuild` hardcodes the probe's 10-byte reply padding.
 
-- **Staged defs: windows left open on purpose (ABI v13, 2026-12-18).**
-  Plugins are trusted, so these are documented rather than fixed. The full fix is to
-  serialize def changes with processing (a deferred design topic).
-  Each item below is a narrow case of that.
-  - *A plugin crash during prepare/drop cleanup* (`xi_cabi_adapter.hpp`, prepare failure
-    path, `drop_after_failure_`, `drop_staged`). Trigger: the plugin faults (SEH or throw) in
-    `prepare` and again in the drop that follows, or in `drop_staged`. The order in which
-    the fault is recorded and the pins are released is not hardened: the instance can be
-    left Faulted with its pins still held until the next acknowledged drop.
-  - *An exchange racing an ungated prepare, or mutate-then-throw* (`exchange` in the
-    adapter). Trigger: a script exchange runs at the same moment as an (ungated)
-    `prepare`, or a command changes the live def and then throws. The def revision is not
-    bumped in that case, so a commit can go ahead on a prepare whose base moved.
-  - *The hold is lifted for a moment while a fault group is replaced after a drain timeout*
-    (`service_cmd_dispatch.cpp` coverage step, `service_dispatch.cpp` group replacement).
-    Trigger: `commit_group` times out draining, and a new partial failure replaces an
-    existing fault group. Between dropping the old group and recording the new one, a
-    frame can pass without the hold.
-  - *Watchdog first snapshot, same-millisecond deadlines* (`service_main.cpp`, the
-    overrun scan). Trigger: two calls arm the same slot within the same millisecond
-    around the watchdog's first snapshot. The scan can pair one call's deadline with the
-    other's generation and name the wrong output (it never trips a healthy frame: the
-    recheck still has to see the same deadline after the grace period).
+- ~~**Staged defs: windows left open on purpose (ABI v13, 2026-12-18).**~~ **(FIXED
+  2026-12-19, `feat/def-channel`.)** One owner per instance, `DefChannel`
+  (`xi_def_channel.hpp`, [internals/def-channel.md](../internals/def-channel.md)), replaced
+  the two staging layers. A crash in prepare/commit/drop ends the staging at once (no
+  cleanup call left to fault); an exchange that overlaps a prepare, or changes the def and
+  then throws, bumps `live_seq` in a scope guard; a fault group is replaced in one update
+  (the hold bit is written once). Still open: *watchdog first snapshot, same-millisecond
+  deadlines* (`service_main.cpp`): two calls arming one slot within a millisecond around
+  the first snapshot can name the wrong output (never trips a healthy frame).
 
 - ~~**OpenMP script load deadlocked with `"openmp_max_threads"` >= 2 (or -1)**~~
   **(FIXED 2026-12-12, branch `fix/omp-loader-lock-deadlock`).** The B2 pool
@@ -312,7 +298,7 @@ load-bearing contract that lives only in a comment/convention.
   — **still open.** Both script-entry ABIs still take `int frame`: v2
   `xi_inspect_entry_tv(const xi_trigger_view*, int frame)` (authored via
   `XI_INSPECT_ENTRY(t, frame)`, `backend/include/xi/xi_use.hpp:1052`) and legacy v1
-  `xi_inspect_entry(int frame)` (`backend/include/xi/xi_script.hpp`); the crash
+  `xi_inspect_entry(int64_t frame)` (`backend/include/xi/xi_script.hpp`); the crash
   breadcrumb `last_frame` is `int` too (`backend/include/xi/xi_crash_dump.hpp:87`).
   Diagnostic only — the wire `run_id` and the breadcrumb `last_run_id` are int64 and
   correct. Widen with the next script-entry ABI change (a new symbol, since the
@@ -399,7 +385,7 @@ line re-verified at the pickup-2026-12 integration. Correctness first.
 **Stale config**
 
 - `trigger_policy` block in 12 `qa/*/project.json` + 6 `toolbox/*/example/project.json` (host ignores it: `xi_pm_project.hpp:442-444`).
-- Legacy `void xi_inspect_entry(int)` in 29 `qa/` `.cpp` files (22 of them `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
+- Legacy `void xi_inspect_entry(int64_t)` in 29 `qa/` `.cpp` files (22 of them `inspect.cpp`), kept alive only by the loader's compat fallback (`backend/include/xi/xi_script_loader.hpp:140-144`).
 - Deprecated `instance.json` `"isolation"` key in 52 `instance.json` files across 30 qa/toolbox projects.
 - 41 `qa/` test dirs have no `README.md` (list: `for d in qa/*/; do [ -f $d/README.md ] || echo $d; done`).
 

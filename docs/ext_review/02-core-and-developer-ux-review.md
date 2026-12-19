@@ -694,7 +694,7 @@ The sample project created in
 [`vscode-extension/src/extension.ts`](../../vscode-extension/src/extension.ts)
 currently generates:
 
-- `XI_SCRIPT_EXPORT` and `xi_inspect_entry(int)`;
+- `XI_SCRIPT_EXPORT` and `xi_inspect_entry(int64_t)`;
 - ambient `xi::current_trigger()`;
 - several `VAR(...)` calls;
 - no `xi::result`, `xi::ok`, or `xi::ng`;

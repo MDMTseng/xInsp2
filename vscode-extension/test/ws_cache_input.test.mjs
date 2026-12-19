@@ -71,7 +71,7 @@ const SCRIPT = `#include <xi/xi.hpp>
 #include <xi/xi_result.hpp>
 static int g_seq = 0;
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int){
+void xi_inspect_entry(int64_t){
   xi::ScriptPackBuilder b;
   b.add_i64("seq", g_seq++);
   auto out = xi::use("probe").process(b.seal());

@@ -49,7 +49,7 @@ const SCRIPT = `#include <xi/xi.hpp>
 #include <xi/xi_script_pack.hpp>
 #include <xi/xi_result.hpp>
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int){
+void xi_inspect_entry(int64_t){
   std::string msg;
 
   // 1. Script-built fault pack: a normal sealed pack carrying "$fault".

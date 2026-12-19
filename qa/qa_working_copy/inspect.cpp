@@ -3,4 +3,4 @@
 #include <xi/xi.hpp>
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) {}
+void xi_inspect_entry(int64_t /*frame*/) {}

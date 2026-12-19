@@ -97,7 +97,7 @@ static int _kvp_mig_init = [] {
 extern "C" {
 
 // Mandatory export (load_script fails without it).
-XI_EXPORT void xi_inspect_entry(int /*frame*/) {
+XI_EXPORT void xi_inspect_entry(int64_t /*frame*/) {
     std::lock_guard<std::mutex> lk(xi::kv_mutex());
     if (!xi::kv().has("count")) {
         long long seeded = extract_count_(g_state_json);

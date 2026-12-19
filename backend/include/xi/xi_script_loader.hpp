@@ -43,7 +43,7 @@ struct LoadedScript {
     // the HMODULE type into the deleter's signature.)
     std::shared_ptr<void> module_lifetime;
 
-    using InspectFn          = void (*)(int frame);
+    using InspectFn          = void (*)(int64_t frame);   // the legacy entry (int64 since v13)
     // A4: explicit-trigger entry. The host fills a xi_trigger_view and passes it
     // in, eliminating the ambient thread_local seam. Resolved in preference to
     // `inspect` when present; a script exports EITHER this or the legacy entry.

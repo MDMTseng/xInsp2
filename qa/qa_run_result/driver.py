@@ -209,7 +209,7 @@ def main() -> int:
     # it no longer exists in the framework and would fail to compile.
     (sd / "inspect.cpp").write_text(
         "#include <xi/xi.hpp>\n#include <thread>\n#include <chrono>\n"
-        "XI_SCRIPT_EXPORT void xi_inspect_entry(int /*frame*/){"
+        "XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t /*frame*/){"
         " std::this_thread::sleep_for(std::chrono::milliseconds(120)); }\n",
         encoding="utf-8")
     json.dump({"name": "slow", "script": "inspect.cpp",

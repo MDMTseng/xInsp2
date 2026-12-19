@@ -1103,6 +1103,10 @@ add_dependencies(test_switch_rebuild switch_probe_plugin switch_probe_staged)
 target_compile_definitions(test_switch_rebuild PRIVATE SWITCH_PROBE_DLL="$<TARGET_FILE:switch_probe_plugin>"
     SWITCH_PROBE_STAGED_DLL="$<TARGET_FILE:switch_probe_staged>")
 add_test(NAME switch_rebuild COMMAND test_switch_rebuild)
+# DefChannel: the staging state table and the exchange-vs-prepare ordering.
+add_executable(test_def_channel tests/test_def_channel.cpp)
+target_link_libraries(test_def_channel PRIVATE xi_core)
+add_test(NAME def_channel COMMAND test_def_channel)
 set_tests_properties(switch_rebuild PROPERTIES TIMEOUT 120)
 
 add_executable(test_qa_edge tests/test_qa_edge.cpp)
@@ -1503,7 +1507,7 @@ if(Python3_Interpreter_FOUND)
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_doc_coverage.py)
     set_tests_properties(doc_coverage PROPERTIES LABELS "docs")
     # retired_terms: the mirror of doc_coverage — fails if a RETIRED API token
-    # (VAR(/EMIT( macros, the legacy xi_inspect_entry(int) entry) appears on a
+    # (VAR(/EMIT( macros, the legacy xi_inspect_entry(int64_t) entry) appears on a
     # blessed copy-paste surface (docs/guides, docs/reference, overview, README,
     # the generated-project template in the VS Code extension) outside the
     # tools/.retired-terms-allow list. Same pure-stdlib Python, same "docs" label.

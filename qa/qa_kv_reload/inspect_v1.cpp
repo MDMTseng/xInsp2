@@ -17,7 +17,7 @@
 XI_KV_SCHEMA(1);
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) {
+void xi_inspect_entry(int64_t /*frame*/) {
     long long next;
     {
         std::lock_guard<std::mutex> lk(xi::kv_mutex());

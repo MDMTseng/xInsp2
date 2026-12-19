@@ -74,6 +74,7 @@
 #include <xi/xi_protocol.hpp>
 #include <xi/xi_script_compiler.hpp>
 #include <xi/xi_script_loader.hpp>
+#include <xi/xi_use.hpp>          // xi_trigger_view (an empty one drives XI_INSPECT_ENTRY)
 #include <xi/xi_trigger_bus.hpp>
 
 #include "xi_result_class.hpp"   // XI_SYS_* band + outcome_class_for_code + kRunResultSchema (shared with the service)
@@ -446,18 +447,16 @@ int main(int argc, char** argv) {
         xi::health().set_script(xi::CompHealth::Failed, xi::kReasonCompileError, script_name);
         return 1;
     }
-    if (!script.inspect) {
-        // The runner drives the legacy xi_inspect_entry(int) only. A script that
-        // compiled and loaded fine but uses XI_INSPECT_ENTRY / XI_WORKFLOW(main)
-        // is VALID — it is just not runnable here: say so (reason
-        // unsupported_in_runner), not compile_error.
+    if (!script.inspect && !script.inspect_tv) {
+        // The runner drives xi_inspect_entry(int64_t) and XI_INSPECT_ENTRY (an empty
+        // trigger view: the runner has no sources). An XI_WORKFLOW(main) script is
+        // VALID — it is just not runnable here: say so (reason unsupported_in_runner),
+        // not compile_error.
         if (script.has_main_workflow)
             std::fprintf(stderr, "[runner] XI_WORKFLOW(main) scripts are unsupported in the runner "
                                  "(use the backend: xinsp-backend)\n");
         else
-            std::fprintf(stderr, "[runner] XI_INSPECT_ENTRY (trigger-view) scripts are unsupported in the "
-                                 "runner (use the backend: xinsp-backend); the runner drives "
-                                 "xi_inspect_entry(int) only\n");
+            std::fprintf(stderr, "[runner] the script has no inspect entry\n");
         xi::health().set_script(xi::CompHealth::Failed, "unsupported_in_runner", script_name);
         return 1;
     }
@@ -555,7 +554,8 @@ int main(int argc, char** argv) {
         // xi::result() is recorded as no_verdict, not the previous frame's value.
         g_run_result = RunResult{};
         try {
-            script.inspect(i);
+            if (script.inspect_tv) { xi_trigger_view view{}; script.inspect_tv(&view, (int64_t)i); }
+            else script.inspect((int64_t)i);
         } catch (const seh_exception& e) {
             std::fprintf(stderr, "[runner] frame %d crashed: 0x%08X\n", i, e.code);
             ++crashed;

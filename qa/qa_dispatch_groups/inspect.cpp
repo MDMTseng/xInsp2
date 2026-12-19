@@ -5,4 +5,4 @@
 // independent of any script output).
 #include <xi/xi.hpp>
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) { (void)frame; }
+void xi_inspect_entry(int64_t frame) { (void)frame; }

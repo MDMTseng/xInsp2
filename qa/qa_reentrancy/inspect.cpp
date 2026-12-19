@@ -15,7 +15,7 @@
 #include <xi/xi_script_pack.hpp>
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int frame) {
+void xi_inspect_entry(int64_t frame) {
     // Each probe ignores its input; a minimal pack carrying "frame" drives the
     // xi.pack@1 door so the host's per-instance dispatch lock is exercised.
     auto mk = [&] { xi::ScriptPackBuilder b; b.add_i64("frame", frame); return b.seal(); };

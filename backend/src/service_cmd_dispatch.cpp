@@ -278,10 +278,7 @@ static CommitCheck check_commit_(const std::string& prepared, const std::optiona
     return d == 2 && before && same_def_(*before, after) ? CommitCheck::NotApplied : CommitCheck::Unclear;
 }
 
-// Exchange commands the core itself sends to SCRIPT instances (the orchestration
-// convention): a client must use prepare_instance / commit_group / rollback, which
-// carry the snapshots, barrier and generation accounting.
-static bool reserved_script_command_(const std::string& c) { return c == "prepare" || c == "commit"; }
+static xi::DefChannel& script_chan_(const std::string& name);   // below
 
 // Is `command` declared read-only by the backend instance's plugin (plugin.json
 // readonly_commands)? Host-internal "$conn..." commands are the core's own.
@@ -375,9 +372,6 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
                 break;
             }
         } else {
-            if (reserved_script_command_(command))
-                return send_rsp_err(srv, id, "exchange command '" + command + "' is reserved for the core's "
-                                    "orchestration on script instances; use prepare_instance / commit_group / rollback");
             if (auto out = script_refused_text_(*iname); !out.empty()) return send_rsp_err(srv, id, out);
             // Script instances declare no readonly commands: always bracketed.
             auto before = snapshot_def_(*iname);
@@ -405,29 +399,27 @@ void cmd_exchange_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd
                 send_rsp_err(srv, id, "instance not found: " + *iname);
             }
             }
+            // Script instances declare no readonly commands: while something is staged on
+            // it, any exchange makes it obsolete.
+            script_chan_(*iname).after_exchange([] { return false; });
             if (sent && before) record_transition_(principal, *iname, "exchange_instance", before, snapshot_def_(*iname));
         }
 }
 
-// Script instances: the def last staged by prepare_one_, verified at commit.
-// Command thread only.
-struct ScriptPrepared { std::string def; xi::assets::Hold assets; int64_t generation = 0; };   // generation: the script it was prepared on
-static std::unordered_map<std::string, ScriptPrepared> g_script_prepared;
-static std::set<std::string> g_script_superseded;   // see StagedDef::stale
-// Staged plugin instances: the same, with the instance it was staged on (a removed
-// and recreated one has nothing staged).
-// `stale`: the plugin's staging slot held a def that must never go live, because another
-// def went live after the prepare, or the rollback that staged it failed. Since ABI v13
-// the plugin is told to drop it (xi_plugin_prepare(inst, NULL, NULL)); the host still does
-// not call commit() until something else is prepared; the text is the reason, for the reply.
-struct StagedDef {
-    std::weak_ptr<xi::InstanceBase> inst;
-    std::string def;
-    const struct StaleReason* stale = nullptr;
-    std::optional<std::string> project;   // the project layer once it is live (a machine override applies)
-};
-static std::unordered_map<std::string, StagedDef> g_staged_defs;
-// Why a staged def must not go live: `code` is the reply's machine-readable "stale",
+// What is staged lives in each instance's DefChannel (xi_def_channel.hpp): a plugin
+// instance's in its adapter; a script instance's here, per script load (a reload starts
+// an empty map, so nothing staged on an old load is ever committed). Script instances are
+// unstaged: their prepare is a set_def under the workflow barrier. Command thread only.
+static std::unordered_map<std::string, std::unique_ptr<xi::DefChannel>> g_script_chans;
+static int64_t g_script_chans_gen = -1;
+static xi::DefChannel& script_chan_(const std::string& name) {
+    const int64_t gen = g_eng.script_generation.load(std::memory_order_relaxed);
+    if (gen != g_script_chans_gen) { g_script_chans.clear(); g_script_chans_gen = gen; }
+    auto& c = g_script_chans[name];
+    if (!c) c = std::make_unique<xi::DefChannel>();
+    return *c;
+}
+// Why a commit made nothing new live: `code` is the reply's machine-readable "stale",
 // `text` its "warning".
 struct StaleReason { const char* code; const char* text; };
 static constexpr StaleReason kStaleSupersededR{"superseded",
@@ -436,25 +428,25 @@ static constexpr StaleReason kStaleFailedR{"failed",
     "nothing was committed: the last commit of this def failed; prepare it again"};
 static constexpr StaleReason kStaleRollbackR{"rollback",
     "nothing was committed: what is staged comes from a failed rollback; prepare a def first"};
-static constexpr const StaleReason* kStaleSuperseded = &kStaleSupersededR;
-static constexpr const StaleReason* kStaleFailed = &kStaleFailedR;
-static constexpr const StaleReason* kStaleRollback = &kStaleRollbackR;
-// ABI v13: the plugin forgets its staged def. A fault here is logged, not fatal: the
-// host never commits a stale entry anyway.
-static void drop_plugin_staging_(const std::shared_ptr<xi::InstanceBase>& inst) {
-    auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-    if (!a || !a->staged()) return;
-    try { a->drop_staged(); }
-    catch (const std::exception& e) { std::fprintf(stderr, "[xinsp2] %s: dropping its staged def failed: %s\n", inst->name().c_str(), e.what()); }
-    catch (...) { std::fprintf(stderr, "[xinsp2] %s: dropping its staged def failed\n", inst->name().c_str()); }
+static const StaleReason* stale_reason_(xi::DefChannel::Take t, xi::DefChannel::Why why) {
+    if (t == xi::DefChannel::Take::Stale) return &kStaleSupersededR;
+    if (t == xi::DefChannel::Take::Ok) return nullptr;
+    switch (why) {
+    case xi::DefChannel::Why::Superseded: return &kStaleSupersededR;
+    case xi::DefChannel::Why::Failed:     return &kStaleFailedR;
+    case xi::DefChannel::Why::Rollback:   return &kStaleRollbackR;
+    default:                              return nullptr;
+    }
 }
 
+// The live def of `instance` changed outside a commit: what was staged on it is obsolete.
+// A plugin is told to drop it now (its pins go).
 void staged_def_superseded_(const std::string& instance) {
-    if (auto it = g_staged_defs.find(instance); it != g_staged_defs.end()) {
-        if (!it->second.stale) drop_plugin_staging_(it->second.inst.lock());
-        it->second.stale = kStaleSuperseded;
+    if (auto inst = xi::InstanceRegistry::instance().find(instance)) {
+        if (auto* a = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get())) { a->channel().bump(); a->drop_if_stale(); }
+    } else {
+        script_chan_(instance).bump();
     }
-    if (g_script_prepared.erase(instance)) g_script_superseded.insert(instance);
 }
 
 // Stage `def` on one instance (the body of cmd:prepare_instance). Returns ok; on
@@ -495,9 +487,7 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
             xi::Lifecycle prior = xi::Lifecycle::Starting;
             if (!xi::health().lifecycle_of(*iname, prior)) prior = xi::Lifecycle::Starting;
             xi::health().set_lifecycle(*iname, xi::Lifecycle::Warming);
-            // The record of an earlier prepare goes before the hook: a replacement that fails
-            // half way may already have overwritten the plugin's slot.
-            g_staged_defs.erase(name);
+            // The instance's DefChannel drops what was staged before the hook runs.
             auto r = guarded_plugin_call(iname->c_str(), adapter, inst->plugin_name(),
                                          "prepare()", /*gate_quarantined=*/false, [&] {
                 ok = inst->prepare(def_str, folder ? *folder : std::string());
@@ -506,9 +496,6 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 xi::health().set_lifecycle(*iname, prior);
             switch (r.kind) {
             case PluginCallResult::Kind::Ok:
-                // Every backend prepare is recorded (also an unstaged plugin, whose prepare is
-                // its set_def): a commit proves a def only with a fresh record.
-                if (ok) g_staged_defs[name] = {inst, def_str, nullptr};
                 if (ok) return true;
                 if (adapter) err = adapter->asset_error();
                 if (!err.empty()) {   // the plugin was not asked: nothing changed
@@ -536,50 +523,35 @@ static bool prepare_one_(const std::string& name, const std::string& def_str,
                 return false;
             }
         } else {
-            // Script-side: exchange convention {command:"prepare", def, folder}.
-            std::string cmd = "{\"command\":\"prepare\",\"def\":" + def_str;
-            if (folder) { cmd += ",\"folder\":"; xp::json_escape_into(cmd, *folder); }
-            cmd += "}";
+            // Script instances are unstaged: prepare = set_def (the caller holds the
+            // workflows that use it), recorded in the channel; commit proves it.
             if (!(err = script_refused_text_(*iname)).empty()) return false;
+            (void)folder;
+            auto& chan = script_chan_(name);
+            chan.begin_prepare();
             xi::assets::Hold assets;   // like a plugin instance: without its assets it is not asked
-            if (!xi::assets::store().hold(def_str, assets, err)) return false;
-            // An earlier prepare is not eligible any more from here on: the replacement may
-            // overwrite the instance's slot and then fail.
-            g_script_prepared.erase(name);
-            std::lock_guard<std::mutex> lk(g_eng.script_mu);
-            if (g_eng.script().ok() && g_eng.script().exchange_instance) {
-                // Script-side prepare enters plugin code — guard like the backend
-                // path above (and exchange_instance) so a throw/fault isn't fatal.
-                try {
-                    std::vector<char> buf(xi::detail::kExchangeInitialCap);
-                    // -1 = instance not found (terminal); other negatives = grow+retry.
-                    int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
-                        [&](char* b, int len, bool again) {
-                            return g_eng.script().exchange_instance(iname->c_str(), again ? nullptr : cmd.c_str(), b, len);
-                        });
-                    if (n >= 0) {
-                        // Remember what was staged: commit verifies the effective def
-                        // against it (a script instance without a prepare/commit
-                        // handler answers {} to both and changes nothing — review #2).
-                        g_script_prepared[name] = {def_str, std::move(assets),
-                                                   g_eng.script_generation.load(std::memory_order_relaxed)};
-                        g_script_superseded.erase(name);
-                        data.assign(buf.data(), (size_t)n);
-                        return true;
-                    }
-                    err = "prepare failed";
-                } catch (const seh_exception& e) {
+            if (!xi::assets::store().hold(def_str, assets, err)) { chan.idle(xi::DefChannel::Why::None); return false; }
+            int rc = -1;
+            {
+                std::lock_guard<std::mutex> lk(g_eng.script_mu);
+                if (!g_eng.script().ok() || !g_eng.script().set_instance_def) { chan.idle(xi::DefChannel::Why::None); err = "instance not found: " + *iname; return false; }
+                try { rc = script_set_def_(*iname, def_str); }
+                catch (const seh_exception& e) {
+                    chan.idle(xi::DefChannel::Why::Failed);
                     char msg[256];
-                    std::snprintf(msg, sizeof(msg), "script prepare '%s' crashed: 0x%08X (%s)",
-                                 iname->c_str(), e.code, e.what());
+                    std::snprintf(msg, sizeof(msg), "script prepare '%s' crashed: 0x%08X (%s)", iname->c_str(), e.code, e.what());
                     err = msg;
                     xi::recover_seh_stack_or_die(e.code, "cmd script prepare_instance");
+                    return false;
                 } catch (const std::exception& e) {
+                    chan.idle(xi::DefChannel::Why::Failed);
                     err = std::string("script prepare error: ") + e.what();
+                    return false;
                 }
-            } else {
-                err = "instance not found: " + *iname;
             }
+            if (rc != 0) { chan.idle(xi::DefChannel::Why::Failed); err = rc == -1 ? "instance not found: " + *iname : "prepare failed"; return false; }
+            chan.staged({def_str, std::nullopt, std::move(assets), chan.live_seq()});
+            return true;
         }
         return false;
 }
@@ -635,7 +607,7 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         xi::assets::Hold warm;   // looked up (and hashed, once) before any workflow is held
         std::string no_asset;
         (void)xi::assets::store().hold(def_str, warm, no_asset);
-        if (adapter && !adapter->staged()) {
+        if (!adapter || !adapter->staged()) {   // unstaged: the def goes live now (also a script instance)
             std::vector<std::string> one{*iname};
             const auto h = barrier.hold(one, {}, /*from_trace=*/false, err);
             if (h == WorkflowBarrier::Hold::Failed) return send_rsp_err(srv, id, "prepare_instance: " + err);
@@ -643,7 +615,7 @@ void cmd_prepare_instance_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd*
         }
         if (!prepare_recorded_(config_principal_(srv), *iname, def_str, folder, "prepare_instance", data, err, gen))
             return send_rsp_err(srv, id, err);
-        if (auto st = g_staged_defs.find(*iname); adapter && adapter->staged() && st != g_staged_defs.end()) st->second.project = project;
+        if (adapter && adapter->staged()) adapter->channel().set_project(project);
         else if (project) override_project_live_(*iname, *project);
         // Backend instances reply {} + def_gen; script instances keep their exchange reply.
         send_rsp_ok(srv, id, data == "{}" ? with_def_gen_(data, gen) : data);
@@ -699,22 +671,18 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                 // operator re-enable for an on_fault=refuse quarantine (the
                 // quarantine error message itself names commit_group) — gating
                 // it would make quarantine unrecoverable via its own remedy.
-                auto st = g_staged_defs.find(targets[i]);
-                if (st != g_staged_defs.end() && st->second.inst.lock() != inst) {
-                    g_staged_defs.erase(st);
-                    st = g_staged_defs.end();
-                }
-                const StaleReason* stale = st != g_staged_defs.end() ? st->second.stale : nullptr;
-                if (st != g_staged_defs.end() && !stale) out[i].want = st->second.def;
                 auto* adapter = dynamic_cast<xi::CAbiInstanceAdapter*>(inst.get());
-                // Only a fresh prepare proves anything. Without one (a bare retry after a partial
-                // commit) a commit() that returns is a no-op and the hold stays: it ends with a
-                // fresh commit of the group, a set def that converges, or accept_partial_commit.
-                proved = st != g_staged_defs.end() && !stale;
-                PluginCallResult gr;
-                if (proved)   // no eligible record: the hook is not called (it could apply an old slot)
-                    gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
-                                             "commit()", /*gate_quarantined=*/false, [&] { inst->commit(); });
+                // The channel decides: only a fresh, still-eligible prepare is committed, and
+                // only that proves the target. Without one (a bare retry after a partial
+                // commit) nothing is called and the hold stays: it ends with a fresh commit of
+                // the group, a set def that converges, or accept_partial_commit.
+                if (adapter) out[i].want = adapter->channel().staged_def();
+                PluginCallResult gr = guarded_plugin_call(targets[i].c_str(), adapter, inst->plugin_name(),
+                                                          "commit()", /*gate_quarantined=*/false, [&] { inst->commit(); });
+                const auto take = adapter ? adapter->last_commit() : xi::DefChannel::Take::NotStaged;
+                proved = gr.ok() && take == xi::DefChannel::Take::Ok;
+                if (!proved) out[i].want.reset();
+                const StaleReason* stale = gr.ok() && adapter ? stale_reason_(take, adapter->channel().why()) : nullptr;
                 if (gr.ok()) {   // a call of its own: a plugin that never could give its def still commits
                     auto d = read_def_(inst);
                     out[i].unreadable = !d;
@@ -740,79 +708,27 @@ static std::vector<CommitOutcome> commit_targets_(const std::vector<std::string>
                     ok = false;
                     r = "{\"error\":" + xi::json_escape(why) + "}";
                 }
-                if (stale) {   // stays marked until the next prepare
-                    if (ok) { out[i].warning = stale->text; out[i].stale = stale; }
-                } else if (st != g_staged_defs.end()) {
-                    // ABI v13: commit() returns a status (a failure arrived above as Threw),
-                    // so the effective def is no longer compared with the prepared one.
-                    if (ok && st->second.project) override_project_live_(targets[i], *st->second.project);
-                    // A failed commit stays staged as stale: only a fresh prepare commits again.
-                    if (ok) g_staged_defs.erase(st);
-                    else st->second.stale = kStaleFailed;
-                }
+                if (stale && ok) { out[i].warning = stale->text; out[i].stale = stale; }
+                if (ok && proved && adapter)
+                    if (auto p = adapter->last_project()) override_project_live_(targets[i], *p);
             } else {
-                // Script-side instances keep the exchange convention.
-                bool found = false;
-                std::optional<ScriptPrepared> attempt;   // the fresh prepare this commit spends (pins held to the end)
+                // Script instances are unstaged: the def went live at prepare; the commit
+                // proves it when the channel still holds that prepare.
                 if (auto why = script_refused_text_(targets[i]); !why.empty()) {
                     r = "{\"error\":" + xi::json_escape(why) + "}";
-                    found = true;
-                } else if (g_script_superseded.count(targets[i])) {
-                    if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
-                    out[i].warning = kStaleSuperseded->text;
-                    out[i].stale = kStaleSuperseded;
                     proved = false;
-                } else if (auto pit = g_script_prepared.find(targets[i]); pit == g_script_prepared.end() ||
-                           pit->second.generation != g_eng.script_generation.load(std::memory_order_relaxed)) {
-                    // (A prepare made on an earlier script load is never inherited by a reload.)
-                    if (pit != g_script_prepared.end()) g_script_prepared.erase(pit);
-                    // Nothing freshly prepared: the commit hook is not called (it could apply an
-                    // old slot), and a no-op proves nothing.
-                    if (auto eff = snapshot_def_(targets[i])) { r = *eff; ok = found = true; }
-                    proved = false;
+                } else if (auto eff = snapshot_def_(targets[i])) {
+                    auto& chan = script_chan_(targets[i]);
+                    xi::DefChannel::Entry e;
+                    const auto take = chan.take_for_commit(e);
+                    if (take == xi::DefChannel::Take::Ok) { chan.end_commit(true); out[i].want = e.def; }
+                    else proved = false;
+                    if (const StaleReason* st = stale_reason_(take, chan.why())) { out[i].warning = st->text; out[i].stale = st; }
+                    r = *eff; ok = true;
                 } else {
-                // The prepare is spent from here on, whatever the hook does.
-                attempt = std::move(pit->second);   // the record (and its pins) moves into this attempt
-                g_script_prepared.erase(pit);
-                std::lock_guard<std::mutex> lk(g_eng.script_mu);
-                if (g_eng.script().ok() && g_eng.script().exchange_instance) {
-                    // Script-side commit enters plugin code — guard like the backend
-                    // inst->commit() path above so a throw/fault isn't fatal (record
-                    // it as a per-target failure and keep committing the rest).
-                    try {
-                        const char* commit_cmd = R"({"command":"commit"})";
-                        std::vector<char> buf(xi::detail::kExchangeInitialCap);
-                        // -1 = instance not found (terminal); other negatives = grow+retry.
-                        int n = script_grow_retry(buf, /*minus_one_is_terminal=*/true,
-                            [&](char* b, int len, bool again) {
-                                return g_eng.script().exchange_instance(targets[i].c_str(), again ? nullptr : commit_cmd, b, len);
-                            });
-                        if (n >= 0) { r.assign(buf.data(), (size_t)n); ok = true; }
-                        found = n != -1;
-                    } catch (const seh_exception& e) {
-                        char em[256];
-                        std::snprintf(em, sizeof(em), "{\"error\":\"commit crashed: 0x%08X\"}", e.code);
-                        r = em; found = true;
-                        xi::recover_seh_stack_or_die(e.code, "cmd script commit");
-                    } catch (const std::exception& e) {
-                        r = "{\"error\":" + xi::json_escape(e.what()) + "}"; found = true;
-                    }
+                    r = "{\"error\":\"instance not found\"}";
+                    proved = false;
                 }
-                }
-                if (!ok && !found) r = "{\"error\":\"instance not found\"}";
-                // Review #2: a script commit "succeeds" for any reply, so verify the
-                // effective def is the one prepare staged. Only that proves the commit.
-                if (ok && attempt) {
-                    out[i].want = attempt->def;
-                    auto eff = snapshot_def_(targets[i]);
-                    if (!eff || !same_def_(*eff, attempt->def)) {
-                        ok = false;
-                        r = "{\"error\":\"commit did not apply the prepared def (effective def differs; does the "
-                            "script instance handle the prepare/commit exchange commands?)\"}";
-                    }
-                }
-                if (!attempt) proved = false;
-                attempt.reset();   // pins go after the hook and the readback
             }
             const ConfigFault fault = config_fault_get_();
             // A no-op commit (nothing freshly prepared) applied nothing: it must not lift a
@@ -858,15 +774,14 @@ static bool hold_if_partial_(const std::vector<std::string>& targets, const std:
         // A fault group ends when ALL of ITS targets were proved here: an unprepared extra
         // target, or one that failed now, does not veto it. Done first (barrier still held),
         // before this command's own failure is recorded as a new group.
-        if (!proved.empty()) config_fault_covered_(proved);
-        if (all) return false;
+        if (all) { if (!proved.empty()) config_fault_covered_(proved); return false; }
         FaultGroup g;
         for (size_t i = 0; i < targets.size(); ++i) {
             if (outs[i].ok && before[i] && outs[i].after && same_def_(*before[i], *outs[i].after)) continue;   // did not move
             g.targets[targets[i]] = {before[i], outs[i].want, outs[i].after,
                                      outs[i].ok ? FaultGroup::State::New : FaultGroup::State::Unknown};
         }
-        config_fault_add_(std::move(g));
+        config_fault_covered_(proved, std::move(g));   // one update: the hold never lifts between
         return true;
 }
 
@@ -1129,7 +1044,7 @@ void cmd_rollback_(xi::ws::Server& srv, int64_t id, const xp::ParsedCmd* parsed)
         bool plan_written = false;
         const auto layer = [&] { return plan.write ? "both" : "project"; };
         // Undo what the rollback did outside the live slot.
-        auto unstage = [&] { if (staged) { drop_plugin_staging_(inst); g_staged_defs[*iname] = {inst, {}, kStaleRollback}; } };
+        auto unstage = [&] { if (staged) adapter->drop_staged(xi::DefChannel::Why::Rollback); };
         auto restore_override = [&](std::string& e) {
             if (!plan_written || override_finish_plan_(*iname, plan, false)) return true;
             e += "; the machine override file could not be put back";

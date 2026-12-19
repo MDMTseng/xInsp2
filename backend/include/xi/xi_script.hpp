@@ -19,8 +19,8 @@
 //   because there is no ambient trigger to misread.
 //
 //   Script-entry ABI v1 (LEGACY — ambient trigger via current_trigger()):
-//     extern "C" __declspec(dllexport) void xi_inspect_entry(int frame);
-//   (Linux: `extern "C" void xi_inspect_entry(int frame);`.)
+//     extern "C" __declspec(dllexport) void xi_inspect_entry(int64_t frame);
+//   (Linux: `extern "C" void xi_inspect_entry(int64_t frame);`.)
 //   Still fully supported for back-compat: an existing script that exports only
 //   this symbol keeps running unchanged, reading the trigger from the ambient
 //   thread_local via xi::current_trigger(). New scripts should prefer v2.
@@ -60,7 +60,7 @@
 
 // The minimum set a script must export:
 //
-//   XI_SCRIPT_EXPORT void xi_inspect_entry(int frame);
+//   XI_SCRIPT_EXPORT void xi_inspect_entry(int64_t frame);
 //
 // Optional hooks:
 //

@@ -27,7 +27,7 @@
 #include <stdexcept>
 
 XI_SCRIPT_EXPORT
-void xi_inspect_entry(int /*frame*/) {
+void xi_inspect_entry(int64_t /*frame*/) {
     static int n = 0;
     switch (n++ % 6) {
         case 0: /* set nothing -> run_result NO_VERDICT (-999005) */          break;

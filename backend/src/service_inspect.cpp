@@ -269,7 +269,7 @@ static bool run_inspection_compute_(xi::ws::Server& srv, int64_t frame_hint,
                 s.inspect_tv(&view, frame_hint);
             }
         } else {
-            s.inspect((int)frame_hint);   // the legacy entry stays int
+            s.inspect(frame_hint);
         }
         calls.finish();
         crash_set_phase("done");
